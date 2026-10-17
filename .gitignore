@@ -1,0 +1,13 @@
+# Build output
+/target
+/.cache
+/.cargo-home
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Generated images (keep the curated screenshots in artifacts/)
+*.ppm

@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/sdf-core", "crates/sdf-cli", "crates/sdf-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+glam = "=0.29.2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,23 @@
+name: Phase 0 CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  phase0:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Phase 0 gate
+        run: bash ci/phase0.sh
+      - name: Upload reference render
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase0-csg
+          path: artifacts/phase0_csg.ppm

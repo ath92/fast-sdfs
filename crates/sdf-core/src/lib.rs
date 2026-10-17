@@ -1,0 +1,31 @@
+//! Portable core for a CSG signed-distance-field renderer.
+//!
+//! Phase 0 scope:
+//! - editable CSG scene graph (primitives, booleans, smooth ops, transforms)
+//! - conservative AABBs and Lipschitz bounds
+//! - straight-line SSA tape compiler + f64 evaluator
+//! - CPU reference sphere tracer to PPM
+//!
+//! The core deliberately avoids native-only APIs so it can be compiled for
+//! `wasm32-unknown-unknown`. See `WEB_PORTABILITY.md` at the workspace root.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod math;
+pub mod ops;
+pub mod presets;
+pub mod primitive;
+pub mod render;
+pub mod scene;
+pub mod tape;
+
+pub use error::{CompileError, SceneError, TapeError};
+pub use math::{Aabb, Mat4, Quat, Ray, Transform, Vec3};
+pub use presets::Preset;
+pub use primitive::Primitive;
+pub use render::{
+    Camera, Hit, Image, RenderResult, RenderSettings, RenderStats, render, trace_ray,
+};
+pub use scene::Node;
+pub use tape::{Instr, Op, Tape, compile};

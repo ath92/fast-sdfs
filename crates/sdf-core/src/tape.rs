@@ -1,0 +1,614 @@
+//! Straight-line SSA tape and the scene-graph compiler.
+//!
+//! The tape is deliberately small and scalar: every instruction writes one f64
+//! register. This is slow compared to a JIT, but it is the semantic reference for
+//! the GPU interpreter and it is trivial to validate.
+
+use std::collections::HashMap;
+
+use crate::error::{CompileError, SceneError, TapeError};
+use crate::math::{Mat4, Vec3};
+use crate::ops::{smooth_max, smooth_min};
+use crate::primitive::Primitive;
+use crate::scene::Node;
+
+pub type Reg = u16;
+
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    InputX,
+    InputY,
+    InputZ,
+    Const,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Neg,
+    Abs,
+    Sqrt,
+    Square,
+    Min,
+    Max,
+    SmoothMin,
+    SmoothMax,
+    Copy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Instr {
+    pub op: Op,
+    pub dst: Reg,
+    pub a: Reg,
+    pub b: Reg,
+    /// Constant-pool index for `Const`, `SmoothMin`, and `SmoothMax`.
+    pub imm: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Tape {
+    instrs: Vec<Instr>,
+    constants: Vec<f64>,
+    registers: u16,
+    output: Reg,
+}
+
+impl Tape {
+    pub fn instrs(&self) -> &[Instr] {
+        &self.instrs
+    }
+
+    pub fn constants(&self) -> &[f64] {
+        &self.constants
+    }
+
+    pub fn register_count(&self) -> u16 {
+        self.registers
+    }
+
+    pub fn instruction_count(&self) -> usize {
+        self.instrs.len()
+    }
+
+    pub fn output(&self) -> Reg {
+        self.output
+    }
+
+    pub fn eval(&self, p: Vec3) -> f64 {
+        let mut regs = vec![0.0; self.registers as usize];
+        self.eval_into(p, &mut regs)
+    }
+
+    /// Evaluate into a caller-provided register scratch buffer.
+    ///
+    /// `regs.len()` must be at least [`Tape::register_count`]. The tape validator
+    /// guarantees that every register is written before it is read.
+    pub fn eval_into(&self, p: Vec3, regs: &mut [f64]) -> f64 {
+        debug_assert!(regs.len() >= self.registers as usize);
+
+        for ins in &self.instrs {
+            let dst = ins.dst as usize;
+            match ins.op {
+                Op::InputX => regs[dst] = p.x,
+                Op::InputY => regs[dst] = p.y,
+                Op::InputZ => regs[dst] = p.z,
+                Op::Const => regs[dst] = self.constants[ins.imm as usize],
+                Op::Add => regs[dst] = regs[ins.a as usize] + regs[ins.b as usize],
+                Op::Sub => regs[dst] = regs[ins.a as usize] - regs[ins.b as usize],
+                Op::Mul => regs[dst] = regs[ins.a as usize] * regs[ins.b as usize],
+                Op::Div => regs[dst] = regs[ins.a as usize] / regs[ins.b as usize],
+                Op::Neg => regs[dst] = -regs[ins.a as usize],
+                Op::Abs => regs[dst] = regs[ins.a as usize].abs(),
+                Op::Sqrt => regs[dst] = regs[ins.a as usize].sqrt(),
+                Op::Square => {
+                    let a = regs[ins.a as usize];
+                    regs[dst] = a * a;
+                }
+                Op::Min => regs[dst] = regs[ins.a as usize].min(regs[ins.b as usize]),
+                Op::Max => regs[dst] = regs[ins.a as usize].max(regs[ins.b as usize]),
+                Op::SmoothMin => {
+                    regs[dst] = smooth_min(
+                        regs[ins.a as usize],
+                        regs[ins.b as usize],
+                        self.constants[ins.imm as usize],
+                    )
+                }
+                Op::SmoothMax => {
+                    regs[dst] = smooth_max(
+                        regs[ins.a as usize],
+                        regs[ins.b as usize],
+                        self.constants[ins.imm as usize],
+                    )
+                }
+                Op::Copy => regs[dst] = regs[ins.a as usize],
+            }
+        }
+
+        regs[self.output as usize]
+    }
+
+    /// Check register bounds, constant indices, and read-before-write.
+    ///
+    /// A valid tape is a straight-line SSA program, but register reuse means it is
+    /// not strictly SSA; this validator checks the dataflow property that matters.
+    pub fn validate(&self) -> Result<(), TapeError> {
+        let mut defined = vec![false; self.registers as usize];
+
+        for (pc, ins) in self.instrs.iter().enumerate() {
+            let check_reg = |reg: Reg| -> Result<(), TapeError> {
+                if reg >= self.registers {
+                    Err(TapeError::RegisterOutOfRange {
+                        pc,
+                        reg,
+                        registers: self.registers,
+                    })
+                } else {
+                    Ok(())
+                }
+            };
+            let check_defined = |reg: Reg| -> Result<(), TapeError> {
+                if !defined[reg as usize] {
+                    Err(TapeError::ReadBeforeWrite { pc, reg })
+                } else {
+                    Ok(())
+                }
+            };
+            let check_imm = |imm: u32| -> Result<(), TapeError> {
+                if imm as usize >= self.constants.len() {
+                    Err(TapeError::ConstantOutOfRange {
+                        pc,
+                        index: imm,
+                        constants: self.constants.len(),
+                    })
+                } else {
+                    Ok(())
+                }
+            };
+
+            check_reg(ins.dst)?;
+            match ins.op {
+                Op::InputX | Op::InputY | Op::InputZ => {}
+                Op::Const => check_imm(ins.imm)?,
+                Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Min
+                | Op::Max
+                | Op::SmoothMin
+                | Op::SmoothMax => {
+                    check_reg(ins.a)?;
+                    check_reg(ins.b)?;
+                    check_defined(ins.a)?;
+                    check_defined(ins.b)?;
+                    if matches!(ins.op, Op::SmoothMin | Op::SmoothMax) {
+                        check_imm(ins.imm)?;
+                    }
+                }
+                Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Copy => {
+                    check_reg(ins.a)?;
+                    check_defined(ins.a)?;
+                }
+            }
+            defined[ins.dst as usize] = true;
+        }
+
+        if self.output >= self.registers || !defined[self.output as usize] {
+            return Err(TapeError::OutputUndefined {
+                output: self.output,
+            });
+        }
+        Ok(())
+    }
+}
+
+pub struct TapeBuilder {
+    instrs: Vec<Instr>,
+    constants: Vec<f64>,
+    constant_map: HashMap<u64, u32>,
+    free: Vec<Reg>,
+    in_use: Vec<bool>,
+    next: u16,
+}
+
+impl TapeBuilder {
+    pub fn new() -> Result<Self, CompileError> {
+        let mut builder = Self {
+            instrs: Vec::with_capacity(64),
+            constants: Vec::with_capacity(16),
+            constant_map: HashMap::new(),
+            free: Vec::new(),
+            in_use: Vec::with_capacity(32),
+            next: 0,
+        };
+
+        // Pinned input registers: 0 = x, 1 = y, 2 = z.
+        for op in [Op::InputX, Op::InputY, Op::InputZ] {
+            let dst = builder.alloc()?;
+            builder.instrs.push(Instr {
+                op,
+                dst,
+                a: 0,
+                b: 0,
+                imm: 0,
+            });
+        }
+        Ok(builder)
+    }
+
+    pub fn inputs(&self) -> [Reg; 3] {
+        [0, 1, 2]
+    }
+
+    fn alloc(&mut self) -> Result<Reg, CompileError> {
+        if let Some(reg) = self.free.pop() {
+            self.in_use[reg as usize] = true;
+            return Ok(reg);
+        }
+        if self.next == u16::MAX {
+            return Err(CompileError::TooManyRegisters);
+        }
+        let reg = self.next;
+        self.next += 1;
+        self.in_use.push(true);
+        Ok(reg)
+    }
+
+    fn free(&mut self, reg: Reg) {
+        if reg < 3 {
+            return; // pinned input registers
+        }
+        let idx = reg as usize;
+        if idx < self.in_use.len() && self.in_use[idx] {
+            self.in_use[idx] = false;
+            self.free.push(reg);
+        }
+    }
+
+    fn emit(&mut self, op: Op, a: Reg, b: Reg, imm: u32) -> Result<Reg, CompileError> {
+        let dst = self.alloc()?;
+        self.instrs.push(Instr { op, dst, a, b, imm });
+        Ok(dst)
+    }
+
+    pub fn binary(&mut self, op: Op, a: Reg, b: Reg) -> Result<Reg, CompileError> {
+        let dst = self.emit(op, a, b, 0)?;
+        self.free(a);
+        if b != a {
+            self.free(b);
+        }
+        Ok(dst)
+    }
+
+    fn binary_imm(&mut self, op: Op, a: Reg, b: Reg, imm: u32) -> Result<Reg, CompileError> {
+        let dst = self.emit(op, a, b, imm)?;
+        self.free(a);
+        if b != a {
+            self.free(b);
+        }
+        Ok(dst)
+    }
+
+    pub fn unary(&mut self, op: Op, a: Reg) -> Result<Reg, CompileError> {
+        let dst = self.emit(op, a, 0, 0)?;
+        self.free(a);
+        Ok(dst)
+    }
+
+    pub fn copy(&mut self, a: Reg) -> Result<Reg, CompileError> {
+        self.emit(Op::Copy, a, 0, 0)
+    }
+
+    pub fn constant_index(&mut self, value: f64) -> Result<u32, CompileError> {
+        if !value.is_finite() {
+            return Err(CompileError::Scene(SceneError::NonFinite("constant")));
+        }
+        let value = if value == 0.0 { 0.0 } else { value };
+        let key = value.to_bits();
+        if let Some(&index) = self.constant_map.get(&key) {
+            return Ok(index);
+        }
+        let index = self.constants.len() as u32;
+        if index == u32::MAX {
+            return Err(CompileError::TooManyRegisters);
+        }
+        self.constants.push(value);
+        self.constant_map.insert(key, index);
+        Ok(index)
+    }
+
+    pub fn const_reg(&mut self, value: f64) -> Result<Reg, CompileError> {
+        let index = self.constant_index(value)?;
+        self.emit(Op::Const, 0, 0, index)
+    }
+
+    pub fn finish(self, output: Reg) -> Result<Tape, CompileError> {
+        if output >= self.next {
+            return Err(CompileError::InvalidTape(
+                "output register is outside the register file".to_string(),
+            ));
+        }
+        let tape = Tape {
+            instrs: self.instrs,
+            constants: self.constants,
+            registers: self.next,
+            output,
+        };
+        tape.validate()
+            .map_err(|e| CompileError::InvalidTape(e.to_string()))?;
+        Ok(tape)
+    }
+}
+
+/// Lower a validated scene graph to a tape.
+pub fn compile(scene: &Node) -> Result<Tape, CompileError> {
+    scene.validate()?;
+    let mut compiler = Compiler {
+        builder: TapeBuilder::new()?,
+    };
+    let output = compiler.node(scene, Mat4::IDENTITY)?;
+    compiler.builder.finish(output)
+}
+
+struct Compiler {
+    builder: TapeBuilder,
+}
+
+impl Compiler {
+    fn node(&mut self, node: &Node, ctx: Mat4) -> Result<Reg, CompileError> {
+        match node {
+            Node::Primitive(primitive) => {
+                let q = self.transform_point(&ctx)?;
+                self.primitive(primitive, q)
+            }
+            Node::Transform { transform, child } => {
+                let inv = transform.to_mat4().inverse();
+                // child_world_to_local = inverse(local_to_world) * parent_world_to_local
+                self.node(child, inv * ctx)
+            }
+            Node::Union(children) => {
+                let mut iter = children.iter();
+                let first = iter
+                    .next()
+                    .ok_or(CompileError::Scene(SceneError::EmptyCsg("union")))?;
+                let mut acc = self.node(first, ctx)?;
+                for child in iter {
+                    let r = self.node(child, ctx)?;
+                    acc = self.builder.binary(Op::Min, acc, r)?;
+                }
+                Ok(acc)
+            }
+            Node::Intersection(children) => {
+                let mut iter = children.iter();
+                let first = iter
+                    .next()
+                    .ok_or(CompileError::Scene(SceneError::EmptyCsg("intersection")))?;
+                let mut acc = self.node(first, ctx)?;
+                for child in iter {
+                    let r = self.node(child, ctx)?;
+                    acc = self.builder.binary(Op::Max, acc, r)?;
+                }
+                Ok(acc)
+            }
+            Node::Difference { a, b } => {
+                let a = self.node(a, ctx)?;
+                let b = self.node(b, ctx)?;
+                let nb = self.builder.unary(Op::Neg, b)?;
+                self.builder.binary(Op::Max, a, nb)
+            }
+            Node::SmoothUnion { a, b, k } => {
+                let a = self.node(a, ctx)?;
+                let b = self.node(b, ctx)?;
+                self.smooth(Op::SmoothMin, a, b, *k)
+            }
+            Node::SmoothIntersection { a, b, k } => {
+                let a = self.node(a, ctx)?;
+                let b = self.node(b, ctx)?;
+                self.smooth(Op::SmoothMax, a, b, *k)
+            }
+            Node::SmoothDifference { a, b, k } => {
+                let a = self.node(a, ctx)?;
+                let b = self.node(b, ctx)?;
+                let nb = self.builder.unary(Op::Neg, b)?;
+                self.smooth(Op::SmoothMax, a, nb, *k)
+            }
+            Node::Offset { child, distance } => {
+                let child = self.node(child, ctx)?;
+                self.sub_const(child, *distance)
+            }
+            Node::Shell { child, thickness } => {
+                let child = self.node(child, ctx)?;
+                let abs = self.builder.unary(Op::Abs, child)?;
+                self.sub_const(abs, *thickness)
+            }
+        }
+    }
+
+    fn smooth(&mut self, op: Op, a: Reg, b: Reg, k: f64) -> Result<Reg, CompileError> {
+        let imm = self.builder.constant_index(k)?;
+        self.builder.binary_imm(op, a, b, imm)
+    }
+
+    fn transform_point(&mut self, ctx: &Mat4) -> Result<[Reg; 3], CompileError> {
+        let [ix, iy, iz] = self.builder.inputs();
+        if *ctx == Mat4::IDENTITY {
+            return Ok([ix, iy, iz]);
+        }
+
+        let x = self.linear_combine(
+            &[(ctx.x_axis.x, ix), (ctx.y_axis.x, iy), (ctx.z_axis.x, iz)],
+            ctx.w_axis.x,
+        )?;
+        let y = self.linear_combine(
+            &[(ctx.x_axis.y, ix), (ctx.y_axis.y, iy), (ctx.z_axis.y, iz)],
+            ctx.w_axis.y,
+        )?;
+        let z = self.linear_combine(
+            &[(ctx.x_axis.z, ix), (ctx.y_axis.z, iy), (ctx.z_axis.z, iz)],
+            ctx.w_axis.z,
+        )?;
+        Ok([x, y, z])
+    }
+
+    fn linear_combine(&mut self, terms: &[(f64, Reg)], constant: f64) -> Result<Reg, CompileError> {
+        let mut acc: Option<Reg> = None;
+        for &(coefficient, reg) in terms {
+            if coefficient == 0.0 {
+                continue;
+            }
+            let term = if coefficient == 1.0 {
+                self.builder.copy(reg)?
+            } else {
+                let c = self.builder.const_reg(coefficient)?;
+                self.builder.binary(Op::Mul, reg, c)?
+            };
+            acc = Some(match acc {
+                None => term,
+                Some(prev) => self.builder.binary(Op::Add, prev, term)?,
+            });
+        }
+
+        match acc {
+            Some(prev) if constant != 0.0 => self.add_const(prev, constant),
+            Some(prev) => Ok(prev),
+            None => self.builder.const_reg(constant),
+        }
+    }
+
+    fn primitive(&mut self, primitive: &Primitive, q: [Reg; 3]) -> Result<Reg, CompileError> {
+        match *primitive {
+            Primitive::Sphere { radius } => {
+                let d = self.length3(q[0], q[1], q[2])?;
+                self.sub_const(d, radius)
+            }
+            Primitive::RoundedBox {
+                half_extents,
+                rounding,
+            } => {
+                let ax_abs = self.builder.unary(Op::Abs, q[0])?;
+                let ax = self.sub_const(ax_abs, half_extents.x - rounding)?;
+                let ay_abs = self.builder.unary(Op::Abs, q[1])?;
+                let ay = self.sub_const(ay_abs, half_extents.y - rounding)?;
+                let az_abs = self.builder.unary(Op::Abs, q[2])?;
+                let az = self.sub_const(az_abs, half_extents.z - rounding)?;
+
+                // inside = min(max(ax, ay, az), 0)
+                let cax = self.builder.copy(ax)?;
+                let cay = self.builder.copy(ay)?;
+                let caz = self.builder.copy(az)?;
+                let max_xyz = self.max3(cax, cay, caz)?;
+                let inside = self.min0(max_xyz)?;
+
+                // outside = length(max(ax, 0), max(ay, 0), max(az, 0))
+                let ox = self.max0(ax)?;
+                let oy = self.max0(ay)?;
+                let oz = self.max0(az)?;
+                let outside = self.length3(ox, oy, oz)?;
+
+                let d = self.builder.binary(Op::Add, outside, inside)?;
+                self.sub_const(d, rounding)
+            }
+            Primitive::Cylinder {
+                radius,
+                half_height,
+            } => {
+                let dx_len = self.length2(q[0], q[2])?;
+                let dx = self.sub_const(dx_len, radius)?;
+                let dy_abs = self.builder.unary(Op::Abs, q[1])?;
+                let dy = self.sub_const(dy_abs, half_height)?;
+
+                let cdx = self.builder.copy(dx)?;
+                let cdy = self.builder.copy(dy)?;
+                let max_xy = self.max2(cdx, cdy)?;
+                let inside = self.min0(max_xy)?;
+
+                let ox = self.max0(dx)?;
+                let oy = self.max0(dy)?;
+                let outside = self.length2(ox, oy)?;
+
+                self.builder.binary(Op::Add, outside, inside)
+            }
+            Primitive::Torus { major, minor } => {
+                let qxz_len = self.length2(q[0], q[2])?;
+                let qx = self.sub_const(qxz_len, major)?;
+                let d = self.length2(qx, q[1])?;
+                self.sub_const(d, minor)
+            }
+            Primitive::Plane { normal, offset } => {
+                let d = self.dot3(q[0], q[1], q[2], normal.x, normal.y, normal.z)?;
+                self.sub_const(d, offset)
+            }
+        }
+    }
+
+    fn length2(&mut self, x: Reg, y: Reg) -> Result<Reg, CompileError> {
+        let xx = self.builder.unary(Op::Square, x)?;
+        let yy = self.builder.unary(Op::Square, y)?;
+        let sum = self.builder.binary(Op::Add, xx, yy)?;
+        self.builder.unary(Op::Sqrt, sum)
+    }
+
+    fn length3(&mut self, x: Reg, y: Reg, z: Reg) -> Result<Reg, CompileError> {
+        let xx = self.builder.unary(Op::Square, x)?;
+        let yy = self.builder.unary(Op::Square, y)?;
+        let zz = self.builder.unary(Op::Square, z)?;
+        let sum = self.builder.binary(Op::Add, xx, yy)?;
+        let sum = self.builder.binary(Op::Add, sum, zz)?;
+        self.builder.unary(Op::Sqrt, sum)
+    }
+
+    fn dot3(
+        &mut self,
+        x: Reg,
+        y: Reg,
+        z: Reg,
+        nx: f64,
+        ny: f64,
+        nz: f64,
+    ) -> Result<Reg, CompileError> {
+        let tx = {
+            let c = self.builder.const_reg(nx)?;
+            self.builder.binary(Op::Mul, x, c)?
+        };
+        let ty = {
+            let c = self.builder.const_reg(ny)?;
+            self.builder.binary(Op::Mul, y, c)?
+        };
+        let tz = {
+            let c = self.builder.const_reg(nz)?;
+            self.builder.binary(Op::Mul, z, c)?
+        };
+        let sum = self.builder.binary(Op::Add, tx, ty)?;
+        self.builder.binary(Op::Add, sum, tz)
+    }
+
+    fn max2(&mut self, a: Reg, b: Reg) -> Result<Reg, CompileError> {
+        self.builder.binary(Op::Max, a, b)
+    }
+
+    fn max3(&mut self, a: Reg, b: Reg, c: Reg) -> Result<Reg, CompileError> {
+        let ab = self.max2(a, b)?;
+        self.max2(ab, c)
+    }
+
+    fn max0(&mut self, a: Reg) -> Result<Reg, CompileError> {
+        let zero = self.builder.const_reg(0.0)?;
+        self.builder.binary(Op::Max, a, zero)
+    }
+
+    fn min0(&mut self, a: Reg) -> Result<Reg, CompileError> {
+        let zero = self.builder.const_reg(0.0)?;
+        self.builder.binary(Op::Min, a, zero)
+    }
+
+    fn sub_const(&mut self, a: Reg, c: f64) -> Result<Reg, CompileError> {
+        let cr = self.builder.const_reg(c)?;
+        self.builder.binary(Op::Sub, a, cr)
+    }
+
+    fn add_const(&mut self, a: Reg, c: f64) -> Result<Reg, CompileError> {
+        let cr = self.builder.const_reg(c)?;
+        self.builder.binary(Op::Add, a, cr)
+    }
+}

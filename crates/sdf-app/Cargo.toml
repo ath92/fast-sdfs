@@ -1,0 +1,18 @@
+[package]
+name = "sdf-app"
+description = "Phase 0 native window shell: wgpu surface + egui controls + CPU reference image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sdf-core = { path = "../sdf-core" }
+egui = "0.32"
+egui-wgpu = "0.32"
+egui-winit = { version = "0.32", default-features = false }
+wgpu = "25"
+winit = "0.30"
+pollster = "0.3"
+env_logger = "0.11"
+log = "0.4"
