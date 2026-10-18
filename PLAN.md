@@ -809,7 +809,7 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 1 — Teacher renderer (2–3 weeks)
 
-**Status: complete (2026-10-18), except material IDs/material tape (deferred to Phase 7).** Implemented in `sdf-gpu` and wired into the app: WGSL tape interpreter, compute-shader sphere tracing, tetrahedral normals, clay lighting, CPU/GPU parity, nine golden scenes plus the existing presets (10 total), debug views, and a 1280×720 benchmark.
+**Status: complete (2026-10-18), except material IDs/material tape (deferred to Phase 7).** Implemented in `sdf-gpu` and wired into the app: WGSL tape interpreter, compute-shader sphere tracing, tetrahedral normals, clay lighting, CPU/GPU parity, ten committed golden scenes, debug views, and a 1280×720 benchmark.
 
 - WGSL tape interpreter; sphere tracing; normals; clay lighting. *(Material tape deferred to Phase 7.)*
 - Debug views (steps, depth, normal, hit/miss, SDF). *(Material ID deferred to Phase 7.)*

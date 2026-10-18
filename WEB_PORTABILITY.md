@@ -129,12 +129,13 @@ For every non-trivial decision, answer:
 Add these early; they are cheap and catch drift before it becomes a port:
 
 - `cargo check --target wasm32-unknown-unknown` for all core crates. ✅ Phase 0 (`sdf-core`).
-- `naga` validation of every WGSL shader (catches non-baseline syntax/features). ✅ Phase 0 placeholder; real shaders in Phase 1.
+- `naga` validation of every WGSL shader (catches non-baseline syntax/features). ✅ placeholder plus the GPU teacher pipeline created by `sdf-gpu` tests.
 - A `--features web` build of the app shell (winit/egui/wgpu compile for wasm). ⏳ Phase 1+.
 - A limits test that asserts the plan’s constants: atlas ≤512³, workgroup ≤256, storage buffers/stage ≤8, single buffer ≤128 MiB, 3D textures ≤2048. ⏳ with the GPU resource layer.
 - A grep/lint for `std::thread`, `std::fs`, `std::time::Instant`, `std::process` in core crates; allow only in `sdf-platform-native`. ✅ Phase 0 (`ci/gate.sh`).
 - Once the renderer runs: a headless Chrome/Playwright WebGPU smoke test at low resolution. ⏳ later.
-- Golden images on at least one native GPU and, later, one browser. ⏳ Phase 1.
+- Golden images on at least one native GPU and, later, one browser. ✅ native CPU/GPU parity on 10 golden scenes (Phase 1); browser later.
+- GPU parity test: CPU vs GPU RGB across the 10 golden scenes; skips gracefully if `request_adapter` fails. ✅ Phase 1.
 
 ---
 
