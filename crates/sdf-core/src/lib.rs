@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod golden;
 pub mod math;
 pub mod ops;
 pub mod presets;
@@ -21,6 +22,7 @@ pub mod scene;
 pub mod tape;
 
 pub use error::{CompileError, SceneError, TapeError};
+pub use golden::{GOLDEN_COUNT, golden_scenes};
 pub use math::{Aabb, Mat4, Quat, Ray, Transform, Vec3};
 pub use presets::Preset;
 pub use primitive::Primitive;

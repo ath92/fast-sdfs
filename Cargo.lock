@@ -1611,6 +1611,7 @@ dependencies = [
  "log",
  "pollster",
  "sdf-core",
+ "sdf-gpu",
  "wgpu",
  "winit",
 ]
@@ -1620,6 +1621,7 @@ name = "sdf-cli"
 version = "0.1.0"
 dependencies = [
  "sdf-core",
+ "sdf-gpu",
 ]
 
 [[package]]
@@ -1628,6 +1630,17 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "naga",
+]
+
+[[package]]
+name = "sdf-gpu"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "log",
+ "pollster",
+ "sdf-core",
+ "wgpu",
 ]
 
 [[package]]

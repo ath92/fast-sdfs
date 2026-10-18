@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 sdf-core = { path = "../sdf-core" }
+sdf-gpu = { path = "../sdf-gpu" }
 egui = "0.32"
 egui-wgpu = "0.32"
 egui-winit = { version = "0.32", default-features = false }

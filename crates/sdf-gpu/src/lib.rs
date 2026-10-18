@@ -1,0 +1,596 @@
+//! Phase 1 GPU teacher: WGSL tape interpreter + compute-shader sphere tracer.
+//!
+//! This is a native/WebGPU-ready GPU path, but the headless helpers here use
+//! blocking readback (native-only). The shader itself is portable WGSL.
+
+use std::mem::size_of;
+
+use bytemuck::{Pod, Zeroable};
+use sdf_core::{Camera, Image, Node, RenderSettings, Tape, Vec3, compile};
+
+pub const MAX_REGS: u32 = 128;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct GpuInstr {
+    op: u32,
+    dst: u32,
+    a: u32,
+    b: u32,
+    imm: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct Params {
+    eye: [f32; 4],
+    forward: [f32; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+    light: [f32; 4],
+    // width, height, debug, max_steps
+    resolution: [u32; 4],
+    // tan(fov/2), aspect, epsilon, max_distance
+    misc: [f32; 4],
+    // step_scale, 0, 0, 0
+    misc2: [f32; 4],
+    // output_register, register_count, 0, 0
+    misc3: [u32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugView {
+    Shaded = 0,
+    Depth = 1,
+    Normal = 2,
+    Steps = 3,
+    HitMask = 4,
+    Sdf = 5,
+}
+
+impl DebugView {
+    pub const ALL: [Self; 6] = [
+        Self::Shaded,
+        Self::Depth,
+        Self::Normal,
+        Self::Steps,
+        Self::HitMask,
+        Self::Sdf,
+    ];
+
+    pub fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "shaded" => Some(Self::Shaded),
+            "depth" => Some(Self::Depth),
+            "normal" => Some(Self::Normal),
+            "steps" => Some(Self::Steps),
+            "hit" | "hitmask" => Some(Self::HitMask),
+            "sdf" => Some(Self::Sdf),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Shaded => "Shaded",
+            Self::Depth => "Depth",
+            Self::Normal => "Normal",
+            Self::Steps => "Steps",
+            Self::HitMask => "Hit / miss",
+            Self::Sdf => "SDF at hit",
+        }
+    }
+}
+
+/// A GPU teacher bound to one tape and one output size.
+pub struct GpuTeacher {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    params_buffer: wgpu::Buffer,
+    instr_buffer: wgpu::Buffer,
+    const_buffer: wgpu::Buffer,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    step_scale: f32,
+    output_reg: u32,
+    registers: u32,
+}
+
+impl GpuTeacher {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tape: &Tape,
+        width: u32,
+        height: u32,
+        step_scale: f32,
+    ) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err("GPU teacher size must be non-zero".to_string());
+        }
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sdf-teacher"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("teacher.wgsl").into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sdf-teacher-bindings"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sdf-teacher-layout"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sdf-teacher-pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        let params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-teacher-params"),
+            size: size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let texture = create_texture(device, width, height);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let instr_buffer = create_instr_buffer(device, queue, tape)?;
+        let const_buffer = create_const_buffer(device, queue, tape);
+        let output_reg = tape.output() as u32;
+        let registers = tape.register_count() as u32;
+        let bind_group = create_bind_group(
+            device,
+            &bind_group_layout,
+            &params_buffer,
+            &instr_buffer,
+            &const_buffer,
+            &view,
+        );
+
+        Ok(Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            pipeline,
+            bind_group_layout,
+            params_buffer,
+            instr_buffer,
+            const_buffer,
+            texture,
+            view,
+            bind_group,
+            width,
+            height,
+            step_scale,
+            output_reg,
+            registers,
+        })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn texture_view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+
+    /// Replace the tape without recreating the pipeline.
+    pub fn set_tape(&mut self, tape: &Tape, step_scale: f32) -> Result<(), String> {
+        let instr_buffer = create_instr_buffer(&self.device, &self.queue, tape)?;
+        let const_buffer = create_const_buffer(&self.device, &self.queue, tape);
+        self.instr_buffer = instr_buffer;
+        self.const_buffer = const_buffer;
+        self.step_scale = step_scale;
+        self.output_reg = tape.output() as u32;
+        self.registers = tape.register_count() as u32;
+        self.bind_group = create_bind_group(
+            &self.device,
+            &self.bind_group_layout,
+            &self.params_buffer,
+            &self.instr_buffer,
+            &self.const_buffer,
+            &self.view,
+        );
+        Ok(())
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 || (width == self.width && height == self.height) {
+            return;
+        }
+        self.texture = create_texture(&self.device, width, height);
+        self.view = self
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.width = width;
+        self.height = height;
+        self.bind_group = create_bind_group(
+            &self.device,
+            &self.bind_group_layout,
+            &self.params_buffer,
+            &self.instr_buffer,
+            &self.const_buffer,
+            &self.view,
+        );
+    }
+
+    /// Encode and submit one teacher frame. The output is left in the texture;
+    /// call [`read_rgb`](Self::read_rgb) for a CPU copy.
+    pub fn render(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+    ) -> Result<(), String> {
+        let forward = (camera.target - camera.eye).normalize();
+        let right = forward.cross(camera.up).normalize();
+        let up = right.cross(forward);
+        let tan_half = (camera.fov_y * 0.5).tan();
+        let aspect = self.width as f64 / self.height as f64;
+        let light = Vec3::new(-0.35, 0.8, 0.45).normalize();
+
+        let params = Params {
+            eye: [
+                camera.eye.x as f32,
+                camera.eye.y as f32,
+                camera.eye.z as f32,
+                1.0,
+            ],
+            forward: [forward.x as f32, forward.y as f32, forward.z as f32, 0.0],
+            right: [right.x as f32, right.y as f32, right.z as f32, 0.0],
+            up: [up.x as f32, up.y as f32, up.z as f32, 0.0],
+            light: [light.x as f32, light.y as f32, light.z as f32, 0.0],
+            resolution: [self.width, self.height, debug.as_u32(), settings.max_steps],
+            misc: [
+                tan_half as f32,
+                aspect as f32,
+                settings.epsilon as f32,
+                settings.max_distance as f32,
+            ],
+            misc2: [self.step_scale, 0.0, 0.0, 0.0],
+            misc3: [self.output_reg, self.registers, 0, 0],
+        };
+        self.queue
+            .write_buffer(&self.params_buffer, 0, bytemuck::bytes_of(&params));
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-teacher"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sdf-teacher"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.dispatch_workgroups(
+                (self.width.div_ceil(8)).max(1),
+                (self.height.div_ceil(8)).max(1),
+                1,
+            );
+        }
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Copy the output texture back and return a tightly packed RGB image.
+    pub fn read_rgb(&self) -> Result<Image, String> {
+        let bytes_per_row = (self.width * 4 + 255) & !255;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-teacher-readback"),
+            size: u64::from(bytes_per_row) * u64::from(self.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-teacher-copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait)
+            .map_err(|e| format!("readback poll failed: {e:?}"))?;
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("readback map failed: {e:?}")),
+            Err(e) => return Err(format!("readback channel failed: {e}")),
+        }
+
+        let data = slice.get_mapped_range();
+        let mut pixels = Vec::with_capacity((self.width * self.height * 3) as usize);
+        for row in 0..self.height {
+            let start = (row * bytes_per_row) as usize;
+            for x in 0..self.width {
+                let i = start + (x * 4) as usize;
+                pixels.push(data[i]);
+                pixels.push(data[i + 1]);
+                pixels.push(data[i + 2]);
+            }
+        }
+        drop(data);
+        buffer.unmap();
+
+        let mut image = Image::new(self.width as usize, self.height as usize);
+        image.pixels = pixels;
+        Ok(image)
+    }
+}
+
+fn create_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("sdf-teacher-output"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+fn create_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    params: &wgpu::Buffer,
+    instrs: &wgpu::Buffer,
+    constants: &wgpu::Buffer,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sdf-teacher"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: instrs.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: constants.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+        ],
+    })
+}
+
+fn create_instr_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tape: &Tape,
+) -> Result<wgpu::Buffer, String> {
+    if tape.register_count() as u32 > MAX_REGS {
+        return Err(format!(
+            "tape uses {} registers, GPU teacher supports {MAX_REGS}",
+            tape.register_count()
+        ));
+    }
+    let instrs: Vec<GpuInstr> = tape
+        .instrs()
+        .iter()
+        .map(|i| GpuInstr {
+            op: i.op as u32,
+            dst: i.dst as u32,
+            a: i.a as u32,
+            b: i.b as u32,
+            imm: i.imm,
+        })
+        .collect();
+    let contents = bytemuck::cast_slice(&instrs);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sdf-teacher-instrs"),
+        size: contents.len().max(4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, contents);
+    Ok(buffer)
+}
+
+fn create_const_buffer(device: &wgpu::Device, queue: &wgpu::Queue, tape: &Tape) -> wgpu::Buffer {
+    let mut constants: Vec<f32> = tape.constants().iter().map(|&v| v as f32).collect();
+    if constants.is_empty() {
+        constants.push(0.0);
+    }
+    let contents = bytemuck::cast_slice(&constants);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sdf-teacher-constants"),
+        size: contents.len() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, contents);
+    buffer
+}
+
+/// Headless GPU context for tests and the CLI.
+pub struct GpuContext {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+impl GpuContext {
+    pub fn new() -> Result<Self, String> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        }))
+        .map_err(|e| format!("no GPU adapter: {e:?}"))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("sdf-gpu"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|e| format!("GPU device: {e:?}"))?;
+        Ok(Self { device, queue })
+    }
+
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub fn render_scene(
+        &self,
+        scene: &Node,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+    ) -> Result<Image, String> {
+        let tape = compile(scene).map_err(|e| format!("compile: {e}"))?;
+        let step_scale = 1.0 / scene.lipschitz().max(1.0);
+        let teacher = GpuTeacher::new(
+            &self.device,
+            &self.queue,
+            &tape,
+            settings.width as u32,
+            settings.height as u32,
+            step_scale as f32,
+        )?;
+        teacher.render(camera, settings, debug)?;
+        teacher.read_rgb()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn opcode_numbers_match_core() {
+        use sdf_core::Op::*;
+        let expected = [
+            (InputX, 0u32),
+            (InputY, 1),
+            (InputZ, 2),
+            (Const, 3),
+            (Add, 4),
+            (Sub, 5),
+            (Mul, 6),
+            (Div, 7),
+            (Neg, 8),
+            (Abs, 9),
+            (Sqrt, 10),
+            (Square, 11),
+            (Min, 12),
+            (Max, 13),
+            (SmoothMin, 14),
+            (SmoothMax, 15),
+            (Copy, 16),
+        ];
+        for (op, value) in expected {
+            assert_eq!(op as u32, value);
+        }
+    }
+}

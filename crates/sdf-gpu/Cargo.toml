@@ -1,0 +1,14 @@
+[package]
+name = "sdf-gpu"
+description = "WGSL tape interpreter and compute-shader teacher renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sdf-core = { path = "../sdf-core" }
+wgpu = "25"
+pollster = "0.3"
+bytemuck = { version = "1", features = ["derive"] }
+log = "0.4"

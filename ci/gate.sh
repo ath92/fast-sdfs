@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Phase 0 gate: formatting, clippy, tests, wasm portability, native-API scan,
-# and a headless reference render.
+# Phase 0+1 gate: formatting, clippy, tests (including GPU parity when a GPU is
+# present), wasm portability, native-API scan, and a headless CPU reference render.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -25,6 +25,6 @@ fi
 echo "== headless reference render =="
 mkdir -p artifacts
 cargo run -p sdf-cli --release -- \
-  --scene csg --width 640 --height 480 --out artifacts/phase0_csg.ppm
+  --scene csg --backend cpu --width 640 --height 480 --out artifacts/phase0_csg.ppm
 
-echo "Phase 0 gate passed."
+echo "Phase 0+1 gate passed."

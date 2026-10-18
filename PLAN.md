@@ -799,7 +799,7 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 0 — Skeleton and oracle (1 week)
 
-**Status: complete (2026-10-17).** The workspace contains `sdf-core` (scene graph, tape compiler, f64 evaluator, CPU reference renderer), `sdf-cli`, and the `wgpu`/`egui` app shell (including offscreen snapshot readback). Tests, the wasm32 check, the naga WGSL gate, and the forbidden-native-API scan are in `ci/phase0.sh`. See [`README.md`](README.md) for commands and results.
+**Status: complete (2026-10-17).** The workspace contains `sdf-core` (scene graph, tape compiler, f64 evaluator, CPU reference renderer), `sdf-cli`, and the `wgpu`/`egui` app shell (including offscreen snapshot readback). Tests, the wasm32 check, the naga WGSL gate, and the forbidden-native-API scan are in `ci/gate.sh`. See [`README.md`](README.md) for commands and results.
 
 - Cargo workspace, `wgpu` surface, camera, `egui` panel.
 - `sdf-core`: primitives, CSG nodes, tape compiler, f64 CPU evaluator.
@@ -809,10 +809,12 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 1 — Teacher renderer (2–3 weeks)
 
-- WGSL tape interpreter; sphere tracing; normals; material tape; simple lighting.
-- Debug views (steps, depth, normal, material ID, hit/miss).
-- Scene DSL (Rhai or Rust builder); golden scenes.
-- **Done:** 720p interactive for moderate scenes; images match the CPU oracle visually; 10 golden scenes committed.
+**Status: complete (2026-10-18), except material IDs/material tape (deferred to Phase 7).** Implemented in `sdf-gpu` and wired into the app: WGSL tape interpreter, compute-shader sphere tracing, tetrahedral normals, clay lighting, CPU/GPU parity, nine golden scenes plus the existing presets (10 total), debug views, and a 1280×720 benchmark.
+
+- WGSL tape interpreter; sphere tracing; normals; clay lighting. *(Material tape deferred to Phase 7.)*
+- Debug views (steps, depth, normal, hit/miss, SDF). *(Material ID deferred to Phase 7.)*
+- Rust builder + 10 golden scenes.
+- **Done:** 720p ~49 fps on M1 Max for the CSG preset; GPU vs CPU mean absolute difference 0.00/255 on all 10 golden scenes; 10 golden scenes committed.
 
 ### Phase 2 — Harness (1 week)
 

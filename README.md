@@ -1,35 +1,84 @@
-# Fast SDF / CSG renderer — Phase 0
+# Fast SDF / CSG renderer — Phase 0 + 1
 
-Phase 0 is a working vertical slice of the plan in [PLAN.md](PLAN.md):
+A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU teacher** built on a WGSL tape interpreter. The fast brickmap renderer is Phase 3+; this slice exists so it has something trustworthy to compare against.
 
-- a portable f64 CSG core in Rust (`sdf-core`),
-- an SSA **tape compiler** with register reuse and a validating evaluator,
-- a CPU **reference sphere tracer** (the first “teacher”),
-- a headless CLI that writes PPM images,
-- a native **wgpu + egui** shell that displays the CPU reference, camera controls, and **UI snapshots** for documentation (offscreen GPU readback, no OS screen recording),
-- tests for primitive values, tape/tree parity, transform composition, AABBs, Lipschitz bounds, fuzz CSG trees, WGSL validation, and rendering,
-- a **wasm32 portability gate** and a forbidden-native-API scan.
+![GPU teacher app](artifacts/app_gpu_snapshot.png)
 
-The fast brickmap renderer and the GPU WGSL teacher are Phase 1+; this slice exists so those can be checked against something trustworthy.
+*Documentation-only UI snapshot of the native shell. The renderer is the GPU teacher at 1280×720; the UI is captured through an offscreen wgpu readback, not OS screen recording.*
 
-![Phase 0 app](artifacts/app_snapshot.png)
+## What works
 
-*Documentation-only UI snapshot: the egui frame is rendered to an offscreen wgpu texture and read back. This image is not used for verification. Release build; the 480×360 CPU render takes ~180 ms.*
+- **Portable core** (`sdf-core`): primitives, CSG, smooth ops, transforms, offset/shell, conservative AABBs, Lipschitz bounds.
+- **SSA tape compiler** with register reuse and a validating f64 evaluator.
+- **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
+- **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
+- **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit.
+- **Ten golden scenes** used by CPU/GPU parity tests.
+- **Native app** (`sdf-app`): CPU/GPU backend toggle, debug-view picker, camera sliders, in-app UI snapshots.
+- **Portability gates**: wasm32 check for the core, naga WGSL validation, native-API scan, CI.
 
-![CPU reference render](artifacts/phase0_csg.png)
+## Try it
 
-*UI-free CPU reference render (the Phase 0 verification path): sphere ∪ rounded box − cylinder, 640×480, ~310 ms in release.*
+```bash
+# All tests (20 tests; GPU parity skips gracefully if no adapter)
+cargo test --workspace
+
+# CPU reference render
+cargo run -p sdf-cli --release -- \
+  --scene csg --backend cpu --width 640 --height 480 --out artifacts/cpu_csg.ppm
+
+# GPU teacher render at 720p
+cargo run -p sdf-cli --release -- \
+  --scene csg --backend gpu --width 1280 --height 720 --out artifacts/gpu_csg.ppm
+
+# Debug view
+cargo run -p sdf-cli --release -- \
+  --scene csg --backend gpu --debug normal --width 1280 --height 720 \
+  --out artifacts/gpu_normal.ppm
+
+# Golden scenes
+cargo run -p sdf-cli --release -- --list-scenes
+cargo run -p sdf-cli --release -- \
+  --scene golden:menger --backend gpu --width 640 --height 480 \
+  --out artifacts/menger.ppm
+
+# Native app
+cargo run -p sdf-app --release
+
+# 720p GPU benchmark
+cargo run -p sdf-gpu --example bench_720p --release
+
+# Portability
+cargo check -p sdf-core --target wasm32-unknown-unknown
+```
+
+CLI options: `--scene`, `--backend cpu|gpu`, `--debug shaded|depth|normal|steps|hit|sdf`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`, `--list-scenes`.
+
+## Golden scenes
+
+![Golden scenes](artifacts/golden_scenes.png)
+
+Ten committed scenes: sphere, box, torus, CSG, smooth union, Menger, drilled, thin shell, lattice, non-uniform scale. They are defined in `sdf-core/src/golden.rs` and exercised by CPU/GPU parity tests.
+
+## Debug views
+
+![GPU debug views](artifacts/gpu_debug_views.png)
+
+Top-left: depth. Top-right: normals. Bottom-left: step count. Bottom-right: hit/miss mask.
+
+## Parity and performance
+
+- GPU vs CPU at 160×120: **mean absolute difference 0.00/255** on all ten golden scenes (same algorithm, f32 GPU vs f64 CPU, gamma-encoded RGBA8 output).
+- 1280×720 CSG, 90 tape instructions, M1 Max: **~20.5 ms/frame (~49 fps)**.
+- In the app, the GPU teacher runs at 1280×720; the CPU reference remains available at 480×360.
+
+Material IDs / a material tape are **not** implemented in Phase 1; they are deferred to Phase 7, where lighting and material parity are the focus. The current teacher uses a single clay material.
 
 ## UI snapshots (documentation only)
 
-Press **S** or click **Save UI snapshot**. The app:
+Press **S** or click **Save UI snapshot**. The app renders the current egui frame to an offscreen `wgpu` texture, copies it to a mapped readback buffer, converts padded BGRA/RGBA rows to RGB, and writes `artifacts/app_snapshot.ppm`.
 
-1. renders the current egui frame to an offscreen `wgpu` texture,
-2. copies it to a mapped readback buffer,
-3. converts the padded BGRA/RGBA rows to tightly packed RGB,
-4. writes `artifacts/app_snapshot.ppm`.
-
-No macOS screen-recording permission is involved; the app reads its own render buffer. This readback path is native-shell code (`poll(Wait)` + `std::fs`); a future web shell would use async `map_async` and a download/OPFS sink, while `sdf-core` stays untouched.
+No macOS screen-recording permission is involved. This readback path is native-shell code (`poll(Wait)` + `std::fs`); a future web shell would use async `map_async` and a download/OPFS sink, while `sdf-core` stays untouched.
 
 For automated UI snapshots:
 
@@ -41,88 +90,57 @@ cargo run -p sdf-app --release
 
 ## Verification captures are UI-free
 
-The UI snapshot above is **documentation only**. Verification never compares UI frames.
+The UI snapshot is **documentation only**. Verification never compares UI frames.
 
-- **Phase 0:** `sdf-cli` calls `sdf_core::render` and writes a pure RGB PPM (`artifacts/phase0_csg.ppm`). No egui, no window, no UI.
-- **Phase 1:** the teacher/fast harness renders to offscreen textures and reads back G-buffers (hit mask, depth, normal, material ID) for numeric comparison. No UI is rendered in that path.
+- **CPU:** `sdf-cli` / `sdf_core::render` writes a pure RGB PPM. No egui, no window.
+- **GPU:** `sdf-cli --backend gpu` renders to an offscreen `rgba8unorm` texture and reads it back. No UI.
+- **Parity:** `sdf-gpu/tests/teacher.rs` compares CPU and GPU RGB buffers across the ten golden scenes.
 - The app’s `Save UI snapshot` path is deliberately separate and is not used by the harness.
-
-If a test ever needs an image from the app, render the scene with the UI disabled to the offscreen path; do not reuse the UI snapshot.
 
 ## Layout
 
-- `crates/sdf-core/` — portable core: math/AABBs, primitives, CSG graph, tape compiler/evaluator, presets, CPU renderer.
-- `crates/sdf-cli/` — headless PPM renderer and scene presets.
-- `crates/sdf-app/` — native `wgpu` surface + `egui` shell around the CPU renderer, including offscreen **UI** snapshot readback (documentation only).
-- `ci/phase0.sh` — fmt/clippy/tests/wasm32/forbidden-API/render gate.
+- `crates/sdf-core/` — portable core: math/AABBs, primitives, CSG graph, tape compiler/evaluator, golden scenes, CPU renderer.
+- `crates/sdf-gpu/` — WGSL tape interpreter, compute-shader teacher, headless readback, 720p benchmark.
+- `crates/sdf-cli/` — headless CPU/GPU renderer and scene presets.
+- `crates/sdf-app/` — native `wgpu` + `egui` shell with CPU/GPU backend toggle, debug views, and UI snapshot readback.
+- `ci/gate.sh` — fmt/clippy/tests/wasm32/forbidden-API/render gate.
 - `PLAN.md` — target architecture and milestones.
 - `WEB_PORTABILITY.md` — native-first/web-later contract and decision log.
 
-## Try it
+## What Phase 1 implements
 
-```bash
-# All tests
-cargo test --workspace
+### GPU teacher
 
-# CPU reference render (headless)
-cargo run -p sdf-cli --release -- \
-  --scene csg --width 640 --height 480 --out artifacts/phase0_csg.ppm
+The tape is uploaded as an array of `{op, dst, a, b, imm}` records plus a constant pool. The WGSL compute shader interprets the tape per ray step, mirrors the CPU tape opcodes exactly, and writes an `rgba8unorm` storage texture. The host reads that texture back for CLI/tests or registers it directly as an egui texture for the app.
 
-# Native app shell (wgpu surface + egui controls)
-cargo run -p sdf-app --release
+- Taught normals: tetrahedral gradient of the tape.
+- Shading: same Lambert + sky + gamma as the CPU reference.
+- Debug modes: shaded, depth, normal, steps, hit/miss, SDF-at-hit.
+- Tape register limit: 128.
 
-# Portability gate
-cargo check -p sdf-core --target wasm32-unknown-unknown
-```
+### Golden scenes
 
-Scene presets: `sphere`, `box`, `torus`, `csg`, `smooth`.
+Ten scenes in `sdf-core/src/golden.rs`; all validate, compile, and render on CPU. `sdf-gpu/tests/teacher.rs` renders each on CPU and GPU and compares RGB buffers.
 
-CLI options: `--scene`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`.
+### Portability guardrails
 
-## What Phase 0 actually implements
+- `sdf-core` compiles for `wasm32-unknown-unknown` and contains no native-only APIs.
+- `sdf-gpu` uses WGSL/wgpu only; its headless readback is native-shell code (logged as a web-portability watch item).
+- The app shell is native-only by design; the GPU teacher does not depend on it.
 
-### Core data model
+## Phase status
 
-- Primitives: sphere, rounded box, cylinder, torus, plane.
-- CSG: union, intersection, difference, smooth union/intersection/difference, offset, shell.
-- Transforms: translation, rotation, non-uniform scale, nesting.
-- Every node exposes:
-  - `eval(p) -> f64` (the f64 reference),
-  - `aabb()` (conservative),
-  - `lipschitz()` (conservative step bound),
-  - `validate()` (finite values, positive radii, valid blend radii, valid transforms, empty-CSG checks).
-
-### Tape compiler
-
-`Node` → math DAG → SSA tape → a small register allocator → `Tape`.
-
-The tape is a straight-line scalar program. A validating evaluator checks register bounds, constant indices, read-before-write, and the output register. The compiler reuses registers after their last use; the CSG preset is **90 instructions / 11 registers**, so the reuse is doing real work.
-
-Both the tree evaluator and the tape evaluator call the same `smooth_min` / `smooth_max` helpers, and the tests compare them at thousands of random points.
-
-### CPU reference renderer
-
-Sphere tracing against the tape with a Lipschitz-scaled step, tetrahedral normal estimation, simple Lambert + sky shading, and PPM output. 640×480 of the CSG preset takes ~300 ms in release and is the current correctness reference.
-
-### Native shell
-
-`wgpu` surface + `egui` panel. The panel has a scene picker, Render button, Save snapshot button, yaw/pitch/distance sliders, and a status line. The image is uploaded as an egui texture. Snapshots render the egui frame to an offscreen texture and read it back through a mapped buffer. The app is intentionally CPU-rendered for Phase 0; the WGSL teacher will replace it in Phase 1.
-
-## Phase 0 acceptance
-
-| Item | Status |
+| Phase | Status |
 |---|---|
-| Cargo workspace + app shell | ✅ |
-| Primitives, CSG graph, AABBs, Lipschitz bounds | ✅ |
-| SSA tape compiler + register reuse | ✅ |
-| f64 tree/tape parity tests | ✅ (16 tests: 10 integration + 3 core unit + 2 app unit + 1 WGSL) |
-| Deterministic fuzz CSG trees | ✅ |
-| CPU reference renderer + PPM | ✅ |
-| Native wgpu/egui shell | ✅ |
-| In-app snapshot via offscreen texture readback | ✅ (2 unit tests) |
-| wasm32 `cargo check` for `sdf-core` | ✅ |
-| WGSL validation gate | ✅ (`naga`, placeholder shader) |
-| CI script + GitHub Actions workflow | ✅ |
+| 0 — core, CPU reference, app shell | ✅ |
+| 1 — GPU teacher, debug views, 10 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
+| 2 — harness (image/G-buffer diff, perf baselines) | next |
+| 3 — dense grid v0 | pending |
+| 4 — brickmap core | pending |
+| 5 — incremental updates | pending |
+| 6 — complex CSG scaling | pending |
+| 7 — lighting/materials/shadows/AO parity | pending |
+| 8 — optimization/platform | pending |
 
 ## Sandbox note
 
@@ -138,11 +156,9 @@ For this sandbox:
 CARGO_HOME="$PWD/.cargo-home" CARGO_NET_OFFLINE=true cargo test --workspace
 ```
 
-## Next: Phase 1
+## Next: Phase 2
 
-1. WGSL tape interpreter + compute-shader teacher renderer.
-2. Shared shading module and debug views (steps, depth, normals, material IDs, hit/miss).
-3. Golden-scene harness with image/depth/normal comparison against the CPU oracle.
-4. Only then start the dense-grid v0 and brickmap v1.
-
-See [PLAN.md](PLAN.md) for the full architecture and [WEB_PORTABILITY.md](WEB_PORTABILITY.md) for the native-first/web-later guardrails.
+1. Image/G-buffer diff harness: PSNR, SSIM, silhouette IoU, depth/normal error.
+2. Deterministic golden manifests and CI baselines.
+3. Difference visualization and a perf HUD with JSON baselines.
+4. Then Phase 3: dense-grid v0, followed by the brickmap.

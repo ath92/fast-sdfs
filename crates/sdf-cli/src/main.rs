@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use sdf_core::{Camera, Preset, RenderSettings, Vec3, compile, render};
+use sdf_core::{Camera, Preset, RenderSettings, Vec3, compile, golden_scenes, render};
+use sdf_gpu::{DebugView, GpuContext};
 
 #[derive(Debug)]
 struct Args {
@@ -15,6 +16,9 @@ struct Args {
     max_steps: u32,
     epsilon: f64,
     fov_degrees: f64,
+    backend: String,
+    debug: String,
+    list_scenes: bool,
 }
 
 impl Default for Args {
@@ -27,6 +31,9 @@ impl Default for Args {
             max_steps: 256,
             epsilon: 1e-4,
             fov_degrees: 45.0,
+            backend: "cpu".to_string(),
+            debug: "shaded".to_string(),
+            list_scenes: false,
         }
     }
 }
@@ -45,6 +52,9 @@ Options:
   --max-steps <n>                          Sphere-tracing step limit (default: 256)
   --epsilon <f64>                          Hit epsilon (default: 1e-4)
   --fov <degrees>                          Vertical field of view (default: 45)
+  --backend <cpu|gpu>                     Render backend (default: cpu)
+  --debug <shaded|depth|normal|steps|hit|sdf>  GPU debug view (default: shaded)
+  --list-scenes                            List preset and golden scene names
   -h, --help                               Show this help
 "
 }
@@ -91,6 +101,12 @@ fn parse_args() -> Result<Args, String> {
     if !(args.fov_degrees.is_finite() && args.fov_degrees > 0.0 && args.fov_degrees < 179.0) {
         return Err("fov must be in (0, 179) degrees".to_string());
     }
+    if args.backend != "cpu" && args.backend != "gpu" {
+        return Err("--backend must be cpu or gpu".to_string());
+    }
+    if DebugView::from_name(&args.debug).is_none() {
+        return Err("--debug must be shaded|depth|normal|steps|hit|sdf".to_string());
+    }
 
     Ok(args)
 }
@@ -132,6 +148,9 @@ fn parse_option(
                 .parse()
                 .map_err(|_| "--fov expects a number".to_string())?
         }
+        "--backend" => args.backend = value()?,
+        "--debug" => args.debug = value()?,
+        "--list-scenes" => args.list_scenes = true,
         other => return Err(format!("unknown option '{other}' (try --help)")),
     }
     Ok(())
@@ -149,16 +168,35 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let args = parse_args()?;
-    let preset = Preset::from_name(&args.scene).ok_or_else(|| {
-        format!(
-            "unknown scene '{}' (expected sphere|box|torus|csg|smooth)",
-            args.scene
-        )
-    })?;
-    let scene = preset.build();
+    if args.list_scenes {
+        println!("presets: sphere box torus csg smooth");
+        print!("golden: ");
+        for (name, _) in golden_scenes() {
+            print!("{name} ");
+        }
+        println!();
+        return Ok(());
+    }
+
+    let (label, scene) = if let Some(name) = args.scene.strip_prefix("golden:") {
+        let found = golden_scenes()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, scene)| scene)
+            .ok_or_else(|| format!("unknown golden scene '{name}' (try --list-scenes)"))?;
+        (format!("golden:{name}"), found)
+    } else {
+        let preset = Preset::from_name(&args.scene).ok_or_else(|| {
+            format!(
+                "unknown scene '{}' (expected sphere|box|torus|csg|smooth or golden:<name>)",
+                args.scene
+            )
+        })?;
+        (preset.name().to_string(), preset.build())
+    };
     scene
         .validate()
-        .map_err(|e| format!("invalid preset '{}': {e}", preset.name()))?;
+        .map_err(|e| format!("invalid scene '{label}': {e}"))?;
     let tape = compile(&scene).map_err(|e| format!("compile failed: {e}"))?;
 
     let camera = Camera::new(
@@ -177,7 +215,7 @@ fn run() -> Result<(), String> {
 
     println!(
         "scene '{}': {} primitives, {} nodes, Lipschitz {:.3}",
-        preset.name(),
+        label,
         scene.primitive_count(),
         scene.node_count(),
         scene.lipschitz()
@@ -190,6 +228,26 @@ fn run() -> Result<(), String> {
     );
 
     let start = Instant::now();
+    if args.backend == "gpu" {
+        let debug = DebugView::from_name(&args.debug).expect("validated debug view");
+        let ctx = GpuContext::new().map_err(|e| format!("GPU init failed: {e}"))?;
+        let image = ctx
+            .render_scene(&scene, &camera, &settings, debug)
+            .map_err(|e| format!("GPU render failed: {e}"))?;
+        let elapsed = start.elapsed();
+        fs::write(&args.out, image.to_ppm())
+            .map_err(|e| format!("failed to write '{}': {e}", args.out.display()))?;
+        println!(
+            "render (gpu, {}): {}x{}, {:.1} ms",
+            debug.label(),
+            settings.width,
+            settings.height,
+            elapsed.as_secs_f64() * 1000.0
+        );
+        println!("wrote {}", args.out.display());
+        return Ok(());
+    }
+
     let result = render(&scene, &camera, &settings).map_err(|e| format!("render failed: {e}"))?;
     let elapsed = start.elapsed();
 
@@ -202,7 +260,7 @@ fn run() -> Result<(), String> {
         result.stats.hits as f64 / result.stats.rays as f64 * 100.0
     };
     println!(
-        "render: {}x{}, {:.1}% hit, {:.1} steps/ray, {:.1} ms",
+        "render (cpu): {}x{}, {:.1}% hit, {:.1} steps/ray, {:.1} ms",
         settings.width,
         settings.height,
         hit_rate,

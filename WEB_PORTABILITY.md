@@ -1,7 +1,7 @@
 # Web-portability contract and decision log
 
 **Decision:** native-first for v1. A web port is a later goal, not a v1 deliverable.
-**Status:** Phase 0 gate is active: wasm32 check, naga validation, and the forbidden-native-API scan run in `ci/phase0.sh`.
+**Status:** Phase 0+1 gate is active: wasm32 check, naga validation, forbidden-native-API scan, and GPU parity tests (skipped gracefully without an adapter) run in `ci/gate.sh`.
 **Purpose:** keep that later port cheap. This document defines what “web-portable” means, records decisions that could block a port, and gives the fallback for each.
 
 > **Rule:** before adding a dependency, a GPU feature, a platform API, a shader, a threading primitive, a file-I/O path, or a memory-heavy data structure, check it against §1 and add a row to §3 if it is not clearly safe.
@@ -107,6 +107,7 @@ Statuses: **Safe** = no extra work; **Watch** = needs a fallback or discipline; 
 | 22 | Per-frame GPU readbacks | Debug convenience | Stalls; expensive on web | Debug-only; async readback | **Watch** |
 | 23 | Native crash reporting / telemetry | Useful | Different APIs on web | Optional platform crate; no-op fallback | **Watch** |
 | 24 | Native snapshot readback: blocking `poll(Wait)` + `std::fs` | Simple UI-buffer capture | WebGPU mapping is async; blocking poll is a no-op; browser needs download/OPFS | Snapshot code is confined to the native `sdf-app` shell; a web shell uses async `map_async` and a download/OPFS sink. Core is unaffected. | **Watch** |
+| 25 | GPU teacher headless readback: blocking `poll(Wait)` + `std::fs` | Simple CLI/test path | Same async mapping issue on web | `GpuTeacher::read_rgb` is harness-only; the app displays the native texture without readback. A web shell uses async readback + download. Core/shader remain portable. | **Watch** |
 
 ---
 
@@ -131,7 +132,7 @@ Add these early; they are cheap and catch drift before it becomes a port:
 - `naga` validation of every WGSL shader (catches non-baseline syntax/features). ✅ Phase 0 placeholder; real shaders in Phase 1.
 - A `--features web` build of the app shell (winit/egui/wgpu compile for wasm). ⏳ Phase 1+.
 - A limits test that asserts the plan’s constants: atlas ≤512³, workgroup ≤256, storage buffers/stage ≤8, single buffer ≤128 MiB, 3D textures ≤2048. ⏳ with the GPU resource layer.
-- A grep/lint for `std::thread`, `std::fs`, `std::time::Instant`, `std::process` in core crates; allow only in `sdf-platform-native`. ✅ Phase 0 (`ci/phase0.sh`).
+- A grep/lint for `std::thread`, `std::fs`, `std::time::Instant`, `std::process` in core crates; allow only in `sdf-platform-native`. ✅ Phase 0 (`ci/gate.sh`).
 - Once the renderer runs: a headless Chrome/Playwright WebGPU smoke test at low resolution. ⏳ later.
 - Golden images on at least one native GPU and, later, one browser. ⏳ Phase 1.
 

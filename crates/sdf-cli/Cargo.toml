@@ -8,3 +8,4 @@ rust-version.workspace = true
 
 [dependencies]
 sdf-core = { path = "../sdf-core" }
+sdf-gpu = { path = "../sdf-gpu" }

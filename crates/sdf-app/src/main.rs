@@ -13,13 +13,31 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use egui_wgpu::ScreenDescriptor;
-use sdf_core::{Camera, Preset, RenderSettings, Vec3, render};
+use sdf_core::{Camera, Preset, RenderSettings, Vec3, compile, render};
+use sdf_gpu::{DebugView, GpuTeacher};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Cpu,
+    Gpu,
+}
+
+impl Backend {
+    const ALL: [Self; 2] = [Self::Cpu, Self::Gpu];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU reference",
+            Self::Gpu => "GPU teacher",
+        }
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
@@ -160,6 +178,11 @@ struct State {
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     texture: Option<egui::TextureHandle>,
+    gpu: Option<GpuTeacher>,
+    gpu_texture_id: Option<egui::TextureId>,
+    backend: Backend,
+    debug: DebugView,
+    scene_dirty: bool,
     preset: Preset,
     yaw: f32,
     pitch: f32,
@@ -257,6 +280,11 @@ impl State {
             egui_state,
             egui_renderer,
             texture: None,
+            gpu: None,
+            gpu_texture_id: None,
+            backend: Backend::Gpu,
+            debug: DebugView::Shaded,
+            scene_dirty: true,
             preset: Preset::Csg,
             yaw: 0.62,
             pitch: 0.32,
@@ -268,7 +296,98 @@ impl State {
             status: "rendering…".to_string(),
         };
         state.render_now();
+        state.init_gpu();
         Ok(state)
+    }
+
+    fn init_gpu(&mut self) {
+        let scene = self.preset.build();
+        let tape = match compile(&scene) {
+            Ok(tape) => tape,
+            Err(e) => {
+                self.backend = Backend::Cpu;
+                self.status = format!("GPU teacher unavailable: {e}");
+                return;
+            }
+        };
+        let step_scale = 1.0 / scene.lipschitz().max(1.0);
+        match GpuTeacher::new(
+            &self.device,
+            &self.queue,
+            &tape,
+            1280,
+            720,
+            step_scale as f32,
+        ) {
+            Ok(gpu) => {
+                let id = self.egui_renderer.register_native_texture(
+                    &self.device,
+                    gpu.texture_view(),
+                    wgpu::FilterMode::Linear,
+                );
+                self.gpu = Some(gpu);
+                self.gpu_texture_id = Some(id);
+                self.backend = Backend::Gpu;
+                self.scene_dirty = false;
+                self.status = format!(
+                    "GPU teacher · 1280×720 · {} tape instructions",
+                    tape.instruction_count()
+                );
+            }
+            Err(e) => {
+                self.gpu = None;
+                self.gpu_texture_id = None;
+                self.backend = Backend::Cpu;
+                self.status = format!("GPU teacher unavailable: {e}");
+            }
+        }
+    }
+
+    fn camera(&self) -> Camera {
+        let pitch = self.pitch as f64;
+        let yaw = self.yaw as f64;
+        let distance = self.distance as f64;
+        let eye = Vec3::new(
+            distance * pitch.cos() * yaw.sin(),
+            distance * pitch.sin(),
+            distance * pitch.cos() * yaw.cos(),
+        );
+        Camera::new(eye, Vec3::ZERO, Vec3::Y, 45.0_f64.to_radians())
+    }
+
+    fn rebuild_gpu_tape(&mut self) {
+        let scene = self.preset.build();
+        let tape = match compile(&scene) {
+            Ok(tape) => tape,
+            Err(e) => {
+                self.status = format!("GPU compile failed: {e}");
+                return;
+            }
+        };
+        let step_scale = 1.0 / scene.lipschitz().max(1.0);
+        if let Some(gpu) = self.gpu.as_mut() {
+            if let Err(e) = gpu.set_tape(&tape, step_scale as f32) {
+                self.status = format!("GPU tape update failed: {e}");
+            }
+        }
+        self.scene_dirty = false;
+    }
+
+    fn render_gpu(&mut self) {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return;
+        };
+        let camera = self.camera();
+        let settings = RenderSettings {
+            width: gpu.width() as usize,
+            height: gpu.height() as usize,
+            max_steps: 256,
+            epsilon: 1e-4,
+            max_distance: 100.0,
+        };
+        if let Err(e) = gpu.render(&camera, &settings, self.debug) {
+            self.status = format!("GPU render failed: {e}");
+        }
     }
 
     fn reconfigure(&mut self) {
@@ -282,15 +401,7 @@ impl State {
 
     fn render_now(&mut self) {
         let scene = self.preset.build();
-        let pitch = self.pitch as f64;
-        let yaw = self.yaw as f64;
-        let distance = self.distance as f64;
-        let eye = Vec3::new(
-            distance * pitch.cos() * yaw.sin(),
-            distance * pitch.sin(),
-            distance * pitch.cos() * yaw.cos(),
-        );
-        let camera = Camera::new(eye, Vec3::ZERO, Vec3::Y, 45.0_f64.to_radians());
+        let camera = self.camera();
         let settings = RenderSettings {
             width: 480,
             height: 360,
@@ -335,7 +446,7 @@ impl State {
     fn ui(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("controls").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("SDF Phase 0");
+                ui.heading("SDF Phase 1");
                 ui.separator();
                 egui::ComboBox::from_id_salt("preset")
                     .selected_text(self.preset.label())
@@ -345,10 +456,43 @@ impl State {
                                 .selectable_value(&mut self.preset, preset, preset.label())
                                 .clicked()
                             {
+                                self.scene_dirty = true;
                                 self.render_requested = true;
                             }
                         }
                     });
+                ui.separator();
+                egui::ComboBox::from_id_salt("backend")
+                    .selected_text(self.backend.label())
+                    .show_ui(ui, |ui| {
+                        for backend in Backend::ALL {
+                            if ui
+                                .selectable_value(&mut self.backend, backend, backend.label())
+                                .clicked()
+                            {
+                                self.render_requested = true;
+                            }
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                if self.backend == Backend::Gpu {
+                    ui.label("Debug:");
+                    egui::ComboBox::from_id_salt("debug")
+                        .selected_text(self.debug.label())
+                        .show_ui(ui, |ui| {
+                            for debug in DebugView::ALL {
+                                if ui
+                                    .selectable_value(&mut self.debug, debug, debug.label())
+                                    .clicked()
+                                {
+                                    self.render_requested = true;
+                                }
+                            }
+                        });
+                    ui.separator();
+                }
                 if ui.button("Render").clicked() {
                     self.render_requested = true;
                 }
@@ -374,16 +518,26 @@ impl State {
             });
 
             ui.label(&self.status);
-            ui.label("CPU reference; the WGSL teacher and brickmap land in Phase 1+. Press S to save a UI snapshot.");
+            ui.label("GPU teacher: 1280×720 WGSL tape interpreter. CPU reference: 480×360. S saves a UI snapshot.");
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some(texture) = &self.texture {
-                let size = texture.size_vec2();
+            let image = match self.backend {
+                Backend::Gpu => self.gpu.as_ref().and_then(|gpu| {
+                    self.gpu_texture_id
+                        .map(|id| (id, egui::vec2(gpu.width() as f32, gpu.height() as f32)))
+                }),
+                Backend::Cpu => self
+                    .texture
+                    .as_ref()
+                    .map(|texture| (texture.id(), texture.size_vec2())),
+            };
+
+            if let Some((id, size)) = image {
                 let available = ui.available_size();
                 let scale = (available.x / size.x).min(available.y / size.y).max(0.01);
                 ui.centered_and_justified(|ui| {
-                    ui.image(egui::load::SizedTexture::new(texture.id(), size * scale));
+                    ui.image(egui::load::SizedTexture::new(id, size * scale));
                 });
             } else {
                 ui.centered_and_justified(|ui| {
@@ -547,10 +701,21 @@ impl State {
         let egui_ctx = self.egui_ctx.clone();
         let full_output = egui_ctx.run(raw_input, |ctx| self.ui(ctx));
 
-        if self.render_requested {
-            self.render_requested = false;
+        if self.backend == Backend::Gpu {
+            if self.gpu.is_none() {
+                self.init_gpu();
+            }
+            if self.backend == Backend::Gpu && self.gpu.is_some() {
+                if self.scene_dirty {
+                    self.rebuild_gpu_tape();
+                }
+                self.render_gpu();
+            }
+        }
+        if self.backend == Backend::Cpu && self.render_requested {
             self.render_now();
         }
+        self.render_requested = false;
 
         self.egui_state
             .handle_platform_output(self.window.as_ref(), full_output.platform_output);
