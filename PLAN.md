@@ -813,8 +813,8 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 - WGSL tape interpreter; sphere tracing; normals; clay lighting. *(Material tape deferred to Phase 7.)*
 - Debug views (steps, depth, normal, hit/miss, SDF). *(Material ID deferred to Phase 7.)*
-- Rust builder + 10 golden scenes.
-- **Done:** 720p ~49 fps on M1 Max for the CSG preset; GPU vs CPU mean absolute difference 0.00/255 on all 10 golden scenes; 10 golden scenes committed.
+- Rust builder + 15 golden scenes (nested smooth unions, smooth intersections, smooth subtraction, sculpted/drilled/lattice/ring cases).
+- **Done:** 720p ~49 fps on M1 Max for the CSG preset; GPU vs CPU mean absolute difference 0.00/255 on all 15 golden scenes; 15 golden scenes committed.
 
 ### Phase 2 — Harness (1 week)
 

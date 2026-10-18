@@ -20,7 +20,7 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 ## Try it
 
 ```bash
-# All tests (20 tests; GPU parity skips gracefully if no adapter)
+# All tests (21 tests; GPU parity skips gracefully if no adapter)
 cargo test --workspace
 
 # CPU reference render
@@ -58,7 +58,7 @@ CLI options: `--scene`, `--backend cpu|gpu`, `--debug shaded|depth|normal|steps|
 
 ![Golden scenes](artifacts/golden_scenes.png)
 
-Ten committed scenes: sphere, box, torus, CSG, smooth union, Menger, drilled, thin shell, lattice, non-uniform scale. They are defined in `sdf-core/src/golden.rs` and exercised by CPU/GPU parity tests.
+Fifteen committed scenes: sphere, box, torus, CSG, smooth blob, smooth cut, smooth intersection, smooth gear, sculpted block, drilled block, Menger, thin shell, blended lattice, scalloped ring, and non-uniform scale. They are defined in `sdf-core/src/golden.rs` and exercised by CPU/GPU parity tests.
 
 ## Debug views
 
@@ -68,7 +68,7 @@ Top-left: depth. Top-right: normals. Bottom-left: step count. Bottom-right: hit/
 
 ## Parity and performance
 
-- GPU vs CPU at 160×120: **mean absolute difference 0.00/255** on all ten golden scenes (same algorithm, f32 GPU vs f64 CPU, gamma-encoded RGBA8 output).
+- GPU vs CPU at 160×120: **mean absolute difference 0.00/255** on all fifteen golden scenes (same algorithm, f32 GPU vs f64 CPU, gamma-encoded RGBA8 output).
 - 1280×720 CSG, 90 tape instructions, M1 Max: **~20.5 ms/frame (~49 fps)**.
 - In the app, the GPU teacher runs at 1280×720; the CPU reference remains available at 480×360.
 
@@ -94,7 +94,7 @@ The UI snapshot is **documentation only**. Verification never compares UI frames
 
 - **CPU:** `sdf-cli` / `sdf_core::render` writes a pure RGB PPM. No egui, no window.
 - **GPU:** `sdf-cli --backend gpu` renders to an offscreen `rgba8unorm` texture and reads it back. No UI.
-- **Parity:** `sdf-gpu/tests/teacher.rs` compares CPU and GPU RGB buffers across the ten golden scenes.
+- **Parity:** `sdf-gpu/tests/teacher.rs` compares CPU and GPU RGB buffers across the fifteen golden scenes.
 - The app’s `Save UI snapshot` path is deliberately separate and is not used by the harness.
 
 ## Layout
@@ -120,7 +120,7 @@ The tape is uploaded as an array of `{op, dst, a, b, imm}` records plus a consta
 
 ### Golden scenes
 
-Ten scenes in `sdf-core/src/golden.rs`; all validate, compile, and render on CPU. `sdf-gpu/tests/teacher.rs` renders each on CPU and GPU and compares RGB buffers.
+Fifteen scenes in `sdf-core/src/golden.rs`; all validate, compile, and render on CPU. `sdf-gpu/tests/teacher.rs` renders each on CPU and GPU and compares RGB buffers.
 
 ### Portability guardrails
 
@@ -133,7 +133,7 @@ Ten scenes in `sdf-core/src/golden.rs`; all validate, compile, and render on CPU
 | Phase | Status |
 |---|---|
 | 0 — core, CPU reference, app shell | ✅ |
-| 1 — GPU teacher, debug views, 10 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
+| 1 — GPU teacher, debug views, 15 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
 | 2 — harness (image/G-buffer diff, perf baselines) | next |
 | 3 — dense grid v0 | pending |
 | 4 — brickmap core | pending |
