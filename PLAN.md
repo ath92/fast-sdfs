@@ -821,6 +821,7 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 - Image diff (PSNR/SSIM/IoU), G-buffer comparison, difference visualization.
 - Pointwise SDF/AABB/Lipschitz tests; fuzz scenes.
 - Performance HUD and JSON baselines.
+- **Resolution policy:** fast CI parity at 160×120; default verification at 1280×720; release/visual verification at 1920×1080 (scene-specific camera framing). Contact-sheet thumbnails are never metric inputs.
 - **Done:** CI runs the CPU tests; GPU goldens are reproducible; a regression fails the build.
 
 ### Phase 3 — Dense grid v0 (2 weeks)

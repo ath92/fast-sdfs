@@ -48,6 +48,9 @@ cargo run -p sdf-app --release
 # 720p GPU benchmark
 cargo run -p sdf-gpu --example bench_720p --release
 
+# Arbitrary resolution/scene benchmark
+cargo run -p sdf-gpu --example bench --release -- 1920 1080 golden:smooth_cut
+
 # Portability
 cargo check -p sdf-core --target wasm32-unknown-unknown
 ```
@@ -60,6 +63,12 @@ CLI options: `--scene`, `--backend cpu|gpu`, `--debug shaded|depth|normal|steps|
 
 Fifteen committed scenes: sphere, box, torus, CSG, smooth blob, smooth cut, smooth intersection, smooth gear, sculpted block, drilled block, Menger, thin shell, blended lattice, scalloped ring, and non-uniform scale. They are defined in `sdf-core/src/golden.rs` and exercised by CPU/GPU parity tests.
 
+This contact sheet uses 512×384 thumbnails so it stays readable. It is not the verification resolution; individual scenes can be rendered at 1280×720, 1920×1080, or higher.
+
+![1080p smooth-cut teacher render](artifacts/golden_smooth_cut_1080p.png)
+
+*Full 1920×1080 GPU teacher render of `smooth_cut` (126 tape instructions). Verification captures use this path, not the thumbnail sheet.*
+
 ## Debug views
 
 ![GPU debug views](artifacts/gpu_debug_views.png)
@@ -70,7 +79,18 @@ Top-left: depth. Top-right: normals. Bottom-left: step count. Bottom-right: hit/
 
 - GPU vs CPU at 160×120: **mean absolute difference 0.00/255** on all fifteen golden scenes (same algorithm, f32 GPU vs f64 CPU, gamma-encoded RGBA8 output).
 - 1280×720 CSG, 90 tape instructions, M1 Max: **~20.5 ms/frame (~49 fps)**.
+- 1920×1080 CSG: **~50 ms/frame (~20 fps)**.
+- 1920×1080 `smooth_cut`, 126 instructions: **~70 ms/frame (~14 fps)**.
+- The teacher is a reference, not the 60 fps target; offline verification can spend 50–100 ms/frame.
 - In the app, the GPU teacher runs at 1280×720; the CPU reference remains available at 480×360.
+
+### Verification resolution policy
+
+- **Fast CI parity:** 160×120. This is only a cheap CPU/GPU equivalence check.
+- **Default verification:** 1280×720.
+- **Release/visual verification:** 1920×1080, with scene-specific camera framing where it matters.
+- **CPU oracle:** pointwise samples and low-res references; the GPU teacher is the high-res reference.
+- The student will be compared against the GPU teacher at the same resolution and camera; no UI and no thumbnails in the metric path.
 
 Material IDs / a material tape are **not** implemented in Phase 1; they are deferred to Phase 7, where lighting and material parity are the focus. The current teacher uses a single clay material.
 
