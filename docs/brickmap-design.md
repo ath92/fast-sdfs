@@ -374,7 +374,7 @@ while cell is inside and t <= t_exit:
 
 This was selected after measuring the fixed 4³ tree: the 64-way child tests cost more than the DDA on the compact golden scenes. The tree remains built and available for the binary-BVH experiment; the DDA path is the current correctness baseline.
 
-**Correctness fallback:** if the DDA sees at least one allocated brick but produces no valid exact hit, the shader re-traces that ray against the tape from the camera. This closes isolated one-pixel misses at brick boundaries and CSG seams without running the full tape for every background ray.
+**No camera-level exact fallback:** an exact retrace from the camera was implemented temporarily to close seam misses, then removed. It turned the renderer into a two-path system whose worst case was the exact teacher trace. The production brickmap must resolve hits through its own candidate/refinement path; seam-normal and hit-placement fixes belong in that path.
 
 ### 7.1 Top level (tree path, not currently selected)
 

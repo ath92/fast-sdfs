@@ -284,13 +284,13 @@ Implemented: 8³ bricks / 7³ cells, a 512³ R8 atlas staged through a 128 MiB b
 
 Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md). The current traversal is the documented DDA fallback: the fixed 4³ tree is built and tested, but its 64-way child tests measured slower than DDA.
 
-**Parity (160×120, all 24 golden scenes):** PSNR 42–81 dB, hit IoU ≥ 0.9996, depth p95 ≤ 0.0005, normal p95 ≤ 0.21°.
+**Parity (160×120, all 24 golden scenes):** PSNR 41–80 dB, hit IoU ≥ 0.9947, depth p95 ≤ 0.0005, normal p95 ≤ 0.21°.
 
 **Memory:** 129–133 MiB persistent, 257–273 MiB peak with the atlas staging buffer; the 128 MiB atlas is the fixed reservation.
 
-**720p frame time:** `csg` 47 ms, `smooth_blob` 40 ms, `smooth_maze` 302 ms, `trefoil_knot` 449 ms, `orb_cluster` 840 ms, `helix_tower` 302 ms, `menger2` 9.9 s. Build/bake is 41 ms / 28 ms / 83 ms / 162 ms / 507 ms / 96 ms / 15.4 s respectively.
+**720p frame time:** `csg` 41 ms, `smooth_blob` 34 ms, `smooth_maze` 288 ms, `trefoil_knot` 384 ms, `orb_cluster` 842 ms, `helix_tower` 274 ms, `menger2` 9.4 s. Build/bake is 42 ms / 31 ms / 86 ms / 167 ms / 499 ms / 98 ms / 16.2 s respectively.
 
-A candidate-brick miss now falls back to an exact tape trace from the camera, which closed the one-pixel seam gaps on `scaled_rings` and `smooth_maze`. The faint 9×9 crease that remains on `menger2` is also present in the CPU and teacher references; it is scene/SDF-inherent rather than a brickmap traversal hole.
+The camera-level exact fallback was **removed** after review: it made the renderer a two-path system whose worst case was the exact teacher trace. The brickmap is now a single path again; seam artifacts are expected to return until the hit/normal sampling is fixed.
 
 This is **not yet faster than dense** on compact scenes, and the full-tape `menger2` bake/refine remains the Phase 6 bottleneck. The immediate Phase 4 work is manual visual sign-off, then traversal/performance tuning (binary BVH or tree-vs-DDA selection) before deciding whether the DDA fallback is the keeper.
 
