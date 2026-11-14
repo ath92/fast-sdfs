@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bench;
+pub mod brickmap;
 pub mod error;
 pub mod gbuffer;
 pub mod golden;
@@ -24,6 +25,10 @@ pub mod scene;
 pub mod tape;
 
 pub use bench::thousand_spheres;
+pub use brickmap::{
+    BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickTree, BrickTreeNode, BrickmapError,
+    EMPTY_SLOT, NODE_LEAF, TREE_BRANCH, TREE_NODE_COUNT, build_tree, plan_brickmap,
+};
 pub use error::{CompileError, SceneError, TapeError};
 pub use gbuffer::GBuffer;
 pub use golden::{GOLDEN_COUNT, golden_scenes};
