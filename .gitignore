@@ -11,3 +11,6 @@
 
 # Generated images (keep the curated screenshots in artifacts/)
 *.ppm
+
+# Generated review bundle
+/review/

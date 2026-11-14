@@ -130,6 +130,14 @@ The app shows a live performance HUD (last/avg ms, fps, sample count) in the bot
 - `ci/metal_verify.sh` — Metal verification: full workspace tests including CPU/GPU parity, plus a headless Metal render. A missing Metal adapter is a hard failure; there is no fallback.
 - GitHub Actions runs the smoke gate on Linux and an opt-in `metal` job on a self-hosted macOS runner (`METAL_RUNNER=true`).
 
+### Review bundle
+
+```bash
+bash scripts/review.sh
+```
+
+This runs the full test suite, checks both baselines, renders every golden scene on GPU and CPU, captures all debug views, renders dense-v0 previews, copies the curated images, and writes a browser-viewable `review/index.html`. The `review/` folder is git-ignored. It requires macOS `sips` and a Metal adapter.
+
 ### Verification resolution policy
 
 - **Fast Metal parity:** 160×120. This is only a cheap teacher-equivalence check on Metal.
@@ -170,7 +178,7 @@ The UI snapshot is **documentation only**. Verification never compares UI frames
 - `crates/sdf-cli/` — headless CPU/GPU renderer and scene presets.
 - `crates/sdf-harness/` — image/G-buffer metrics and deterministic baseline hashes.
 - `crates/sdf-app/` — native `wgpu` + `egui` shell with CPU/GPU backend toggle, debug views, and UI snapshot readback.
-- `ci/gate.sh` — CPU smoke gate; `ci/metal_verify.sh` — Metal verification.
+- `ci/gate.sh` — CPU smoke gate; `ci/metal_verify.sh` — Metal verification; `scripts/review.sh` — visual review bundle.
 - `PLAN.md` — target architecture and milestones.
 - `WEB_PORTABILITY.md` — Apple/Metal v1 and later web-port contract and decision log.
 
