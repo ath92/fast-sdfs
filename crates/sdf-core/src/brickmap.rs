@@ -34,6 +34,15 @@ pub struct BrickPlan {
     pub cells: Vec<u32>,
     /// slot -> cell index.
     pub brick_cells: Vec<u32>,
+    /// Flat per-brick active primitive index lists.
+    pub active_primitives: Vec<u32>,
+    /// `active_offsets[slot]..active_offsets[slot + 1]` is the active range.
+    /// All ranges are empty when `active_lists_supported` is false.
+    pub active_offsets: Vec<u32>,
+    /// True when the scene tree is union/smooth-union only, so AABB-based
+    /// primitive culling is sound. Intersection/difference scenes currently
+    /// fall back to evaluating every primitive.
+    pub active_lists_supported: bool,
     pub candidate_count: usize,
 }
 
@@ -63,6 +72,12 @@ impl BrickPlan {
     pub fn brick_aabb(&self, cell: u32) -> Aabb {
         let origin = self.cell_origin(cell);
         Aabb::new(origin, origin + Vec3::splat(self.cell_size))
+    }
+
+    pub fn active_range(&self, slot: u32) -> std::ops::Range<usize> {
+        let start = self.active_offsets[slot as usize] as usize;
+        let end = self.active_offsets[slot as usize + 1] as usize;
+        start..end
     }
 }
 
@@ -195,6 +210,51 @@ pub fn plan_brickmap(scene: &Node, grid: u32) -> Result<(BrickPlan, BrickTree), 
         }
     }
 
+    // Prototype per-brick active lists. These are sound for union/smooth-union
+    // trees; intersection/difference fall back to all primitives until the
+    // CSG-aware pruning lands.
+    let primitive_aabbs = {
+        let mut aabbs = Vec::new();
+        collect_primitive_aabbs(scene, Mat4::IDENTITY, 0.0, 0.0, &mut aabbs);
+        aabbs
+    };
+    let union_only = is_union_only(scene);
+    let mut active_offsets = Vec::with_capacity(brick_cells.len() + 1);
+    let mut active_primitives = Vec::new();
+    active_offsets.push(0u32);
+    for &cell in &brick_cells {
+        let brick = Aabb::new(
+            grid_min
+                + Vec3::new(
+                    (cell % grid) as f64 * cell_size,
+                    ((cell / grid) % grid) as f64 * cell_size,
+                    (cell / (grid * grid)) as f64 * cell_size,
+                ),
+            grid_min
+                + Vec3::new(
+                    (cell % grid + 1) as f64 * cell_size,
+                    ((cell / grid) % grid + 1) as f64 * cell_size,
+                    (cell / (grid * grid) + 1) as f64 * cell_size,
+                ),
+        );
+        let start = active_primitives.len();
+        if union_only {
+            for (id, aabb) in primitive_aabbs.iter().enumerate() {
+                if !aabb.intersection(&brick).is_empty() {
+                    active_primitives.push(id as u32);
+                }
+            }
+            // A conservative surface candidate should touch at least one
+            // primitive; keep the list non-empty if rounding disagrees.
+            if active_primitives.len() == start {
+                for id in 0..primitive_aabbs.len() as u32 {
+                    active_primitives.push(id);
+                }
+            }
+        }
+        active_offsets.push(active_primitives.len() as u32);
+    }
+
     let plan = BrickPlan {
         grid,
         grid_min,
@@ -202,6 +262,9 @@ pub fn plan_brickmap(scene: &Node, grid: u32) -> Result<(BrickPlan, BrickTree), 
         cell_size,
         cells,
         brick_cells,
+        active_primitives,
+        active_offsets,
+        active_lists_supported: union_only,
         candidate_count,
     };
     let tree = build_tree(&plan);
@@ -307,6 +370,79 @@ pub fn build_tree(plan: &BrickPlan) -> BrickTree {
     };
 
     BrickTree { nodes }
+}
+
+fn is_union_only(node: &Node) -> bool {
+    match node {
+        Node::Primitive(_) => true,
+        Node::Transform { child, .. } => is_union_only(child),
+        Node::Union(children) => children.iter().all(is_union_only),
+        Node::SmoothUnion { a, b, .. } => is_union_only(a) && is_union_only(b),
+        Node::Offset { child, .. } | Node::Shell { child, .. } => is_union_only(child),
+        Node::Repeat { .. } => false,
+        _ => false,
+    }
+}
+
+fn collect_primitive_aabbs(
+    node: &Node,
+    parent: Mat4,
+    smooth_margin: f64,
+    path_margin: f64,
+    out: &mut Vec<Aabb>,
+) {
+    match node {
+        Node::Primitive(primitive) => {
+            let aabb = primitive.aabb().transform(&parent);
+            out.push(aabb.expand(smooth_margin + path_margin));
+        }
+        Node::Transform { transform, child } => {
+            collect_primitive_aabbs(
+                child,
+                parent * transform.to_mat4(),
+                smooth_margin,
+                path_margin,
+                out,
+            );
+        }
+        Node::Union(children) | Node::Intersection(children) => {
+            for child in children {
+                collect_primitive_aabbs(child, parent, smooth_margin, path_margin, out);
+            }
+        }
+        Node::Difference { a, b } => {
+            collect_primitive_aabbs(a, parent, smooth_margin, path_margin, out);
+            collect_primitive_aabbs(b, parent, smooth_margin, path_margin, out);
+        }
+        Node::SmoothUnion { a, b, k }
+        | Node::SmoothIntersection { a, b, k }
+        | Node::SmoothDifference { a, b, k } => {
+            let margin = smooth_margin.max(*k);
+            collect_primitive_aabbs(a, parent, margin, path_margin, out);
+            collect_primitive_aabbs(b, parent, margin, path_margin, out);
+        }
+        Node::Offset { child, distance } => {
+            collect_primitive_aabbs(
+                child,
+                parent,
+                smooth_margin,
+                path_margin + distance.max(0.0),
+                out,
+            );
+        }
+        Node::Shell { child, thickness } => {
+            collect_primitive_aabbs(
+                child,
+                parent,
+                smooth_margin,
+                path_margin + thickness.max(0.0),
+                out,
+            );
+        }
+        Node::Repeat { child, .. } => {
+            collect_primitive_aabbs(child, parent, smooth_margin, path_margin, out);
+        }
+    }
 }
 
 /// Collect world-space primitive/subtree AABBs, with conservative margins.

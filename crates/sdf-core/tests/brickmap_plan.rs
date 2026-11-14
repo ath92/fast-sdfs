@@ -56,6 +56,29 @@ fn every_golden_scene_plans_without_errors() {
         assert!(plan.slots() <= plan.capacity(), "{name}: over capacity");
         assert!(!tree.root().aabb.is_empty(), "{name}: empty root");
         assert_eq!(tree.nodes.len(), TREE_NODE_COUNT);
+        assert_eq!(plan.active_offsets.len(), plan.slots() + 1);
+        let primitive_count = scene.primitive_count() as u32;
+        assert_eq!(plan.active_offsets[0], 0);
+        assert_eq!(
+            *plan.active_offsets.last().unwrap() as usize,
+            plan.active_primitives.len()
+        );
+        if plan.active_lists_supported {
+            for slot in 0..plan.slots() {
+                let start = plan.active_offsets[slot] as usize;
+                let end = plan.active_offsets[slot + 1] as usize;
+                assert!(start < end, "{name}: slot {slot} has no active primitives");
+                assert!(end <= plan.active_primitives.len());
+                assert!(
+                    plan.active_primitives[start..end]
+                        .iter()
+                        .all(|&id| id < primitive_count)
+                );
+            }
+        } else {
+            assert!(plan.active_primitives.is_empty());
+            assert!(plan.active_offsets.iter().all(|&offset| offset == 0));
+        }
     }
 }
 
@@ -70,6 +93,9 @@ fn plan_is_deterministic_and_handles_repeat() {
     let (b, _) = plan_brickmap(&scene, BRICK_GRID).unwrap();
     assert_eq!(a.cells, b.cells);
     assert_eq!(a.brick_cells, b.brick_cells);
+    assert_eq!(a.active_offsets, b.active_offsets);
+    assert_eq!(a.active_primitives, b.active_primitives);
+    assert_eq!(a.active_lists_supported, b.active_lists_supported);
     assert!(a.slots() > 0);
 }
 
