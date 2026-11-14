@@ -170,6 +170,51 @@ fn bisect_hit(ro: vec3<f32>, rd: vec3<f32>, lo_in: f32, hi_in: f32) -> f32 {
     return lo;
 }
 
+fn trace_exact(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
+    var hit = Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0u, 0.0);
+    let normal_h = max(params.misc.z * 2.0, 1e-6);
+    var t = 0.0;
+    var prev_t = 0.0;
+    var prev_d = eval_tape(ro, params.grid_info.z);
+    for (var i: u32 = 0u; i < 256u; i = i + 1u) {
+        let d = eval_tape(ro + rd * t, params.grid_info.z);
+        if (abs(d) < params.misc.z) {
+            hit.hit = true;
+            hit.t = t;
+            hit.p = ro + rd * t;
+            hit.normal = normal_tape(hit.p, normal_h);
+            hit.steps = i;
+            hit.d = d;
+            return hit;
+        }
+        if (d < 0.0 && prev_d > 0.0) {
+            let ht = bisect_hit(ro, rd, prev_t, t);
+            if (ht >= 0.0) {
+                let hp = ro + rd * ht;
+                let hd = eval_tape(hp, params.grid_info.z);
+                if (abs(hd) < params.misc.z * 4.0) {
+                    hit.hit = true;
+                    hit.t = ht;
+                    hit.p = hp;
+                    hit.normal = normal_tape(hp, normal_h);
+                    hit.steps = i;
+                    hit.d = hd;
+                    return hit;
+                }
+            }
+        }
+        if (d > 0.0) {
+            prev_t = t;
+            prev_d = d;
+        }
+        t += max(d * params.step_scale.x, params.misc.z * 0.25);
+        if (t > params.misc.w) {
+            break;
+        }
+    }
+    return hit;
+}
+
 fn march_brick(
     ro: vec3<f32>,
     rd: vec3<f32>,
@@ -185,6 +230,7 @@ fn march_brick(
     let cell_size = params.grid_extent.x / f32(grid);
     let h = cell_size / 7.0;
     let normal_h = max(params.misc.z * 2.0, 1e-6);
+    let hit_tol = max(params.misc.z * 2.0, h * 0.05);
     var t = max(t_entry, 0.0);
     var prev_t = t;
     var prev_d = sample_brick(ro + rd * t, cell, slot, m.scale);
@@ -199,27 +245,35 @@ fn march_brick(
             let ht = refine(ro, rd, t, t_exit, h);
             if (ht >= 0.0) {
                 let hp = ro + rd * ht;
-                hit.hit = true;
-                hit.t = ht;
-                hit.p = hp;
-                hit.normal = normal_tape(hp, normal_h);
-                hit.steps = *steps;
-                hit.d = eval_tape(hp, params.grid_info.z);
-                return hit;
+                let hd = eval_tape(hp, params.grid_info.z);
+                if (abs(hd) <= hit_tol) {
+                    hit.hit = true;
+                    hit.t = ht;
+                    hit.p = hp;
+                    hit.normal = normal_tape(hp, normal_h);
+                    hit.steps = *steps;
+                    hit.d = hd;
+                    return hit;
+                }
             }
         }
         // A coarse step can jump from positive to negative without ever
         // sampling inside the hit epsilon. Bisect that sign change exactly.
         if (d < 0.0 && prev_d > 0.0) {
             let ht = bisect_hit(ro, rd, prev_t, t);
-            let hp = ro + rd * ht;
-            hit.hit = true;
-            hit.t = ht;
-            hit.p = hp;
-            hit.normal = normal_tape(hp, normal_h);
-            hit.steps = *steps;
-            hit.d = eval_tape(hp, params.grid_info.z);
-            return hit;
+            if (ht >= 0.0) {
+                let hp = ro + rd * ht;
+                let hd = eval_tape(hp, params.grid_info.z);
+                if (abs(hd) <= hit_tol) {
+                    hit.hit = true;
+                    hit.t = ht;
+                    hit.p = hp;
+                    hit.normal = normal_tape(hp, normal_h);
+                    hit.steps = *steps;
+                    hit.d = hd;
+                    return hit;
+                }
+            }
         }
         if (d > 0.0) {
             prev_t = t;
@@ -263,6 +317,7 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
     let tdelta = select(abs(vec3<f32>(cell_size) / rd), vec3<f32>(1e30), safe);
     var t = t_enter;
     var steps: u32 = 0u;
+    var saw_slot = false;
 
     for (var i: u32 = 0u; i < 256u; i = i + 1u) {
         if (t > t_exit) {
@@ -274,6 +329,7 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         }
         let slot = textureLoad(brick_map, cell, 0).r;
         if (slot != EMPTY) {
+            saw_slot = true;
             let m = brick_meta[slot];
             let bb = intersect_aabb(ro, rd, m.aabb_min.xyz, m.aabb_max.xyz);
             if (bb.x <= bb.y && bb.y >= 0.0) {
@@ -300,6 +356,12 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
             cell.z = cell.z + step.z;
             t = tmax.z;
             tmax.z = tmax.z + tdelta.z;
+        }
+    }
+    if (saw_slot) {
+        let exact = trace_exact(ro, rd);
+        if (exact.hit) {
+            return exact;
         }
     }
     miss.steps = steps;

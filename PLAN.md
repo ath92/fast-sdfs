@@ -933,9 +933,10 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 - 8³ bricks / 7³ cells; 512³ R8 atlas; compact brick map; tight candidate filtering; fixed 4³ tree builder.
 - GPU bake via a 128 MiB staging buffer; exact tape refinement; DDA traversal fallback (the 64-way tree measured slower).
 - CLI `--backend brickmap --bricks 64`; teacher-vs-brickmap review pairs; 23-scene parity and determinism tests.
-- **Measured parity:** PSNR 41–80 dB, hit IoU ≥ 0.9947, depth p95 ≤ 0.0005, normal p95 ≤ 0.32°.
+- **Measured parity:** PSNR 42–81 dB, hit IoU ≥ 0.9996, depth p95 ≤ 0.0005, normal p95 ≤ 0.21°.
 - **Measured memory:** 129–133 MiB persistent, 257–273 MiB peak.
-- **Open performance gap:** 720p is 33–752 ms on compact scenes and 8.9 s on `menger2`; full-tape bake is the Phase 6 bottleneck. Next: manual visual sign-off, then binary-BVH/tree-vs-DDA tuning.
+- **Seam cleanup:** a candidate-brick miss falls back to an exact camera-ray trace. This removes the one-pixel holes on `scaled_rings` and `smooth_maze`; the remaining faint `menger2` 9×9 crease is present in CPU/teacher too and is scene-inherent.
+- **Open performance gap:** 720p is 40–840 ms on compact scenes and 9.9 s on `menger2`; full-tape bake is the Phase 6 bottleneck. Next: manual visual sign-off, then binary-BVH/tree-vs-DDA tuning.
 - **Done criteria remain:** faster than dense on high-res/large scenes; memory <512 MB; no visible cracks.
 
 ### Phase 5 — Incremental updates (2 weeks)
