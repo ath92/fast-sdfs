@@ -146,6 +146,14 @@ fn scan_exact_bracket(
     var hi = hi_in;
     var dlo = eval_tape(ro + rd * lo, params.grid_info.z);
     var dhi = eval_tape(ro + rd * hi, params.grid_info.z);
+    // A surface exactly at a brick face is a valid zero, not a failed sign
+    // test. Treat it as its own bracket; otherwise boundary rays miss.
+    if (dlo == 0.0) {
+        return vec2<f32>(lo, lo);
+    }
+    if (dhi == 0.0) {
+        return vec2<f32>(hi, hi);
+    }
     if (dlo > 0.0 && dhi <= 0.0) {
         return vec2<f32>(lo, hi);
     }
@@ -159,6 +167,9 @@ fn scan_exact_bracket(
     for (var i: u32 = 1u; i <= count; i = i + 1u) {
         let t = lo + span * (f32(i) / f32(count));
         let d = eval_tape(ro + rd * t, params.grid_info.z);
+        if (d == 0.0) {
+            return vec2<f32>(t, t);
+        }
         if (prev_d > 0.0 && d <= 0.0) {
             return vec2<f32>(prev_t, t);
         }
@@ -169,6 +180,30 @@ fn scan_exact_bracket(
         prev_d = d;
     }
     return vec2<f32>(-1.0, -1.0);
+}
+
+/// Find the closest exact-tape approach to a surface for grazing rays that
+/// never produce a sign change. Returns -1 unless a sample is within epsilon.
+fn scan_near_hit(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    lo: f32,
+    hi: f32,
+    step: f32,
+) -> f32 {
+    let span = max(hi - lo, 0.0);
+    let count = min(u32(max(ceil(span / max(step, 1e-6)), 1.0)), 64u);
+    var best_t = -1.0;
+    var best_d = params.misc.z;
+    for (var i: u32 = 0u; i <= count; i = i + 1u) {
+        let t = lo + span * (f32(i) / f32(count));
+        let d = abs(eval_tape(ro + rd * t, params.grid_info.z));
+        if (d < best_d) {
+            best_d = d;
+            best_t = t;
+        }
+    }
+    return best_t;
 }
 
 fn exact_hit(
@@ -221,6 +256,7 @@ fn march_brick(
     var t = max(t_entry, 0.0);
     var prev_t = t;
     var prev_d = sample_brick(ro + rd * t, cell, slot, m.scale);
+    var min_grid_d = abs(prev_d);
     var searched_exact = false;
     for (var i: u32 = 0u; i < params.resolution.w; i = i + 1u) {
         *steps = *steps + 1u;
@@ -229,6 +265,7 @@ fn march_brick(
         }
         let p = ro + rd * t;
         let d = sample_brick(p, cell, slot, m.scale);
+        min_grid_d = min(min_grid_d, abs(d));
         if (abs(d) < params.misc.z || (d < 0.0 && prev_d > 0.0)) {
             // Prefer the cheap narrow bracket around the grid sample.
             let narrow_lo = max(t - 2.0 * h, t_entry);
@@ -236,7 +273,18 @@ fn march_brick(
             var bracket = scan_exact_bracket(ro, rd, narrow_lo, narrow_hi, h * 0.5);
             if (bracket.x < 0.0 && !searched_exact) {
                 searched_exact = true;
-                bracket = scan_exact_bracket(ro, rd, t_entry, t_exit, h);
+                // Brick AABBs are tight. A surface at a shared face can be
+                // just outside the interval, so search a small safety margin
+                // and use a finer sample step for the fallback scan.
+                let search_lo = max(t_entry - 4.0 * h, 0.0);
+                let search_hi = min(t_exit + 4.0 * h, params.misc.w);
+                bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h * 0.5);
+                if (bracket.x < 0.0) {
+                    let near = scan_near_hit(ro, rd, search_lo, search_hi, h * 0.25);
+                    if (near >= 0.0) {
+                        return exact_hit(ro, rd, near, *steps, normal_h);
+                    }
+                }
             }
             if (bracket.x >= 0.0) {
                 let ht = bisect_hit(ro, rd, bracket.x, bracket.y);
@@ -255,6 +303,23 @@ fn march_brick(
             break;
         }
         t = next_t;
+    }
+    // A surface brick can still have grid samples that are all comfortably
+    // positive or negative because the R8/trilinear field under-resolves a
+    // grazing intersection. Before giving up, scan the exact tape over this
+    // brick interval once; this is bounded by the brick, not by the camera ray.
+    if (m.flags == 1u && min_grid_d < h * 2.0 && !searched_exact) {
+        let search_lo = max(t_entry - 4.0 * h, 0.0);
+        let search_hi = min(t_exit + 4.0 * h, params.misc.w);
+        let bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h * 0.5);
+        if (bracket.x >= 0.0) {
+            let ht = bisect_hit(ro, rd, bracket.x, bracket.y);
+            return exact_hit(ro, rd, ht, *steps, normal_h);
+        }
+        let near = scan_near_hit(ro, rd, search_lo, search_hi, h * 0.25);
+        if (near >= 0.0) {
+            return exact_hit(ro, rd, near, *steps, normal_h);
+        }
     }
     hit.steps = *steps;
     return hit;

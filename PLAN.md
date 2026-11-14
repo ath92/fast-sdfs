@@ -933,13 +933,13 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 - 8³ bricks / 7³ cells; 512³ R8 atlas; compact brick map; tight candidate filtering; fixed 4³ tree builder.
 - GPU bake via a 128 MiB staging buffer; exact tape refinement; DDA traversal fallback (the 64-way tree measured slower).
 - CLI `--backend brickmap --bricks 64`; teacher-vs-brickmap review pairs; 23-scene parity and determinism tests.
-- **Measured parity:** PSNR 41–80 dB, hit IoU ≥ 0.9942, depth p95 ≤ 0.0005, normal p95 ≤ 0.20°.
+- **Measured parity:** PSNR 50–80 dB, hit IoU ≥ 0.9990, depth p95 ≤ 0.0005, normal p95 ≤ 0.18°.
 - **Measured memory:** 129–133 MiB persistent, 257–273 MiB peak.
 - **No exact fallback:** the camera-level exact fallback was removed after review. The brickmap must resolve hits on its own; a two-path renderer was rejected because exact tracing would dominate the worst case.
 - **Menger cut experiment:** `menger_cut` builds the level-2 pattern as one large cube minus overshooting removed cells. It renders cleanly in teacher and brickmap, while the union `menger2` still shows the 9×9 crease. This isolates the residual seam to the union-of-cubes SDF, not the brickmap traversal.
 - **Deferred — union-seam normals:** sparse bright/dark pixels at union seams remain, and the harness normal p95/RGB PSNR hide them. Revisit after performance work with a normal-tail metric and per-scene normal-map review.
-- **Brick-local bracket:** exact bracket search inside the candidate brick is in place; it reduced Menger2 720p from 9.4 s to 7.7 s, but did not fix the union-seam normal dots and lowered PSNR on some scenes. It remains a performance experiment.
-- **Open performance gap:** 720p is 33–733 ms on compact scenes and 7.7 s on `menger2`; full-tape bake is the Phase 6 bottleneck. Next: binary-BVH/tree-vs-DDA tuning.
+- **Brick-local coverage:** surface bricks scan the exact tape once when grid marching exits without a hit. `smooth_maze` dark holes are gone and parity is PSNR 50–80 dB / IoU ≥ 0.9990. This costs render time on complex scenes (Menger2 10.8 s at 720p).
+- **Open performance gap:** 720p is 71 ms–1.6 s on compact scenes and 10.8 s on `menger2`; full-tape bake is the Phase 6 bottleneck. Next: binary-BVH/tree-vs-DDA tuning.
 - **Done criteria remain:** faster than dense on high-res/large scenes; memory <512 MB; no visible cracks.
 
 ### Phase 5 — Incremental updates (2 weeks)
