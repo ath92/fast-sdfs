@@ -513,17 +513,42 @@ fn create_const_buffer(device: &wgpu::Device, queue: &wgpu::Queue, tape: &Tape) 
 pub struct GpuContext {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    adapter_info: wgpu::AdapterInfo,
 }
 
 impl GpuContext {
     pub fn new() -> Result<Self, String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        Self::from_instance(&instance)
+    }
+
+    /// Create a context backed specifically by Metal.
+    ///
+    /// Metal verification has no CPU or software-rasterizer fallback: if no
+    /// Metal adapter is available this returns an error instead of degrading.
+    pub fn new_metal() -> Result<Self, String> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::METAL,
+            ..Default::default()
+        });
+        let ctx = Self::from_instance(&instance)?;
+        if ctx.adapter_info.backend != wgpu::Backend::Metal {
+            return Err(format!(
+                "Metal adapter required, got {:?} ({})",
+                ctx.adapter_info.backend, ctx.adapter_info.name
+            ));
+        }
+        Ok(ctx)
+    }
+
+    fn from_instance(instance: &wgpu::Instance) -> Result<Self, String> {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
         }))
         .map_err(|e| format!("no GPU adapter: {e:?}"))?;
+        let adapter_info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("sdf-gpu"),
             required_features: wgpu::Features::empty(),
@@ -532,7 +557,11 @@ impl GpuContext {
             trace: wgpu::Trace::Off,
         }))
         .map_err(|e| format!("GPU device: {e:?}"))?;
-        Ok(Self { device, queue })
+        Ok(Self {
+            device,
+            queue,
+            adapter_info,
+        })
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -541,6 +570,10 @@ impl GpuContext {
 
     pub fn queue(&self) -> &wgpu::Queue {
         &self.queue
+    }
+
+    pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
+        &self.adapter_info
     }
 
     pub fn render_scene(

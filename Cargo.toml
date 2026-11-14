@@ -14,3 +14,12 @@ glam = "=0.29.2"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Golden-scene and parity tests evaluate millions of tape instructions. Keep the
+# numeric core optimized in dev/test builds so the suite stays quick; debug
+# info is still emitted.
+[profile.dev.package.sdf-core]
+opt-level = 3
+
+[profile.dev.package.sdf-gpu]
+opt-level = 3

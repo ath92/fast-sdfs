@@ -1,8 +1,9 @@
-//! Fifteen committed golden scenes used by CPU/GPU parity and visual checks.
+//! Committed golden scenes used by CPU/GPU parity and visual checks.
 //!
 //! The set deliberately mixes simple baselines with nested smooth unions,
-//! smooth intersections, and smooth subtraction. These are the cases where tape
-//! lowering and the WGSL interpreter are most likely to drift.
+//! smooth intersections, smooth subtraction, thin shells, many-primitive
+//! clusters, deep CSG hierarchies, and non-uniform scale. These are the cases
+//! where tape lowering and the WGSL interpreter are most likely to drift.
 
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -10,7 +11,7 @@ use crate::math::Vec3;
 use crate::presets::Preset;
 use crate::scene::Node;
 
-pub const GOLDEN_COUNT: usize = 15;
+pub const GOLDEN_COUNT: usize = 22;
 
 pub fn golden_scenes() -> Vec<(&'static str, Node)> {
     vec![
@@ -25,10 +26,17 @@ pub fn golden_scenes() -> Vec<(&'static str, Node)> {
         ("sculpted_block", sculpted_block()),
         ("drilled", drilled()),
         ("menger", menger(1, 1.8)),
+        ("menger2", menger(2, 1.85)),
         ("thin_shell", thin_shell()),
         ("lattice_smooth", lattice_smooth()),
         ("smooth_ring", smooth_ring()),
         ("nonuniform", nonuniform()),
+        ("trefoil_knot", trefoil_knot()),
+        ("smooth_maze", smooth_maze()),
+        ("orb_cluster", orb_cluster()),
+        ("shell_cage", shell_cage()),
+        ("scaled_rings", scaled_rings()),
+        ("helix_tower", helix_tower()),
     ]
 }
 
@@ -263,4 +271,157 @@ fn nonuniform() -> Node {
         Node::translate(Vec3::new(0.6, 0.0, 0.5), Node::sphere(0.35)),
         0.1,
     )
+}
+
+/// A trefoil knot built from a chain of smooth-unioned spheres.
+///
+/// This is the long-smooth-union case: dozens of primitives lower into one
+/// blend chain, so the tape is long but the register pressure stays flat.
+fn trefoil_knot() -> Node {
+    const BEADS: usize = 72;
+    let mut parts = Vec::with_capacity(BEADS);
+    for i in 0..BEADS {
+        let t = i as f64 * TAU / BEADS as f64;
+        let center = Vec3::new(
+            t.sin() + 2.0 * (2.0 * t).sin(),
+            t.cos() - 2.0 * (2.0 * t).cos(),
+            -(3.0 * t).sin(),
+        ) * 0.27;
+        let radius = 0.135 + 0.02 * (3.0 * t).cos();
+        parts.push(Node::translate(center, Node::sphere(radius)));
+    }
+
+    let knot = smooth_union_all(parts, 0.1);
+    Node::smooth_union(knot, Node::rotate_x(0.9, Node::torus(1.05, 0.045)), 0.06)
+}
+
+/// A block perforated by three orthogonal grids of tunnels.
+///
+/// Twenty smooth subtractions cross inside the block, leaving thin walls and
+/// many curved intersection edges for the diff harness to exercise.
+fn smooth_maze() -> Node {
+    let mut body = Node::rounded_box(Vec3::new(1.05, 0.8, 0.9), 0.06);
+    let lanes = [-0.4, 0.0, 0.4];
+
+    for &u in &lanes {
+        for &v in &lanes {
+            let along_x = Node::translate(
+                Vec3::new(0.0, u, v),
+                Node::rotate_z(FRAC_PI_2, Node::cylinder(0.085, 2.4)),
+            );
+            body = Node::smooth_difference(body, along_x, 0.035);
+
+            let along_z = Node::translate(
+                Vec3::new(u, v, 0.0),
+                Node::rotate_x(FRAC_PI_2, Node::cylinder(0.085, 2.4)),
+            );
+            body = Node::smooth_difference(body, along_z, 0.035);
+        }
+    }
+
+    for &u in &[-0.4, 0.4] {
+        let along_y = Node::translate(Vec3::new(u, 0.0, 0.0), Node::cylinder(0.1, 2.4));
+        body = Node::smooth_difference(body, along_y, 0.045);
+    }
+
+    body
+}
+
+/// A bumpy orb: 96 spheres spread over a Fibonacci sphere, smoothly blended.
+fn orb_cluster() -> Node {
+    const BEADS: usize = 96;
+    let mut parts = Vec::with_capacity(BEADS);
+    for i in 0..BEADS {
+        let y = 1.0 - 2.0 * (i as f64 + 0.5) / BEADS as f64;
+        let ring = (1.0 - y * y).sqrt();
+        let phi = i as f64 * 2.399_963_229_728_653;
+        let center = Vec3::new(ring * phi.cos(), y, ring * phi.sin()) * 0.95;
+        let radius = 0.17 + 0.045 * ((i * 7 % 13) as f64 / 12.0);
+        parts.push(Node::translate(center, Node::sphere(radius)));
+    }
+
+    let orb = smooth_union_all(parts, 0.09);
+    Node::smooth_union(orb, Node::rotate_x(0.5, Node::torus(1.3, 0.045)), 0.06)
+}
+
+/// A hollow rounded box with six window cut-outs and bosses at the corners.
+fn shell_cage() -> Node {
+    let mut body = Node::shell(Node::rounded_box(Vec3::new(0.95, 0.75, 0.85), 0.18), 0.035);
+
+    let windows = [
+        (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.5, 0.3, 0.24)),
+        (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.5, 0.3, 0.24)),
+        (Vec3::new(0.0, 0.85, 0.0), Vec3::new(0.3, 0.5, 0.24)),
+        (Vec3::new(0.0, -0.85, 0.0), Vec3::new(0.3, 0.5, 0.24)),
+        (Vec3::new(0.0, 0.0, 0.95), Vec3::new(0.3, 0.24, 0.5)),
+        (Vec3::new(0.0, 0.0, -0.95), Vec3::new(0.3, 0.24, 0.5)),
+    ];
+    for (center, half_extents) in windows {
+        body = Node::smooth_difference(
+            body,
+            Node::translate(center, Node::cuboid(half_extents)),
+            0.02,
+        );
+    }
+
+    for x in [-0.8, 0.8] {
+        for y in [-0.6, 0.6] {
+            for z in [-0.7, 0.7] {
+                body = Node::smooth_union(
+                    body,
+                    Node::translate(Vec3::new(x, y, z), Node::sphere(0.13)),
+                    0.04,
+                );
+            }
+        }
+    }
+
+    body
+}
+
+/// Two perpendicular non-uniformly scaled rings plus a small core sphere.
+///
+/// The composed transforms have a Lipschitz bound of 2.0: the flat ring is
+/// scaled down to 0.5 on one axis, so its world-space gradient can grow by
+/// `1 / 0.5`. The tracer therefore has to take conservative steps relative to
+/// the unit-scale scenes.
+fn scaled_rings() -> Node {
+    let flat = Node::scale(
+        Vec3::new(1.9, 0.5, 1.0),
+        Node::rotate_y(0.2, Node::torus(0.8, 0.14)),
+    );
+    let upright = Node::scale(
+        Vec3::new(0.6, 1.7, 0.6),
+        Node::rotate_z(0.3, Node::rotate_x(FRAC_PI_2, Node::torus(0.75, 0.12))),
+    );
+    let body = Node::smooth_union(flat, upright, 0.12);
+
+    Node::smooth_union(body, Node::sphere(0.32), 0.1)
+}
+
+/// A spiral staircase: eighteen rotated treads smooth-min attached to a bored column.
+fn helix_tower() -> Node {
+    let trunk = Node::cylinder(0.2, 1.45);
+    let mut treads = Vec::with_capacity(18);
+
+    for i in 0..18 {
+        let angle = i as f64 * TAU / 6.0;
+        let y = -0.95 + i as f64 * 0.11;
+        let tread = Node::translate(
+            Vec3::new(0.46 * angle.cos(), y, 0.46 * angle.sin()),
+            Node::rotate_y(-angle, Node::rounded_box(Vec3::new(0.3, 0.045, 0.17), 0.02)),
+        );
+        treads.push(tread);
+    }
+
+    // One smooth-min attaches the whole staircase to the trunk. Every tread
+    // gets a fillet where it meets the column, while the treads themselves stay
+    // hard-unioned so they do not web together.
+    let body = Node::smooth_union(trunk, Node::union(treads), 0.12);
+    let body = Node::smooth_union(
+        body,
+        Node::translate(Vec3::new(0.0, -1.45, 0.0), Node::cylinder(0.68, 0.055)),
+        0.08,
+    );
+    Node::smooth_difference(body, Node::cylinder(0.075, 1.6), 0.03)
 }

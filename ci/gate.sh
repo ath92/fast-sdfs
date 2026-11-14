@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Phase 0+1 gate: formatting, clippy, tests (including GPU parity when a GPU is
-# present), wasm portability, native-API scan, and a headless CPU reference render.
+# CPU smoke gate: formatting, clippy, tests (GPU parity is deliberately skipped),
+# wasm portability, native-API scan, and a headless CPU reference render.
+# Metal image/perf verification lives in ci/metal_verify.sh and is not run here.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -10,8 +11,8 @@ cargo fmt --all -- --check
 echo "== clippy =="
 cargo clippy --workspace --all-targets -- -D warnings
 
-echo "== tests =="
-cargo test --workspace
+echo "== tests (GPU parity excluded; see ci/metal_verify.sh) =="
+cargo test --workspace -- --skip gpu_teacher_matches_cpu_reference
 
 echo "== wasm32 check (sdf-core) =="
 cargo check -p sdf-core --target wasm32-unknown-unknown
@@ -27,4 +28,4 @@ mkdir -p artifacts
 cargo run -p sdf-cli --release -- \
   --scene csg --backend cpu --width 640 --height 480 --out artifacts/phase0_csg.ppm
 
-echo "Phase 0+1 gate passed."
+echo "CPU smoke gate passed."

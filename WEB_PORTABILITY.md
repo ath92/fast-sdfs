@@ -1,7 +1,8 @@
 # Web-portability contract and decision log
 
-**Decision:** native-first for v1. A web port is a later goal, not a v1 deliverable.
-**Status:** Phase 0+1 gate is active: wasm32 check, naga validation, forbidden-native-API scan, and GPU parity tests (skipped gracefully without an adapter) run in `ci/gate.sh`.
+**Decision:** Apple Silicon/Metal for v1. A web port is a long-term guardrail, not a v1 deliverable.
+**Verification scope:** all image and performance verification runs on a Metal-capable Mac; there is no CPU-only or software-rasterizer verification pipeline.
+**Status:** `ci/gate.sh` is the CPU smoke gate (wasm32 check, naga validation, forbidden-native-API scan); Metal parity tests are run by `ci/metal_verify.sh`.
 **Purpose:** keep that later port cheap. This document defines what “web-portable” means, records decisions that could block a port, and gives the fallback for each.
 
 > **Rule:** before adding a dependency, a GPU feature, a platform API, a shader, a threading primitive, a file-I/O path, or a memory-heavy data structure, check it against §1 and add a row to §3 if it is not clearly safe.
@@ -73,7 +74,7 @@ The core must build for `wasm32-unknown-unknown` and run on **baseline WebGPU**.
 | Shading | f32 WGSL, manual trilinear, shared-memory reductions | f16 arithmetic, dual-source blending, subgroup ops, bindless material textures |
 | Timing | CPU timers, frame counters | GPU timestamp queries (optional), GPU clock |
 | Platform | `wgpu`, `winit`, `egui`, `web-time`, `wasm-bindgen` | `std::thread`, `std::fs`, `std::process`, native dialogs/menus, `std::time::Instant` |
-| Ray tracing | software brickmap traversal | DXR / Metal RT / Vulkan RT / OptiX in the primary path |
+| Ray tracing | software brickmap traversal | Native hardware RT (Metal RT / DXR / Vulkan RT / OptiX) in the primary path |
 
 ---
 
@@ -83,7 +84,7 @@ Statuses: **Safe** = no extra work; **Watch** = needs a fallback or discipline; 
 
 | # | Decision | Native temptation | Web impact | Guardrail / fallback | Status |
 |---|---|---|---|---|---|
-| 1 | Native-first, Rust + `wgpu` | Native only | Core must stay wasm-clean | This contract + wasm CI | **Active** |
+| 1 | Apple Silicon/Metal, Rust + `wgpu` | Apple only for v1 | Core must stay wasm-clean for the later port | This contract + wasm check | **Active** |
 | 2 | 8³ brickmap, 7³ cells, 448³ effective, 512³ R8 atlas | Large atlas | Fits WebGPU defaults (512³ ≤2048; 128 MB texture) | Cap at 512³; cascades for more | **Safe** |
 | 3 | 1024³ single atlas (future) | 1 GB texture | Memory/limit risk on browsers | Use 2–3 cascades; never ship a single 1 GB atlas | **Watch** |
 | 4 | 3D texture atlas | Simple sampling | 3D **sampled** textures are core; 3D **storage** textures are not guaranteed | Bake into a storage buffer or 2D-array atlas; sample the 3D texture | **Safe with fallback** |
@@ -95,7 +96,7 @@ Statuses: **Safe** = no extra work; **Watch** = needs a fallback or discipline; 
 | 10 | `std::fs`, native file dialogs | Easy | Browser sandbox; no direct paths | `SceneIo` trait; OPFS / File System Access / upload-download | **Watch** |
 | 11 | `std::time::Instant` | Easy | Not available on wasm | `Clock` trait; `web-time` on web | **Watch** |
 | 12 | Timestamp queries for profiling | Precise GPU timings | Optional WebGPU feature | CPU timers as baseline; feature-gated timestamps | **Watch** |
-| 13 | Hardware RT / SVS + DXR | Fastest in JCGT | No standardized WebGPU ray-tracing API | Software brickmap is primary; RT is an optional native backend only | **Blocker in primary** |
+| 13 | Hardware RT / SVS | Fastest in JCGT | No standardized WebGPU ray-tracing API | Software brickmap is primary; Metal RT is an optional native backend only | **Blocker in primary** |
 | 14 | 64-bit atomics | Large counters | Not baseline WebGPU | `u32` counters; split ranges; avoid | **Blocker** |
 | 15 | Push constants | Fast uniforms | Not WebGPU | Uniform buffers | **Blocker** |
 | 16 | Bindless / descriptor indexing | Flexible materials | Not baseline | Fixed bind groups + texture arrays | **Blocker** |
@@ -134,8 +135,8 @@ Add these early; they are cheap and catch drift before it becomes a port:
 - A limits test that asserts the plan’s constants: atlas ≤512³, workgroup ≤256, storage buffers/stage ≤8, single buffer ≤128 MiB, 3D textures ≤2048. ⏳ with the GPU resource layer.
 - A grep/lint for `std::thread`, `std::fs`, `std::time::Instant`, `std::process` in core crates; allow only in `sdf-platform-native`. ✅ Phase 0 (`ci/gate.sh`).
 - Once the renderer runs: a headless Chrome/Playwright WebGPU smoke test at low resolution. ⏳ later.
-- Golden images on at least one native GPU and, later, one browser. ✅ native CPU/GPU parity on 10 golden scenes (Phase 1); browser later.
-- GPU parity test: CPU vs GPU RGB across the 10 golden scenes; skips gracefully if `request_adapter` fails. ✅ Phase 1.
+- Golden images on the reference Apple Silicon/Metal Mac. ✅ native CPU/GPU parity on 22 golden scenes (Phase 1); browser later.
+- GPU parity test: CPU vs GPU RGB across the 22 golden scenes on Metal; a missing adapter is a configuration error for verification, not a supported skip. ✅ Phase 1.
 
 ---
 

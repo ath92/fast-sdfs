@@ -5,7 +5,7 @@ on:
   pull_request:
 
 jobs:
-  gate:
+  smoke:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,10 +14,24 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - name: Phase 0+1 gate
+      - name: CPU smoke gate
         run: bash ci/gate.sh
       - name: Upload reference render
         uses: actions/upload-artifact@v4
         with:
           name: phase01-csg
           path: artifacts/phase0_csg.ppm
+
+  metal:
+    # Opt-in Metal verification. Register a self-hosted macOS runner with the
+    # labels [self-hosted, macOS, metal], then set the repository variable
+    # METAL_RUNNER=true. The job is skipped until both are in place.
+    if: ${{ vars.METAL_RUNNER == 'true' }}
+    runs-on: [self-hosted, macOS, metal]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Metal verification
+        run: bash ci/metal_verify.sh

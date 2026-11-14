@@ -4,7 +4,7 @@
 
 **Companion notes:** [`research/notes.md`](research/notes.md) (sources, numbers, quotes)
 
-**Portability:** native-first; the later web port is guarded by [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) (contract, feature whitelist, decision log).
+**Platform:** Apple Silicon/Metal for v1; the later web port is guarded by [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) (contract, feature whitelist, decision log).
 
 ---
 
@@ -16,7 +16,7 @@ Build the system in three layers that share one geometry description:
 2. **A deliberately simple teacher renderer** — sphere-traces the tape directly, no acceleration, reduced resolution, exact semantics. It is the reference for images, depth, normals, and pointwise distance queries.
 3. **A fast renderer** — bakes the tape into an **8³ sparse brickmap** with a brick AABB tree, marches rays through bricks, and switches to **exact tape evaluation near hits** for crisp geometry and normals.
 
-**Recommended stack:** Rust + `wgpu` (Metal/Vulkan/DX12), native-first, with `egui` for the app. The same core can be compiled to WebAssembly later. Dense 3D grid is the v0 baseline; sparse brickmap is the likely long-term winner for your constraints. Build both behind one interface and let a benchmark decide, rather than choosing on intuition.
+**Recommended stack:** Rust + `wgpu` on Apple Silicon/Metal, with `egui` for the app. The same core can be compiled to WebAssembly later as a portability guardrail. Dense 3D grid is the v0 baseline; sparse brickmap is the likely long-term winner for your constraints. Build both behind one interface and let a benchmark decide, rather than choosing on intuition.
 
 **The one non-obvious requirement:** a brickmap alone does not make *complex CSG* fast. You also need **build-time CSG culling** (per-brick active-primitive lists, ideally per-brick pruned tapes) so you never evaluate 100k primitives at every voxel. Dreams is the proof: 54k primitives in 0.227 s, using octree culling + interval arithmetic, then 8³ bricks for rendering.
 
@@ -28,8 +28,13 @@ Build the system in three layers that share one geometry description:
 
 | Decision | Choice | Confidence | Revisit if |
 |---|---|---|---|
-| Language/GPU | Rust + `wgpu`, native-first (**confirmed**) | High | Web becomes the primary product target |
-| Web portability | Contract + wasm CI + feature whitelist (see [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md)) | High | A blocker is accepted without a fallback |
+| Language/GPU | Rust + `wgpu` on Apple Silicon/Metal (**confirmed**) | High | Product moves beyond Apple hardware |
+| Verification | Apple Silicon/Metal only; no NVIDIA/AMD or CPU-only/software-rasterizer tier | High | Cross-platform or non-Metal verification is required |
+| Scene scale | 10k primitives v1; 100k v2 | High | 10k proves too slow, or 100k becomes a hard v1 requirement |
+| Update rate | 30 Hz interactive drag; full-quality settle on mouse-up | High | Device/bake budget cannot sustain 30 Hz |
+| Repeat | Finite `Repeat` node; infinite repeat not planned | High | A concrete product case requires unbounded tiling |
+| Shading | Deferred to Phase 7; clay teacher until then | High | Shading parity moves earlier |
+| Web portability | Contract + wasm CI + feature whitelist; long-term guardrail, not a v1 verification target (see [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md)) | High | A blocker is accepted without a fallback |
 | Primary accelerator | Sparse brickmap (8³ bricks, AABB tree) | Medium–high | Bake-off shows dense wins at your real resolution |
 | v0 baseline | Dense 3D grid | High | — (it is the baseline by definition) |
 | Brick layout | 8³ values covering 7³ cells | High | Memory or sampling overhead says otherwise |
@@ -43,11 +48,11 @@ The rest of this document explains and qualifies these choices.
 
 ### Portability guardrails
 
-Native-first is confirmed; a web port is a later goal. To keep that port cheap, the core stays **wasm/WebGPU-clean from day one**. The full contract, feature whitelist, review checklist, and running decision log are in [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md). The short version:
+Apple Silicon/Metal is confirmed for v1; a web port is a long-term guardrail. To keep that port cheap, the core stays **wasm/WebGPU-clean from day one**. The full contract, feature whitelist, review checklist, and running decision log are in [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md). The short version:
 
 - Core crates compile for `wasm32-unknown-unknown`; the wasm check runs in CI from Phase 0.
 - No native-only APIs in core (`std::thread`, `std::fs`, `std::time::Instant`, `std::process`); use platform traits.
-- WGSL only; no CUDA/HLSL/Metal in the primary path.
+- WGSL only; no CUDA, HLSL, or Metal Shading Language in the primary path.
 - Baseline WebGPU features only: no push constants, bindless/descriptor indexing, subgroups, f16 arithmetic, 64-bit atomics, or hardware ray tracing in the primary path.
 - Budget to WebGPU defaults: 512³ R8/R16F atlas, ≤128 MiB per storage-buffer binding, ≤8 storage buffers/stage, workgroup ≤256, 3D texture ≤2048.
 - Any exception goes in the decision log with a fallback and a removal/port plan.
@@ -62,7 +67,7 @@ Native-first is confirmed; a web port is a later goal. To keep that port cheap, 
 | Native JIT / SIMD oracle | `[WEB-BLOCKER]` in core | Keep optional and native-only; the portable oracle is the reference |
 | Threads / `rayon` | `[WEB-WATCH]` | `Parallel` trait; web worker pool or single-thread; no `std::thread` in core |
 | File I/O / native dialogs | `[WEB-WATCH]` | `SceneIo` trait; OPFS/File System Access/upload-download |
-| Hardware RT / SVS+DXR | `[WEB-BLOCKER]` in primary | Software brickmap is primary; RT is an optional native backend |
+| Hardware RT / SVS | `[WEB-BLOCKER]` in primary | Software brickmap is primary; Metal RT is an optional native backend |
 | Timestamp queries | `[WEB-WATCH]` | CPU timers are the baseline; timestamps are feature-gated |
 | Large tape / storage buffers | `[WEB-WATCH]` | Split at 128 MiB; pruned tapes; ≤8 storage buffers/stage |
 
@@ -92,16 +97,17 @@ If you are about to add something not in this table, add it to the decision log 
 
 | Assumption | Default | Why it matters |
 |---|---|---|
-| Platform | Desktop app, native GPU; wasm later | Determines API limits, shader model, memory budget |
-| GPU | Apple Silicon (M-series) primary; NVIDIA/AMD secondary | Metal vs Vulkan/DX12; RT availability |
-| Scene scale | 1k–100k primitives; 1–100 m world | Drives per-brick culling and cascades |
+| Platform | Apple Silicon Mac (MacBook today), native Metal; web/wasm is out of scope for v1 verification | One platform, one API, one set of baselines |
+| GPU | Apple Silicon (M-series), Metal only; no NVIDIA/AMD testing | One driver stack; no cross-vendor shader or perf variance |
+| Verification | Apple Silicon + Metal; no CPU-only or software-rasterizer pipeline | Golden images and perf numbers must be reproducible on the reference Mac |
+| Scene scale | 10k primitives v1; 100k v2; 1–100 m world | Drives per-brick culling and cascades |
 | Effective resolution | 512³-class v1 (≈448³ per cascade), 1024³ later | Brick count, memory, bake cost |
-| Update rate | 1–30 Hz while dragging; “commit” on mouse-up | Drives incremental update and LOD |
+| Update rate | 30 Hz while dragging; full-quality settle on mouse-up | Drives incremental update and LOD |
 | Materials | PBR-ish, direct lighting + AO; no path tracing | Shading parity scope |
 | Geometry features | Primitives, booleans, smooth ops, transforms, repeats, shells; displacement optional | Which ops must be bakeable |
 | Memory budget | ≤ 512 MB for acceleration structures | Atlas size, brick format |
 
-If a web port later becomes the primary target, the architecture still works, but: WebGPU baseline limits (2048 max 3D texture dimension, 128 MiB default storage-buffer binding) constrain the atlas and build buffers. A 512³ R8 atlas (128 MB) and a 64³ brick grid fit; 1024³ needs cascades or a bigger native limit. Rust→wasm + WebGPU is proven by Halfspace, but native-first is the lower-risk path.
+Web/wasm portability remains a long-term guardrail, not a v1 verification target. If a web port later becomes the primary target, the architecture still works, but: WebGPU baseline limits (2048 max 3D texture dimension, 128 MiB default storage-buffer binding) constrain the atlas and build buffers. A 512³ R8 atlas (128 MB) and a 64³ brick grid fit; 1024³ needs cascades or a bigger native limit. Rust→wasm + WebGPU is proven by Halfspace, but Apple/Metal-first is the lower-risk path.
 
 ---
 
@@ -111,19 +117,19 @@ If a web port later becomes the primary target, the architecture still works, bu
 
 | Layer | Choice | Notes |
 |---|---|---|
-| Language | Rust (2024 edition) | Shared core for native and wasm |
-| GPU | `wgpu` | Metal on macOS, Vulkan/DX12 elsewhere, WebGPU later |
+| Language | Rust (2024 edition) | Shared core; wasm-clean as a guardrail, not a v1 target |
+| GPU | `wgpu` (Metal backend) | Apple Silicon/Metal is the only verified backend in v1; Vulkan/DX12/WebGPU are not verification targets |
 | Window/UI | `winit` + `egui`/`egui-wgpu` | Same stack as Halfspace; fast iteration |
 | Math | `glam` | f32 vectors/matrices; f64 on CPU oracle |
 | Serialization | `serde` + `ron`/JSON | Scene files, golden manifests |
 | Scripting (optional) | `rhai` | Scene DSL for the teacher environment |
 | Shader codegen (optional) | `naga` validation | If we specialize WGSL per tape |
-| Testing | `criterion`, `image`, `rayon` | CPU oracle and image diffs |
+| Testing | `criterion`, `image` | Metal image/perf harness, plus the CPU oracle for pointwise debugging |
 | Profiling | `wgpu` timestamp queries + `tracing` | Per-pass timings |
 
 Do **not** start with Bevy. The app is a renderer with a small UI, not a game; `egui` + `wgpu` keeps the render graph explicit and the compile times low.
 
-`[WEB-SAFE]` This stack is wasm-compatible (`wgpu`, `winit`, `egui`, `glam`, `serde`, `rhai`, `naga`). Keep `rayon` and timestamp queries out of the core render path: `rayon` is a CPU/test dependency, and timestamps are optional on WebGPU. Check every new crate against [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) §2 before adding it.
+`[WEB-SAFE]` The core stays wasm-compatible as a long-term guardrail, but web is not a verification target in v1. Keep `rayon` and timestamp queries out of the core render path: `rayon` is a CPU/test dependency, and timestamps are optional on WebGPU. Check every new crate against [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) §2 before adding it.
 
 ### 2.2 Pipeline
 
@@ -161,7 +167,7 @@ The shared contract is the **tape** + **material table** + **camera/lighting uni
 - **The fast path has two accelerations, not one.** Build-time CSG culling makes baking tractable; the brickmap makes ray traversal tractable. Skipping either one collapses at scale.
 - **Materials are not baked.** Bricks store distance only. Material edits never trigger a rebake; shading evaluates the material tape at the hit. This is a major workflow win for a modeling app.
 - **Exact refinement is the quality escape hatch.** The brickmap only needs to get the ray *near* the surface. The tape supplies the final hit point and normal. This hides most interpolation error and preserves sharp CSG edges.
-- **Portable.** No DXR/OptiX dependency. If native ray tracing is available later, a per-voxel BVH (SVS-style) can be added as an alternative traversal backend.
+- **Portable.** No hardware-RT/OptiX dependency. If Metal RT is available later, a per-voxel BVH (SVS-style) can be added as an alternative traversal backend.
 
 ### 2.4 Why not the alternatives
 
@@ -170,11 +176,11 @@ The shared contract is the **tape** + **material table** + **camera/lighting uni
 | **Dense 3D grid only** | Simple and fast per ray, but memory is O(N³); full rebake per edit; thin features at low res. Keep as v0 baseline and small-scene fallback. |
 | **BVH of primitives + exact sphere tracing (no bake)** | No memory, trivial updates, but per-step cost is O(log P + active tape); at 1080p and 100k primitives it is too slow. Good fallback for small scenes and as a “mid-tier” renderer. |
 | **SVO / VDB** | Memory-efficient and adaptive, but pointer chasing and update complexity are higher; GPU traversal is less cache-friendly than bricks. Bricks are the better default. |
-| **SVS + hardware ray tracing (DXR)** | Fastest in the JCGT 2022 path-tracing study, but requires native RT and a BVH rebuild; not portable to WebGPU and unavailable on many Macs. Future option. |
+| **SVS + Metal hardware ray tracing (M3+)** | Fastest in the JCGT 2022 path-tracing study, but requires native RT and a BVH rebuild; not portable to WebGPU and only available on newer Apple GPUs. Future option. |
 | **Path tracing only** | Too slow for interactive modeling; noise/denoising complicates parity. Use direct lighting + AO for v1; add a reference path tracer later if needed. |
 | **Meshing + rasterization** | Loses the CSG/editing advantages, produces meshing artifacts, and adds a whole second problem. Not the point of this project. |
 
-`[WEB-BLOCKER]` SVS + DXR and CUDA/OptiX are native-only. They may exist as optional backends with a WGSL fallback, but they cannot become the primary path. The primary path stays software brickmap traversal in WGSL.
+`[WEB-BLOCKER]` SVS + Metal RT and CUDA/OptiX are native-only. They may exist as optional backends with a WGSL fallback, but they cannot become the primary path. The primary path stays software brickmap traversal in WGSL.
 
 ---
 
@@ -215,7 +221,7 @@ The shared contract is the **tape** + **material table** + **camera/lighting uni
 | Heads | 50.8 | **17.3** | 32.8 | 40.7 |
 | Ladies | 79.7 | **16.1** | 30.9 | 54.8 |
 
-(Values from the paper’s Table 1; variants differ slightly, so treat this as a ranking, not a like-for-like benchmark. Path tracing includes secondary rays, which flatters SVS/DXR; a primary-ray modeling renderer will weight these differently.)
+(Values from the paper’s Table 1; variants differ slightly, so treat this as a ranking, not a like-for-like benchmark. Path tracing includes secondary rays, which flatters SVS/hardware RT; a primary-ray modeling renderer will weight these differently.)
 - Bricks are **7³ voxels with 8³ values**; the extra layer lets a shader fetch all eight corners of a voxel with two gathers. This is the same layout Dreams uses.
 - Continuous normals across voxels need special handling if you shade from the grid; we avoid that by evaluating the exact tape gradient at the hit.
 
@@ -249,7 +255,7 @@ The shared contract is the **tape** + **material table** + **camera/lighting uni
 | Portability | Excellent | Excellent | Excellent |
 | Evidence | JCGT GST, Claybook, UE5 global DF | Brixelizer, Dreams, JCGT SBS | Common baseline |
 
-**Conclusion:** dense grid wins on raw per-ray simplicity and is the right **v0**; sparse brickmap wins on high-resolution/large-world memory, update locality, and scaling to complex scenes, and is the right **v1/target**. The JCGT result that SVS+DXR is fastest is real but not portable to WebGPU/Metal; if the app stays native and RT is available, revisit SVS later.
+**Conclusion:** dense grid wins on raw per-ray simplicity and is the right **v0**; sparse brickmap wins on high-resolution/large-world memory, update locality, and scaling to complex scenes, and is the right **v1/target**. The JCGT result that SVS/hardware RT is fastest is real but not portable to WebGPU; if Metal RT becomes central, revisit SVS later.
 
 **Memory nuance:** the 128 MB atlas is a fixed reservation; the brickmap wins because only surface bricks are populated and updates are local, not because it packs more samples per byte. A dense 448³ R8 grid is ~90 MB, so at that resolution dense can be competitive on memory. The decisive brickmap advantages are 1024³-class scaling, local updates, and empty-space skipping — not raw bytes at 448³. This is exactly why the plan keeps a dense v0 and a measured bake-off.
 
@@ -295,6 +301,28 @@ Each node stores:
 
 If materials are evaluated by a separate material tape, it must mirror these rules. Simplest v1: the geometry tape outputs `(distance, material_id, blend_weight)`; the bake compiles a distance-only variant for speed.
 
+#### Geometry ops: v1 scope
+
+The v1 question is not only which ops are useful, but which ops can supply a **conservative AABB and Lipschitz bound** so the baker can accelerate them. An op that cannot provide both is teacher-only (`exact_only`), not part of the fast path.
+
+| Category | v1 | Later | Constraint / note |
+|---|---|---|---|
+| Primitives | sphere, rounded box, cylinder, torus, plane | cone, capsule, ellipsoid, custom SDF | `plane` is unbounded; clip it to a finite domain before baking. Custom SDFs need declared bounds or `exact_only`. |
+| Hard CSG | union, intersection, difference | — | `min`/`max`; exact and 1-Lipschitz. |
+| Smooth CSG | smooth union/intersection/difference | — | `k > 0`; bounds expand by `k`. |
+| Transforms | translate, rotate, uniform/non-uniform scale | mirror, twist/bend | Scaling down raises `L` by `1 / min(|s|)`; twist/bend need a declared bound. |
+| Offset / shell | offset, shell | onion | Bounds expand by offset/thickness. |
+| Repetition | finite `Repeat` node (explicit cell/count/clip region) | — (infinite repetition not planned) | Finite AABB is required for baking. |
+| Displacement / noise | not in v1 | bounded displacement with a declared `L`; unbounded = `exact_only` | Displacement breaks the 1-Lipschitz assumption and can defeat conservative baking. |
+
+**Repeat decision.** Use a finite `Repeat` node with cell size/count and a clip region: one tape, finite bounds, needs `mod`/clamp instructions. Author-time unrolling is rejected because tape length grows with copy count and does not scale to 10k. Infinite domain repetition is out of scope for v1.
+
+The current core has no `Repeat` node; `lattice_smooth` unrolls 27 copies. The finite node is a v1 prerequisite and should land before Phase 3 baking measurements.
+
+**Displacement options.** (1) Defer until after the brickmap (recommended). (2) Bounded displacement with a declared maximum gradient: bakeable only at higher resolution and with exact refine. (3) Unbounded noise: teacher-only (`exact_only`), no brickmap acceleration.
+
+**Recommendation:** freeze v1 to the implemented ops plus a finite `Repeat` node; defer displacement/noise and leave infinite repeat out. Add new closed-form primitives freely, but require every new op to state both its AABB and its Lipschitz bound.
+
 ### 4.2 Tape IR
 
 The tape is a straight-line SSA program:
@@ -339,13 +367,19 @@ Track a conservative `L` per node:
 |---|---|
 | Primitive (exact SDF) | 1 |
 | Rigid transform | child `L` |
-| Uniform scale `s` | `s × child L` |
-| Non-uniform scale `(sx,sy,sz)` | `max(sx,sy,sz) × child L` |
+| Uniform scale `s` | `child L / |s|` |
+| Non-uniform scale `(sx,sy,sz)` | `child L / min(|sx|,|sy|,|sz|)` |
 | Union / intersection / difference | `max(L_a, L_b)` |
 | Smooth min/max with radius `k` | `max(L_a, L_b)` (the standard soft-min is 1-Lipschitz; verify per implementation) |
 | Repeat (domain repetition) | child `L` (locally an isometry) |
 | Twist/bend | `1 + max_angle × radius` bound |
 | Displacement `d + a·noise` | `1 + a × max(abs(∇noise))` (or mark unbakeable) |
+
+The scale rule follows from the transform convention: the evaluator maps a
+world point into local space with `p_local = (p - t) / s`, so the world-space
+gradient is `grad f = diag(1/s) · Rᵀ · grad f_local`. The bound is therefore
+`L_local / min(|s|)` — scaling *down* is what makes the field steeper. A
+uniform `0.5` scale has `L = 2`, not `0.5`.
 
 Step size in exact tracing: `t += d / L`. For baked bricks, distances are conservative samples; use a safety factor (0.8–0.9) and exact refinement near hits.
 
@@ -369,6 +403,8 @@ AABBs must be conservative:
 ### 4.4 Teacher renderer
 
 **Purpose:** semantic and visual ground truth; a place to prototype CSG/lighting/material ideas in simple code.
+
+**Phase 1 status:** the committed teacher uses a single clay material. The material tape, PBR shading, AO, and shadows described below are deferred to Phase 7; geometry parity does not depend on them.
 
 **Implementation:**
 
@@ -417,14 +453,18 @@ This is a first-class deliverable, not an afterthought. Build it immediately aft
 
 - Fixed scenes and camera paths; warm-up 30 frames; measure 300; report p50/p95.
 - Counters: ms/frame, ms/bake, rays/s, steps/ray, bricks visited/ray, empty-brick skip rate, avg step length, memory.
-- Store results in a JSON baseline; fail CI on >10% regression for key scenes.
+- Store results in a JSON baseline; fail the Metal verification job on >10% regression for key scenes.
 
-**CI strategy**
+**Verification strategy (Metal-only)**
 
-- CPU oracle + tape/AABB/Lipschitz tests run everywhere.
-- Portability gate: `cargo check --target wasm32-unknown-unknown` for core crates, `naga` WGSL validation, and the limits test from [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) §5 run on every PR.
-- GPU image tests run on a known GPU (or software Vulkan/lavapipe at low resolution); golden images are tagged with GPU/driver and scene hash.
+- The reference and verification machine is an Apple Silicon Mac with Metal. V1 has **no CPU-only or software-rasterizer image-verification pipeline**; a machine without a Metal adapter is a configuration error, not a supported fallback.
+- Metal image tests run on the reference Mac; golden images and perf JSON are tagged with macOS/Metal/driver version and scene/tape hash.
+- Tape/AABB/Lipschitz/fuzz tests run in the same Metal job as correctness checks; they are not a separate CPU CI tier.
+- The f64 CPU oracle stays available for debugging and pointwise checks, but it is not a standalone verification pipeline.
 - Fuzz random CSG trees (depth 5–8, 50–500 primitives) for crashes/NaNs and for hit-mask disagreement.
+- The `wasm32`/`naga` compile check remains a long-term portability guardrail, not a rendering verification tier.
+- `ci/gate.sh` is the CPU smoke gate: fmt, clippy, tests with GPU parity skipped, wasm32/naga checks, native-API scan, and a reference render. It is not verification.
+- `ci/metal_verify.sh` is the Metal verification job: full workspace tests including CPU/GPU parity, plus a headless Metal render. It hard-fails without a Metal adapter.
 
 ### 4.6 Authoring layer (the “teacher environment”)
 
@@ -555,7 +595,7 @@ Details:
 - **Cracks:** clamp to brick/voxel boundaries and avoid stepping past the current cell without a hit test. The exact refine also masks small cracks, but silhouette cracks are visible; test them explicitly.
 - **Empty-space skipping:** the AABB tree gives large skips; the tight brick AABBs make the leaves small. This is where the 20–31% win comes from.
 
-`[WEB-SAFE]` This is software traversal in WGSL; it does not need hardware ray tracing. `[WEB-BLOCKER]` Any DXR/OptiX path is an optional native backend only, never the primary path.
+`[WEB-SAFE]` This is software traversal in WGSL; it does not need hardware ray tracing. `[WEB-BLOCKER]` Any hardware-RT/OptiX path is an optional native backend only, never the primary path.
 
 ### 5.5 Exact refinement
 
@@ -624,7 +664,9 @@ For a boolean edit, dirty the affected subtree’s AABB, not the whole scene. Fo
 
 ### 6.2 Rebuild strategy
 
-- **v1 (simple):** rebuild the whole cascade on any edit. Measure it; for a 448³ cascade and moderate scenes it may be fast enough (<100 ms). This is the baseline for correctness tests.
+The interaction target is **~30 Hz while dragging (≤33 ms per frame)**, with a full-quality settle on mouse-up. v1's full-cascade rebuild is only a correctness baseline; the 30 Hz path uses budgeted incremental rebuilds and a coarse preview.
+
+- **v1 (simple):** rebuild the whole cascade on any edit. Measure it; for a 448³ cascade and moderate scenes it may be fast enough (<100 ms), but it is not the 30 Hz path. This is the baseline for correctness tests.
 - **v2 (incremental):**
   - Invalidate dirty bricks (mark free, clear `brick_map` entries).
   - Allocate/rebuild only dirty bricks.
@@ -661,6 +703,8 @@ For a boolean edit, dirty the affected subtree’s AABB, not the whole scene. Fo
 ## 7. Lighting and materials parity
 
 ### 7.1 Shading model
+
+**Status: deferred to Phase 7.** Phase 1 keeps the single clay material; geometry verification does not depend on the final BRDF. The default when Phase 7 starts is direct lighting + AO, with a path-traced reference only if needed.
 
 Start simple and shared:
 
@@ -714,9 +758,9 @@ For smooth blends, define the material blend weight identically to the distance 
 
 ### 8.2 Targets (to validate, not promises)
 
-- **1080p, 60 fps** on an M1 Max / RTX 3060-class GPU for 10k primitives at ≈448³ effective (512³-class), 1 spp, direct lighting + AO.
-- **4K, 30 fps** for the same scene on a high-end GPU.
-- **Incremental edit** (move one primitive): <50 ms to a visually correct frame; ideally <16 ms.
+- **1080p, 60 fps** on the reference Apple Silicon Mac (M1 Max-class baseline) for 10k primitives at ≈448³ effective (512³-class), 1 spp, direct lighting + AO.
+- **4K, 30 fps** for the same scene on a current high-end Apple GPU (M3/M4 Max-class).
+- **Incremental edit** (move one primitive): ≤33 ms per interactive frame at 30 Hz, ideally <16 ms; settle to full quality on mouse-up.
 - **Full rebake** of a 448³ cascade: <200 ms for 10k primitives, <1 s for 100k with culling.
 - **Memory**: <512 MB for the acceleration structure at 512³ effective.
 - **Parity**: ≥99.5% hit-mask agreement, 95th-percentile depth error ≤1 voxel, 95th-percentile normal error ≤5°, PSNR ≥35 dB, SSIM ≥0.98 vs teacher.
@@ -750,7 +794,7 @@ Pick per scene class:
 - Small scene / low res: dense grid or BVH may win; use it.
 - Large scene / high res: brickmap.
 - Very sparse / huge world: brickmap + cascades.
-- Native RT available: consider SVS + DXR as a fourth backend.
+- Metal hardware ray tracing (M3+): optional native backend; keep it out of the primary path.
 
 Do not ship four backends. Ship **one primary** (brickmap) and keep dense/BVH as test/reference modes. The benchmark decides whether the primary changes.
 
@@ -777,6 +821,49 @@ Protocol:
 
 Expect the crossover to depend on scene sparsity: a compact, high-detail object favors brick; a small, mostly-solid object favors dense; a huge mostly-empty world favors brick + cascades.
 
+### 8.6 Phase 3 measurement protocol (dense grid)
+
+Phase 3 is a measurement phase. It should answer "where does dense break?" with numbers, not impressions. The Metal teacher is the quality oracle; dense is the student.
+
+**Inputs**
+
+- Golden scenes that isolate failure modes: `csg` (hard edges), `smooth_blob` (smooth blends), `thin_shell` (sub-voxel features), `smooth_maze` (many holes), `menger2` (high surface area, 400 primitives), `lattice_smooth` (repeated structure), `scaled_rings` (non-uniform Lipschitz).
+- A 1k-primitive scaling scene (e.g., a compact lattice or cluster) to expose O(P) bake cost. Dense v0 has no per-brick culling, so 10k/100k belong in Phase 6; measuring them here would only measure tape cost, not the grid.
+- Fixed camera, lighting, and shading from the Metal harness. No UI and no thumbnails in the metric path.
+
+**Sweep**
+
+| Axis | Values | Notes |
+|---|---|---|
+| Dense resolution | 128³, 256³, 384³, 512³ | R16F, trilinear; 512³ is 256 MiB of raw samples |
+| Exact refine | off / on | Separates grid quality from hit refinement |
+| Output | 1280×720, 1920×1080 (dense); 640×360 teacher reference for larger scenes | 160×120 is parity-only |
+| Scenes | the list above + the 1k scene | 10k/100k are Phase 6 |
+
+**Measure per run**
+
+- **Bake:** wall time split into allocation, upload, bake kernel; GPU timestamps plus CPU timer.
+- **Memory:** grid, staging, temporary buffers; peak host and GPU.
+- **Frame:** p50/p95 at 720p/1080p, steps/ray, grid samples/ray, hit rate.
+- **Quality vs Metal teacher:** PSNR, SSIM, hit-mask IoU, depth p95 (voxels), normal p95 (degrees), silhouette error, difference images.
+- **Determinism:** repeat the run and compare the image hash.
+- **Failures:** NaNs, cracks, missed thin features, visible stepping.
+
+**Decision outputs**
+
+- Does 256³ meet parity, and at what quality thresholds?
+- At what resolution does dense exceed 512 MiB or miss a 16.7/33 ms frame budget (60/30 fps) at 720p/1080p?
+- Does exact refine recover quality at 512³, and what does it cost?
+- Does the 1k scene already show bake-time saturation? If so, 10k requires Phase 6 culling, not a larger grid.
+- What is the measured crossover versus the teacher/exact path (and the projected brickmap point from §8.5)?
+- Recommended Phase 4 target resolution (≈448³/512³) and memory budget.
+
+**Acceptance**
+
+- 256³ vs teacher: PSNR ≥35 dB, SSIM ≥0.98, hit IoU ≥99.5%, depth p95 ≤1 voxel, normal p95 ≤5°.
+- 512³: record, do not gate; it is the first point where dense is expected to strain memory or frame time.
+- Store JSON results and plots; run twice to confirm determinism.
+
 ---
 
 ## 9. Milestones
@@ -793,7 +880,7 @@ If you want the shortest path to something you can look at and compare:
 | 3–4 | Primitives, CSG nodes, tape compiler, f64 CPU evaluator | `sphere ∪ box − cylinder` evaluated correctly on the CPU |
 | 5–6 | GPU tape interpreter + sphere tracer + normals | 640×360 interactive raymarch of the same scene |
 | 7–8 | Material tape, simple lighting, debug views | Clay render, normals, hit/miss, step-count heatmap |
-| 9–10 | Golden scenes + image diff vs CPU oracle | A repeatable teacher baseline and the first parity report |
+| 9–10 | Golden scenes + Metal baseline captures (CPU oracle for spot checks) | A repeatable teacher baseline and the first parity report |
 
 Do **not** start the brickmap until this slice is green. The brickmap is only worth building once the teacher and the comparison harness are trustworthy.
 
@@ -809,27 +896,28 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 1 — Teacher renderer (2–3 weeks)
 
-**Status: complete (2026-10-18), except material IDs/material tape (deferred to Phase 7).** Implemented in `sdf-gpu` and wired into the app: WGSL tape interpreter, compute-shader sphere tracing, tetrahedral normals, clay lighting, CPU/GPU parity, ten committed golden scenes, debug views, and a 1280×720 benchmark.
+**Status: complete (2026-10-18; golden set expanded to 22 scenes on 2026-11-14), except material IDs/material tape (deferred to Phase 7).** Implemented in `sdf-gpu` and wired into the app: WGSL tape interpreter, compute-shader sphere tracing, tetrahedral normals, clay lighting, CPU/GPU parity, twenty-two committed golden scenes, debug views, and a 1280×720 benchmark.
 
 - WGSL tape interpreter; sphere tracing; normals; clay lighting. *(Material tape deferred to Phase 7.)*
 - Debug views (steps, depth, normal, hit/miss, SDF). *(Material ID deferred to Phase 7.)*
-- Rust builder + 15 golden scenes (nested smooth unions, smooth intersections, smooth subtraction, sculpted/drilled/lattice/ring cases).
-- **Done:** 720p ~49 fps on M1 Max for the CSG preset; GPU vs CPU mean absolute difference 0.00/255 on all 15 golden scenes; 15 golden scenes committed.
+- Rust builder + 22 golden scenes (nested smooth unions, smooth intersections, smooth subtraction, sculpted/drilled/lattice/ring cases, 96-sphere clusters, a 400-cube Menger level 2, deep CSG, and non-uniform scale).
+- **Done:** 720p ~49 fps on M1 Max for the CSG preset; GPU vs CPU mean absolute difference 0.00/255 on all 22 golden scenes; 22 golden scenes committed.
 
 ### Phase 2 — Harness (1 week)
 
 - Image diff (PSNR/SSIM/IoU), G-buffer comparison, difference visualization.
 - Pointwise SDF/AABB/Lipschitz tests; fuzz scenes.
 - Performance HUD and JSON baselines.
-- **Resolution policy:** fast CI parity at 160×120; default verification at 1280×720; release/visual verification at 1920×1080 (scene-specific camera framing). Contact-sheet thumbnails are never metric inputs.
-- **Done:** CI runs the CPU tests; GPU goldens are reproducible; a regression fails the build.
+- **Resolution policy:** fast Metal parity at 160×120; default verification at 1280×720; release/visual verification at 1920×1080 (scene-specific camera framing). Contact-sheet thumbnails are never metric inputs.
+- **Done:** Metal goldens are reproducible on the reference Mac; a metric regression fails the Metal verification job.
 
 ### Phase 3 — Dense grid v0 (2 weeks)
 
-- Bake 256³/512³; R16F; optional min-mip.
+- Bake 128³/256³/384³/512³; R16F; optional min-mip.
 - Traversal + optional exact refine.
-- Compare to teacher; measure bake/frame/memory.
-- **Done:** parity at 256³; a clear data point on where dense breaks.
+- Add the finite `Repeat` node, then a 1k-primitive scaling scene; 10k/100k wait for Phase 6 culling. Compare quality to the teacher at a feasible reference resolution and measure dense at 720p/1080p.
+- **Measurements:** bake time, memory, frame p50/p95, and quality metrics across the resolution sweep (see §8.6).
+- **Done:** parity at 256³; a measured crossover point and a clear answer on where dense breaks.
 
 ### Phase 4 — Brickmap core (3–4 weeks)
 
@@ -841,26 +929,27 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 - Dirty-region tracking; invalidation; budgeted rebuild; retire list/double-buffered indirection.
 - Full-rebuild comparison tests; edit sequences.
-- **Done:** incremental == full rebuild; local edit <50 ms; no artifacts when moving out of the old AABB.
+- **Done:** incremental == full rebuild; local edit ≤33 ms at 30 Hz preview with a full-quality settle on mouse-up; no artifacts when moving out of the old AABB.
 
 ### Phase 6 — Complex CSG scaling (3 weeks)
 
 - Primitive BVH; per-brick active lists; per-brick pruned tapes; interval-based emptiness.
+- Add 10k-primitive mixed scenes (and a 100k variant) for culling/pruned-tape validation.
 - Thin-feature candidate/exact-eval path.
-- **Done:** 10k–100k primitives bake within budget; thin_shell/drilled pass; bake time scales sub-linearly with primitive count in local regions.
+- **Done:** 10k v1 (100k v2) primitives bake within budget; thin_shell/drilled pass; bake time scales sub-linearly with primitive count in local regions.
 
 ### Phase 7 — Lighting/materials/shadows/AO parity (2–3 weeks)
 
 - Shared PBR shading; hard/soft shadows; AO; material blend semantics.
 - Parity tests per feature; performance tuning.
-- **Done:** image parity within thresholds; 1080p/60 fps target met on baseline GPU.
+- **Done:** image parity within thresholds; 1080p/60 fps target met on the reference Apple Silicon Mac.
 
 ### Phase 8 — Optimization and platform (2–3 weeks)
 
 - Analytic cubic voxel intersection; tight-box tuning; codegen/WGSL specialization if profiling demands.
 - Optional cascades/LOD.
-- **Portability audit:** wasm32 check, `naga` validation, limits test, and decision-log review are all green. Optional web **viewer** spike (load pre-baked data, render); not a full web modeler.
-- **Done:** performance targets met or documented deviations; wasm build passes; optional web viewer runs.
+- **Platform audit (optional):** keep the wasm32/naga guardrail and decision-log review green, but do not build a web verification pipeline. A web **viewer** spike is out of scope unless the web port becomes a goal.
+- **Done:** performance targets met or documented deviations; Metal verification green; optional wasm checks still pass.
 
 **Total:** ~16–19 weeks for the full prototype; a useful vertical slice (teacher + dense + basic brickmap) in ~8 weeks.
 
@@ -878,24 +967,31 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 | Complex CSG bake too slow | High | High | Per-brick culling/pruned tapes; interval simplification; LOD; budgeted updates |
 | Shader compile stalls (codegen) | Medium | Medium | Async compilation; cache by tape hash; interpreter fallback |
 | Non-1-Lipschitz ops break tracing | Medium | Medium | Track `L`; mark `exact_only`; clamp step; test with non-uniform scale/twist |
-| WebGPU limits (3D texture/buffers) | Medium | Medium | Native-first; 512³ R8 fits; 2D-slice atlas fallback; feature detection |
+| WebGPU limits (3D texture/buffers) | Medium | Medium | Apple/Metal v1; 512³ R8 fits; 2D-slice atlas fallback; feature detection |
 | Web port drift (native-only decisions creep in) | Medium | High | [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) contract; wasm check in CI; decision log; explicit `[WEB-BLOCKER]` tags |
 | f32 precision at large coordinates | Low–Medium | Medium | Scene rebasing; local brick coordinates; f64 oracle |
 | Scope creep (UI, meshing, path tracing) | High | High | Freeze non-goals; build the harness early; ship the vertical slice |
 
 ---
 
-## 11. Open decisions
+## 11. Decisions and deferred items
 
-**Decided:** platform = **native-first** (Rust + `wgpu`). A web port is a later goal, guarded by [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md); do not reopen this unless web becomes the primary product.
+**Decided:**
 
-Answer these before Phase 4; the plan’s defaults are in parentheses.
+- **Platform / verification:** Apple Silicon/Metal only (Rust + `wgpu`). Verification runs on a Metal-capable Mac; there is no CPU-only or software-rasterizer pipeline, and **no NVIDIA/AMD testing is required**. Cross-platform GPU testing and web verification are out of scope for v1. A web port remains a long-term guardrail, guarded by [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md).
+- **Scene scale:** **10k primitives for v1**, with **100k as the v2 target**. Per-brick culling and pruned tapes stay on the roadmap. Phase 3 measures up to 1k; Phase 6 validates 10k.
+- **Update rate:** **~30 Hz interactive editing while dragging**, with a full-quality settle on mouse-up. Budgeted incremental rebuilds plus a coarse preview are the mechanism; 30 Hz is the target, not a promise for every scene.
+- **Geometry ops:** v1 uses the implemented ops plus a **finite `Repeat` node** (cell/count/clip). Author-time unrolling is rejected; infinite repetition is out of scope. See the geometry-ops scope in §4.1.
+- **Shading:** **deferred to Phase 7**. The teacher keeps its single clay material for now; the default when Phase 7 starts is direct lighting + AO, with a path-traced reference only if needed.
 
-1. **Scene scale:** 10k or 100k primitives? (Default: design for 10k in v1, 100k in v2; per-brick culling prioritized if 100k.)
-2. **Update rate:** 30 Hz drag or 1 Hz commit? (Default: budgeted incremental updates; coarse LOD during drag.)
-3. **Shading:** direct lighting + AO, or a path-traced reference? (Default: direct + AO; add a reference path tracer only if needed.)
-4. **Geometry ops:** displacement/noise/repeat? (Default: repeat yes; displacement optional and `exact_only` if unbounded.)
-5. **GPU target:** Apple Silicon only, or cross-platform? (Default: cross-platform via wgpu; test on M-series + one NVIDIA/AMD GPU.)
+**Deferred / out of scope for v1:**
+
+- Infinite domain repetition and cascades-based tiling.
+- Displacement/noise; if added later, it must declare `L` and may be `exact_only`.
+- Path-traced shading reference.
+- Cross-platform GPU and web verification.
+
+No open decisions block Phase 4.
 
 ---
 
@@ -1065,7 +1161,7 @@ fn on_edit(node: NodeId, old: Aabb, new: Aabb) {
 | `lattice` | 10×10×10 repeated shell | No seams; correct clipping at domain bounds |
 | `drilled` | box with 100–1000 cylindrical holes | Thin walls survive; no missed holes |
 | `thin_shell` | hollow sphere, wall 0.5–1 voxel | Survives via conservative candidates/exact eval |
-| `scale` | torus with non-uniform scale (1, 3, 1) | No tunneling; normals correct; Lipschitz test passes |
+| `scale` | torus with non-uniform scale (1, 3, 0.5) | No tunneling on the downscaled axis; normals correct; Lipschitz test passes |
 | `large_world` | 10 m scene, 2 mm detail | Cascades/LOD keep memory and frame time bounded |
 | `materials` | 10 adjacent materials, union/difference/blend | Material ID parity; no bleeding across hard edges |
 | `fuzz` | Random CSG trees, random cameras | No NaNs/crashes; hit-mask agreement ≥99% |
@@ -1094,7 +1190,7 @@ Halfspace proves the stack works, but its author describes the web-editor integr
 
 | Difference | What it rules out / changes | Fatal for this plan? |
 |---|---|---|
-| **No standardized hardware ray tracing** | No SVS+DXR path; GPU ray tracing is native-only. Software brickmap traversal is unaffected. Path-traced GI at native speed is harder. | No, for the brickmap plan; yes if HW-RT GI becomes a core feature |
+| **No standardized hardware ray tracing** | No SVS/hardware-RT path; Metal RT is native-only. Software brickmap traversal is unaffected. Path-traced GI at native speed is harder. | No, for the brickmap plan; yes if HW-RT GI becomes a core feature |
 | **Memory ceiling** | wasm32 has a 4 GB address space (practically less); browsers/OS also cap GPU memory. Multi-GB Dreams-style brickmaps are not viable. | No at 448³/≤512 MB; yes at 1024³+ with multi-GB bricks |
 | **No native threads** | CPU-side tape compilation/brick planning must use a worker pool; `SharedArrayBuffer` needs cross-origin isolation. GPU compute is unaffected. | No, but it changes the architecture and adds latency |
 | **WebGPU-only audience** | Users on older browsers/GPUs are excluded. A WebGL2 fallback cannot do compute-based brick baking; it would be a separate reduced renderer. | Product risk, not a technical blocker |
@@ -1132,12 +1228,12 @@ Caveat: if 3D **storage** textures are unavailable or awkward, bake into a stora
 4. **Limits and feature detection at startup.** Query `adapter.limits`/`features`; choose 448³ vs 512³, R8 vs R16F, and fall back gracefully.
 5. **Context/device-loss recovery.** Recreate resources from the scene graph/tape; persist the scene to OPFS/IndexedDB.
 6. **Memory budget.** Cap brick count/atlas size; expose a quality setting; avoid readbacks.
-7. **Drop SVS+DXR.** Keep the software brickmap as the primary; revisit only if WebGPU gains portable ray tracing.
+7. **Drop SVS/hardware RT.** Keep the software brickmap as the primary; revisit only if Metal RT becomes central or WebGPU gains portable ray tracing.
 8. **Browser test matrix.** Chrome/Edge first, Safari/Firefox second; golden images per browser.
 
 ### D.6 Decision
 
-**Confirmed: native-first.** Keep the core wasm/WebGPU-clean per [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md). Ship the native modeler first; add a **web viewer** later if distribution/sharing demands it (+1–3 weeks), and only build a full web modeler if web becomes the primary product (+4–8 weeks). The hybrid — native editor for heavy scenes, web viewer/light editor for sharing — is the default path.
+**Confirmed: Apple Silicon/Metal for v1.** Keep the core wasm/WebGPU-clean per [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) as a guardrail. Ship the native modeler first; add a **web viewer** later if distribution/sharing demands it (+1–3 weeks), and only build a full web modeler if web becomes the primary product (+4–8 weeks). The hybrid — native editor for heavy scenes, web viewer/light editor for sharing — is the default path.
 
 Do not rewrite the core in TypeScript. The Rust tape/oracle/teacher reuse is a large part of the plan’s leverage, and a second implementation would double the parity burden.
 

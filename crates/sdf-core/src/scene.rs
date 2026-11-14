@@ -206,11 +206,17 @@ impl Node {
         }
     }
 
+    /// Conservative bound on `|grad f|` for the world-space field.
+    ///
+    /// Transforms evaluate the child at `world_to_local_point`, which divides
+    /// by the scale, so a scale `(sx, sy, sz)` can grow the world-space
+    /// gradient by `1 / min(|sx|, |sy|, |sz|)`. Scaling *down* therefore
+    /// raises the bound; scaling up lowers it.
     pub fn lipschitz(&self) -> f64 {
         match self {
             Self::Primitive(primitive) => primitive.lipschitz(),
             Self::Transform { transform, child } => {
-                child.lipschitz() * transform.scale.abs().max_element()
+                child.lipschitz() / transform.scale.abs().min_element()
             }
             Self::Union(children) | Self::Intersection(children) => {
                 children.iter().map(Node::lipschitz).fold(1.0, f64::max)
