@@ -10,7 +10,7 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 
 - **Portable core** (`sdf-core`): primitives, CSG, smooth ops, transforms, finite repeat, offset/shell, conservative AABBs, Lipschitz bounds.
 - **SSA tape compiler** with register reuse and a validating f64 evaluator.
-- **G-buffer + metrics harness**: one-pass hit/depth/normal capture plus PSNR, SSIM, hit IoU, and depth/normal percentiles.
+- **G-buffer + metrics harness**: one-pass hit/depth/normal capture plus PSNR, SSIM, hit IoU, depth/normal percentiles, deterministic baselines, and a performance HUD.
 - **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
 - **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit.
@@ -114,6 +114,15 @@ cargo run -p sdf-gpu --example golden_baseline -- check
 
 `check` is part of `ci/metal_verify.sh`. The baseline is tied to the reference Metal adapter; a different GPU/driver is expected to mismatch.
 
+A second baseline records 1280×720 teacher timings for six representative scenes:
+
+```bash
+cargo run -p sdf-gpu --example golden_perf -- capture
+cargo run -p sdf-gpu --example golden_perf -- check
+```
+
+The app shows a live performance HUD (last/avg ms, fps, sample count) in the bottom-right corner.
+
 ### Verification gates
 
 - `ci/gate.sh` — CPU smoke gate: fmt, clippy, tests with GPU parity skipped, wasm32 check, native-API scan, and a reference render.
@@ -177,7 +186,7 @@ The tape is uploaded as an array of `{op, dst, a, b, imm}` records plus a consta
 
 ### Golden scenes
 
-Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and render on CPU. `sdf-gpu/tests/teacher.rs` renders each on CPU and GPU and compares RGB buffers.
+Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and render on CPU. `sdf-gpu/tests/teacher.rs` renders each on CPU and GPU and compares RGB images and G-buffers.
 
 ### Portability guardrails
 
@@ -191,8 +200,8 @@ Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and rend
 |---|---|
 | 0 — core, CPU reference, app shell | ✅ |
 | 1 — GPU teacher, debug views, 23 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
-| 2 — harness (image/G-buffer diff, perf baselines) | 🚧 G-buffer + metrics + baseline + diff done; perf HUD next |
-| 3 — dense grid v0 | pending |
+| 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
+| 3 — dense grid v0 | next |
 | 4 — brickmap core | pending |
 | 5 — incremental updates | pending |
 | 6 — complex CSG scaling | pending |
@@ -213,12 +222,11 @@ For this sandbox:
 CARGO_HOME="$PWD/.cargo-home" CARGO_NET_OFFLINE=true cargo test --workspace
 ```
 
-## Next: Phase 2
+## Next: Phase 3
 
-1. ✅ One-pass G-buffer and image/geometry metrics.
-2. ✅ Deterministic golden manifests and Metal baseline capture/check.
-3. ✅ Difference visualization. Perf HUD and JSON performance baselines remain.
-4. Then Phase 3: dense-grid v0, followed by the brickmap.
+Phase 2 is complete: G-buffer capture, metrics, deterministic correctness and performance baselines, difference visualization, and the app HUD.
+
+Phase 3 starts with a 1k-primitive scaling scene, then dense-grid v0 at 128³–512³, measured with the §8.6 protocol.
 
 ## License
 

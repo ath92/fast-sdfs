@@ -905,13 +905,13 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 2 — Harness (1 week)
 
-**Status: in progress (2026-11-14).** The one-pass G-buffer (hit/depth/normal), the CPU G-buffer reference, the PSNR/SSIM/IoU/depth/normal metrics, difference visualization, and a deterministic 160×120 Metal baseline manifest with capture/check are implemented and wired into Metal verification. Remaining: the perf HUD and JSON performance baselines.
+**Status: complete (2026-11-14).** The one-pass G-buffer (hit/depth/normal), CPU G-buffer reference, PSNR/SSIM/IoU/depth/normal metrics, difference visualization, deterministic 160×120 Metal baseline, 1280×720 performance baseline, and the app performance HUD are implemented. Both baselines are checked by `ci/metal_verify.sh`.
 
 - Image diff (PSNR/SSIM/IoU), G-buffer comparison, difference visualization.
 - Pointwise SDF/AABB/Lipschitz tests; fuzz scenes.
 - Performance HUD and JSON baselines.
 - **Resolution policy:** fast Metal parity at 160×120; default verification at 1280×720; release/visual verification at 1920×1080 (scene-specific camera framing). Contact-sheet thumbnails are never metric inputs.
-- **Done:** Metal goldens are reproducible on the reference Mac; a metric regression fails the Metal verification job.
+- **Done:** Metal goldens and performance baselines are reproducible; metric failures or >10% performance regressions fail the Metal verification job.
 
 ### Phase 3 — Dense grid v0 (2 weeks)
 

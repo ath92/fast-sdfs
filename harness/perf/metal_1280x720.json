@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "generated_by": "sdf-gpu/examples/golden_perf.rs",
+  "adapter": "Apple M4 Pro",
+  "backend": "Metal",
+  "driver": "",
+  "width": 1280,
+  "height": 720,
+  "warmup": 5,
+  "samples": 20,
+  "scenes": [
+    {"name": "csg", "p50_ms": 21.710, "p95_ms": 23.266},
+    {"name": "smooth_cut", "p50_ms": 32.922, "p95_ms": 33.105},
+    {"name": "smooth_gear", "p50_ms": 93.461, "p95_ms": 95.132},
+    {"name": "trefoil_knot", "p50_ms": 320.407, "p95_ms": 337.290},
+    {"name": "repeat_lattice", "p50_ms": 40.811, "p95_ms": 42.983},
+    {"name": "helix_tower", "p50_ms": 207.582, "p95_ms": 214.774}
+  ]
+}

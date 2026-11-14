@@ -192,6 +192,10 @@ struct State {
     snapshot_path: PathBuf,
     frame_index: u64,
     status: String,
+    /// Last measured renderer time and a rolling average for the HUD.
+    last_render_ms: f64,
+    avg_render_ms: f64,
+    render_samples: u64,
 }
 
 /// Documentation/UI snapshot of the egui frame. Verification captures are UI-free
@@ -294,6 +298,9 @@ impl State {
             snapshot_path,
             frame_index: 0,
             status: "rendering…".to_string(),
+            last_render_ms: 0.0,
+            avg_render_ms: 0.0,
+            render_samples: 0,
         };
         state.render_now();
         state.init_gpu();
@@ -385,9 +392,26 @@ impl State {
             epsilon: 1e-4,
             max_distance: 100.0,
         };
-        if let Err(e) = gpu.render(&camera, &settings, self.debug) {
+
+        let start = Instant::now();
+        let result = gpu.render(&camera, &settings, self.debug);
+        if let Err(e) = self.device.poll(wgpu::PollType::Wait) {
+            self.status = format!("GPU poll failed: {e:?}");
+            return;
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        self.record_render_time(elapsed_ms);
+
+        if let Err(e) = result {
             self.status = format!("GPU render failed: {e}");
         }
+    }
+
+    fn record_render_time(&mut self, ms: f64) {
+        self.last_render_ms = ms;
+        self.render_samples += 1;
+        let n = self.render_samples as f64;
+        self.avg_render_ms += (ms - self.avg_render_ms) / n;
     }
 
     fn reconfigure(&mut self) {
@@ -427,12 +451,14 @@ impl State {
                 } else {
                     result.stats.hits as f64 / result.stats.rays as f64 * 100.0
                 };
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                self.record_render_time(elapsed_ms);
                 self.status = format!(
                     "{} · {}x{} · {:.0} ms · {:.1}% hit · {:.1} steps/ray · {} primitives",
                     self.preset.label(),
                     settings.width,
                     settings.height,
-                    start.elapsed().as_secs_f64() * 1000.0,
+                    elapsed_ms,
                     hit_rate,
                     result.stats.steps as f64 / result.stats.rays.max(1) as f64,
                     scene.primitive_count(),
@@ -545,6 +571,32 @@ impl State {
                 });
             }
         });
+
+        let (width, height) = match self.backend {
+            Backend::Gpu => self
+                .gpu
+                .as_ref()
+                .map(|gpu| (gpu.width(), gpu.height()))
+                .unwrap_or((0, 0)),
+            Backend::Cpu => (480, 360),
+        };
+        let fps = if self.avg_render_ms > 0.0 {
+            1000.0 / self.avg_render_ms
+        } else {
+            0.0
+        };
+        egui::Window::new("Performance HUD")
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.monospace(format!("{} · {}×{}", self.backend.label(), width, height));
+                ui.monospace(format!("last  {:>7.2} ms", self.last_render_ms));
+                ui.monospace(format!(
+                    "avg   {:>7.2} ms  ({:.0} fps, {} samples)",
+                    self.avg_render_ms, fps, self.render_samples
+                ));
+            });
     }
 
     fn begin_capture(

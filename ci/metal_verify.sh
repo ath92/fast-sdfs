@@ -16,6 +16,9 @@ cargo test --workspace -- --nocapture
 echo "== Metal golden baseline =="
 cargo run -p sdf-gpu --example golden_baseline -- check
 
+echo "== Metal performance baseline =="
+cargo run -p sdf-gpu --example golden_perf -- check
+
 echo "== headless Metal render =="
 mkdir -p artifacts
 cargo run -p sdf-cli --release -- \
