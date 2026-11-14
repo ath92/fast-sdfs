@@ -928,6 +928,8 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 4 — Brickmap core (3–4 weeks)
 
+Design contract: [`docs/brickmap-design.md`](docs/brickmap-design.md).
+
 - 8³ bricks / 7³ cells; 3D atlas; brick map; tight AABBs; AABB tree.
 - Build pipeline; traversal; exact refinement; debug views (brick ID, occupancy).
 - **Review bundle:** add brickmap-vs-teacher pairs to `scripts/review.sh` when the backend lands.

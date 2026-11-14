@@ -275,6 +275,8 @@ Full sweep data: [`harness/perf/dense_v0.json`](harness/perf/dense_v0.json). Qua
 
 Brickmap core: 8³ bricks / 7³ cells, a 3D atlas, tight brick AABBs, and an AABB tree, with exact tape refinement at hits. Target: ≈448³ effective, under 512 MB, and faster than dense on high-resolution and complex scenes.
 
+Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md).
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or the
