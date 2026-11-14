@@ -19,6 +19,7 @@ struct Args {
     backend: String,
     debug: String,
     grid: u32,
+    bricks: u32,
     list_scenes: bool,
 }
 
@@ -35,6 +36,7 @@ impl Default for Args {
             backend: "cpu".to_string(),
             debug: "shaded".to_string(),
             grid: 256,
+            bricks: 64,
             list_scenes: false,
         }
     }
@@ -54,9 +56,10 @@ Options:
   --max-steps <n>                          Sphere-tracing step limit (default: 256)
   --epsilon <f64>                          Hit epsilon (default: 1e-4)
   --fov <degrees>                          Vertical field of view (default: 45)
-  --backend <cpu|gpu|dense>               Render backend (default: cpu)
-  --debug <shaded|depth|normal|steps|hit|sdf>  GPU/dense debug view (default: shaded)
+  --backend <cpu|gpu|dense|brickmap>      Render backend (default: cpu)
+  --debug <shaded|depth|normal|steps|hit|sdf>  GPU/dense/brickmap debug view (default: shaded)
   --grid <n>                               Dense grid resolution, 8..=512 (default: 256)
+  --bricks <n>                             Brickmap top-level grid (Phase 4: 64)
   --list-scenes                            List preset and golden scene names
   -h, --help                               Show this help
 "
@@ -104,11 +107,18 @@ fn parse_args() -> Result<Args, String> {
     if !(args.fov_degrees.is_finite() && args.fov_degrees > 0.0 && args.fov_degrees < 179.0) {
         return Err("fov must be in (0, 179) degrees".to_string());
     }
-    if args.backend != "cpu" && args.backend != "gpu" && args.backend != "dense" {
-        return Err("--backend must be cpu, gpu, or dense".to_string());
+    if args.backend != "cpu"
+        && args.backend != "gpu"
+        && args.backend != "dense"
+        && args.backend != "brickmap"
+    {
+        return Err("--backend must be cpu, gpu, dense, or brickmap".to_string());
     }
     if args.grid < 8 || args.grid > 512 {
         return Err("--grid must be in 8..=512".to_string());
+    }
+    if args.bricks != 64 {
+        return Err("--bricks must be 64 in Phase 4".to_string());
     }
     if DebugView::from_name(&args.debug).is_none() {
         return Err("--debug must be shaded|depth|normal|steps|hit|sdf".to_string());
@@ -160,6 +170,11 @@ fn parse_option(
             args.grid = value()?
                 .parse()
                 .map_err(|_| "--grid expects an integer".to_string())?
+        }
+        "--bricks" => {
+            args.bricks = value()?
+                .parse()
+                .map_err(|_| "--bricks expects an integer".to_string())?
         }
         "--list-scenes" => args.list_scenes = true,
         other => return Err(format!("unknown option '{other}' (try --help)")),
@@ -239,6 +254,54 @@ fn run() -> Result<(), String> {
     );
 
     let start = Instant::now();
+    if args.backend == "brickmap" {
+        let debug = DebugView::from_name(&args.debug).expect("validated debug view");
+        let ctx = GpuContext::new_metal().map_err(|e| format!("GPU init failed: {e}"))?;
+        let config = sdf_gpu::BrickmapConfig {
+            brick_grid: args.bricks,
+            width: settings.width as u32,
+            height: settings.height as u32,
+            exact_refine: true,
+        };
+        let mut renderer = ctx
+            .brickmap_renderer(&scene, config)
+            .map_err(|e| format!("brickmap init failed: {e}"))?;
+        let build_start = Instant::now();
+        renderer
+            .build()
+            .map_err(|e| format!("brickmap build failed: {e}"))?;
+        let build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+        let render_start = Instant::now();
+        renderer
+            .render(&camera, &settings, debug)
+            .map_err(|e| format!("brickmap render failed: {e}"))?;
+        ctx.wait()
+            .map_err(|e| format!("brickmap render poll failed: {e}"))?;
+        let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+        let frame = renderer
+            .read_frame()
+            .map_err(|e| format!("brickmap readback failed: {e}"))?;
+        let stats = renderer.stats();
+        fs::write(&args.out, frame.image.to_ppm())
+            .map_err(|e| format!("failed to write '{}': {e}", args.out.display()))?;
+        println!(
+            "render (brickmap, grid {}, {}): {}x{}, build {:.1} ms (bake {:.1} ms), render {:.1} ms, slots {}/{}, persistent {:.1} MiB, peak {:.1} MiB",
+            args.bricks,
+            debug.label(),
+            settings.width,
+            settings.height,
+            build_ms,
+            stats.bake_ms,
+            render_ms,
+            stats.slots,
+            stats.capacity,
+            stats.persistent_bytes as f64 / (1024.0 * 1024.0),
+            stats.peak_bytes as f64 / (1024.0 * 1024.0)
+        );
+        println!("wrote {}", args.out.display());
+        return Ok(());
+    }
+
     if args.backend == "dense" {
         let debug = DebugView::from_name(&args.debug).expect("validated debug view");
         let ctx = GpuContext::new_metal().map_err(|e| format!("GPU init failed: {e}"))?;

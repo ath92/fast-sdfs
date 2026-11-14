@@ -10,7 +10,9 @@ use sdf_core::{Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile
 
 pub const MAX_REGS: u32 = 128;
 
+mod brickmap;
 mod dense;
+pub use brickmap::{BrickmapConfig, BrickmapRenderer, BrickmapStats};
 pub use dense::DenseRenderer;
 
 #[repr(C)]

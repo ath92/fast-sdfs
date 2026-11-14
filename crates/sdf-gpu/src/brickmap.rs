@@ -1,0 +1,1046 @@
+//! Sparse brickmap renderer (Phase 4).
+//!
+//! CPU planning lives in `sdf-core::brickmap`; this module owns the R8 atlas,
+//! the GPU bake, and the fixed-tree traversal.
+
+use std::mem::size_of;
+use std::time::Instant;
+
+use bytemuck::{Pod, Zeroable};
+use sdf_core::brickmap::{BrickPlan, BrickTree, BrickTreeNode, TREE_NODE_COUNT, plan_brickmap};
+use sdf_core::{Aabb, Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile};
+
+use crate::{
+    DebugView, GpuContext, GpuFrame, create_const_buffer, create_gbuffer_texture,
+    create_instr_buffer, create_texture,
+};
+
+const TRACE_WORKGROUP: (u32, u32) = (8, 8);
+const ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+const BRICK_MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct BakeParams {
+    grid_min: [f32; 4],
+    grid_extent: [f32; 4],
+    grid_info: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct TraceParams {
+    eye: [f32; 4],
+    forward: [f32; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+    light: [f32; 4],
+    resolution: [u32; 4],
+    misc: [f32; 4],
+    grid_min: [f32; 4],
+    grid_extent: [f32; 4],
+    grid_info: [u32; 4],
+    atlas_info: [u32; 4],
+    step_scale: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct GpuBrickMeta {
+    aabb_min: [f32; 3],
+    scale: f32,
+    aabb_max: [f32; 3],
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct GpuBrickNode {
+    aabb_min: [f32; 4],
+    aabb_max: [f32; 4],
+    first_child: u32,
+    flags: u32,
+    mask_lo: u32,
+    mask_hi: u32,
+}
+
+/// Configuration for one single-cascade brickmap.
+#[derive(Clone, Copy, Debug)]
+pub struct BrickmapConfig {
+    pub brick_grid: u32,
+    pub width: u32,
+    pub height: u32,
+    pub exact_refine: bool,
+}
+
+impl Default for BrickmapConfig {
+    fn default() -> Self {
+        Self {
+            brick_grid: sdf_core::brickmap::BRICK_GRID,
+            width: 640,
+            height: 480,
+            exact_refine: true,
+        }
+    }
+}
+
+/// Build/frame counters exposed to the CLI and benchmark harness.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BrickmapStats {
+    pub candidates: usize,
+    pub slots: usize,
+    pub capacity: usize,
+    pub bake_ms: f64,
+    pub atlas_bytes: u64,
+    pub persistent_bytes: u64,
+    pub peak_bytes: u64,
+}
+
+/// A single-cascade brickmap renderer.
+pub struct BrickmapRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    bake_pipeline: wgpu::ComputePipeline,
+    trace_pipeline: wgpu::ComputePipeline,
+    bake_bind_group: wgpu::BindGroup,
+    trace_bind_group: wgpu::BindGroup,
+    bake_params: wgpu::Buffer,
+    trace_params: wgpu::Buffer,
+    brick_map: wgpu::Texture,
+    brick_atlas: wgpu::Texture,
+    atlas_staging: wgpu::Buffer,
+    _brick_cells: wgpu::Buffer,
+    brick_meta: wgpu::Buffer,
+    _brick_tree: wgpu::Buffer,
+    output_texture: wgpu::Texture,
+    depth_texture: wgpu::Texture,
+    normal_texture: wgpu::Texture,
+    plan: BrickPlan,
+    _tree: BrickTree,
+    width: u32,
+    height: u32,
+    grid: u32,
+    atlas_width: u32,
+    output_reg: u32,
+    exact_refine: bool,
+    step_scale: f32,
+    stats: BrickmapStats,
+}
+
+impl BrickmapRenderer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tape: &Tape,
+        plan: BrickPlan,
+        tree: BrickTree,
+        config: BrickmapConfig,
+    ) -> Result<Self, String> {
+        if config.width == 0 || config.height == 0 {
+            return Err("brickmap output size must be non-zero".to_string());
+        }
+        if config.brick_grid != sdf_core::brickmap::BRICK_GRID {
+            return Err(format!(
+                "brickmap brick_grid must be {}, got {}",
+                sdf_core::brickmap::BRICK_GRID,
+                config.brick_grid
+            ));
+        }
+        if plan.grid != config.brick_grid {
+            return Err("brick plan grid does not match config".to_string());
+        }
+        if tree.nodes.len() != TREE_NODE_COUNT {
+            return Err("brick tree has the wrong node count".to_string());
+        }
+
+        let atlas_width = plan.grid * 8;
+        let atlas_bytes = u64::from(atlas_width).pow(3);
+
+        let bake_source = format!(
+            "{}\n{}",
+            include_str!("tape_eval.wgsl"),
+            include_str!("brickmap_bake.wgsl")
+        );
+        let trace_source = format!(
+            "{}\n{}",
+            include_str!("tape_eval.wgsl"),
+            include_str!("brickmap_trace.wgsl")
+        );
+        let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sdf-brickmap-bake"),
+            source: wgpu::ShaderSource::Wgsl(bake_source.into()),
+        });
+        let trace_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("sdf-brickmap-trace"),
+            source: wgpu::ShaderSource::Wgsl(trace_source.into()),
+        });
+
+        let bake_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sdf-brickmap-bake-layout"),
+            entries: &[
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, false),
+                storage_entry(5, false),
+            ],
+        });
+        let trace_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sdf-brickmap-trace-layout"),
+            entries: &[
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                sampled_texture_entry_3d_uint(3),
+                storage_entry(4, true),
+                storage_entry(5, true),
+                sampled_texture_entry_3d(6),
+                storage_texture_entry_2d(7, wgpu::TextureFormat::Rgba8Unorm),
+                storage_texture_entry_2d(8, wgpu::TextureFormat::Rgba32Float),
+                storage_texture_entry_2d(9, wgpu::TextureFormat::Rgba32Float),
+            ],
+        });
+
+        let bake_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sdf-brickmap-bake-pipeline"),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("sdf-brickmap-bake-pipeline-layout"),
+                    bind_group_layouts: &[&bake_layout],
+                    push_constant_ranges: &[],
+                }),
+            ),
+            module: &bake_module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let trace_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sdf-brickmap-trace-pipeline"),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("sdf-brickmap-trace-pipeline-layout"),
+                    bind_group_layouts: &[&trace_layout],
+                    push_constant_ranges: &[],
+                }),
+            ),
+            module: &trace_module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        let bake_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-brickmap-bake-params"),
+            size: size_of::<BakeParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let trace_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-brickmap-trace-params"),
+            size: size_of::<TraceParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let instr_buffer = create_instr_buffer(device, queue, tape)?;
+        let const_buffer = create_const_buffer(device, queue, tape);
+
+        let brick_map = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sdf-brickmap-map"),
+            size: wgpu::Extent3d {
+                width: plan.grid,
+                height: plan.grid,
+                depth_or_array_layers: plan.grid,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: BRICK_MAP_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let map_bytes: Vec<u8> = bytemuck::cast_slice(&plan.cells).to_vec();
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &brick_map,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &map_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(plan.grid * 4),
+                rows_per_image: Some(plan.grid),
+            },
+            wgpu::Extent3d {
+                width: plan.grid,
+                height: plan.grid,
+                depth_or_array_layers: plan.grid,
+            },
+        );
+
+        let brick_atlas = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sdf-brickmap-atlas"),
+            size: wgpu::Extent3d {
+                width: atlas_width,
+                height: atlas_width,
+                depth_or_array_layers: atlas_width,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: ATLAS_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let atlas_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-brickmap-atlas-staging"),
+            size: atlas_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let meta_size = (plan.slots().max(1) * size_of::<GpuBrickMeta>()) as u64;
+        let brick_meta = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-brickmap-meta"),
+            size: meta_size,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let cells = if plan.brick_cells.is_empty() {
+            vec![0u32; 1]
+        } else {
+            plan.brick_cells.clone()
+        };
+        let brick_cells = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-brickmap-cells"),
+            size: (cells.len() * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&brick_cells, 0, bytemuck::cast_slice(&cells));
+
+        let mut gpu_nodes = Vec::with_capacity(tree.nodes.len());
+        for node in &tree.nodes {
+            gpu_nodes.push(gpu_node(node));
+        }
+        let brick_tree = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-brickmap-tree"),
+            size: (gpu_nodes.len() * size_of::<GpuBrickNode>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&brick_tree, 0, bytemuck::cast_slice(&gpu_nodes));
+
+        let output_texture = create_texture(device, config.width, config.height);
+        let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_texture =
+            create_gbuffer_texture(device, config.width, config.height, "sdf-brickmap-depth");
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let normal_texture =
+            create_gbuffer_texture(device, config.width, config.height, "sdf-brickmap-normal");
+        let normal_view = normal_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let map_view = brick_map.create_view(&wgpu::TextureViewDescriptor::default());
+        let atlas_view = brick_atlas.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bake_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sdf-brickmap-bake-bindings"),
+            layout: &bake_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: bake_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: instr_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: const_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: brick_cells.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: brick_meta.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: atlas_staging.as_entire_binding(),
+                },
+            ],
+        });
+        let trace_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sdf-brickmap-trace-bindings"),
+            layout: &trace_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: trace_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: instr_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: const_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&map_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: brick_meta.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: brick_tree.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&atlas_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&output_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&normal_view),
+                },
+            ],
+        });
+
+        let capacity = plan.capacity();
+        let persistent_bytes = atlas_bytes
+            + meta_size
+            + (cells.len() * 4) as u64
+            + (gpu_nodes.len() * size_of::<GpuBrickNode>()) as u64
+            + u64::from(plan.grid).pow(3) * 4;
+        let stats = BrickmapStats {
+            candidates: plan.candidate_count,
+            slots: plan.slots(),
+            capacity,
+            atlas_bytes,
+            persistent_bytes,
+            peak_bytes: persistent_bytes + atlas_bytes,
+            ..Default::default()
+        };
+
+        Ok(Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            bake_pipeline,
+            trace_pipeline,
+            bake_bind_group,
+            trace_bind_group,
+            bake_params,
+            trace_params,
+            brick_map,
+            brick_atlas,
+            atlas_staging,
+            _brick_cells: brick_cells,
+            brick_meta,
+            _brick_tree: brick_tree,
+            output_texture,
+            depth_texture,
+            normal_texture,
+            plan,
+            _tree: tree,
+            width: config.width,
+            height: config.height,
+            grid: config.brick_grid,
+            atlas_width,
+            output_reg: tape.output() as u32,
+            exact_refine: config.exact_refine,
+            step_scale: 1.0 / 1.0,
+            stats,
+        })
+    }
+
+    pub fn with_step_scale(mut self, step_scale: f32) -> Self {
+        self.step_scale = step_scale;
+        self
+    }
+
+    pub fn grid(&self) -> u32 {
+        self.grid
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn stats(&self) -> BrickmapStats {
+        self.stats
+    }
+
+    /// Debug helper: the cell assigned to an atlas slot.
+    pub fn debug_slot_cell(&self, slot: u32) -> u32 {
+        self.plan.brick_cells[slot as usize]
+    }
+
+    /// Debug helper: read one brick's metadata.
+    pub fn debug_meta(&self, slot: u32) -> Result<(Aabb, f32, u32), String> {
+        let bytes_per_row = 256u32;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-brickmap-meta-readback"),
+            size: u64::from(bytes_per_row),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let size = size_of::<GpuBrickMeta>() as u64;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-brickmap-meta-copy"),
+            });
+        encoder.copy_buffer_to_buffer(&self.brick_meta, u64::from(slot) * size, &buffer, 0, size);
+        self.queue.submit(Some(encoder.finish()));
+        let data = self.map_buffer(&buffer)?;
+        let meta = bytemuck::pod_read_unaligned::<GpuBrickMeta>(&data[..size as usize]);
+        drop(data);
+        buffer.unmap();
+        let aabb = Aabb::new(
+            Vec3::new(
+                meta.aabb_min[0] as f64,
+                meta.aabb_min[1] as f64,
+                meta.aabb_min[2] as f64,
+            ),
+            Vec3::new(
+                meta.aabb_max[0] as f64,
+                meta.aabb_max[1] as f64,
+                meta.aabb_max[2] as f64,
+            ),
+        );
+        Ok((aabb, meta.scale, meta.flags))
+    }
+
+    /// Debug helper: read one brick-map cell.
+    pub fn debug_map_cell(&self, cell: u32) -> Result<u32, String> {
+        let g = self.grid;
+        let bytes_per_row = 256u32;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-brickmap-map-readback"),
+            size: u64::from(bytes_per_row),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-brickmap-map-copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.brick_map,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: cell % g,
+                    y: (cell / g) % g,
+                    z: cell / (g * g),
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let data = self.map_buffer(&buffer)?;
+        let value = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+        drop(data);
+        buffer.unmap();
+        Ok(value)
+    }
+
+    /// Debug helper: read one R8 atlas texel.
+    pub fn debug_atlas_texel(&self, slot: u32, x: u32, y: u32, z: u32) -> Result<u8, String> {
+        let slice_x = slot % self.grid;
+        let slice_y = (slot / self.grid) % self.grid;
+        let slice_z = slot / (self.grid * self.grid);
+        let bytes_per_row = 256u32;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-brickmap-atlas-readback"),
+            size: u64::from(bytes_per_row),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-brickmap-atlas-copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.brick_atlas,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: slice_x * 8 + x,
+                    y: slice_y * 8 + y,
+                    z: slice_z * 8 + z,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let data = self.map_buffer(&buffer)?;
+        let value = data[0];
+        drop(data);
+        buffer.unmap();
+        Ok(value)
+    }
+
+    pub fn build(&mut self) -> Result<(), String> {
+        let start = Instant::now();
+        let params = BakeParams {
+            grid_min: [
+                self.plan.grid_min.x as f32,
+                self.plan.grid_min.y as f32,
+                self.plan.grid_min.z as f32,
+                1.0,
+            ],
+            grid_extent: [
+                self.plan.side as f32,
+                self.plan.side as f32,
+                self.plan.side as f32,
+                0.0,
+            ],
+            grid_info: [
+                self.grid,
+                self.plan.slots() as u32,
+                self.output_reg,
+                self.atlas_width,
+            ],
+        };
+        self.queue
+            .write_buffer(&self.bake_params, 0, bytemuck::bytes_of(&params));
+
+        if self.plan.slots() > 0 {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sdf-brickmap-bake"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sdf-brickmap-bake-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.bake_pipeline);
+                pass.set_bind_group(0, &self.bake_bind_group, &[]);
+                let slots = self.plan.slots() as u32;
+                let groups_x = slots.min(65535);
+                let groups_y = slots.div_ceil(65535);
+                pass.dispatch_workgroups(groups_x, groups_y, 1);
+            }
+            self.queue.submit(Some(encoder.finish()));
+            self.wait()?;
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-brickmap-atlas-copy"),
+            });
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.atlas_staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.atlas_width),
+                    rows_per_image: Some(self.atlas_width),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.brick_atlas,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.atlas_width,
+                height: self.atlas_width,
+                depth_or_array_layers: self.atlas_width,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        self.wait()?;
+        self.stats.bake_ms = start.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    }
+
+    pub fn render(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+    ) -> Result<(), String> {
+        if settings.width as u32 != self.width || settings.height as u32 != self.height {
+            return Err(format!(
+                "brickmap renderer is {}x{}, settings are {}x{}",
+                self.width, self.height, settings.width, settings.height
+            ));
+        }
+        let forward = (camera.target - camera.eye).normalize();
+        let right = forward.cross(camera.up).normalize();
+        let up = right.cross(forward);
+        let tan_half = (camera.fov_y * 0.5).tan();
+        let aspect = self.width as f64 / self.height as f64;
+        let light = Vec3::new(-0.35, 0.8, 0.45).normalize();
+        let params = TraceParams {
+            eye: [
+                camera.eye.x as f32,
+                camera.eye.y as f32,
+                camera.eye.z as f32,
+                1.0,
+            ],
+            forward: [forward.x as f32, forward.y as f32, forward.z as f32, 0.0],
+            right: [right.x as f32, right.y as f32, right.z as f32, 0.0],
+            up: [up.x as f32, up.y as f32, up.z as f32, 0.0],
+            light: [light.x as f32, light.y as f32, light.z as f32, 0.0],
+            resolution: [self.width, self.height, debug.as_u32(), settings.max_steps],
+            misc: [
+                tan_half as f32,
+                aspect as f32,
+                settings.epsilon as f32,
+                settings.max_distance as f32,
+            ],
+            grid_min: [
+                self.plan.grid_min.x as f32,
+                self.plan.grid_min.y as f32,
+                self.plan.grid_min.z as f32,
+                1.0,
+            ],
+            grid_extent: [
+                self.plan.side as f32,
+                self.plan.side as f32,
+                self.plan.side as f32,
+                0.0,
+            ],
+            grid_info: [
+                self.grid,
+                self.plan.slots() as u32,
+                self.output_reg,
+                u32::from(self.exact_refine),
+            ],
+            atlas_info: [self.atlas_width, 0, 0, 0],
+            step_scale: [self.step_scale, 0.0, 0.0, 0.0],
+        };
+        self.queue
+            .write_buffer(&self.trace_params, 0, bytemuck::bytes_of(&params));
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-brickmap-trace"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sdf-brickmap-trace-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.trace_pipeline);
+            pass.set_bind_group(0, &self.trace_bind_group, &[]);
+            pass.dispatch_workgroups(
+                self.width.div_ceil(TRACE_WORKGROUP.0),
+                self.height.div_ceil(TRACE_WORKGROUP.1),
+                1,
+            );
+        }
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    pub fn read_frame(&self) -> Result<GpuFrame, String> {
+        Ok(GpuFrame {
+            image: self.read_rgb()?,
+            gbuffer: self.read_gbuffer()?,
+        })
+    }
+
+    fn read_rgb(&self) -> Result<Image, String> {
+        let bytes_per_row = (self.width * 4 + 255) & !255;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-brickmap-rgb-readback"),
+            size: u64::from(bytes_per_row) * u64::from(self.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        self.copy_texture_to_buffer(&self.output_texture, &buffer, bytes_per_row)?;
+
+        let data = self.map_buffer(&buffer)?;
+        let mut pixels = Vec::with_capacity((self.width * self.height * 3) as usize);
+        for row in 0..self.height {
+            let start = (row * bytes_per_row) as usize;
+            for x in 0..self.width {
+                let i = start + (x * 4) as usize;
+                pixels.push(data[i]);
+                pixels.push(data[i + 1]);
+                pixels.push(data[i + 2]);
+            }
+        }
+        drop(data);
+        buffer.unmap();
+        let mut image = Image::new(self.width as usize, self.height as usize);
+        image.pixels = pixels;
+        Ok(image)
+    }
+
+    fn read_gbuffer(&self) -> Result<GBuffer, String> {
+        let depth_hit = self.read_rgba32f(&self.depth_texture, "brickmap-depth")?;
+        let normal = self.read_rgba32f(&self.normal_texture, "brickmap-normal")?;
+        let mut gbuffer = GBuffer::new(self.width as usize, self.height as usize);
+        for i in 0..gbuffer.pixel_count() {
+            let d = depth_hit[i];
+            gbuffer.depth[i] = d[0];
+            gbuffer.hit[i] = u8::from(d[1] > 0.5);
+            gbuffer.steps[i] = d[2].max(0.0) as u32;
+            gbuffer.sdf[i] = d[3];
+            let n = normal[i];
+            gbuffer.normal[i] = [n[0], n[1], n[2]];
+        }
+        Ok(gbuffer)
+    }
+
+    fn read_rgba32f(&self, texture: &wgpu::Texture, label: &str) -> Result<Vec<[f32; 4]>, String> {
+        let bytes_per_row = (self.width * 16 + 255) & !255;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: u64::from(bytes_per_row) * u64::from(self.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        self.copy_texture_to_buffer(texture, &buffer, bytes_per_row)?;
+        let data = self.map_buffer(&buffer)?;
+        let mut out = Vec::with_capacity((self.width * self.height) as usize);
+        for row in 0..self.height {
+            let start = (row * bytes_per_row) as usize;
+            for x in 0..self.width {
+                let i = start + (x * 16) as usize;
+                let f = |offset: usize| {
+                    f32::from_le_bytes([
+                        data[i + offset],
+                        data[i + offset + 1],
+                        data[i + offset + 2],
+                        data[i + offset + 3],
+                    ])
+                };
+                out.push([f(0), f(4), f(8), f(12)]);
+            }
+        }
+        drop(data);
+        buffer.unmap();
+        Ok(out)
+    }
+
+    fn copy_texture_to_buffer(
+        &self,
+        texture: &wgpu::Texture,
+        buffer: &wgpu::Buffer,
+        bytes_per_row: u32,
+    ) -> Result<(), String> {
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-brickmap-copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    fn map_buffer<'a>(&self, buffer: &'a wgpu::Buffer) -> Result<wgpu::BufferView<'a>, String> {
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.wait()?;
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("readback map failed: {e:?}")),
+            Err(e) => return Err(format!("readback channel failed: {e}")),
+        }
+        Ok(slice.get_mapped_range())
+    }
+
+    fn wait(&self) -> Result<(), String> {
+        self.device
+            .poll(wgpu::PollType::Wait)
+            .map(|_| ())
+            .map_err(|e| format!("brickmap poll failed: {e:?}"))
+    }
+}
+
+fn gpu_node(node: &BrickTreeNode) -> GpuBrickNode {
+    GpuBrickNode {
+        aabb_min: [
+            node.aabb.min.x as f32,
+            node.aabb.min.y as f32,
+            node.aabb.min.z as f32,
+            0.0,
+        ],
+        aabb_max: [
+            node.aabb.max.x as f32,
+            node.aabb.max.y as f32,
+            node.aabb.max.z as f32,
+            0.0,
+        ],
+        first_child: node.first_child,
+        flags: node.flags,
+        mask_lo: node.cell_mask as u32,
+        mask_hi: (node.cell_mask >> 32) as u32,
+    }
+}
+
+impl GpuContext {
+    pub fn brickmap_renderer(
+        &self,
+        scene: &Node,
+        config: BrickmapConfig,
+    ) -> Result<BrickmapRenderer, String> {
+        let tape = compile(scene).map_err(|e| format!("compile: {e}"))?;
+        let (plan, tree) = plan_brickmap(scene, config.brick_grid).map_err(|e| e.to_string())?;
+        BrickmapRenderer::new(&self.device, &self.queue, &tape, plan, tree, config)
+            .map(|renderer| renderer.with_step_scale(1.0 / scene.lipschitz().max(1.0) as f32))
+    }
+}
+
+fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: if read_only {
+                wgpu::BufferBindingType::Storage { read_only: true }
+            } else {
+                wgpu::BufferBindingType::Storage { read_only: false }
+            },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn storage_texture_entry_2d(
+    binding: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+fn sampled_texture_entry_3d(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D3,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampled_texture_entry_3d_uint(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Uint,
+            view_dimension: wgpu::TextureViewDimension::D3,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
