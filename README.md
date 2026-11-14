@@ -10,6 +10,7 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 
 - **Portable core** (`sdf-core`): primitives, CSG, smooth ops, transforms, finite repeat, offset/shell, conservative AABBs, Lipschitz bounds.
 - **SSA tape compiler** with register reuse and a validating f64 evaluator.
+- **G-buffer + metrics harness**: one-pass hit/depth/normal capture plus PSNR, SSIM, hit IoU, and depth/normal percentiles.
 - **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
 - **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit.
@@ -20,7 +21,7 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 ## Try it
 
 ```bash
-# All tests (26 tests; GPU parity requires Metal)
+# All tests (33 tests; GPU parity requires Metal)
 cargo test --workspace
 
 # CPU smoke gate (fmt/clippy/tests without GPU parity/wasm/reference render)
@@ -95,6 +96,12 @@ Verification runs on the reference Apple Silicon/Metal Mac. There is no CPU-only
 - The teacher is a reference, not the 60 fps target; simple scenes spend 50–100 ms/frame at 1080p, while the stress scenes can take seconds.
 - In the app, the GPU teacher runs at 1280×720; the CPU reference remains available at 480×360.
 
+### Harness metrics
+
+- `compare_images`: PSNR, SSIM, and bad-pixel fraction.
+- `compare_gbuffers`: hit-mask IoU, depth p95, and normal p95 in degrees.
+- Current teacher vs CPU oracle on the 23 scenes: **PSNR 78–96 dB, SSIM 1.00000, hit IoU 1.00000, depth p95 < 1e-4, normal p95 ≤ 0.02°**.
+
 ### Verification gates
 
 - `ci/gate.sh` — CPU smoke gate: fmt, clippy, tests with GPU parity skipped, wasm32 check, native-API scan, and a reference render.
@@ -131,7 +138,7 @@ The UI snapshot is **documentation only**. Verification never compares UI frames
 
 - **CPU:** `sdf-cli` / `sdf_core::render` writes a pure RGB PPM. No egui, no window.
 - **GPU:** `sdf-cli --backend gpu` renders to an offscreen `rgba8unorm` texture and reads it back. No UI.
-- **Parity:** `sdf-gpu/tests/teacher.rs` compares CPU and Metal GPU RGB buffers across the twenty-three golden scenes; it hard-fails if no Metal adapter is available.
+- **Parity:** `sdf-gpu/tests/teacher.rs` compares CPU and Metal GPU RGB images and G-buffers across the twenty-three golden scenes; it hard-fails if no Metal adapter is available.
 - The app’s `Save UI snapshot` path is deliberately separate and is not used by the harness.
 
 ## Layout
@@ -139,6 +146,7 @@ The UI snapshot is **documentation only**. Verification never compares UI frames
 - `crates/sdf-core/` — portable core: math/AABBs, primitives, CSG graph, tape compiler/evaluator, golden scenes, CPU renderer.
 - `crates/sdf-gpu/` — WGSL tape interpreter, compute-shader teacher, headless readback, 720p benchmark.
 - `crates/sdf-cli/` — headless CPU/GPU renderer and scene presets.
+- `crates/sdf-harness/` — image and G-buffer metrics used by the verification harness.
 - `crates/sdf-app/` — native `wgpu` + `egui` shell with CPU/GPU backend toggle, debug views, and UI snapshot readback.
 - `ci/gate.sh` — CPU smoke gate; `ci/metal_verify.sh` — Metal verification.
 - `PLAN.md` — target architecture and milestones.
@@ -171,7 +179,7 @@ Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and rend
 |---|---|
 | 0 — core, CPU reference, app shell | ✅ |
 | 1 — GPU teacher, debug views, 23 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
-| 2 — harness (image/G-buffer diff, perf baselines) | next |
+| 2 — harness (image/G-buffer diff, perf baselines) | 🚧 G-buffer + metrics done; baselines next |
 | 3 — dense grid v0 | pending |
 | 4 — brickmap core | pending |
 | 5 — incremental updates | pending |
@@ -195,7 +203,7 @@ CARGO_HOME="$PWD/.cargo-home" CARGO_NET_OFFLINE=true cargo test --workspace
 
 ## Next: Phase 2
 
-1. Image/G-buffer diff harness: PSNR, SSIM, silhouette IoU, depth/normal error.
+1. ✅ One-pass G-buffer and image/geometry metrics.
 2. Deterministic golden manifests and Metal baselines.
 3. Difference visualization and a perf HUD with JSON baselines.
 4. Then Phase 3: dense-grid v0, followed by the brickmap.

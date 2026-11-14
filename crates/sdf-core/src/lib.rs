@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod error;
+pub mod gbuffer;
 pub mod golden;
 pub mod math;
 pub mod ops;
@@ -22,12 +23,14 @@ pub mod scene;
 pub mod tape;
 
 pub use error::{CompileError, SceneError, TapeError};
+pub use gbuffer::GBuffer;
 pub use golden::{GOLDEN_COUNT, golden_scenes};
 pub use math::{Aabb, Mat4, Quat, Ray, Transform, Vec3};
 pub use presets::Preset;
 pub use primitive::Primitive;
 pub use render::{
-    Camera, Hit, Image, RenderResult, RenderSettings, RenderStats, render, trace_ray,
+    Camera, Hit, Image, RenderFrame, RenderResult, RenderSettings, RenderStats, render,
+    render_frame, trace_ray,
 };
 pub use scene::Node;
 pub use tape::{Instr, Op, Tape, compile};

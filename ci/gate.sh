@@ -12,7 +12,7 @@ echo "== clippy =="
 cargo clippy --workspace --all-targets -- -D warnings
 
 echo "== tests (GPU parity excluded; see ci/metal_verify.sh) =="
-cargo test --workspace -- --skip gpu_teacher_matches_cpu_reference
+cargo test --workspace -- --skip gpu_
 
 echo "== wasm32 check (sdf-core) =="
 cargo check -p sdf-core --target wasm32-unknown-unknown

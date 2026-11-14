@@ -38,6 +38,10 @@ struct Params {
 @group(0) @binding(1) var<storage, read> instrs: array<Instr>;
 @group(0) @binding(2) var<storage, read> constants: array<f32>;
 @group(0) @binding(3) var output: texture_storage_2d<rgba8unorm, write>;
+// r = depth, g = hit flag, b = steps, a = SDF at hit
+@group(0) @binding(4) var depth_hit: texture_storage_2d<rgba32float, write>;
+// rgb = world normal, a = 0
+@group(0) @binding(5) var normal_out: texture_storage_2d<rgba32float, write>;
 
 fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
     if (k <= 0.0) {
@@ -212,6 +216,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hit = trace(params.eye.xyz, dir);
     let debug = params.resolution.z;
     var color = background(dir);
+
+    let hit_flag = select(0.0, 1.0, hit.hit);
+    textureStore(
+        depth_hit,
+        vec2<i32>(gid.xy),
+        vec4<f32>(select(-1.0, hit.t, hit.hit), hit_flag, f32(hit.steps), hit.d),
+    );
+    textureStore(normal_out, vec2<i32>(gid.xy), vec4<f32>(hit.normal * hit_flag, 0.0));
 
     if (hit.hit) {
         if (debug == 0u) {

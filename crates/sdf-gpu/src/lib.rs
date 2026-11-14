@@ -6,7 +6,7 @@
 use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
-use sdf_core::{Camera, Image, Node, RenderSettings, Tape, Vec3, compile};
+use sdf_core::{Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile};
 
 pub const MAX_REGS: u32 = 128;
 
@@ -97,6 +97,10 @@ pub struct GpuTeacher {
     const_buffer: wgpu::Buffer,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    depth_texture: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    normal_texture: wgpu::Texture,
+    normal_view: wgpu::TextureView,
     bind_group: wgpu::BindGroup,
     width: u32,
     height: u32,
@@ -165,6 +169,26 @@ impl GpuTeacher {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -191,6 +215,10 @@ impl GpuTeacher {
 
         let texture = create_texture(device, width, height);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_texture = create_gbuffer_texture(device, width, height, "sdf-teacher-depth");
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let normal_texture = create_gbuffer_texture(device, width, height, "sdf-teacher-normal");
+        let normal_view = normal_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         let instr_buffer = create_instr_buffer(device, queue, tape)?;
         let const_buffer = create_const_buffer(device, queue, tape);
@@ -202,7 +230,7 @@ impl GpuTeacher {
             &params_buffer,
             &instr_buffer,
             &const_buffer,
-            &view,
+            [&view, &depth_view, &normal_view],
         );
 
         Ok(Self {
@@ -215,6 +243,10 @@ impl GpuTeacher {
             const_buffer,
             texture,
             view,
+            depth_texture,
+            depth_view,
+            normal_texture,
+            normal_view,
             bind_group,
             width,
             height,
@@ -251,7 +283,7 @@ impl GpuTeacher {
             &self.params_buffer,
             &self.instr_buffer,
             &self.const_buffer,
-            &self.view,
+            [&self.view, &self.depth_view, &self.normal_view],
         );
         Ok(())
     }
@@ -264,6 +296,16 @@ impl GpuTeacher {
         self.view = self
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
+        self.depth_texture =
+            create_gbuffer_texture(&self.device, width, height, "sdf-teacher-depth");
+        self.depth_view = self
+            .depth_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        self.normal_texture =
+            create_gbuffer_texture(&self.device, width, height, "sdf-teacher-normal");
+        self.normal_view = self
+            .normal_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
         self.width = width;
         self.height = height;
         self.bind_group = create_bind_group(
@@ -272,7 +314,7 @@ impl GpuTeacher {
             &self.params_buffer,
             &self.instr_buffer,
             &self.const_buffer,
-            &self.view,
+            [&self.view, &self.depth_view, &self.normal_view],
         );
     }
 
@@ -407,6 +449,118 @@ impl GpuTeacher {
         image.pixels = pixels;
         Ok(image)
     }
+
+    /// Copy the one-pass hit/depth/normal buffers back to the CPU.
+    pub fn read_gbuffer(&self) -> Result<GBuffer, String> {
+        let depth_hit = self.read_rgba32f(&self.depth_texture, "depth")?;
+        let normal = self.read_rgba32f(&self.normal_texture, "normal")?;
+        let mut gbuffer = GBuffer::new(self.width as usize, self.height as usize);
+
+        for i in 0..gbuffer.pixel_count() {
+            let d = depth_hit[i];
+            gbuffer.depth[i] = d[0];
+            gbuffer.hit[i] = u8::from(d[1] > 0.5);
+            gbuffer.steps[i] = d[2].max(0.0) as u32;
+            gbuffer.sdf[i] = d[3];
+            let n = normal[i];
+            gbuffer.normal[i] = [n[0], n[1], n[2]];
+        }
+
+        Ok(gbuffer)
+    }
+
+    fn read_rgba32f(&self, texture: &wgpu::Texture, label: &str) -> Result<Vec<[f32; 4]>, String> {
+        let bytes_per_row = (self.width * 16 + 255) & !255;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: u64::from(bytes_per_row) * u64::from(self.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device
+            .poll(wgpu::PollType::Wait)
+            .map_err(|e| format!("{label} readback poll failed: {e:?}"))?;
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(format!("{label} readback map failed: {e:?}")),
+            Err(e) => return Err(format!("{label} readback channel failed: {e}")),
+        }
+
+        let data = slice.get_mapped_range();
+        let mut out = Vec::with_capacity((self.width * self.height) as usize);
+        for row in 0..self.height {
+            let start = (row * bytes_per_row) as usize;
+            for x in 0..self.width {
+                let i = start + (x * 16) as usize;
+                let f = |offset: usize| {
+                    f32::from_le_bytes([
+                        data[i + offset],
+                        data[i + offset + 1],
+                        data[i + offset + 2],
+                        data[i + offset + 3],
+                    ])
+                };
+                out.push([f(0), f(4), f(8), f(12)]);
+            }
+        }
+        drop(data);
+        buffer.unmap();
+        Ok(out)
+    }
+}
+
+fn create_gbuffer_texture(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
 }
 
 fn create_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
@@ -434,7 +588,7 @@ fn create_bind_group(
     params: &wgpu::Buffer,
     instrs: &wgpu::Buffer,
     constants: &wgpu::Buffer,
-    view: &wgpu::TextureView,
+    views: [&wgpu::TextureView; 3],
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("sdf-teacher"),
@@ -454,7 +608,15 @@ fn create_bind_group(
             },
             wgpu::BindGroupEntry {
                 binding: 3,
-                resource: wgpu::BindingResource::TextureView(view),
+                resource: wgpu::BindingResource::TextureView(views[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(views[1]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(views[2]),
             },
         ],
     })
@@ -507,6 +669,13 @@ fn create_const_buffer(device: &wgpu::Device, queue: &wgpu::Queue, tape: &Tape) 
     });
     queue.write_buffer(&buffer, 0, contents);
     buffer
+}
+
+/// A rendered RGB image plus its one-pass G-buffer.
+#[derive(Clone, Debug)]
+pub struct GpuFrame {
+    pub image: Image,
+    pub gbuffer: GBuffer,
 }
 
 /// Headless GPU context for tests and the CLI.
@@ -583,18 +752,37 @@ impl GpuContext {
         settings: &RenderSettings,
         debug: DebugView,
     ) -> Result<Image, String> {
+        let teacher = self.teacher_for(scene, settings)?;
+        teacher.render(camera, settings, debug)?;
+        teacher.read_rgb()
+    }
+
+    /// Render once and return both the RGB image and the G-buffer.
+    pub fn render_scene_gbuffer(
+        &self,
+        scene: &Node,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+    ) -> Result<GpuFrame, String> {
+        let teacher = self.teacher_for(scene, settings)?;
+        teacher.render(camera, settings, debug)?;
+        let image = teacher.read_rgb()?;
+        let gbuffer = teacher.read_gbuffer()?;
+        Ok(GpuFrame { image, gbuffer })
+    }
+
+    fn teacher_for(&self, scene: &Node, settings: &RenderSettings) -> Result<GpuTeacher, String> {
         let tape = compile(scene).map_err(|e| format!("compile: {e}"))?;
         let step_scale = 1.0 / scene.lipschitz().max(1.0);
-        let teacher = GpuTeacher::new(
+        GpuTeacher::new(
             &self.device,
             &self.queue,
             &tape,
             settings.width as u32,
             settings.height as u32,
             step_scale as f32,
-        )?;
-        teacher.render(camera, settings, debug)?;
-        teacher.read_rgb()
+        )
     }
 }
 

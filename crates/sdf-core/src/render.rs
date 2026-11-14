@@ -5,6 +5,7 @@
 //! and depth reference.
 
 use crate::error::CompileError;
+use crate::gbuffer::GBuffer;
 use crate::math::{Ray, Vec3};
 use crate::scene::Node;
 use crate::tape::{Tape, compile};
@@ -127,15 +128,37 @@ pub struct RenderResult {
     pub stats: RenderStats,
 }
 
+/// A CPU reference frame with its G-buffer.
+#[derive(Clone, Debug)]
+pub struct RenderFrame {
+    pub image: Image,
+    pub gbuffer: GBuffer,
+    pub stats: RenderStats,
+}
+
 /// Render a scene with the CPU reference path.
 pub fn render(
     scene: &Node,
     camera: &Camera,
     settings: &RenderSettings,
 ) -> Result<RenderResult, CompileError> {
+    let frame = render_frame(scene, camera, settings)?;
+    Ok(RenderResult {
+        image: frame.image,
+        stats: frame.stats,
+    })
+}
+
+/// Render a scene and capture the hit/depth/normal G-buffer as well.
+pub fn render_frame(
+    scene: &Node,
+    camera: &Camera,
+    settings: &RenderSettings,
+) -> Result<RenderFrame, CompileError> {
     let tape = compile(scene)?;
     let step_scale = 1.0 / scene.lipschitz().max(1.0);
     let mut image = Image::new(settings.width, settings.height);
+    let mut gbuffer = GBuffer::new(settings.width, settings.height);
     let mut stats = RenderStats::default();
     let mut regs = vec![0.0; tape.register_count() as usize];
     let aspect = settings.width as f64 / settings.height as f64;
@@ -149,9 +172,19 @@ pub fn render(
 
             let (hit, steps) = trace_ray_into(&tape, ray, settings, step_scale, &mut regs);
             stats.steps += steps;
+            let index = gbuffer.index(x, y);
+            gbuffer.steps[index] = steps as u32;
+
             let color = match hit {
                 Some(hit) => {
                     stats.hits += 1;
+                    gbuffer.depth[index] = hit.t as f32;
+                    gbuffer.hit[index] = 1;
+                    gbuffer.normal[index] = [
+                        hit.normal.x as f32,
+                        hit.normal.y as f32,
+                        hit.normal.z as f32,
+                    ];
                     shade(hit.normal)
                 }
                 None => background(ray),
@@ -160,7 +193,11 @@ pub fn render(
         }
     }
 
-    Ok(RenderResult { image, stats })
+    Ok(RenderFrame {
+        image,
+        gbuffer,
+        stats,
+    })
 }
 
 /// Trace a single primary ray against the tape.

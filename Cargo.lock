@@ -1640,7 +1640,15 @@ dependencies = [
  "log",
  "pollster",
  "sdf-core",
+ "sdf-harness",
  "wgpu",
+]
+
+[[package]]
+name = "sdf-harness"
+version = "0.1.0"
+dependencies = [
+ "sdf-core",
 ]
 
 [[package]]

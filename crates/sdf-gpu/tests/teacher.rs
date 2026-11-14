@@ -1,5 +1,6 @@
-use sdf_core::{Camera, RenderSettings, golden_scenes, render};
+use sdf_core::{Camera, RenderSettings, golden_scenes, render_frame};
 use sdf_gpu::{DebugView, GpuContext};
+use sdf_harness::{compare_gbuffers, compare_images};
 use std::time::Instant;
 
 fn settings() -> RenderSettings {
@@ -12,16 +13,8 @@ fn settings() -> RenderSettings {
     }
 }
 
-fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (*x as f64 - *y as f64).abs())
-        .sum::<f64>()
-        / a.len().max(1) as f64
-}
-
-// Metal-only verification. ci/gate.sh skips this test by name;
-// ci/metal_verify.sh runs it and hard-fails if no Metal adapter is available.
+// Metal-only verification. ci/gate.sh skips all gpu_ tests;
+// ci/metal_verify.sh runs them and hard-fails if no Metal adapter is available.
 #[test]
 fn gpu_teacher_matches_cpu_reference() {
     let ctx = GpuContext::new_metal()
@@ -37,30 +30,58 @@ fn gpu_teacher_matches_cpu_reference() {
 
     for (name, scene) in golden_scenes() {
         let started = Instant::now();
-        let cpu = render(&scene, &camera, &settings).expect("CPU render");
+        let cpu = render_frame(&scene, &camera, &settings).expect("CPU render");
         let gpu = ctx
-            .render_scene(&scene, &camera, &settings, DebugView::Shaded)
+            .render_scene_gbuffer(&scene, &camera, &settings, DebugView::Shaded)
             .expect("GPU render");
 
-        assert_eq!(cpu.image.pixels.len(), gpu.pixels.len(), "{name}: size");
-        let diff = mean_abs_diff(&cpu.image.pixels, &gpu.pixels);
-        let bad_fraction = cpu
-            .image
-            .pixels
-            .iter()
-            .zip(&gpu.pixels)
-            .filter(|(a, b)| (**a as i32 - **b as i32).abs() > 24)
-            .count() as f64
-            / cpu.image.pixels.len() as f64;
+        assert_eq!(cpu.image.width, gpu.image.width, "{name}: width");
+        assert_eq!(cpu.image.height, gpu.image.height, "{name}: height");
+
+        let image = compare_images(&cpu.image, &gpu.image, 24);
+        let geometry = compare_gbuffers(&cpu.gbuffer, &gpu.gbuffer);
 
         eprintln!(
-            "{name}: mean abs diff = {diff:.2}/255, bad = {bad_fraction:.3}, {:.0} ms",
+            "{name}: psnr = {:.1} dB, ssim = {:.5}, iou = {:.5}, \
+             depth p95 = {:.5}, normal p95 = {:.3}°, bad = {:.4}, {:.0} ms",
+            image.psnr,
+            image.ssim,
+            geometry.hit_iou,
+            geometry.depth_p95,
+            geometry.normal_p95_degrees,
+            image.bad_pixel_fraction,
             started.elapsed().as_secs_f64() * 1000.0
         );
-        assert!(diff < 2.0, "{name}: mean abs diff too high ({diff:.2})");
+
         assert!(
-            bad_fraction < 0.02,
-            "{name}: too many badly different pixels ({bad_fraction:.3})"
+            image.psnr >= 35.0,
+            "{name}: PSNR too low ({:.2} dB)",
+            image.psnr
+        );
+        assert!(
+            image.ssim >= 0.98,
+            "{name}: SSIM too low ({:.5})",
+            image.ssim
+        );
+        assert!(
+            image.bad_pixel_fraction < 0.02,
+            "{name}: too many badly different pixels ({:.4})",
+            image.bad_pixel_fraction
+        );
+        assert!(
+            geometry.hit_iou >= 0.99,
+            "{name}: hit-mask IoU too low ({:.5})",
+            geometry.hit_iou
+        );
+        assert!(
+            geometry.depth_p95 <= 0.01,
+            "{name}: depth p95 too high ({:.5})",
+            geometry.depth_p95
+        );
+        assert!(
+            geometry.normal_p95_degrees <= 1.0,
+            "{name}: normal p95 too high ({:.3}°)",
+            geometry.normal_p95_degrees
         );
     }
 }
