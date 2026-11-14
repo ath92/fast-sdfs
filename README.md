@@ -15,7 +15,7 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 - **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
 - **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit.
-- **Twenty-three golden scenes** used by CPU/GPU parity tests.
+- **Twenty-four golden scenes** used by CPU/GPU parity tests.
 - **Native app** (`sdf-app`): CPU/GPU backend toggle, debug-view picker, camera sliders, in-app UI snapshots.
 - **Portability guardrails**: wasm32 check for the core, naga WGSL validation, native-API scan; not a verification tier.
 
@@ -79,7 +79,7 @@ CLI options: `--scene`, `--backend cpu|gpu|dense|brickmap`, `--grid <n>` (dense 
 
 ![Golden scenes](artifacts/golden_scenes.png)
 
-Twenty-three committed scenes: sphere, box, torus, CSG, smooth blob, smooth cut, smooth intersection, smooth gear, sculpted block, drilled block, Menger sponge at two levels, thin shell, blended lattice, finite repeat lattice, scalloped ring, non-uniform scale, trefoil knot, tunnel maze, orb cluster, shell cage, scaled rings, and a spiral tower. They are defined in `sdf-core/src/golden.rs` and exercised by CPU/GPU parity tests.
+Twenty-four committed scenes: sphere, box, torus, CSG, smooth blob, smooth cut, smooth intersection, smooth gear, sculpted block, drilled block, Menger sponge at two levels, a cut-hole Menger, thin shell, blended lattice, finite repeat lattice, scalloped ring, non-uniform scale, trefoil knot, tunnel maze, orb cluster, shell cage, scaled rings, and a spiral tower. They are defined in `sdf-core/src/golden.rs` and exercised by CPU/GPU parity tests.
 
 The complex cases stress long smooth-union chains (a 72-bead trefoil), a 400-cube Menger level 2 (16,306 tape instructions), a 20-tunnel perforated block, a 96-sphere orb, a thin shell with windows, composed non-uniform scale (Lipschitz 2.0), a 27-copy finite repeat lattice (84 tape instructions), and a spiral tower with smooth-min tread fillets. The simple primitives remain as baselines.
 
@@ -207,7 +207,7 @@ The tape is uploaded as an array of `{op, dst, a, b, imm}` records plus a consta
 
 ### Golden scenes
 
-Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and render on CPU. `sdf-gpu/tests/teacher.rs` renders each on CPU and GPU and compares RGB images and G-buffers.
+Twenty-four scenes in `sdf-core/src/golden.rs`; all validate, compile, and render on CPU. `sdf-gpu/tests/teacher.rs` renders each on CPU and GPU and compares RGB images and G-buffers.
 
 ### Portability guardrails
 
@@ -223,7 +223,7 @@ Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and rend
 | 1 — GPU teacher, debug views, 24 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
 | 3 — dense grid v0 | ✅ |
-| 4 — brickmap core | 🚧 core + parity + review bundle done; manual visual sign-off and perf tuning next |
+| 4 — brickmap core | 🚧 core + parity + review bundle done; local hit refinement and perf tuning next; normal-seam polish deferred |
 | 5 — incremental updates | pending |
 | 6 — complex CSG scaling | pending |
 | 7 — lighting/materials/shadows/AO parity | pending |
@@ -292,7 +292,9 @@ Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md). The
 
 The camera-level exact fallback was **removed** after review: it made the renderer a two-path system whose worst case was the exact teacher trace. The brickmap is now a single path again; seam artifacts are expected to return until the hit/normal sampling is fixed.
 
-This is **not yet faster than dense** on compact scenes, and the full-tape `menger2` bake/refine remains the Phase 6 bottleneck. The immediate Phase 4 work is manual visual sign-off, then traversal/performance tuning (binary BVH or tree-vs-DDA selection) before deciding whether the DDA fallback is the keeper.
+**Known deferred issue — union-seam normals:** `menger2` still has sparse bright/dark pixels at the 9×9 union seams. The harness compares normal maps, but its p95 and RGB PSNR hide sub-5% outliers, and the review gallery shows shaded renders rather than per-scene normal pairs. This is not blocking the performance work. Revisit later with a normal-tail metric and per-scene normal-map review; `menger_cut` (single cube minus holes) is the diagnostic that isolates the union seam.
+
+This is **not yet faster than dense** on compact scenes, and the full-tape `menger2` bake/refine remains the Phase 6 bottleneck. The next Phase 4 work is brick-local hit refinement and traversal/performance tuning (binary BVH or tree-vs-DDA selection). Normal-seam polish is deferred; see the known issue below.
 
 ## License
 

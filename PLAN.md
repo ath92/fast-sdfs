@@ -937,7 +937,8 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 - **Measured memory:** 129–133 MiB persistent, 257–273 MiB peak.
 - **No exact fallback:** the camera-level exact fallback was removed after review. The brickmap must resolve hits on its own; a two-path renderer was rejected because exact tracing would dominate the worst case.
 - **Menger cut experiment:** `menger_cut` builds the level-2 pattern as one large cube minus overshooting removed cells. It renders cleanly in teacher and brickmap, while the union `menger2` still shows the 9×9 crease. This isolates the residual seam to the union-of-cubes SDF, not the brickmap traversal.
-- **Open performance gap:** 720p is 34–842 ms on compact scenes and 9.4 s on `menger2`; full-tape bake is the Phase 6 bottleneck. Next: fix hit/normal sampling, then binary-BVH/tree-vs-DDA tuning.
+- **Deferred — union-seam normals:** sparse bright/dark pixels at union seams remain, and the harness normal p95/RGB PSNR hide them. Revisit after performance work with a normal-tail metric and per-scene normal-map review.
+- **Open performance gap:** 720p is 34–842 ms on compact scenes and 9.4 s on `menger2`; full-tape bake is the Phase 6 bottleneck. Next: brick-local hit refinement, then binary-BVH/tree-vs-DDA tuning.
 - **Done criteria remain:** faster than dense on high-res/large scenes; memory <512 MB; no visible cracks.
 
 ### Phase 5 — Incremental updates (2 weeks)
