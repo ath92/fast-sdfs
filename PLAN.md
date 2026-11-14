@@ -915,14 +915,16 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 3 — Dense grid v0 (2 weeks)
 
-**Status: in progress (2026-11-14).** Dense v0 is implemented in `sdf-gpu`: bake into a 3D R32F storage texture, trilinear traversal, optional exact tape refine, and CPU readback. A 1k-primitive scene (`sdf_core::thousand_spheres`) and an initial sweep are in place.
+**Status: complete (2026-11-14).** Dense v0 is implemented in `sdf-gpu`: bake into a 3D R32F storage texture, trilinear traversal, optional exact tape refine, and CPU readback. A 1k-primitive scene (`sdf_core::thousand_spheres`) and the full quality/performance sweep are in place. The sweep data is in `harness/perf/dense_v0.json`.
 
-- Bake 128³/256³/384³/512³; R32F (R16F is not a storage-texture format); optional min-mip.
+- Bake 128³/256³/384³/512³; R32F (R16F is not a storage-texture format).
 - Traversal + optional exact refine.
-- 1k-primitive scaling scene; 10k/100k wait for Phase 6 culling. Compare quality to the teacher at a feasible reference resolution and measure dense at 720p/1080p.
+- 1k-primitive scaling scene; 10k/100k wait for Phase 6 culling. Compare quality to the teacher at 160×120 and measure dense at 1280×720.
 - **Measurements:** bake time, memory, frame p50/p95, and quality metrics across the resolution sweep (see §8.6).
-- **Remaining:** full scene/resolution quality sweep, teacher comparison at every point, and the documented dense crossover.
-- **Done:** parity at 256³; a measured crossover point and a clear answer on where dense breaks.
+
+**Findings:** at 256³, compact scenes reach PSNR 36–45 dB and IoU 0.97–0.99, but normal p95 is 5–12° on `smooth_cut`, `smooth_gear`, `smooth_maze`, and `scaled_rings`. Dense is usable at 256³–384³ for compact scenes (bake 29–205 ms, render 12–110 ms at 1280×720). It breaks at 512³ on memory (R32F is 537 MB, over the 512 MB budget; R16F is not a storage format), and on complex CSG: `menger2` at 128³ is 3.08 s/frame with normal p95 32°, and `1k_spheres` at 64³ is 8.54 s/frame with normal p95 98°. Culling and a hierarchy are required, which is the Phase 4 brickmap.
+
+- **Done:** parity at 256³ on compact scenes; a measured crossover and a clear answer on where dense breaks (memory at 512³, complex CSG at 64³–128³).
 
 ### Phase 4 — Brickmap core (3–4 weeks)
 

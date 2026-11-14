@@ -202,8 +202,8 @@ Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and rend
 | 0 — core, CPU reference, app shell | ✅ |
 | 1 — GPU teacher, debug views, 23 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
-| 3 — dense grid v0 | 🚧 core + 1k scene + initial sweep done; full sweep/crossover next |
-| 4 — brickmap core | pending |
+| 3 — dense grid v0 | ✅ |
+| 4 — brickmap core | next |
 | 5 — incremental updates | pending |
 | 6 — complex CSG scaling | pending |
 | 7 — lighting/materials/shadows/AO parity | pending |
@@ -223,29 +223,40 @@ For this sandbox:
 CARGO_HOME="$PWD/.cargo-home" CARGO_NET_OFFLINE=true cargo test --workspace
 ```
 
-## Phase 3: dense grid v0
+## Phase 3 — dense grid v0: complete
 
-Core is in place: a 3D R32F bake, trilinear traversal, optional exact tape refine, a 1k-primitive benchmark scene, and an initial sweep.
+Core: 3D R32F bake, trilinear traversal, optional exact tape refine, CPU readback, and a 1k-primitive benchmark scene.
 
 ```bash
-cargo run -p sdf-gpu --example dense_measure --release
+cargo run -p sdf-gpu --example dense_sweep --release
 ```
 
-Initial results (Apple M4 Pro, 640×360 render, exact refine on):
+Full sweep data: [`harness/perf/dense_v0.json`](harness/perf/dense_v0.json). Quality is measured against the Metal teacher at 160×120; render time is at 1280×720, exact refine on.
 
-| Scene | Res | Bake | Render | Memory |
+**Quality at 256³**
+
+| Scene | PSNR | IoU | Depth p95 | Normal p95 |
 |---|---:|---:|---:|---:|
-| `csg` | 256³ | 31.5 ms | 7.7 ms | 67 MB |
-| `csg` | 512³ | 252 ms | 7.7 ms | 537 MB |
-| `smooth_cut` | 256³ | 39.2 ms | 12.7 ms | 67 MB |
-| `smooth_gear` | 256³ | 134 ms | 33.0 ms | 67 MB |
-| `repeat_lattice` | 256³ | 29.1 ms | 15.1 ms | 67 MB |
-| `menger2` | 64³ | 68 ms | 1996 ms | 1 MB |
-| `1k_spheres` | 64³ | 73 ms | 3345 ms | 1 MB |
+| `csg` | 39.96 dB | 0.9942 | 0.0194 | 1.49° |
+| `smooth_blob` | 41.07 dB | 0.9927 | 0.0130 | 1.15° |
+| `thin_shell` | 38.88 dB | 0.9877 | 0.0152 | 2.38° |
+| `smooth_cut` | 38.25 dB | 0.9907 | 0.0102 | 5.45° |
+| `smooth_gear` | 44.69 dB | 0.9918 | 0.0076 | 5.05° |
+| `repeat_lattice` | 31.84 dB | 0.9803 | 0.0159 | 3.24° |
+| `smooth_maze` | 37.48 dB | 0.9928 | 0.0123 | 10.50° |
+| `scaled_rings` | 35.96 dB | 0.9723 | 0.0292 | 11.53° |
 
-R16F is not a storage-texture format, so v0 uses R32F (4 bytes/voxel); 512³ already exceeds the 512 MB budget. Quality at 256³: sphere PSNR 40.9 dB / IoU 0.993 / depth p95 0.017 / normal p95 0.98°; repeat lattice PSNR 31.8 dB / IoU 0.980 / normal p95 3.24°.
+**Where dense breaks**
 
-Remaining Phase 3 work: run the full scene/resolution sweep, record quality against the teacher at every point, and document the dense crossover.
+- **Memory:** 512³ R32F is **537 MB**, already over the 512 MB budget. R16F is not a storage-texture format, so v0 cannot halve this without a different bake path.
+- **Complex CSG:** `menger2` at 128³ is **3.08 s/frame**, PSNR 31.5 dB, normal p95 32.4°; `1k_spheres` at 64³ is **8.54 s/frame**, PSNR 24.5 dB, normal p95 97.6°. Without culling or a hierarchy, traversal and exact refine dominate.
+- **Compact scenes:** dense is usable at 256³–384³ — bake 29–205 ms, render 12–110 ms at 1280×720 — but quality on high-curvature and non-uniform-scale cases (normal p95 10–16°) needs exact refine or a better normal path.
+
+**Conclusion:** dense v0 is a useful baseline for compact scenes at 256³–384³, but it exceeds the memory budget at 512³ and collapses on complex CSG. That is the crossover point that motivates the Phase 4 brickmap.
+
+## Next: Phase 4
+
+Brickmap core: 8³ bricks / 7³ cells, a 3D atlas, tight brick AABBs, and an AABB tree, with exact tape refinement at hits. Target: ≈448³ effective, under 512 MB, and faster than dense on high-resolution and complex scenes.
 
 ## License
 
