@@ -18,6 +18,7 @@ struct Args {
     fov_degrees: f64,
     backend: String,
     debug: String,
+    grid: u32,
     list_scenes: bool,
 }
 
@@ -33,13 +34,14 @@ impl Default for Args {
             fov_degrees: 45.0,
             backend: "cpu".to_string(),
             debug: "shaded".to_string(),
+            grid: 256,
             list_scenes: false,
         }
     }
 }
 
 fn usage() -> &'static str {
-    "sdf-cli — Phase 0 CPU reference renderer
+    "sdf-cli — SDF reference and dense renderer
 
 Usage:
   sdf-cli [render] [options]
@@ -52,8 +54,9 @@ Options:
   --max-steps <n>                          Sphere-tracing step limit (default: 256)
   --epsilon <f64>                          Hit epsilon (default: 1e-4)
   --fov <degrees>                          Vertical field of view (default: 45)
-  --backend <cpu|gpu>                     Render backend (default: cpu)
-  --debug <shaded|depth|normal|steps|hit|sdf>  GPU debug view (default: shaded)
+  --backend <cpu|gpu|dense>               Render backend (default: cpu)
+  --debug <shaded|depth|normal|steps|hit|sdf>  GPU/dense debug view (default: shaded)
+  --grid <n>                               Dense grid resolution, 8..=512 (default: 256)
   --list-scenes                            List preset and golden scene names
   -h, --help                               Show this help
 "
@@ -101,8 +104,11 @@ fn parse_args() -> Result<Args, String> {
     if !(args.fov_degrees.is_finite() && args.fov_degrees > 0.0 && args.fov_degrees < 179.0) {
         return Err("fov must be in (0, 179) degrees".to_string());
     }
-    if args.backend != "cpu" && args.backend != "gpu" {
-        return Err("--backend must be cpu or gpu".to_string());
+    if args.backend != "cpu" && args.backend != "gpu" && args.backend != "dense" {
+        return Err("--backend must be cpu, gpu, or dense".to_string());
+    }
+    if args.grid < 8 || args.grid > 512 {
+        return Err("--grid must be in 8..=512".to_string());
     }
     if DebugView::from_name(&args.debug).is_none() {
         return Err("--debug must be shaded|depth|normal|steps|hit|sdf".to_string());
@@ -150,6 +156,11 @@ fn parse_option(
         }
         "--backend" => args.backend = value()?,
         "--debug" => args.debug = value()?,
+        "--grid" => {
+            args.grid = value()?
+                .parse()
+                .map_err(|_| "--grid expects an integer".to_string())?
+        }
         "--list-scenes" => args.list_scenes = true,
         other => return Err(format!("unknown option '{other}' (try --help)")),
     }
@@ -228,6 +239,53 @@ fn run() -> Result<(), String> {
     );
 
     let start = Instant::now();
+    if args.backend == "dense" {
+        let debug = DebugView::from_name(&args.debug).expect("validated debug view");
+        let ctx = GpuContext::new_metal().map_err(|e| format!("GPU init failed: {e}"))?;
+        let dense = ctx
+            .dense_renderer(
+                &scene,
+                args.grid,
+                settings.width as u32,
+                settings.height as u32,
+                true,
+            )
+            .map_err(|e| format!("dense init failed: {e}"))?;
+
+        let bake_start = Instant::now();
+        dense
+            .bake()
+            .map_err(|e| format!("dense bake failed: {e}"))?;
+        ctx.wait()
+            .map_err(|e| format!("dense bake poll failed: {e}"))?;
+        let bake_ms = bake_start.elapsed().as_secs_f64() * 1000.0;
+
+        let render_start = Instant::now();
+        dense
+            .render(&camera, &settings, debug)
+            .map_err(|e| format!("dense render failed: {e}"))?;
+        ctx.wait()
+            .map_err(|e| format!("dense render poll failed: {e}"))?;
+        let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+        let frame = dense
+            .read_frame()
+            .map_err(|e| format!("dense readback failed: {e}"))?;
+
+        fs::write(&args.out, frame.image.to_ppm())
+            .map_err(|e| format!("failed to write '{}': {e}", args.out.display()))?;
+        println!(
+            "render (dense, grid {}, {}): {}x{}, bake {:.1} ms, render {:.1} ms",
+            args.grid,
+            debug.label(),
+            settings.width,
+            settings.height,
+            bake_ms,
+            render_ms
+        );
+        println!("wrote {}", args.out.display());
+        return Ok(());
+    }
+
     if args.backend == "gpu" {
         let debug = DebugView::from_name(&args.debug).expect("validated debug view");
         let ctx = GpuContext::new().map_err(|e| format!("GPU init failed: {e}"))?;

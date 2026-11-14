@@ -30,7 +30,7 @@ case "$REVIEW" in
 esac
 
 rm -rf -- "$REVIEW"
-mkdir -p "$REVIEW"/{logs,data,golden/gpu,golden/cpu,debug,dense,curated,raw/gpu,raw/cpu,raw/debug,raw/dense}
+mkdir -p "$REVIEW"/{logs,data,golden/gpu,golden/cpu,golden/dense,debug,curated,raw/gpu,raw/cpu,raw/debug,raw/dense}
 LOG="$REVIEW/logs"
 FAIL=0
 
@@ -88,6 +88,30 @@ for scene in $SCENES; do
       FAIL=1
     fi
   done
+
+  # Dense v0 golden render, paired with the GPU teacher below.
+  dense_grid=256
+  case "$scene" in
+    menger2) dense_grid=128 ;;
+  esac
+  ppm="$REVIEW/raw/dense/$scene.ppm"
+  png="$REVIEW/golden/dense/$scene.png"
+  echo "render dense $scene @ ${dense_grid}^3" >>"$LOG/render.txt"
+  if "$BIN" --scene "golden:$scene" --backend dense --grid "$dense_grid" \
+    --width 640 --height 480 --out "$ppm" >>"$LOG/render.txt" 2>&1; then
+    ppm_to_png "$ppm" "$png" || FAIL=1
+    echo "$dense_grid" >"${png%.png}.grid"
+  else
+    echo "failed: dense $scene" >>"$LOG/render.txt"
+    FAIL=1
+  fi
+done
+
+for scene in $SCENES; do
+  if [[ ! -f "$REVIEW/golden/gpu/$scene.png" || ! -f "$REVIEW/golden/dense/$scene.png" ]]; then
+    echo "missing pair: $scene" >&2
+    FAIL=1
+  fi
 done
 
 # A representative set of teacher debug views.
@@ -103,32 +127,36 @@ for view in shaded depth normal steps hit sdf; do
   fi
 done
 
-# Dense v0 previews. These are slower than the teacher renders.
-while read -r scene resolution; do
-  [[ -z "${scene:-}" ]] && continue
-  ppm="$REVIEW/raw/dense/${scene}_${resolution}.ppm"
-  png="$REVIEW/dense/${scene}_${resolution}.png"
-  if cargo run -q -p sdf-gpu --release --example dense_preview -- "$scene" "$resolution" "$ppm" \
-    >>"$LOG/render.txt" 2>&1; then
-    ppm_to_png "$ppm" "$png" || FAIL=1
-  else
-    echo "failed: dense $scene @ $resolution" >>"$LOG/render.txt"
-    FAIL=1
-  fi
-done <<'CASES'
-csg 256
-smooth_cut 256
-smooth_maze 256
-repeat_lattice 256
-menger2 64
-1k_spheres 64
-CASES
-
 # Copy the current machine-readable baselines and curated screenshots.
 cp harness/baselines/metal_160x120.json "$REVIEW/data/" 2>/dev/null || true
 cp harness/perf/metal_1280x720.json "$REVIEW/data/" 2>/dev/null || true
 cp harness/perf/dense_v0.json "$REVIEW/data/" 2>/dev/null || true
 cp "$REPO"/artifacts/*.png "$REVIEW/curated/" 2>/dev/null || true
+
+pair_gallery() {
+  echo "<h2>Golden scenes — teacher vs dense</h2>"
+  echo "<p>Each pair uses the same camera. Dense defaults to 256³; <code>menger2</code> uses 128³.</p>"
+  echo "<div class=\"pairs\">"
+  for teacher in "$REVIEW/golden/gpu"/*.png; do
+    [[ -e "$teacher" ]] || continue
+    local scene
+    scene="$(basename "$teacher" .png)"
+    local dense="$REVIEW/golden/dense/$scene.png"
+    [[ -e "$dense" ]] || continue
+    local grid
+    grid="$(cat "${dense%.png}.grid" 2>/dev/null || echo "?")"
+    local teacher_rel="${teacher#"$REVIEW/"}"
+    local dense_rel="${dense#"$REVIEW/"}"
+    echo "<div class=\"pair\">"
+    echo "<div class=\"pair-title\">$scene</div>"
+    echo "<div class=\"pair-row\">"
+    echo "<figure><a href=\"$teacher_rel\"><img src=\"$teacher_rel\" loading=\"lazy\"></a><figcaption>teacher</figcaption></figure>"
+    echo "<figure><a href=\"$dense_rel\"><img src=\"$dense_rel\" loading=\"lazy\"></a><figcaption>dense ${grid}³</figcaption></figure>"
+    echo "</div>"
+    echo "</div>"
+  done
+  echo "</div>"
+}
 
 gallery() {
   local title="$1" dir="$2"
@@ -163,6 +191,11 @@ gallery() {
   h2 { margin-top: 32px; border-bottom: 1px solid #333; padding-bottom: 6px; }
   a { color: #8ab4ff; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 16px; }
+  .pairs { display: grid; grid-template-columns: repeat(auto-fill, minmax(540px, 1fr)); gap: 20px; }
+  .pair { background: #1c1f24; border: 1px solid #2b2f36; border-radius: 8px; padding: 10px; }
+  .pair-title { font-weight: 600; margin: 2px 0 8px; }
+  .pair-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  @media (max-width: 620px) { .pairs { grid-template-columns: 1fr; } .pair-row { grid-template-columns: 1fr; } }
   figure { margin: 0; background: #1c1f24; border: 1px solid #2b2f36; border-radius: 8px; overflow: hidden; }
   figure img { display: block; width: 100%; height: auto; background: #0c0d10; }
   figcaption { padding: 8px 10px; font-size: 12px; color: #b8bcc6; }
@@ -184,10 +217,10 @@ HTML
     echo "<strong style=\"color:#7ee787\">All steps passed.</strong>"
   fi
   echo "</div>"
+  pair_gallery
   gallery "Golden scenes — GPU teacher" "$REVIEW/golden/gpu"
   gallery "Golden scenes — CPU reference" "$REVIEW/golden/cpu"
   gallery "Debug views — repeat_lattice" "$REVIEW/debug"
-  gallery "Dense v0 previews" "$REVIEW/dense"
   gallery "Curated documentation images" "$REVIEW/curated"
   cat <<'HTML'
 </body>

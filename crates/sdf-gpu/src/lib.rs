@@ -757,6 +757,14 @@ impl GpuContext {
         &self.adapter_info
     }
 
+    /// Block until submitted GPU work finishes.
+    pub fn wait(&self) -> Result<(), String> {
+        self.device
+            .poll(wgpu::PollType::Wait)
+            .map(|_| ())
+            .map_err(|e| format!("GPU poll failed: {e:?}"))
+    }
+
     pub fn render_scene(
         &self,
         scene: &Node,

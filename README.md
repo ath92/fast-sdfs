@@ -53,6 +53,11 @@ cargo run -p sdf-cli --release -- \
 # Native app
 cargo run -p sdf-app --release
 
+# Dense-grid v0 render (teacher comparison remains the default)
+cargo run -p sdf-cli --release -- \
+  --scene golden:repeat_lattice --backend dense --grid 256 \
+  --width 640 --height 480 --out artifacts/dense_repeat.ppm
+
 # 720p GPU benchmark
 cargo run -p sdf-gpu --example bench_720p --release
 
@@ -63,7 +68,7 @@ cargo run -p sdf-gpu --example bench --release -- 1920 1080 golden:smooth_cut
 cargo check -p sdf-core --target wasm32-unknown-unknown
 ```
 
-CLI options: `--scene`, `--backend cpu|gpu`, `--debug shaded|depth|normal|steps|hit|sdf`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`, `--list-scenes`.
+CLI options: `--scene`, `--backend cpu|gpu|dense`, `--grid <n>` (dense only), `--debug shaded|depth|normal|steps|hit|sdf`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`, `--list-scenes`.
 
 ## Golden scenes
 
@@ -136,7 +141,9 @@ The app shows a live performance HUD (last/avg ms, fps, sample count) in the bot
 bash scripts/review.sh
 ```
 
-This runs the full test suite, checks both baselines, renders every golden scene on GPU and CPU, captures all debug views, renders dense-v0 previews, copies the curated images, and writes a browser-viewable `review/index.html`. The `review/` folder is git-ignored. It requires macOS `sips` and a Metal adapter.
+This runs the full test suite, checks both baselines, renders every golden scene on GPU, CPU, and dense v0 (256³; `menger2` at 128³), captures all debug views, copies the curated images, and writes a browser-viewable `review/index.html`. The dense/teacher pairs are the first gallery section, one pair per scene.
+
+The scene list is discovered from `sdf-cli --list-scenes`; new golden scenes are picked up automatically. When a new render backend lands (e.g. the Phase 4 brickmap), add it to the pair section in `scripts/review.sh` so the manual review stays current. The `review/` folder is git-ignored. Requires macOS `sips` and a Metal adapter.
 
 ### Verification resolution policy
 
@@ -175,7 +182,7 @@ The UI snapshot is **documentation only**. Verification never compares UI frames
 
 - `crates/sdf-core/` — portable core: math/AABBs, primitives, CSG graph, tape compiler/evaluator, golden scenes, CPU renderer.
 - `crates/sdf-gpu/` — WGSL tape interpreter, compute-shader teacher, dense-grid v0, headless readback, benchmarks.
-- `crates/sdf-cli/` — headless CPU/GPU renderer and scene presets.
+- `crates/sdf-cli/` — headless CPU/GPU/dense renderer and scene presets.
 - `crates/sdf-harness/` — image/G-buffer metrics and deterministic baseline hashes.
 - `crates/sdf-app/` — native `wgpu` + `egui` shell with CPU/GPU backend toggle, debug views, and UI snapshot readback.
 - `ci/gate.sh` — CPU smoke gate; `ci/metal_verify.sh` — Metal verification; `scripts/review.sh` — visual review bundle.
@@ -233,7 +240,7 @@ CARGO_HOME="$PWD/.cargo-home" CARGO_NET_OFFLINE=true cargo test --workspace
 
 ## Phase 3 — dense grid v0: complete
 
-Core: 3D R32F bake, trilinear traversal, optional exact tape refine, CPU readback, and a 1k-primitive benchmark scene.
+Core: 3D R32F bake, trilinear traversal, optional exact tape refine, CPU readback, a 1k-primitive benchmark scene, and a `--backend dense --grid <n>` CLI path.
 
 ```bash
 cargo run -p sdf-gpu --example dense_sweep --release

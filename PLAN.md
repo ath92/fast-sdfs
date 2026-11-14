@@ -930,6 +930,7 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 - 8³ bricks / 7³ cells; 3D atlas; brick map; tight AABBs; AABB tree.
 - Build pipeline; traversal; exact refinement; debug views (brick ID, occupancy).
+- **Review bundle:** add brickmap-vs-teacher pairs to `scripts/review.sh` when the backend lands.
 - **Done:** parity at ≈448³ effective (512³-class); faster than dense on high-res/large scenes; memory <512 MB; no visible cracks on `csg_basic`/`smooth_blob`.
 
 ### Phase 5 — Incremental updates (2 weeks)
