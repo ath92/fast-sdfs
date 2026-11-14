@@ -905,7 +905,7 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 2 — Harness (1 week)
 
-**Status: in progress (2026-11-14).** The one-pass G-buffer (hit/depth/normal), the CPU G-buffer reference, and the PSNR/SSIM/IoU/depth/normal metrics are implemented and wired into Metal verification. Remaining: deterministic baseline manifests, baseline capture/check, difference visualization, and the perf HUD.
+**Status: in progress (2026-11-14).** The one-pass G-buffer (hit/depth/normal), the CPU G-buffer reference, the PSNR/SSIM/IoU/depth/normal metrics, difference visualization, and a deterministic 160×120 Metal baseline manifest with capture/check are implemented and wired into Metal verification. Remaining: the perf HUD and JSON performance baselines.
 
 - Image diff (PSNR/SSIM/IoU), G-buffer comparison, difference visualization.
 - Pointwise SDF/AABB/Lipschitz tests; fuzz scenes.
