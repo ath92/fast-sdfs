@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "adapter": "Apple M4 Pro",
+  "backend": "Metal",
+  "width": 1280,
+  "height": 720,
+  "brick_grid": 64,
+  "cases": [
+    {"scene": "csg", "slots": 17090, "build_ms": 41.149, "bake_ms": 41.148, "render_ms": 40.130, "render_p95_ms": 43.998, "persistent_bytes": 136081272, "peak_bytes": 270299000},
+    {"scene": "smooth_blob", "slots": 10770, "build_ms": 29.321, "bake_ms": 29.321, "render_ms": 32.679, "render_p95_ms": 33.713, "persistent_bytes": 135853752, "peak_bytes": 270071480},
+    {"scene": "smooth_maze", "slots": 10216, "build_ms": 80.069, "bake_ms": 80.069, "render_ms": 271.836, "render_p95_ms": 288.470, "persistent_bytes": 135833808, "peak_bytes": 270051536},
+    {"scene": "orb_cluster", "slots": 33210, "build_ms": 479.121, "bake_ms": 479.121, "render_ms": 751.901, "render_p95_ms": 761.038, "persistent_bytes": 136661592, "peak_bytes": 270879320},
+    {"scene": "trefoil_knot", "slots": 13153, "build_ms": 158.506, "bake_ms": 158.506, "render_ms": 344.005, "render_p95_ms": 384.673, "persistent_bytes": 135939540, "peak_bytes": 270157268},
+    {"scene": "helix_tower", "slots": 10503, "build_ms": 90.947, "bake_ms": 90.947, "render_ms": 263.741, "render_p95_ms": 270.453, "persistent_bytes": 135844140, "peak_bytes": 270061868},
+    {"scene": "menger2", "slots": 114866, "build_ms": 14968.809, "bake_ms": 14968.809, "render_ms": 8928.698, "render_p95_ms": 8975.734, "persistent_bytes": 139601208, "peak_bytes": 273818936}
+  ]
+}

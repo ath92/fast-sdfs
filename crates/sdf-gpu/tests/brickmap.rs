@@ -95,3 +95,31 @@ fn gpu_brickmap_renders_golden_scenes() {
         assert!(image.psnr > 20.0, "{name}: PSNR {:.2}", image.psnr);
     }
 }
+
+#[test]
+fn gpu_brickmap_is_deterministic_and_within_budget() {
+    let ctx = GpuContext::new_metal().expect("Metal adapter required");
+    let scene = sdf_core::Node::sphere(1.0);
+    let camera = Camera::default();
+    let settings = settings();
+    let config = BrickmapConfig {
+        brick_grid: 64,
+        width: settings.width as u32,
+        height: settings.height as u32,
+        exact_refine: true,
+    };
+
+    let mut first = ctx.brickmap_renderer(&scene, config).unwrap();
+    first.build().unwrap();
+    first.render(&camera, &settings, DebugView::Shaded).unwrap();
+    let a = first.read_frame().unwrap();
+    first.build().unwrap();
+    first.render(&camera, &settings, DebugView::Shaded).unwrap();
+    let b = first.read_frame().unwrap();
+
+    assert_eq!(a.image.pixels, b.image.pixels);
+    assert_eq!(a.gbuffer.depth, b.gbuffer.depth);
+    assert_eq!(a.gbuffer.normal, b.gbuffer.normal);
+    assert!(first.stats().persistent_bytes < 512 * 1024 * 1024);
+    assert!(first.stats().peak_bytes < 512 * 1024 * 1024);
+}

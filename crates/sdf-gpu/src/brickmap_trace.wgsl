@@ -54,6 +54,10 @@ fn cell_coords(cell: u32) -> vec3<u32> {
     return vec3<u32>(cell % g, (cell / g) % g, cell / (g * g));
 }
 
+fn cell_to_linear(cell: vec3<i32>, grid: u32) -> u32 {
+    return u32(cell.x) + grid * (u32(cell.y) + grid * u32(cell.z));
+}
+
 fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {
     let inv = vec3<f32>(1.0) / rd;
     let t0 = (bmin - ro) * inv;
@@ -236,102 +240,66 @@ fn march_brick(
 
 fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
     var miss = Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0u, 0.0);
-    let root = tree[0];
-    let rb = intersect_aabb(ro, rd, root.aabb_min.xyz, root.aabb_max.xyz);
-    if (rb.x > rb.y || rb.y < 0.0) {
+    let grid = params.grid_info.x;
+    let bmin = params.grid_min.xyz;
+    let cell_size = params.grid_extent.x / f32(grid);
+    let bmax = bmin + vec3<f32>(cell_size * f32(grid));
+    let ab = intersect_aabb(ro, rd, bmin, bmax);
+    let t_enter = max(ab.x, 0.0);
+    let t_exit = min(ab.y, params.misc.w);
+    if (t_enter > t_exit) {
         return miss;
     }
 
-    var stack_node: array<u32, STACK>;
-    var stack_t: array<f32, STACK>;
-    var stack_len: u32 = 0u;
-    stack_node[0] = 0u;
-    stack_t[0] = max(rb.x, 0.0);
-    stack_len = 1u;
+    var cell = clamp(
+        vec3<i32>(floor((ro + rd * t_enter - bmin) / cell_size)),
+        vec3<i32>(0),
+        vec3<i32>(i32(grid) - 1),
+    );
+    let step = select(vec3<i32>(1), vec3<i32>(-1), rd < vec3<f32>(0.0));
+    let safe = abs(rd) < vec3<f32>(1e-8);
+    let next_boundary = bmin + vec3<f32>(cell + max(step, vec3<i32>(0))) * cell_size;
+    var tmax = select((next_boundary - ro) / rd, vec3<f32>(1e30), safe);
+    let tdelta = select(abs(vec3<f32>(cell_size) / rd), vec3<f32>(1e30), safe);
+    var t = t_enter;
     var steps: u32 = 0u;
 
-    for (var iter: u32 = 0u; iter < 4096u; iter = iter + 1u) {
-        if (stack_len == 0u) {
+    for (var i: u32 = 0u; i < 256u; i = i + 1u) {
+        if (t > t_exit) {
             break;
         }
-        var best: u32 = 0u;
-        for (var i: u32 = 1u; i < stack_len; i = i + 1u) {
-            if (stack_t[i] < stack_t[best]) {
-                best = i;
+        if (cell.x < 0 || cell.y < 0 || cell.z < 0 ||
+            cell.x >= i32(grid) || cell.y >= i32(grid) || cell.z >= i32(grid)) {
+            break;
+        }
+        let slot = textureLoad(brick_map, cell, 0).r;
+        if (slot != EMPTY) {
+            let m = brick_meta[slot];
+            let bb = intersect_aabb(ro, rd, m.aabb_min.xyz, m.aabb_max.xyz);
+            if (bb.x <= bb.y && bb.y >= 0.0) {
+                let bt = max(bb.x, 0.0);
+                let be = min(bb.y, t_exit);
+                if (bt <= be) {
+                    let hit = march_brick(ro, rd, cell_to_linear(cell, grid), slot, m, bt, be, &steps);
+                    if (hit.hit) {
+                        return hit;
+                    }
+                }
             }
         }
-        let node_index = stack_node[best];
-        stack_len = stack_len - 1u;
-        stack_node[best] = stack_node[stack_len];
-        stack_t[best] = stack_t[stack_len];
-        let node = tree[node_index];
 
-        if ((node.flags & LEAF) != 0u) {
-            var tested_lo: u32 = 0u;
-            var tested_hi: u32 = 0u;
-            for (var pick: u32 = 0u; pick < 64u; pick = pick + 1u) {
-                var best_t = 1e30;
-                var best_exit = 0.0;
-                var best_bit: u32 = 64u;
-                var best_cell: u32 = EMPTY;
-                var best_slot: u32 = EMPTY;
-                var best_meta = brick_meta[0];
-                for (var bit: u32 = 0u; bit < 64u; bit = bit + 1u) {
-                    let mask = select(node.mask_hi, node.mask_lo, bit < 32u);
-                    let bit_in_word = bit % 32u;
-                    if ((mask & (1u << bit_in_word)) == 0u) {
-                        continue;
-                    }
-                    let tested = select(tested_hi, tested_lo, bit < 32u);
-                    if ((tested & (1u << bit_in_word)) != 0u) {
-                        continue;
-                    }
-                    let lx = bit & 3u;
-                    let ly = (bit >> 2u) & 3u;
-                    let lz = bit >> 4u;
-                    let cell = node.first_child + lx + params.grid_info.x * (ly + params.grid_info.x * lz);
-                    let cc = cell_coords(cell);
-                    let slot = textureLoad(brick_map, vec3<i32>(cc), 0).r;
-                    if (slot == EMPTY) {
-                        continue;
-                    }
-                    let m = brick_meta[slot];
-                    let ab = intersect_aabb(ro, rd, m.aabb_min.xyz, m.aabb_max.xyz);
-                    if (ab.x <= ab.y && ab.y >= 0.0 && ab.x < best_t) {
-                        best_t = max(ab.x, 0.0);
-                        best_exit = min(ab.y, params.misc.w);
-                        best_bit = bit;
-                        best_cell = cell;
-                        best_slot = slot;
-                        best_meta = m;
-                    }
-                }
-                if (best_slot == EMPTY) {
-                    break;
-                }
-                if (best_bit < 32u) {
-                    tested_lo = tested_lo | (1u << best_bit);
-                } else {
-                    tested_hi = tested_hi | (1u << (best_bit - 32u));
-                }
-                let hit = march_brick(ro, rd, best_cell, best_slot, best_meta, best_t, best_exit, &steps);
-                if (hit.hit) {
-                    return hit;
-                }
-            }
+        if (tmax.x < tmax.y && tmax.x < tmax.z) {
+            cell.x = cell.x + step.x;
+            t = tmax.x;
+            tmax.x = tmax.x + tdelta.x;
+        } else if (tmax.y < tmax.z) {
+            cell.y = cell.y + step.y;
+            t = tmax.y;
+            tmax.y = tmax.y + tdelta.y;
         } else {
-            for (var i: u32 = 0u; i < 64u; i = i + 1u) {
-                let child = tree[node.first_child + i];
-                if (child.aabb_min.x > child.aabb_max.x) {
-                    continue;
-                }
-                let ab = intersect_aabb(ro, rd, child.aabb_min.xyz, child.aabb_max.xyz);
-                if (ab.x <= ab.y && ab.y >= 0.0 && stack_len < STACK) {
-                    stack_node[stack_len] = node.first_child + i;
-                    stack_t[stack_len] = max(ab.x, 0.0);
-                    stack_len = stack_len + 1u;
-                }
-            }
+            cell.z = cell.z + step.z;
+            t = tmax.z;
+            tmax.z = tmax.z + tdelta.z;
         }
     }
     miss.steps = steps;
