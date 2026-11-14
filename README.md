@@ -99,7 +99,7 @@ Top-left: depth. Top-right: normals. Bottom-left: step count. Bottom-right: hit/
 
 Verification runs on the reference Apple Silicon/Metal Mac. There is no CPU-only or software-rasterizer verification pipeline; the f64 CPU renderer is an oracle for pointwise checks, not a separate tier.
 
-- Metal GPU vs CPU oracle at 160×120: **mean absolute difference 0.00/255** on all twenty-three golden scenes (same algorithm, f32 GPU vs f64 CPU, gamma-encoded RGBA8 output).
+- Metal GPU vs CPU oracle at 160×120: **mean absolute difference 0.00/255** on all twenty-four golden scenes (same algorithm, f32 GPU vs f64 CPU, gamma-encoded RGBA8 output).
 - 1280×720 CSG, 90 tape instructions, M1 Max: **~20.5 ms/frame (~49 fps)**.
 - 1920×1080 CSG: **~50 ms/frame (~20 fps)**.
 - 1920×1080 `smooth_cut`, 126 instructions: **~70 ms/frame (~14 fps)**.
@@ -112,7 +112,7 @@ Verification runs on the reference Apple Silicon/Metal Mac. There is no CPU-only
 - `compare_images`: PSNR, SSIM, and bad-pixel fraction.
 - `compare_gbuffers`: hit-mask IoU, depth p95, and normal p95 in degrees.
 - `difference_image`: red/blue hit mismatches and green depth/RGB error visualization.
-- Current teacher vs CPU oracle on the 23 scenes: **PSNR 78–96 dB, SSIM 1.00000, hit IoU 1.00000, depth p95 < 1e-4, normal p95 ≤ 0.02°**.
+- Current teacher vs CPU oracle on the 24 scenes: **PSNR 78–96 dB, SSIM 1.00000, hit IoU 1.00000, depth p95 < 1e-4, normal p95 ≤ 0.02°**.
 
 ### Metal baseline
 
@@ -180,7 +180,7 @@ The UI snapshot is **documentation only**. Verification never compares UI frames
 
 - **CPU:** `sdf-cli` / `sdf_core::render` writes a pure RGB PPM. No egui, no window.
 - **GPU:** `sdf-cli --backend gpu` renders to an offscreen `rgba8unorm` texture and reads it back. No UI.
-- **Parity:** `sdf-gpu/tests/teacher.rs` compares CPU and Metal GPU RGB images and G-buffers across the twenty-three golden scenes; it hard-fails if no Metal adapter is available.
+- **Parity:** `sdf-gpu/tests/teacher.rs` compares CPU and Metal GPU RGB images and G-buffers across the twenty-four golden scenes; it hard-fails if no Metal adapter is available.
 - The app’s `Save UI snapshot` path is deliberately separate and is not used by the harness.
 
 ## Layout
@@ -220,7 +220,7 @@ Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and rend
 | Phase | Status |
 |---|---|
 | 0 — core, CPU reference, app shell | ✅ |
-| 1 — GPU teacher, debug views, 23 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
+| 1 — GPU teacher, debug views, 24 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
 | 3 — dense grid v0 | ✅ |
 | 4 — brickmap core | 🚧 core + parity + review bundle done; manual visual sign-off and perf tuning next |
@@ -274,7 +274,9 @@ Full sweep data: [`harness/perf/dense_v0.json`](harness/perf/dense_v0.json). Qua
 
 **Conclusion:** dense v0 is a useful baseline for compact scenes at 256³–384³, but it exceeds the memory budget at 512³ and collapses on complex CSG. That is the crossover point that motivates the Phase 4 brickmap.
 
-**Correctness notes:** scene bounds expand once by the maximum blend radius, so nested smooth unions no longer accumulate `k`; dense traversal uses `1 / Lipschitz` step scaling and validates grid hits with a bisection refine. These are required to keep the Menger seams and thin torus rings stable.
+**Correctness notes:** scene bounds expand once by the maximum blend radius, so nested smooth unions no longer accumulate `k`; dense traversal uses `1 / Lipschitz` step scaling and validates grid hits with a bisection refine. These are required to keep thin torus rings stable.
+
+**Menger seam experiment:** `menger_cut` is the same level-2 pattern built as one large cube minus overshooting removed cells, instead of a union of 400 surviving cubes. It renders cleanly in both the teacher and brickmap; the union `menger2` scene still shows a faint 9×9 crease. This isolates the residual crease to the union-of-cubes SDF seam rather than the brickmap traversal.
 
 ## Phase 4 — brickmap core (in progress)
 
@@ -282,7 +284,7 @@ Implemented: 8³ bricks / 7³ cells, a 512³ R8 atlas staged through a 128 MiB b
 
 Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md). The current traversal is the documented DDA fallback: the fixed 4³ tree is built and tested, but its 64-way child tests measured slower than DDA.
 
-**Parity (160×120, all 23 golden scenes):** PSNR 42–81 dB, hit IoU ≥ 0.9996, depth p95 ≤ 0.0005, normal p95 ≤ 0.21°.
+**Parity (160×120, all 24 golden scenes):** PSNR 42–81 dB, hit IoU ≥ 0.9996, depth p95 ≤ 0.0005, normal p95 ≤ 0.21°.
 
 **Memory:** 129–133 MiB persistent, 257–273 MiB peak with the atlas staging buffer; the 128 MiB atlas is the fixed reservation.
 

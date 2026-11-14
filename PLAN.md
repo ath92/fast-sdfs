@@ -896,12 +896,12 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 1 — Teacher renderer (2–3 weeks)
 
-**Status: complete (2026-10-18; golden set expanded to 23 scenes on 2026-11-14), except material IDs/material tape (deferred to Phase 7).** Implemented in `sdf-gpu` and wired into the app: WGSL tape interpreter, compute-shader sphere tracing, tetrahedral normals, clay lighting, CPU/GPU parity, twenty-three committed golden scenes, debug views, and a 1280×720 benchmark.
+**Status: complete (2026-10-18; golden set expanded to 24 scenes on 2026-11-14), except material IDs/material tape (deferred to Phase 7).** Implemented in `sdf-gpu` and wired into the app: WGSL tape interpreter, compute-shader sphere tracing, tetrahedral normals, clay lighting, CPU/GPU parity, twenty-four committed golden scenes, debug views, and a 1280×720 benchmark.
 
 - WGSL tape interpreter; sphere tracing; normals; clay lighting. *(Material tape deferred to Phase 7.)*
 - Debug views (steps, depth, normal, hit/miss, SDF). *(Material ID deferred to Phase 7.)*
-- Rust builder + 23 golden scenes (nested smooth unions, smooth intersections, smooth subtraction, sculpted/drilled/lattice/ring cases, a finite `Repeat` lattice, 96-sphere clusters, a 400-cube Menger level 2, deep CSG, and non-uniform scale).
-- **Done:** 720p ~49 fps on M1 Max for the CSG preset; GPU vs CPU mean absolute difference 0.00/255 on all 23 golden scenes; 23 golden scenes committed.
+- Rust builder + 24 golden scenes (nested smooth unions, smooth intersections, smooth subtraction, sculpted/drilled/lattice/ring cases, a finite `Repeat` lattice, 96-sphere clusters, a 400-cube Menger level 2, a single-cube Menger with cut holes, deep CSG, and non-uniform scale).
+- **Done:** 720p ~49 fps on M1 Max for the CSG preset; GPU vs CPU mean absolute difference 0.00/255 on all 24 golden scenes; 24 golden scenes committed.
 
 ### Phase 2 — Harness (1 week)
 
@@ -935,7 +935,8 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 - CLI `--backend brickmap --bricks 64`; teacher-vs-brickmap review pairs; 23-scene parity and determinism tests.
 - **Measured parity:** PSNR 42–81 dB, hit IoU ≥ 0.9996, depth p95 ≤ 0.0005, normal p95 ≤ 0.21°.
 - **Measured memory:** 129–133 MiB persistent, 257–273 MiB peak.
-- **Seam cleanup:** a candidate-brick miss falls back to an exact camera-ray trace. This removes the one-pixel holes on `scaled_rings` and `smooth_maze`; the remaining faint `menger2` 9×9 crease is present in CPU/teacher too and is scene-inherent.
+- **Seam cleanup:** a candidate-brick miss falls back to an exact camera-ray trace. This removes the one-pixel holes on `scaled_rings` and `smooth_maze`.
+- **Menger cut experiment:** `menger_cut` builds the level-2 pattern as one large cube minus overshooting removed cells. It renders cleanly in teacher and brickmap, while the union `menger2` still shows the 9×9 crease. This isolates the residual seam to the union-of-cubes SDF, not the brickmap traversal.
 - **Open performance gap:** 720p is 40–840 ms on compact scenes and 9.9 s on `menger2`; full-tape bake is the Phase 6 bottleneck. Next: manual visual sign-off, then binary-BVH/tree-vs-DDA tuning.
 - **Done criteria remain:** faster than dense on high-res/large scenes; memory <512 MB; no visible cracks.
 

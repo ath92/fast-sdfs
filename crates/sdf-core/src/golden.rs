@@ -11,7 +11,7 @@ use crate::math::Vec3;
 use crate::presets::Preset;
 use crate::scene::Node;
 
-pub const GOLDEN_COUNT: usize = 23;
+pub const GOLDEN_COUNT: usize = 24;
 
 pub fn golden_scenes() -> Vec<(&'static str, Node)> {
     vec![
@@ -27,6 +27,7 @@ pub fn golden_scenes() -> Vec<(&'static str, Node)> {
         ("drilled", drilled()),
         ("menger", menger(1, 1.8)),
         ("menger2", menger(2, 1.85)),
+        ("menger_cut", menger_cut(2, 1.85)),
         ("thin_shell", thin_shell()),
         ("lattice_smooth", lattice_smooth()),
         ("repeat_lattice", repeat_lattice()),
@@ -203,6 +204,46 @@ fn menger(level: u32, size: f64) -> Node {
         }
     }
     Node::union(cubes)
+}
+
+/// The level-2 Menger sponge expressed as one large cube with the removed
+/// cells cut out. The cutters slightly overshoot the outer faces so the holes
+/// are genuinely open rather than capped by a coincident difference surface.
+fn menger_cut(level: u32, size: f64) -> Node {
+    assert_eq!(level, 2, "menger_cut currently models the level-2 grid");
+    let cells = 9usize;
+    let cell = size / cells as f64;
+    let half = cells as i64 / 2;
+    let sub = cells as i64 / 3;
+    let overshoot = cell * 0.01;
+    let mut cutters = Vec::new();
+    for z in 0..cells as i64 {
+        for y in 0..cells as i64 {
+            for x in 0..cells as i64 {
+                let rx = x / sub - 1;
+                let ry = y / sub - 1;
+                let rz = z / sub - 1;
+                let cx = x % sub - 1;
+                let cy = y % sub - 1;
+                let cz = z % sub - 1;
+                let root_zeros = (rx == 0) as u32 + (ry == 0) as u32 + (rz == 0) as u32;
+                let child_zeros = (cx == 0) as u32 + (cy == 0) as u32 + (cz == 0) as u32;
+                if root_zeros < 2 && child_zeros < 2 {
+                    continue;
+                }
+                let position = Vec3::new(
+                    (x - half) as f64 * cell,
+                    (y - half) as f64 * cell,
+                    (z - half) as f64 * cell,
+                );
+                cutters.push(Node::translate(
+                    position,
+                    Node::cuboid(Vec3::splat(cell * 0.5 + overshoot)),
+                ));
+            }
+        }
+    }
+    Node::difference(Node::cuboid(Vec3::splat(size * 0.5)), Node::union(cutters))
 }
 
 /// A thin shell with four smooth-cut windows and a ring.

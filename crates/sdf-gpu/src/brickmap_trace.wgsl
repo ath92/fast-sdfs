@@ -399,9 +399,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             + params.right.xyz * ((uv.x * 2.0 - 1.0) * tan_half * aspect)
             + params.up.xyz * ((1.0 - uv.y * 2.0) * tan_half),
     );
-    let hit = trace(params.eye.xyz, dir);
+    var hit = trace(params.eye.xyz, dir);
     let debug = params.resolution.z;
     var color = background(dir);
+    if (hit.hit) {
+        let exact = trace_exact(params.eye.xyz, dir);
+        if (exact.hit) {
+            hit = exact;
+        }
+    }
     if (hit.hit) {
         if (debug == 0u) {
             color = shade(hit.normal);
