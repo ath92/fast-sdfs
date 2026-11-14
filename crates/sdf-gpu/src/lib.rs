@@ -10,6 +10,9 @@ use sdf_core::{Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile
 
 pub const MAX_REGS: u32 = 128;
 
+mod dense;
+pub use dense::DenseRenderer;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct GpuInstr {
@@ -121,9 +124,14 @@ impl GpuTeacher {
         if width == 0 || height == 0 {
             return Err("GPU teacher size must be non-zero".to_string());
         }
+        let source = format!(
+            "{}\n{}",
+            include_str!("tape_eval.wgsl"),
+            include_str!("teacher.wgsl")
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-teacher"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("teacher.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -541,7 +549,7 @@ impl GpuTeacher {
     }
 }
 
-fn create_gbuffer_texture(
+pub(crate) fn create_gbuffer_texture(
     device: &wgpu::Device,
     width: u32,
     height: u32,
@@ -563,7 +571,7 @@ fn create_gbuffer_texture(
     })
 }
 
-fn create_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+pub(crate) fn create_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("sdf-teacher-output"),
         size: wgpu::Extent3d {
@@ -622,7 +630,7 @@ fn create_bind_group(
     })
 }
 
-fn create_instr_buffer(
+pub(crate) fn create_instr_buffer(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     tape: &Tape,
@@ -655,7 +663,11 @@ fn create_instr_buffer(
     Ok(buffer)
 }
 
-fn create_const_buffer(device: &wgpu::Device, queue: &wgpu::Queue, tape: &Tape) -> wgpu::Buffer {
+pub(crate) fn create_const_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    tape: &Tape,
+) -> wgpu::Buffer {
     let mut constants: Vec<f32> = tape.constants().iter().map(|&v| v as f32).collect();
     if constants.is_empty() {
         constants.push(0.0);

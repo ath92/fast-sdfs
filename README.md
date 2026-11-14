@@ -10,6 +10,7 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 
 - **Portable core** (`sdf-core`): primitives, CSG, smooth ops, transforms, finite repeat, offset/shell, conservative AABBs, Lipschitz bounds.
 - **SSA tape compiler** with register reuse and a validating f64 evaluator.
+- **Dense-grid v0** (`sdf-gpu`): 3D R32F bake, trilinear traversal, and optional exact tape refine.
 - **G-buffer + metrics harness**: one-pass hit/depth/normal capture plus PSNR, SSIM, hit IoU, depth/normal percentiles, deterministic baselines, and a performance HUD.
 - **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
@@ -21,7 +22,7 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 ## Try it
 
 ```bash
-# All tests (37 tests; GPU parity requires Metal)
+# All tests (41 tests; GPU parity requires Metal)
 cargo test --workspace
 
 # CPU smoke gate (fmt/clippy/tests without GPU parity/wasm/reference render)
@@ -165,7 +166,7 @@ The UI snapshot is **documentation only**. Verification never compares UI frames
 ## Layout
 
 - `crates/sdf-core/` — portable core: math/AABBs, primitives, CSG graph, tape compiler/evaluator, golden scenes, CPU renderer.
-- `crates/sdf-gpu/` — WGSL tape interpreter, compute-shader teacher, headless readback, 720p benchmark.
+- `crates/sdf-gpu/` — WGSL tape interpreter, compute-shader teacher, dense-grid v0, headless readback, benchmarks.
 - `crates/sdf-cli/` — headless CPU/GPU renderer and scene presets.
 - `crates/sdf-harness/` — image/G-buffer metrics and deterministic baseline hashes.
 - `crates/sdf-app/` — native `wgpu` + `egui` shell with CPU/GPU backend toggle, debug views, and UI snapshot readback.
@@ -201,7 +202,7 @@ Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and rend
 | 0 — core, CPU reference, app shell | ✅ |
 | 1 — GPU teacher, debug views, 23 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
-| 3 — dense grid v0 | next |
+| 3 — dense grid v0 | 🚧 core + 1k scene + initial sweep done; full sweep/crossover next |
 | 4 — brickmap core | pending |
 | 5 — incremental updates | pending |
 | 6 — complex CSG scaling | pending |
@@ -222,11 +223,29 @@ For this sandbox:
 CARGO_HOME="$PWD/.cargo-home" CARGO_NET_OFFLINE=true cargo test --workspace
 ```
 
-## Next: Phase 3
+## Phase 3: dense grid v0
 
-Phase 2 is complete: G-buffer capture, metrics, deterministic correctness and performance baselines, difference visualization, and the app HUD.
+Core is in place: a 3D R32F bake, trilinear traversal, optional exact tape refine, a 1k-primitive benchmark scene, and an initial sweep.
 
-Phase 3 starts with a 1k-primitive scaling scene, then dense-grid v0 at 128³–512³, measured with the §8.6 protocol.
+```bash
+cargo run -p sdf-gpu --example dense_measure --release
+```
+
+Initial results (Apple M4 Pro, 640×360 render, exact refine on):
+
+| Scene | Res | Bake | Render | Memory |
+|---|---:|---:|---:|---:|
+| `csg` | 256³ | 31.5 ms | 7.7 ms | 67 MB |
+| `csg` | 512³ | 252 ms | 7.7 ms | 537 MB |
+| `smooth_cut` | 256³ | 39.2 ms | 12.7 ms | 67 MB |
+| `smooth_gear` | 256³ | 134 ms | 33.0 ms | 67 MB |
+| `repeat_lattice` | 256³ | 29.1 ms | 15.1 ms | 67 MB |
+| `menger2` | 64³ | 68 ms | 1996 ms | 1 MB |
+| `1k_spheres` | 64³ | 73 ms | 3345 ms | 1 MB |
+
+R16F is not a storage-texture format, so v0 uses R32F (4 bytes/voxel); 512³ already exceeds the 512 MB budget. Quality at 256³: sphere PSNR 40.9 dB / IoU 0.993 / depth p95 0.017 / normal p95 0.98°; repeat lattice PSNR 31.8 dB / IoU 0.980 / normal p95 3.24°.
+
+Remaining Phase 3 work: run the full scene/resolution sweep, record quality against the teacher at every point, and document the dense crossover.
 
 ## License
 

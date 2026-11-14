@@ -835,7 +835,7 @@ Phase 3 is a measurement phase. It should answer "where does dense break?" with 
 
 | Axis | Values | Notes |
 |---|---|---|
-| Dense resolution | 128³, 256³, 384³, 512³ | R16F, trilinear; 512³ is 256 MiB of raw samples |
+| Dense resolution | 128³, 256³, 384³, 512³ | R32F, trilinear; 512³ is 512 MiB of raw samples (R16F is not a storage format) |
 | Exact refine | off / on | Separates grid quality from hit refinement |
 | Output | 1280×720, 1920×1080 (dense); 640×360 teacher reference for larger scenes | 160×120 is parity-only |
 | Scenes | the list above + the 1k scene | 10k/100k are Phase 6 |
@@ -915,10 +915,13 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 3 — Dense grid v0 (2 weeks)
 
-- Bake 128³/256³/384³/512³; R16F; optional min-mip.
+**Status: in progress (2026-11-14).** Dense v0 is implemented in `sdf-gpu`: bake into a 3D R32F storage texture, trilinear traversal, optional exact tape refine, and CPU readback. A 1k-primitive scene (`sdf_core::thousand_spheres`) and an initial sweep are in place.
+
+- Bake 128³/256³/384³/512³; R32F (R16F is not a storage-texture format); optional min-mip.
 - Traversal + optional exact refine.
-- The finite `Repeat` node is in place; add a 1k-primitive scaling scene. 10k/100k wait for Phase 6 culling. Compare quality to the teacher at a feasible reference resolution and measure dense at 720p/1080p.
+- 1k-primitive scaling scene; 10k/100k wait for Phase 6 culling. Compare quality to the teacher at a feasible reference resolution and measure dense at 720p/1080p.
 - **Measurements:** bake time, memory, frame p50/p95, and quality metrics across the resolution sweep (see §8.6).
+- **Remaining:** full scene/resolution quality sweep, teacher comparison at every point, and the documented dense crossover.
 - **Done:** parity at 256³; a measured crossover point and a clear answer on where dense breaks.
 
 ### Phase 4 — Brickmap core (3–4 weeks)

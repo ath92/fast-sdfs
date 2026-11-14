@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bench;
 pub mod error;
 pub mod gbuffer;
 pub mod golden;
@@ -22,6 +23,7 @@ pub mod render;
 pub mod scene;
 pub mod tape;
 
+pub use bench::thousand_spheres;
 pub use error::{CompileError, SceneError, TapeError};
 pub use gbuffer::GBuffer;
 pub use golden::{GOLDEN_COUNT, golden_scenes};
