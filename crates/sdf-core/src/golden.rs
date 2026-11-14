@@ -11,7 +11,7 @@ use crate::math::Vec3;
 use crate::presets::Preset;
 use crate::scene::Node;
 
-pub const GOLDEN_COUNT: usize = 22;
+pub const GOLDEN_COUNT: usize = 23;
 
 pub fn golden_scenes() -> Vec<(&'static str, Node)> {
     vec![
@@ -29,6 +29,7 @@ pub fn golden_scenes() -> Vec<(&'static str, Node)> {
         ("menger2", menger(2, 1.85)),
         ("thin_shell", thin_shell()),
         ("lattice_smooth", lattice_smooth()),
+        ("repeat_lattice", repeat_lattice()),
         ("smooth_ring", smooth_ring()),
         ("nonuniform", nonuniform()),
         ("trefoil_knot", trefoil_knot()),
@@ -239,6 +240,13 @@ fn lattice_smooth() -> Node {
     let lattice = smooth_union_all(cells, 0.12);
     let lattice = Node::smooth_difference(lattice, Node::sphere(0.5), 0.1);
     Node::smooth_union(lattice, Node::rotate_x(1.1, Node::torus(0.95, 0.08)), 0.1)
+}
+
+/// A 3x3x3 sphere lattice from one finite `Repeat` node, with a cavity and ring.
+fn repeat_lattice() -> Node {
+    let lattice = Node::repeat(Vec3::splat(1.0), [3, 3, 3], Node::sphere(0.3));
+    let lattice = Node::smooth_difference(lattice, Node::sphere(0.8), 0.1);
+    Node::smooth_union(lattice, Node::rotate_x(1.1, Node::torus(1.45, 0.06)), 0.08)
 }
 
 /// A ring with six smooth-subtracted scallops and a blended hub.

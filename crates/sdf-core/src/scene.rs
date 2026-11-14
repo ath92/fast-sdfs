@@ -47,6 +47,15 @@ pub enum Node {
         child: Box<Node>,
         thickness: f64,
     },
+    /// A finite grid of copies, centered on the origin.
+    ///
+    /// The child must fit inside `±cell/2` on every axis when any count is
+    /// greater than one, so the nearest-copy lookup is exact.
+    Repeat {
+        cell: Vec3,
+        count: [u32; 3],
+        child: Box<Node>,
+    },
 }
 
 impl Node {
@@ -158,6 +167,14 @@ impl Node {
         }
     }
 
+    pub fn repeat(cell: Vec3, count: [u32; 3], child: Node) -> Self {
+        Self::Repeat {
+            cell,
+            count,
+            child: Box::new(child),
+        }
+    }
+
     pub fn eval(&self, p: Vec3) -> f64 {
         match self {
             Self::Primitive(primitive) => primitive.eval(p),
@@ -176,6 +193,11 @@ impl Node {
             Self::SmoothDifference { a, b, k } => smooth_max(a.eval(p), -b.eval(p), *k),
             Self::Offset { child, distance } => child.eval(p) - distance,
             Self::Shell { child, thickness } => child.eval(p).abs() - thickness,
+            Self::Repeat { cell, count, child } => child.eval(Vec3::new(
+                repeat_coordinate(p.x, cell.x, count[0]),
+                repeat_coordinate(p.y, cell.y, count[1]),
+                repeat_coordinate(p.z, cell.z, count[2]),
+            )),
         }
     }
 
@@ -203,6 +225,19 @@ impl Node {
                 }
             }
             Self::Shell { child, thickness } => child.aabb().expand(*thickness),
+            Self::Repeat { cell, count, child } => {
+                let child = child.aabb();
+                let half = Vec3::new(
+                    (count[0] as f64 - 1.0) * 0.5,
+                    (count[1] as f64 - 1.0) * 0.5,
+                    (count[2] as f64 - 1.0) * 0.5,
+                );
+                let offset = Vec3::new(half.x * cell.x, half.y * cell.y, half.z * cell.z);
+                Aabb {
+                    min: child.min - offset,
+                    max: child.max + offset,
+                }
+            }
         }
     }
 
@@ -226,6 +261,7 @@ impl Node {
             | Self::SmoothIntersection { a, b, .. }
             | Self::SmoothDifference { a, b, .. } => a.lipschitz().max(b.lipschitz()),
             Self::Offset { child, .. } | Self::Shell { child, .. } => child.lipschitz(),
+            Self::Repeat { child, .. } => child.lipschitz(),
         }
     }
 
@@ -292,6 +328,33 @@ impl Node {
                 }
                 child.validate_depth(depth + 1)
             }
+            Self::Repeat { cell, count, child } => {
+                if !cell.is_finite() || cell.min_element() <= 0.0 {
+                    return Err(SceneError::RepeatCell(*cell));
+                }
+                if count.contains(&0) {
+                    return Err(SceneError::RepeatCount(*count));
+                }
+                child.validate_depth(depth + 1)?;
+
+                // The nearest-copy lookup is exact only when a copy cannot
+                // cross into a neighboring cell.
+                if count.iter().any(|&n| n > 1) {
+                    let half = *cell * 0.5;
+                    let bounds = child.aabb();
+                    let fits = bounds.is_finite()
+                        && bounds.min.x >= -half.x - 1e-9
+                        && bounds.min.y >= -half.y - 1e-9
+                        && bounds.min.z >= -half.z - 1e-9
+                        && bounds.max.x <= half.x + 1e-9
+                        && bounds.max.y <= half.y + 1e-9
+                        && bounds.max.z <= half.z + 1e-9;
+                    if !fits {
+                        return Err(SceneError::RepeatBounds(*cell));
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -307,6 +370,7 @@ impl Node {
             | Self::SmoothIntersection { a, b, .. }
             | Self::SmoothDifference { a, b, .. } => 1 + a.node_count() + b.node_count(),
             Self::Offset { child, .. } | Self::Shell { child, .. } => 1 + child.node_count(),
+            Self::Repeat { child, .. } => 1 + child.node_count(),
         }
     }
 
@@ -322,6 +386,22 @@ impl Node {
             | Self::SmoothIntersection { a, b, .. }
             | Self::SmoothDifference { a, b, .. } => a.primitive_count() + b.primitive_count(),
             Self::Offset { child, .. } | Self::Shell { child, .. } => child.primitive_count(),
+            Self::Repeat { count, child, .. } => {
+                let copies = count
+                    .iter()
+                    .fold(1usize, |acc, &n| acc.saturating_mul(n as usize));
+                child.primitive_count().saturating_mul(copies)
+            }
         }
     }
+}
+
+/// Map a world coordinate onto the nearest copy of a finite repeat.
+fn repeat_coordinate(value: f64, cell: f64, count: u32) -> f64 {
+    if count <= 1 {
+        return value;
+    }
+    let half = (count as f64 - 1.0) * 0.5;
+    let nearest = ((value / cell) + 0.5).floor().clamp(-half, half);
+    value - nearest * cell
 }

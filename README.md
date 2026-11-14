@@ -8,19 +8,19 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 
 ## What works
 
-- **Portable core** (`sdf-core`): primitives, CSG, smooth ops, transforms, offset/shell, conservative AABBs, Lipschitz bounds.
+- **Portable core** (`sdf-core`): primitives, CSG, smooth ops, transforms, finite repeat, offset/shell, conservative AABBs, Lipschitz bounds.
 - **SSA tape compiler** with register reuse and a validating f64 evaluator.
 - **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
 - **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit.
-- **Twenty-two golden scenes** used by CPU/GPU parity tests.
+- **Twenty-three golden scenes** used by CPU/GPU parity tests.
 - **Native app** (`sdf-app`): CPU/GPU backend toggle, debug-view picker, camera sliders, in-app UI snapshots.
 - **Portability guardrails**: wasm32 check for the core, naga WGSL validation, native-API scan; not a verification tier.
 
 ## Try it
 
 ```bash
-# All tests (21 tests; GPU parity requires Metal)
+# All tests (26 tests; GPU parity requires Metal)
 cargo test --workspace
 
 # CPU smoke gate (fmt/clippy/tests without GPU parity/wasm/reference render)
@@ -67,9 +67,9 @@ CLI options: `--scene`, `--backend cpu|gpu`, `--debug shaded|depth|normal|steps|
 
 ![Golden scenes](artifacts/golden_scenes.png)
 
-Twenty-two committed scenes: sphere, box, torus, CSG, smooth blob, smooth cut, smooth intersection, smooth gear, sculpted block, drilled block, Menger sponge at two levels, thin shell, blended lattice, scalloped ring, non-uniform scale, trefoil knot, tunnel maze, orb cluster, shell cage, scaled rings, and a spiral tower. They are defined in `sdf-core/src/golden.rs` and exercised by CPU/GPU parity tests.
+Twenty-three committed scenes: sphere, box, torus, CSG, smooth blob, smooth cut, smooth intersection, smooth gear, sculpted block, drilled block, Menger sponge at two levels, thin shell, blended lattice, finite repeat lattice, scalloped ring, non-uniform scale, trefoil knot, tunnel maze, orb cluster, shell cage, scaled rings, and a spiral tower. They are defined in `sdf-core/src/golden.rs` and exercised by CPU/GPU parity tests.
 
-The complex cases stress long smooth-union chains (a 72-bead trefoil), a 400-cube Menger level 2 (16,306 tape instructions), a 20-tunnel perforated block, a 96-sphere orb, a thin shell with windows, composed non-uniform scale (Lipschitz 2.0), and a spiral tower with smooth-min tread fillets. The simple primitives remain as baselines.
+The complex cases stress long smooth-union chains (a 72-bead trefoil), a 400-cube Menger level 2 (16,306 tape instructions), a 20-tunnel perforated block, a 96-sphere orb, a thin shell with windows, composed non-uniform scale (Lipschitz 2.0), a 27-copy finite repeat lattice (84 tape instructions), and a spiral tower with smooth-min tread fillets. The simple primitives remain as baselines.
 
 This contact sheet uses 426×320 thumbnails so it stays readable. It is not the verification resolution; individual scenes can be rendered at 1280×720, 1920×1080, or higher.
 
@@ -87,7 +87,7 @@ Top-left: depth. Top-right: normals. Bottom-left: step count. Bottom-right: hit/
 
 Verification runs on the reference Apple Silicon/Metal Mac. There is no CPU-only or software-rasterizer verification pipeline; the f64 CPU renderer is an oracle for pointwise checks, not a separate tier.
 
-- Metal GPU vs CPU oracle at 160×120: **mean absolute difference 0.00/255** on all twenty-two golden scenes (same algorithm, f32 GPU vs f64 CPU, gamma-encoded RGBA8 output).
+- Metal GPU vs CPU oracle at 160×120: **mean absolute difference 0.00/255** on all twenty-three golden scenes (same algorithm, f32 GPU vs f64 CPU, gamma-encoded RGBA8 output).
 - 1280×720 CSG, 90 tape instructions, M1 Max: **~20.5 ms/frame (~49 fps)**.
 - 1920×1080 CSG: **~50 ms/frame (~20 fps)**.
 - 1920×1080 `smooth_cut`, 126 instructions: **~70 ms/frame (~14 fps)**.
@@ -131,7 +131,7 @@ The UI snapshot is **documentation only**. Verification never compares UI frames
 
 - **CPU:** `sdf-cli` / `sdf_core::render` writes a pure RGB PPM. No egui, no window.
 - **GPU:** `sdf-cli --backend gpu` renders to an offscreen `rgba8unorm` texture and reads it back. No UI.
-- **Parity:** `sdf-gpu/tests/teacher.rs` compares CPU and Metal GPU RGB buffers across the twenty-two golden scenes; it hard-fails if no Metal adapter is available.
+- **Parity:** `sdf-gpu/tests/teacher.rs` compares CPU and Metal GPU RGB buffers across the twenty-three golden scenes; it hard-fails if no Metal adapter is available.
 - The app’s `Save UI snapshot` path is deliberately separate and is not used by the harness.
 
 ## Layout
@@ -157,7 +157,7 @@ The tape is uploaded as an array of `{op, dst, a, b, imm}` records plus a consta
 
 ### Golden scenes
 
-Twenty-two scenes in `sdf-core/src/golden.rs`; all validate, compile, and render on CPU. `sdf-gpu/tests/teacher.rs` renders each on CPU and GPU and compares RGB buffers.
+Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and render on CPU. `sdf-gpu/tests/teacher.rs` renders each on CPU and GPU and compares RGB buffers.
 
 ### Portability guardrails
 
@@ -170,7 +170,7 @@ Twenty-two scenes in `sdf-core/src/golden.rs`; all validate, compile, and render
 | Phase | Status |
 |---|---|
 | 0 — core, CPU reference, app shell | ✅ |
-| 1 — GPU teacher, debug views, 22 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
+| 1 — GPU teacher, debug views, 23 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
 | 2 — harness (image/G-buffer diff, perf baselines) | next |
 | 3 — dense grid v0 | pending |
 | 4 — brickmap core | pending |

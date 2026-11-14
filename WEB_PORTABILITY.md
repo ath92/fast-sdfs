@@ -135,8 +135,8 @@ Add these early; they are cheap and catch drift before it becomes a port:
 - A limits test that asserts the plan’s constants: atlas ≤512³, workgroup ≤256, storage buffers/stage ≤8, single buffer ≤128 MiB, 3D textures ≤2048. ⏳ with the GPU resource layer.
 - A grep/lint for `std::thread`, `std::fs`, `std::time::Instant`, `std::process` in core crates; allow only in `sdf-platform-native`. ✅ Phase 0 (`ci/gate.sh`).
 - Once the renderer runs: a headless Chrome/Playwright WebGPU smoke test at low resolution. ⏳ later.
-- Golden images on the reference Apple Silicon/Metal Mac. ✅ native CPU/GPU parity on 22 golden scenes (Phase 1); browser later.
-- GPU parity test: CPU vs GPU RGB across the 22 golden scenes on Metal; a missing adapter is a configuration error for verification, not a supported skip. ✅ Phase 1.
+- Golden images on the reference Apple Silicon/Metal Mac. ✅ native CPU/GPU parity on 23 golden scenes (Phase 1); browser later.
+- GPU parity test: CPU vs GPU RGB across the 23 golden scenes on Metal; a missing adapter is a configuration error for verification, not a supported skip. ✅ Phase 1.
 
 ---
 

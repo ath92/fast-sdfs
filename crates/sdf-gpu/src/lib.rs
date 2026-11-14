@@ -621,6 +621,7 @@ mod tests {
             (SmoothMin, 14),
             (SmoothMax, 15),
             (Copy, 16),
+            (Floor, 17),
         ];
         for (op, value) in expected {
             assert_eq!(op as u32, value);

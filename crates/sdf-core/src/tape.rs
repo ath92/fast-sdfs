@@ -34,6 +34,7 @@ pub enum Op {
     SmoothMin,
     SmoothMax,
     Copy,
+    Floor,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +123,7 @@ impl Tape {
                     )
                 }
                 Op::Copy => regs[dst] = regs[ins.a as usize],
+                Op::Floor => regs[dst] = regs[ins.a as usize].floor(),
             }
         }
 
@@ -186,7 +188,7 @@ impl Tape {
                         check_imm(ins.imm)?;
                     }
                 }
-                Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Copy => {
+                Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Copy | Op::Floor => {
                     check_reg(ins.a)?;
                     check_defined(ins.a)?;
                 }
@@ -347,7 +349,8 @@ pub fn compile(scene: &Node) -> Result<Tape, CompileError> {
     let mut compiler = Compiler {
         builder: TapeBuilder::new()?,
     };
-    let output = compiler.node(scene, Mat4::IDENTITY)?;
+    let point = compiler.builder.inputs();
+    let output = compiler.node(scene, Mat4::IDENTITY, point)?;
     compiler.builder.finish(output)
 }
 
@@ -356,25 +359,25 @@ struct Compiler {
 }
 
 impl Compiler {
-    fn node(&mut self, node: &Node, ctx: Mat4) -> Result<Reg, CompileError> {
+    fn node(&mut self, node: &Node, ctx: Mat4, point: [Reg; 3]) -> Result<Reg, CompileError> {
         match node {
             Node::Primitive(primitive) => {
-                let q = self.transform_point(&ctx)?;
+                let q = self.primitive_point(&ctx, point)?;
                 self.primitive(primitive, q)
             }
             Node::Transform { transform, child } => {
                 let inv = transform.to_mat4().inverse();
                 // child_world_to_local = inverse(local_to_world) * parent_world_to_local
-                self.node(child, inv * ctx)
+                self.node(child, inv * ctx, point)
             }
             Node::Union(children) => {
                 let mut iter = children.iter();
                 let first = iter
                     .next()
                     .ok_or(CompileError::Scene(SceneError::EmptyCsg("union")))?;
-                let mut acc = self.node(first, ctx)?;
+                let mut acc = self.node(first, ctx, point)?;
                 for child in iter {
-                    let r = self.node(child, ctx)?;
+                    let r = self.node(child, ctx, point)?;
                     acc = self.builder.binary(Op::Min, acc, r)?;
                 }
                 Ok(acc)
@@ -384,43 +387,64 @@ impl Compiler {
                 let first = iter
                     .next()
                     .ok_or(CompileError::Scene(SceneError::EmptyCsg("intersection")))?;
-                let mut acc = self.node(first, ctx)?;
+                let mut acc = self.node(first, ctx, point)?;
                 for child in iter {
-                    let r = self.node(child, ctx)?;
+                    let r = self.node(child, ctx, point)?;
                     acc = self.builder.binary(Op::Max, acc, r)?;
                 }
                 Ok(acc)
             }
             Node::Difference { a, b } => {
-                let a = self.node(a, ctx)?;
-                let b = self.node(b, ctx)?;
+                let a = self.node(a, ctx, point)?;
+                let b = self.node(b, ctx, point)?;
                 let nb = self.builder.unary(Op::Neg, b)?;
                 self.builder.binary(Op::Max, a, nb)
             }
             Node::SmoothUnion { a, b, k } => {
-                let a = self.node(a, ctx)?;
-                let b = self.node(b, ctx)?;
+                let a = self.node(a, ctx, point)?;
+                let b = self.node(b, ctx, point)?;
                 self.smooth(Op::SmoothMin, a, b, *k)
             }
             Node::SmoothIntersection { a, b, k } => {
-                let a = self.node(a, ctx)?;
-                let b = self.node(b, ctx)?;
+                let a = self.node(a, ctx, point)?;
+                let b = self.node(b, ctx, point)?;
                 self.smooth(Op::SmoothMax, a, b, *k)
             }
             Node::SmoothDifference { a, b, k } => {
-                let a = self.node(a, ctx)?;
-                let b = self.node(b, ctx)?;
+                let a = self.node(a, ctx, point)?;
+                let b = self.node(b, ctx, point)?;
                 let nb = self.builder.unary(Op::Neg, b)?;
                 self.smooth(Op::SmoothMax, a, nb, *k)
             }
             Node::Offset { child, distance } => {
-                let child = self.node(child, ctx)?;
+                let child = self.node(child, ctx, point)?;
                 self.sub_const(child, *distance)
             }
             Node::Shell { child, thickness } => {
-                let child = self.node(child, ctx)?;
+                let child = self.node(child, ctx, point)?;
                 let abs = self.builder.unary(Op::Abs, child)?;
                 self.sub_const(abs, *thickness)
+            }
+            Node::Repeat { cell, count, child } => {
+                // The repeat cell is defined in the node's local space, so
+                // first map the current point into that space.
+                let p_owned = ctx != Mat4::IDENTITY;
+                let p = if p_owned {
+                    self.transform_point(&ctx, point)?
+                } else {
+                    point
+                };
+                let q = self.repeat_point(p, *cell, *count)?;
+                let result = self.node(child, Mat4::IDENTITY, q);
+                for reg in q {
+                    self.builder.free(reg);
+                }
+                if p_owned {
+                    for reg in p {
+                        self.builder.free(reg);
+                    }
+                }
+                result
             }
         }
     }
@@ -430,25 +454,92 @@ impl Compiler {
         self.builder.binary_imm(op, a, b, imm)
     }
 
-    fn transform_point(&mut self, ctx: &Mat4) -> Result<[Reg; 3], CompileError> {
-        let [ix, iy, iz] = self.builder.inputs();
+    /// Prepare the point registers for a primitive.
+    ///
+    /// Pinned input registers can be shared by every sibling. Registers
+    /// produced by a repeat must be copied because the primitive consumes its
+    /// inputs and the siblings still need the original point.
+    fn primitive_point(&mut self, ctx: &Mat4, point: [Reg; 3]) -> Result<[Reg; 3], CompileError> {
         if *ctx == Mat4::IDENTITY {
-            return Ok([ix, iy, iz]);
+            if point.iter().all(|&reg| reg < 3) {
+                return Ok(point);
+            }
+            return Ok([
+                self.builder.copy(point[0])?,
+                self.builder.copy(point[1])?,
+                self.builder.copy(point[2])?,
+            ]);
         }
 
+        self.transform_point(ctx, point)
+    }
+
+    fn transform_point(&mut self, ctx: &Mat4, point: [Reg; 3]) -> Result<[Reg; 3], CompileError> {
+        if *ctx == Mat4::IDENTITY {
+            return Ok(point);
+        }
+
+        let [px, py, pz] = point;
         let x = self.linear_combine(
-            &[(ctx.x_axis.x, ix), (ctx.y_axis.x, iy), (ctx.z_axis.x, iz)],
+            &[(ctx.x_axis.x, px), (ctx.y_axis.x, py), (ctx.z_axis.x, pz)],
             ctx.w_axis.x,
         )?;
         let y = self.linear_combine(
-            &[(ctx.x_axis.y, ix), (ctx.y_axis.y, iy), (ctx.z_axis.y, iz)],
+            &[(ctx.x_axis.y, px), (ctx.y_axis.y, py), (ctx.z_axis.y, pz)],
             ctx.w_axis.y,
         )?;
         let z = self.linear_combine(
-            &[(ctx.x_axis.z, ix), (ctx.y_axis.z, iy), (ctx.z_axis.z, iz)],
+            &[(ctx.x_axis.z, px), (ctx.y_axis.z, py), (ctx.z_axis.z, pz)],
             ctx.w_axis.z,
         )?;
         Ok([x, y, z])
+    }
+
+    /// Build `p - clamp(floor(p/cell + 0.5), -half, half) * cell` per axis.
+    fn repeat_point(
+        &mut self,
+        p: [Reg; 3],
+        cell: Vec3,
+        count: [u32; 3],
+    ) -> Result<[Reg; 3], CompileError> {
+        let cells = [cell.x, cell.y, cell.z];
+        let mut q = [0; 3];
+
+        for axis in 0..3 {
+            let n = count[axis];
+            if n <= 1 {
+                // Still copy so the returned point is owned by this repeat.
+                q[axis] = self.builder.copy(p[axis])?;
+                continue;
+            }
+
+            let half = (n as f64 - 1.0) * 0.5;
+            let cell_reg = self.builder.const_reg(cells[axis])?;
+            let scaled = self.builder.emit(Op::Div, p[axis], cell_reg, 0)?;
+            self.builder.free(cell_reg);
+
+            let shifted = self.add_const(scaled, 0.5)?;
+            let floored = self.builder.unary(Op::Floor, shifted)?;
+            let clamped = self.clamp_const(floored, -half, half)?;
+
+            let cell_reg = self.builder.const_reg(cells[axis])?;
+            let offset = self.builder.emit(Op::Mul, clamped, cell_reg, 0)?;
+            self.builder.free(clamped);
+            self.builder.free(cell_reg);
+
+            let coord = self.builder.emit(Op::Sub, p[axis], offset, 0)?;
+            self.builder.free(offset);
+            q[axis] = coord;
+        }
+
+        Ok(q)
+    }
+
+    fn clamp_const(&mut self, value: Reg, lo: f64, hi: f64) -> Result<Reg, CompileError> {
+        let lo_reg = self.builder.const_reg(lo)?;
+        let maxed = self.builder.binary(Op::Max, value, lo_reg)?;
+        let hi_reg = self.builder.const_reg(hi)?;
+        self.builder.binary(Op::Min, maxed, hi_reg)
     }
 
     fn linear_combine(&mut self, terms: &[(f64, Reg)], constant: f64) -> Result<Reg, CompileError> {
@@ -457,11 +548,14 @@ impl Compiler {
             if coefficient == 0.0 {
                 continue;
             }
+            // Keep `reg` alive: the same point is used by the other axes.
             let term = if coefficient == 1.0 {
-                self.builder.copy(reg)?
+                self.builder.emit(Op::Copy, reg, 0, 0)?
             } else {
                 let c = self.builder.const_reg(coefficient)?;
-                self.builder.binary(Op::Mul, reg, c)?
+                let product = self.builder.emit(Op::Mul, reg, c, 0)?;
+                self.builder.free(c);
+                product
             };
             acc = Some(match acc {
                 None => term,

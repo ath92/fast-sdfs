@@ -315,9 +315,9 @@ The v1 question is not only which ops are useful, but which ops can supply a **c
 | Repetition | finite `Repeat` node (explicit cell/count/clip region) | — (infinite repetition not planned) | Finite AABB is required for baking. |
 | Displacement / noise | not in v1 | bounded displacement with a declared `L`; unbounded = `exact_only` | Displacement breaks the 1-Lipschitz assumption and can defeat conservative baking. |
 
-**Repeat decision.** Use a finite `Repeat` node with cell size/count and a clip region: one tape, finite bounds, needs `mod`/clamp instructions. Author-time unrolling is rejected because tape length grows with copy count and does not scale to 10k. Infinite domain repetition is out of scope for v1.
+**Repeat decision.** Use a finite `Repeat` node with cell size/count and a clip region: one tape, finite bounds, needs `floor`/clamp instructions. Author-time unrolling is rejected because tape length grows with copy count and does not scale to 10k. Infinite domain repetition is out of scope for v1.
 
-The current core has no `Repeat` node; `lattice_smooth` unrolls 27 copies. The finite node is a v1 prerequisite and should land before Phase 3 baking measurements.
+The finite `Repeat` node is implemented in `sdf-core`; `repeat_lattice` exercises it, while `lattice_smooth` remains an unrolled comparison case.
 
 **Displacement options.** (1) Defer until after the brickmap (recommended). (2) Bounded displacement with a declared maximum gradient: bakeable only at higher resolution and with exact refine. (3) Unbounded noise: teacher-only (`exact_only`), no brickmap acceleration.
 
@@ -332,7 +332,7 @@ enum Op {
     InputX, InputY, InputZ,
     Const(u32),           // index into constant pool
     Add, Sub, Mul, Div, Neg,
-    Abs, Sqrt, Square, Exp, Log,
+    Abs, Sqrt, Square, Floor, Exp, Log,
     Sin, Cos, Atan2,
     Min, Max,
     SmoothMin(u32),       // blend radius in constant pool
@@ -371,7 +371,7 @@ Track a conservative `L` per node:
 | Non-uniform scale `(sx,sy,sz)` | `child L / min(|sx|,|sy|,|sz|)` |
 | Union / intersection / difference | `max(L_a, L_b)` |
 | Smooth min/max with radius `k` | `max(L_a, L_b)` (the standard soft-min is 1-Lipschitz; verify per implementation) |
-| Repeat (domain repetition) | child `L` (locally an isometry) |
+| Finite repeat (translations) | child `L` (a translation is an isometry) |
 | Twist/bend | `1 + max_angle × radius` bound |
 | Displacement `d + a·noise` | `1 + a × max(abs(∇noise))` (or mark unbakeable) |
 
@@ -393,7 +393,7 @@ AABBs must be conservative:
 - Difference: AABB of the left child (the cutter can only remove material).
 - Smooth ops: expand by the blend radius (and a small epsilon).
 - Shell/offset: expand by the shell thickness/offset distance.
-- Repeat: the repeated domain clipped to the scene bounds; if unbounded, mark `exact_only` or restrict to an explicit domain.
+- Repeat: the finite repeated domain (explicit cell/count); unbounded repetition is not supported in v1.
 - Displacement: expand by amplitude.
 
 **The surface is contained in the union of all primitive AABBs expanded by blend/displacement/shell margins.** This is the basis for conservative candidate bricks (§5.6).
@@ -827,7 +827,7 @@ Phase 3 is a measurement phase. It should answer "where does dense break?" with 
 
 **Inputs**
 
-- Golden scenes that isolate failure modes: `csg` (hard edges), `smooth_blob` (smooth blends), `thin_shell` (sub-voxel features), `smooth_maze` (many holes), `menger2` (high surface area, 400 primitives), `lattice_smooth` (repeated structure), `scaled_rings` (non-uniform Lipschitz).
+- Golden scenes that isolate failure modes: `csg` (hard edges), `smooth_blob` (smooth blends), `thin_shell` (sub-voxel features), `smooth_maze` (many holes), `menger2` (high surface area, 400 primitives), `lattice_smooth` and `repeat_lattice` (repeated structure), `scaled_rings` (non-uniform Lipschitz).
 - A 1k-primitive scaling scene (e.g., a compact lattice or cluster) to expose O(P) bake cost. Dense v0 has no per-brick culling, so 10k/100k belong in Phase 6; measuring them here would only measure tape cost, not the grid.
 - Fixed camera, lighting, and shading from the Metal harness. No UI and no thumbnails in the metric path.
 
@@ -896,12 +896,12 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 1 — Teacher renderer (2–3 weeks)
 
-**Status: complete (2026-10-18; golden set expanded to 22 scenes on 2026-11-14), except material IDs/material tape (deferred to Phase 7).** Implemented in `sdf-gpu` and wired into the app: WGSL tape interpreter, compute-shader sphere tracing, tetrahedral normals, clay lighting, CPU/GPU parity, twenty-two committed golden scenes, debug views, and a 1280×720 benchmark.
+**Status: complete (2026-10-18; golden set expanded to 23 scenes on 2026-11-14), except material IDs/material tape (deferred to Phase 7).** Implemented in `sdf-gpu` and wired into the app: WGSL tape interpreter, compute-shader sphere tracing, tetrahedral normals, clay lighting, CPU/GPU parity, twenty-three committed golden scenes, debug views, and a 1280×720 benchmark.
 
 - WGSL tape interpreter; sphere tracing; normals; clay lighting. *(Material tape deferred to Phase 7.)*
 - Debug views (steps, depth, normal, hit/miss, SDF). *(Material ID deferred to Phase 7.)*
-- Rust builder + 22 golden scenes (nested smooth unions, smooth intersections, smooth subtraction, sculpted/drilled/lattice/ring cases, 96-sphere clusters, a 400-cube Menger level 2, deep CSG, and non-uniform scale).
-- **Done:** 720p ~49 fps on M1 Max for the CSG preset; GPU vs CPU mean absolute difference 0.00/255 on all 22 golden scenes; 22 golden scenes committed.
+- Rust builder + 23 golden scenes (nested smooth unions, smooth intersections, smooth subtraction, sculpted/drilled/lattice/ring cases, a finite `Repeat` lattice, 96-sphere clusters, a 400-cube Menger level 2, deep CSG, and non-uniform scale).
+- **Done:** 720p ~49 fps on M1 Max for the CSG preset; GPU vs CPU mean absolute difference 0.00/255 on all 23 golden scenes; 23 golden scenes committed.
 
 ### Phase 2 — Harness (1 week)
 
@@ -915,7 +915,7 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 - Bake 128³/256³/384³/512³; R16F; optional min-mip.
 - Traversal + optional exact refine.
-- Add the finite `Repeat` node, then a 1k-primitive scaling scene; 10k/100k wait for Phase 6 culling. Compare quality to the teacher at a feasible reference resolution and measure dense at 720p/1080p.
+- The finite `Repeat` node is in place; add a 1k-primitive scaling scene. 10k/100k wait for Phase 6 culling. Compare quality to the teacher at a feasible reference resolution and measure dense at 720p/1080p.
 - **Measurements:** bake time, memory, frame p50/p95, and quality metrics across the resolution sweep (see §8.6).
 - **Done:** parity at 256³; a measured crossover point and a clear answer on where dense breaks.
 

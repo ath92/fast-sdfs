@@ -3,7 +3,7 @@
 // The tape opcode numbers must match `sdf_core::tape::Op`:
 //   0 InputX, 1 InputY, 2 InputZ, 3 Const,
 //   4 Add, 5 Sub, 6 Mul, 7 Div, 8 Neg, 9 Abs, 10 Sqrt, 11 Square,
-//   12 Min, 13 Max, 14 SmoothMin, 15 SmoothMax, 16 Copy.
+//   12 Min, 13 Max, 14 SmoothMin, 15 SmoothMax, 16 Copy, 17 Floor.
 //
 // This is deliberately an interpreter, not generated code. It is the GPU
 // semantic reference for the fast renderer.
@@ -112,6 +112,9 @@ fn eval_tape(p: vec3<f32>) -> f32 {
             }
             case 16u: {
                 regs[ins.dst] = regs[ins.a];
+            }
+            case 17u: {
+                regs[ins.dst] = floor(regs[ins.a]);
             }
             default: {
             }

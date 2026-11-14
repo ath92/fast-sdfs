@@ -19,6 +19,9 @@ pub enum SceneError {
     BlendRadius(f64),
     Offset(f64),
     ShellThickness(f64),
+    RepeatCell(Vec3),
+    RepeatCount([u32; 3]),
+    RepeatBounds(Vec3),
     EmptyCsg(&'static str),
     TooDeep(usize),
 }
@@ -56,6 +59,24 @@ impl fmt::Display for SceneError {
             }
             Self::Offset(d) => write!(f, "offset distance must be finite, got {d}"),
             Self::ShellThickness(t) => write!(f, "shell thickness must be finite and > 0, got {t}"),
+            Self::RepeatCell(cell) => {
+                write!(
+                    f,
+                    "repeat cell must be finite and > 0 on every axis, got {cell:?}"
+                )
+            }
+            Self::RepeatCount(count) => {
+                write!(
+                    f,
+                    "repeat count must be non-zero on every axis, got {count:?}"
+                )
+            }
+            Self::RepeatBounds(cell) => {
+                write!(
+                    f,
+                    "repeat child must fit inside ±cell/2 when repeating; cell is {cell:?}"
+                )
+            }
             Self::EmptyCsg(op) => write!(f, "{op} needs at least one child"),
             Self::TooDeep(depth) => write!(f, "scene nesting exceeds the {depth}-level limit"),
         }

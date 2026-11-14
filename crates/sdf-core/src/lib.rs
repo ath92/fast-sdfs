@@ -1,7 +1,7 @@
 //! Portable core for a CSG signed-distance-field renderer.
 //!
 //! Phase 0 scope:
-//! - editable CSG scene graph (primitives, booleans, smooth ops, transforms)
+//! - editable CSG scene graph (primitives, booleans, smooth ops, transforms, finite repeat)
 //! - conservative AABBs and Lipschitz bounds
 //! - straight-line SSA tape compiler + f64 evaluator
 //! - CPU reference sphere tracer to PPM
