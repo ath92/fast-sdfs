@@ -22,3 +22,19 @@ fn thousand_sphere_scene_compiles_and_renders() {
     let result = render(&scene, &Camera::default(), &settings).unwrap();
     assert!(result.stats.hits > 0);
 }
+
+#[test]
+fn smooth_union_aabb_does_not_accumulate_blend_radius() {
+    for name in ["orb_cluster", "trefoil_knot"] {
+        let scene = sdf_core::golden_scenes()
+            .into_iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, scene)| scene)
+            .unwrap();
+        let size = scene.aabb().size();
+        assert!(
+            size.max_element() < 4.0,
+            "{name} AABB should stay near the scene, got {size:?}"
+        );
+    }
+}

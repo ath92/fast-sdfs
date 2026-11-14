@@ -123,3 +123,43 @@ fn gpu_dense_grid_handles_repeat_lattice() {
         geometry.normal_p95_degrees
     );
 }
+
+#[test]
+fn gpu_dense_grid_handles_scaled_rings() {
+    let ctx = GpuContext::new_metal().expect("Metal adapter required");
+    let camera = Camera::default();
+    let settings = settings();
+    let scene = scene("scaled_rings");
+
+    let dense = ctx
+        .dense_renderer(&scene, 256, 160, 120, true)
+        .expect("dense renderer");
+    dense.bake().expect("bake");
+    dense
+        .render(&camera, &settings, DebugView::Shaded)
+        .expect("dense render");
+    let dense_frame = dense.read_frame().expect("dense readback");
+    let teacher = ctx
+        .render_scene_gbuffer(&scene, &camera, &settings, DebugView::Shaded)
+        .expect("teacher render");
+
+    let image = compare_images(&dense_frame.image, &teacher.image, 24);
+    let geometry = compare_gbuffers(&dense_frame.gbuffer, &teacher.gbuffer);
+    eprintln!(
+        "dense scaled_rings: psnr={:.1} dB ssim={:.4} iou={:.4} depth p95={:.5} normal p95={:.3}°",
+        image.psnr, image.ssim, geometry.hit_iou, geometry.depth_p95, geometry.normal_p95_degrees
+    );
+
+    assert!(image.psnr > 30.0, "PSNR {:.2}", image.psnr);
+    assert!(geometry.hit_iou > 0.94, "IoU {:.4}", geometry.hit_iou);
+    assert!(
+        geometry.depth_p95 < 0.002,
+        "depth p95 {:.5}",
+        geometry.depth_p95
+    );
+    assert!(
+        geometry.normal_p95_degrees < 1.0,
+        "normal p95 {:.3}°",
+        geometry.normal_p95_degrees
+    );
+}

@@ -252,6 +252,14 @@ fn run() -> Result<(), String> {
             )
             .map_err(|e| format!("dense init failed: {e}"))?;
 
+        let aabb = scene.aabb();
+        println!(
+            "dense grid: min {:?}, extent {:?}; scene AABB {:?}..{:?}",
+            dense.grid_min(),
+            dense.grid_extent(),
+            aabb.min,
+            aabb.max
+        );
         let bake_start = Instant::now();
         dense
             .bake()

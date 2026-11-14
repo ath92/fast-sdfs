@@ -202,31 +202,60 @@ impl Node {
     }
 
     pub fn aabb(&self) -> Aabb {
+        // Expand once by the largest blend radius in the subtree. Expanding at
+        // every nested smooth-union level accumulates O(number of children * k)
+        // and makes bounds useless for baking.
+        self.aabb_no_smooth().expand(self.max_blend_radius())
+    }
+
+    fn max_blend_radius(&self) -> f64 {
+        match self {
+            Self::Primitive(_) => 0.0,
+            Self::Transform { child, .. }
+            | Self::Offset { child, .. }
+            | Self::Shell { child, .. }
+            | Self::Repeat { child, .. } => child.max_blend_radius(),
+            Self::Union(children) | Self::Intersection(children) => children
+                .iter()
+                .map(Node::max_blend_radius)
+                .fold(0.0, f64::max),
+            Self::Difference { a, b } => a.max_blend_radius().max(b.max_blend_radius()),
+            Self::SmoothUnion { a, b, k }
+            | Self::SmoothIntersection { a, b, k }
+            | Self::SmoothDifference { a, b, k } => {
+                k.max(a.max_blend_radius()).max(b.max_blend_radius())
+            }
+        }
+    }
+
+    fn aabb_no_smooth(&self) -> Aabb {
         match self {
             Self::Primitive(primitive) => primitive.aabb(),
-            Self::Transform { transform, child } => child.aabb().transform(&transform.to_mat4()),
+            Self::Transform { transform, child } => {
+                child.aabb_no_smooth().transform(&transform.to_mat4())
+            }
             Self::Union(children) => children
                 .iter()
-                .map(Node::aabb)
+                .map(Node::aabb_no_smooth)
                 .fold(Aabb::empty(), |acc, b| acc.union(&b)),
             Self::Intersection(children) => children
                 .iter()
-                .map(Node::aabb)
+                .map(Node::aabb_no_smooth)
                 .fold(Aabb::infinite(), |acc, b| acc.intersection(&b)),
-            Self::Difference { a, .. } => a.aabb(),
-            Self::SmoothUnion { a, b, k }
-            | Self::SmoothIntersection { a, b, k }
-            | Self::SmoothDifference { a, b, k } => a.aabb().union(&b.aabb()).expand(*k),
+            Self::Difference { a, .. } => a.aabb_no_smooth(),
+            Self::SmoothUnion { a, b, .. }
+            | Self::SmoothIntersection { a, b, .. }
+            | Self::SmoothDifference { a, b, .. } => a.aabb_no_smooth().union(&b.aabb_no_smooth()),
             Self::Offset { child, distance } => {
                 if *distance > 0.0 {
-                    child.aabb().expand(*distance)
+                    child.aabb_no_smooth().expand(*distance)
                 } else {
-                    child.aabb()
+                    child.aabb_no_smooth()
                 }
             }
-            Self::Shell { child, thickness } => child.aabb().expand(*thickness),
+            Self::Shell { child, thickness } => child.aabb_no_smooth().expand(*thickness),
             Self::Repeat { cell, count, child } => {
-                let child = child.aabb();
+                let child = child.aabb_no_smooth();
                 let half = Vec3::new(
                     (count[0] as f64 - 1.0) * 0.5,
                     (count[1] as f64 - 1.0) * 0.5,

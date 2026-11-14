@@ -37,6 +37,7 @@ struct TraceParams {
     grid_extent: [f32; 4],
     grid_res: [u32; 4],
     info: [u32; 4],
+    step_scale: [f32; 4],
 }
 
 /// A dense-grid renderer bound to one tape, grid resolution, and output size.
@@ -60,6 +61,7 @@ pub struct DenseRenderer {
     grid_extent: Vec3,
     output_reg: u32,
     exact_refine: bool,
+    step_scale: f32,
 }
 
 impl DenseRenderer {
@@ -73,9 +75,12 @@ impl DenseRenderer {
         width: u32,
         height: u32,
         exact_refine: bool,
+        step_scale: f32,
     ) -> Result<Self, String> {
-        if resolution == 0 || width == 0 || height == 0 {
-            return Err("dense grid and output sizes must be non-zero".to_string());
+        if resolution < 2 || width == 0 || height == 0 {
+            return Err(
+                "dense grid needs at least 2 samples per axis and non-zero output".to_string(),
+            );
         }
         if !aabb.is_finite() {
             return Err("dense grid requires a finite scene AABB".to_string());
@@ -275,6 +280,7 @@ impl DenseRenderer {
             grid_extent,
             output_reg: tape.output() as u32,
             exact_refine,
+            step_scale,
         })
     }
 
@@ -399,6 +405,7 @@ impl DenseRenderer {
                 u32::from(self.exact_refine),
             ],
             info: [self.output_reg, 0, 0, 0],
+            step_scale: [self.step_scale, 0.0, 0.0, 0.0],
         };
         self.queue
             .write_buffer(&self.trace_params, 0, bytemuck::bytes_of(&params));
@@ -582,6 +589,7 @@ impl GpuContext {
             width,
             height,
             exact_refine,
+            1.0 / scene.lipschitz().max(1.0) as f32,
         )
     }
 }

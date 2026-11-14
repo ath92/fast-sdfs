@@ -16,6 +16,8 @@ struct TraceParams {
     grid_res: vec4<u32>,
     // output register, 0, 0, 0
     info: vec4<u32>,
+    // 1 / Lipschitz, 0, 0, 0
+    step_scale: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;
@@ -108,20 +110,39 @@ struct Hit {
 };
 
 fn refine(ro: vec3<f32>, rd: vec3<f32>, t0: f32, tmax: f32, voxel: f32) -> f32 {
-    var t = max(t0 - 2.0 * voxel, 0.0);
-    let end = min(t0 + 2.0 * voxel, tmax);
+    // Bracket the true tape surface around the grid hit and bisect. Returning a
+    // negative value means "no crossing here", so the caller continues marching
+    // instead of shading a false positive.
+    var lo = max(t0 - 4.0 * voxel, 0.0);
+    var hi = min(t0 + 4.0 * voxel, tmax);
+    var dlo = eval_tape(ro + rd * lo, params.info.x);
+    var dhi = eval_tape(ro + rd * hi, params.info.x);
+
+    if (dlo <= 0.0 && dhi > 0.0) {
+        let swap = lo;
+        lo = hi;
+        hi = swap;
+        let dswap = dlo;
+        dlo = dhi;
+        dhi = dswap;
+    }
+    if (!(dlo > 0.0 && dhi <= 0.0)) {
+        return -1.0;
+    }
+
     for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-        let p = ro + rd * t;
-        let d = eval_tape(p, params.info.x);
-        if (d < params.misc.z) {
-            return t;
-        }
-        t += max(d, params.misc.z * 0.25);
-        if (t > end) {
-            break;
+        let mid = 0.5 * (lo + hi);
+        let dm = eval_tape(ro + rd * mid, params.info.x);
+        if (dm > 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
-    return t0;
+    // Bias the hit to the outside of the surface, like the teacher's
+    // d < epsilon termination, so the tape normal is evaluated in a
+    // well-defined region at CSG seams.
+    return lo;
 }
 
 fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
@@ -138,7 +159,8 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
     let res = params.grid_res.xyz;
     let voxel = max(max(params.grid_extent.x, params.grid_extent.y), params.grid_extent.z)
         / f32(max(res.x, max(res.y, res.z)));
-    let normal_h = max(voxel * 0.5, params.misc.z);
+    let grid_normal_h = max(voxel * 0.5, params.misc.z);
+    let tape_normal_h = max(params.misc.z * 2.0, 1e-6);
     var t = t_enter;
     var steps = 0u;
 
@@ -155,13 +177,21 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
         if (d < params.misc.z) {
             var ht = t;
             var hd = d;
-            var hn = normal_grid(p, normal_h);
+            var hn = normal_grid(p, grid_normal_h);
             var hp = p;
             if (params.grid_res.w != 0u) {
                 ht = refine(ro, rd, t, t_exit, voxel);
+                if (ht < 0.0) {
+                    // Trilinear false positive: keep marching.
+                    t += max(voxel, params.misc.z * 0.25);
+                    if (t > t_exit) {
+                        break;
+                    }
+                    continue;
+                }
                 hp = ro + rd * ht;
                 hd = eval_tape(hp, params.info.x);
-                hn = normal_tape(hp, normal_h);
+                hn = normal_tape(hp, tape_normal_h);
             }
             hit.hit = true;
             hit.t = ht;
@@ -172,7 +202,7 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
             return hit;
         }
 
-        let step = max(d * 0.8, params.misc.z * 0.25);
+        let step = max(d * params.step_scale.x, params.misc.z * 0.25);
         t += step;
         if (t > t_exit) {
             break;

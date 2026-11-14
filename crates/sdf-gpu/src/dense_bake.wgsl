@@ -19,7 +19,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    let uvw = (vec3<f32>(gid) + vec3<f32>(0.5)) / vec3<f32>(res);
+    let denom = max(vec3<f32>(res) - vec3<f32>(1.0), vec3<f32>(1.0));
+    let uvw = vec3<f32>(gid) / denom;
     let p = params.grid_min.xyz + uvw * params.grid_extent.xyz;
     let d = eval_tape(p, params.info.x);
     textureStore(grid, vec3<i32>(gid), vec4<f32>(d, 0.0, 0.0, 0.0));

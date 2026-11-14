@@ -22,7 +22,7 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 ## Try it
 
 ```bash
-# All tests (41 tests; GPU parity requires Metal)
+# All tests (43 tests; GPU parity requires Metal)
 cargo test --workspace
 
 # CPU smoke gate (fmt/clippy/tests without GPU parity/wasm/reference render)
@@ -141,7 +141,7 @@ The app shows a live performance HUD (last/avg ms, fps, sample count) in the bot
 bash scripts/review.sh
 ```
 
-This runs the full test suite, checks both baselines, renders every golden scene on GPU, CPU, and dense v0 (256³; `menger2` at 128³), captures all debug views, copies the curated images, and writes a browser-viewable `review/index.html`. The dense/teacher pairs are the first gallery section, one pair per scene.
+This runs the full test suite, checks both baselines, renders every golden scene on GPU, CPU, and dense v0 (256³), captures all debug views, copies the curated images, and writes a browser-viewable `review/index.html`. The dense/teacher pairs are the first gallery section, one pair per scene.
 
 The scene list is discovered from `sdf-cli --list-scenes`; new golden scenes are picked up automatically. When a new render backend lands (e.g. the Phase 4 brickmap), add it to the pair section in `scripts/review.sh` so the manual review stays current. The `review/` folder is git-ignored. Requires macOS `sips` and a Metal adapter.
 
@@ -252,22 +252,24 @@ Full sweep data: [`harness/perf/dense_v0.json`](harness/perf/dense_v0.json). Qua
 
 | Scene | PSNR | IoU | Depth p95 | Normal p95 |
 |---|---:|---:|---:|---:|
-| `csg` | 39.96 dB | 0.9942 | 0.0194 | 1.49° |
-| `smooth_blob` | 41.07 dB | 0.9927 | 0.0130 | 1.15° |
-| `thin_shell` | 38.88 dB | 0.9877 | 0.0152 | 2.38° |
-| `smooth_cut` | 38.25 dB | 0.9907 | 0.0102 | 5.45° |
-| `smooth_gear` | 44.69 dB | 0.9918 | 0.0076 | 5.05° |
-| `repeat_lattice` | 31.84 dB | 0.9803 | 0.0159 | 3.24° |
-| `smooth_maze` | 37.48 dB | 0.9928 | 0.0123 | 10.50° |
-| `scaled_rings` | 35.96 dB | 0.9723 | 0.0292 | 11.53° |
+| `csg` | 40.99 dB | 0.9956 | 0.0003 | 0.03° |
+| `smooth_blob` | 48.51 dB | 0.9989 | 0.0003 | 0.03° |
+| `thin_shell` | 41.46 dB | 1.0000 | 0.0003 | 0.05° |
+| `smooth_cut` | 36.03 dB | 0.9866 | 0.0004 | 0.11° |
+| `smooth_gear` | 43.00 dB | 0.9894 | 0.0002 | 0.09° |
+| `repeat_lattice` | 34.08 dB | 0.9887 | 0.0004 | 0.07° |
+| `smooth_maze` | 32.87 dB | 0.9833 | 0.0004 | 0.14° |
+| `scaled_rings` | 34.18 dB | 0.9524 | 0.0005 | 0.19° |
 
 **Where dense breaks**
 
 - **Memory:** 512³ R32F is **537 MB**, already over the 512 MB budget. R16F is not a storage-texture format, so v0 cannot halve this without a different bake path.
-- **Complex CSG:** `menger2` at 128³ is **3.08 s/frame**, PSNR 31.5 dB, normal p95 32.4°; `1k_spheres` at 64³ is **8.54 s/frame**, PSNR 24.5 dB, normal p95 97.6°. Without culling or a hierarchy, traversal and exact refine dominate.
-- **Compact scenes:** dense is usable at 256³–384³ — bake 29–205 ms, render 12–110 ms at 1280×720 — but quality on high-curvature and non-uniform-scale cases (normal p95 10–16°) needs exact refine or a better normal path.
+- **Complex CSG:** `menger2` at 128³ is **3.97 s/frame**, PSNR 28.8 dB, normal p95 0.17°; `1k_spheres` at 64³ is **12.3 s/frame**, PSNR 22.0 dB, normal p95 92.2°. Without culling or a hierarchy, traversal and exact refine dominate.
+- **Compact scenes:** dense is usable at 256³–384³ — bake 25–223 ms, render 13–118 ms at 1280×720. Refined hits now match the teacher to sub-millimeter depth and sub-degree normals on the compact scenes; `scaled_rings` remains the hardest thin-feature case (IoU 0.952 at 256³).
 
 **Conclusion:** dense v0 is a useful baseline for compact scenes at 256³–384³, but it exceeds the memory budget at 512³ and collapses on complex CSG. That is the crossover point that motivates the Phase 4 brickmap.
+
+**Correctness notes:** scene bounds expand once by the maximum blend radius, so nested smooth unions no longer accumulate `k`; dense traversal uses `1 / Lipschitz` step scaling and validates grid hits with a bisection refine. These are required to keep the Menger seams and thin torus rings stable.
 
 ## Next: Phase 4
 

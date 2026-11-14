@@ -91,9 +91,6 @@ for scene in $SCENES; do
 
   # Dense v0 golden render, paired with the GPU teacher below.
   dense_grid=256
-  case "$scene" in
-    menger2) dense_grid=128 ;;
-  esac
   ppm="$REVIEW/raw/dense/$scene.ppm"
   png="$REVIEW/golden/dense/$scene.png"
   echo "render dense $scene @ ${dense_grid}^3" >>"$LOG/render.txt"
@@ -135,7 +132,7 @@ cp "$REPO"/artifacts/*.png "$REVIEW/curated/" 2>/dev/null || true
 
 pair_gallery() {
   echo "<h2>Golden scenes — teacher vs dense</h2>"
-  echo "<p>Each pair uses the same camera. Dense defaults to 256³; <code>menger2</code> uses 128³.</p>"
+  echo "<p>Each pair uses the same camera and a dense 256³ grid.</p>"
   echo "<div class=\"pairs\">"
   for teacher in "$REVIEW/golden/gpu"/*.png; do
     [[ -e "$teacher" ]] || continue
