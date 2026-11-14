@@ -187,10 +187,10 @@ pub fn plan_brickmap(scene: &Node, grid: u32) -> Result<(BrickPlan, BrickTree), 
 
     let mut cells = vec![EMPTY_SLOT; capacity];
     let mut brick_cells = Vec::with_capacity(candidate_count);
-    for cell in 0..capacity {
+    for (cell, entry) in cells.iter_mut().enumerate() {
         if candidates.get(cell) {
             let slot = brick_cells.len() as u32;
-            cells[cell] = slot;
+            *entry = slot;
             brick_cells.push(cell as u32);
         }
     }

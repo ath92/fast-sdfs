@@ -22,7 +22,7 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 ## Try it
 
 ```bash
-# All tests (43 tests; GPU parity requires Metal)
+# All tests (52 tests; GPU parity requires Metal)
 cargo test --workspace
 
 # CPU smoke gate (fmt/clippy/tests without GPU parity/wasm/reference render)
@@ -58,6 +58,11 @@ cargo run -p sdf-cli --release -- \
   --scene golden:repeat_lattice --backend dense --grid 256 \
   --width 640 --height 480 --out artifacts/dense_repeat.ppm
 
+# Phase 4 sparse brickmap render
+cargo run -p sdf-cli --release -- \
+  --scene golden:repeat_lattice --backend brickmap --bricks 64 \
+  --width 640 --height 480 --out artifacts/brickmap_repeat.ppm
+
 # 720p GPU benchmark
 cargo run -p sdf-gpu --example bench_720p --release
 
@@ -68,7 +73,7 @@ cargo run -p sdf-gpu --example bench --release -- 1920 1080 golden:smooth_cut
 cargo check -p sdf-core --target wasm32-unknown-unknown
 ```
 
-CLI options: `--scene`, `--backend cpu|gpu|dense`, `--grid <n>` (dense only), `--debug shaded|depth|normal|steps|hit|sdf`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`, `--list-scenes`.
+CLI options: `--scene`, `--backend cpu|gpu|dense|brickmap`, `--grid <n>` (dense only), `--bricks <n>` (brickmap only; Phase 4 requires 64), `--debug shaded|depth|normal|steps|hit|sdf`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`, `--list-scenes`.
 
 ## Golden scenes
 
@@ -141,9 +146,9 @@ The app shows a live performance HUD (last/avg ms, fps, sample count) in the bot
 bash scripts/review.sh
 ```
 
-This runs the full test suite, checks both baselines, renders every golden scene on GPU, CPU, and dense v0 (256³), captures all debug views, copies the curated images, and writes a browser-viewable `review/index.html`. The dense/teacher pairs are the first gallery section, one pair per scene.
+This runs the full test suite, checks both baselines, renders every golden scene on GPU, CPU, dense v0 (256³), and the Phase 4 brickmap (64³ bricks / 448³ effective), captures all debug views, copies the curated images, and writes a browser-viewable `review/index.html`. The dense/teacher and brickmap/teacher pair galleries are the first sections, one pair per scene.
 
-The scene list is discovered from `sdf-cli --list-scenes`; new golden scenes are picked up automatically. When a new render backend lands (e.g. the Phase 4 brickmap), add it to the pair section in `scripts/review.sh` so the manual review stays current. The `review/` folder is git-ignored. Requires macOS `sips` and a Metal adapter.
+The scene list is discovered from `sdf-cli --list-scenes`; new golden scenes are picked up automatically. When a new render backend lands, add it to the pair section in `scripts/review.sh` so the manual review stays current. The `review/` folder is git-ignored. Requires macOS `sips` and a Metal adapter.
 
 ### Verification resolution policy
 
@@ -218,7 +223,7 @@ Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and rend
 | 1 — GPU teacher, debug views, 23 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
 | 3 — dense grid v0 | ✅ |
-| 4 — brickmap core | next |
+| 4 — brickmap core | 🚧 core + parity + review bundle done; manual visual sign-off and perf tuning next |
 | 5 — incremental updates | pending |
 | 6 — complex CSG scaling | pending |
 | 7 — lighting/materials/shadows/AO parity | pending |
@@ -271,11 +276,19 @@ Full sweep data: [`harness/perf/dense_v0.json`](harness/perf/dense_v0.json). Qua
 
 **Correctness notes:** scene bounds expand once by the maximum blend radius, so nested smooth unions no longer accumulate `k`; dense traversal uses `1 / Lipschitz` step scaling and validates grid hits with a bisection refine. These are required to keep the Menger seams and thin torus rings stable.
 
-## Next: Phase 4
+## Phase 4 — brickmap core (in progress)
 
-Brickmap core: 8³ bricks / 7³ cells, a 3D atlas, tight brick AABBs, and an AABB tree, with exact tape refinement at hits. Target: ≈448³ effective, under 512 MB, and faster than dense on high-resolution and complex scenes.
+Implemented: 8³ bricks / 7³ cells, a 512³ R8 atlas staged through a 128 MiB buffer, compact brick slots, tight candidate filtering, exact tape refinement, the `--backend brickmap` CLI path, golden-scene parity tests, and teacher-vs-brickmap review pairs.
 
-Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md).
+Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md). The current traversal is the documented DDA fallback: the fixed 4³ tree is built and tested, but its 64-way child tests measured slower than DDA.
+
+**Parity (160×120, all 23 golden scenes):** PSNR 41–80 dB, hit IoU ≥ 0.9947, depth p95 ≤ 0.0005, normal p95 ≤ 0.32°.
+
+**Memory:** 129–133 MiB persistent, 257–273 MiB peak with the atlas staging buffer; the 128 MiB atlas is the fixed reservation.
+
+**720p frame time:** `csg` 40 ms, `smooth_blob` 33 ms, `smooth_maze` 272 ms, `trefoil_knot` 344 ms, `orb_cluster` 752 ms, `helix_tower` 264 ms, `menger2` 8.9 s. Build/bake is 41 ms / 29 ms / 80 ms / 159 ms / 479 ms / 91 ms / 15.0 s respectively.
+
+This is **not yet faster than dense** on compact scenes, and the full-tape `menger2` bake/refine remains the Phase 6 bottleneck. The immediate Phase 4 work is manual visual sign-off, then traversal/performance tuning (binary BVH or tree-vs-DDA selection) before deciding whether the DDA fallback is the keeper.
 
 ## License
 

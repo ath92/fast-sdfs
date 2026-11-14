@@ -472,7 +472,7 @@ impl BrickmapRenderer {
             atlas_width,
             output_reg: tape.output() as u32,
             exact_refine: config.exact_refine,
-            step_scale: 1.0 / 1.0,
+            step_scale: 1.0,
             stats,
         })
     }

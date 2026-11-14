@@ -16,9 +16,9 @@ This document turns the Phase 4 outline in [`PLAN.md`](../PLAN.md#L929-L934) int
 | Atlas | **512³ `r8unorm`**, 64³ brick slots |
 | Atlas write path | 128 MiB packed storage buffer → `copy_buffer_to_texture` |
 | Brick format | Per-brick R8 scale/bias, exact refine |
-| Cell → brick | `brick_map`, 64³ `r32uint`, `0xFFFF_FFFF` empty |
+| Cell → brick | `brick_map`, 64³ `r32uint` sampled texture, `0xFFFF_FFFF` empty |
 | Brick metadata | 32 B: tight AABB, scale, flags |
-| Hierarchy | Fixed 4³ AABB tree, 3 internal levels |
+| Hierarchy | Fixed 4³ tree built; DDA traversal selected after measurement |
 | Rebuild | Full rebuild, synchronous publish |
 | Refinement | Tape bisection, outside-biased, false hits rejected |
 
@@ -120,7 +120,7 @@ Brick samples include both boundaries. Adjacent bricks **duplicate** the shared 
 
 | Resource | Format / size | Persistent size | Purpose |
 |---|---|---:|---|
-| `brick_map` | 3D `r32uint`, `G³` = 64³ | **1 MiB** | cell → slot, or `0xFFFF_FFFF` |
+| `brick_map` | 3D `r32uint` sampled texture, `G³` = 64³ | **1 MiB** | cell → slot, or `0xFFFF_FFFF` |
 | `brick_atlas` | 3D `r8unorm`, 512³ | **128 MiB** | 64³ bricks × 8³ samples |
 | `brick_meta` | storage buffer, 32 B/slot | **8 MiB** | tight AABB, scale, flags |
 | `brick_cells` | storage buffer, `u32`/slot | **1 MiB** | slot → cell, for bake/debug |
@@ -212,7 +212,6 @@ Flags:
 | `SURFACE` | Samples contain a sign change |
 | `UNCERTAIN` | No sign change, but the brick is a conservative candidate |
 | `EXACT_ONLY` | Reserved for future non-bakeable operations |
-| `BAKED` | Atlas data is valid |
 
 A brick is **never freed just because all samples are positive**. Thin features can sit between samples; that is exactly the `UNCERTAIN` case from PLAN §5.6.
 
@@ -228,7 +227,9 @@ A later tree rebuild can consume the tight boxes for the 20–31% traversal win 
 
 ### 5.3 Fixed 4³ AABB tree
 
-Chosen for Phase 4:
+The tree builder remains in the CPU planner, but the first GPU traversal uses the DDA fallback in §7.0. The 64-way child test was slower than DDA on the compact golden scenes; the tree is retained for a future binary-BVH/tree experiment.
+
+Built for Phase 4:
 
 - 3 internal levels over a 64³ brick grid.
 - Root covers 64³ cells.
@@ -243,7 +244,8 @@ struct BrickNode {
     aabb_max: vec4<f32>,   // 16 B; w is unused
     child_or_cell: u32,    //  4 B: first child node, or base cell at level 2
     flags: u32,            //  4 B
-    cell_mask: u64,        //  8 B: leaf occupancy, 64 bits
+    mask_lo: u32,          //  4 B: leaf occupancy bits 0..31
+    mask_hi: u32,          //  4 B: leaf occupancy bits 32..63
 }                           // 48 B, align 16
 ```
 
@@ -276,6 +278,8 @@ Phase 4 does a **full rebuild** on every scene change.
    ```
 4. Clamp to `0..G-1` and set bits in a `G³` bitset (32 KiB).
 5. Count candidates.
+
+**Surface filter:** the AABB pass is only a prefilter. Each rough cell evaluates the scene at its center and is kept if `|d| <= cell_size * max(1, scene.lipschitz())`. This removes the interior of large primitives; the AABB pass alone would make a sphere allocate almost the whole grid. Thin features remain covered by the conservative margin and `UNCERTAIN` handling.
 
 **Conservative rule:** marking every primitive AABB, including difference cutters, can over-mark. That is allowed. Under-marking produces holes and is not allowed.
 
@@ -353,7 +357,24 @@ The resource swap must be atomic from the renderer's point of view. Phase 5 repl
 
 ## 7. Traversal
 
-### 7.1 Top level
+### 7.0 Current traversal: DDA fallback
+
+The first Phase 4 renderer walks the 64³ `brick_map` with a standard Amanatides–Woo DDA, front-to-back:
+
+```text
+ray enters scene AABB
+cell = floor((p - grid_min) / cell_size)
+while cell is inside and t <= t_exit:
+    slot = brick_map[cell]
+    if slot != EMPTY:
+        meta = brick_meta[slot]
+        march the brick if its AABB is hit
+    advance to the next cell boundary
+```
+
+This was selected after measuring the fixed 4³ tree: the 64-way child tests cost more than the DDA on the compact golden scenes. The tree remains built and available for the binary-BVH experiment; the DDA path is the current correctness baseline.
+
+### 7.1 Top level (tree path, not currently selected)
 
 ```text
 ray in world space
@@ -565,6 +586,7 @@ Menger/rings and other high-curvature scenes are judged for **visible seams and 
 Also test:
 
 - deterministic image and G-buffer hashes across two builds,
+- DDA and tree traversal parity if both are retained,
 - rays crossing brick boundaries at grazing angles,
 - `UNCERTAIN` bricks with all-positive samples,
 - false-positive grid hits that must be rejected by exact refine.
@@ -643,7 +665,7 @@ Estimated Phase 4 duration: **3–4 weeks**, matching the plan.
 These are intentionally left open until profiling or a spike answers them:
 
 1. **Atlas path:** staged R8 texture vs direct packed-buffer sampling. Recommendation: staged texture first; keep the buffer-sampling path as a fallback when the 128 MiB binding is rejected.
-2. **Tree:** fixed 4³ vs binary BVH. Recommendation: fixed 4³ first because it is simple and tiny; switch only if counters show child-test cost dominating.
+2. **Tree:** fixed 4³ vs binary BVH. The fixed tree is built, but its 64-way child tests measured slower than DDA; the current renderer uses DDA. Next experiment: binary BVH or a hybrid tree/DDA selection.
 3. **Tight AABB policy:** full brick first, tight leaf boxes after the first parity pass. Recommendation: implement tight metadata from the first bake, but allow the full box as a debug fallback.
 4. **Candidate margin:** global max blend radius vs path-aware. Recommendation: global for Phase 4; path-aware when capacity or bake time becomes a problem.
 5. **Atlas capacity overflow:** fail build vs reduce resolution. Recommendation: fail explicitly; a visible build error is better than silent holes.
