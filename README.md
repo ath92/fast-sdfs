@@ -284,17 +284,17 @@ Implemented: 8³ bricks / 7³ cells, a 512³ R8 atlas staged through a 128 MiB b
 
 Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md). The current traversal is the documented DDA fallback: the fixed 4³ tree is built and tested, but its 64-way child tests measured slower than DDA.
 
-**Parity (160×120, all 24 golden scenes):** PSNR 41–80 dB, hit IoU ≥ 0.9947, depth p95 ≤ 0.0005, normal p95 ≤ 0.21°.
+**Parity (160×120, all 24 golden scenes):** PSNR 41–80 dB, hit IoU ≥ 0.9942, depth p95 ≤ 0.0005, normal p95 ≤ 0.20°.
 
 **Memory:** 129–133 MiB persistent, 257–273 MiB peak with the atlas staging buffer; the 128 MiB atlas is the fixed reservation.
 
-**720p frame time:** `csg` 41 ms, `smooth_blob` 34 ms, `smooth_maze` 288 ms, `trefoil_knot` 384 ms, `orb_cluster` 842 ms, `helix_tower` 274 ms, `menger2` 9.4 s. Build/bake is 42 ms / 31 ms / 86 ms / 167 ms / 499 ms / 98 ms / 16.2 s respectively.
+**720p frame time:** `csg` 39 ms, `smooth_blob` 33 ms, `smooth_maze` 268 ms, `trefoil_knot` 345 ms, `orb_cluster` 733 ms, `helix_tower` 252 ms, `menger2` 7.7 s. Build/bake is 40 ms / 29 ms / 83 ms / 159 ms / 490 ms / 93 ms / 15.4 s respectively.
 
 The camera-level exact fallback was **removed** after review: it made the renderer a two-path system whose worst case was the exact teacher trace. The brickmap is now a single path again; seam artifacts are expected to return until the hit/normal sampling is fixed.
 
 **Known deferred issue — union-seam normals:** `menger2` still has sparse bright/dark pixels at the 9×9 union seams. The harness compares normal maps, but its p95 and RGB PSNR hide sub-5% outliers, and the review gallery shows shaded renders rather than per-scene normal pairs. This is not blocking the performance work. Revisit later with a normal-tail metric and per-scene normal-map review; `menger_cut` (single cube minus holes) is the diagnostic that isolates the union seam.
 
-This is **not yet faster than dense** on compact scenes, and the full-tape `menger2` bake/refine remains the Phase 6 bottleneck. The next Phase 4 work is brick-local hit refinement and traversal/performance tuning (binary BVH or tree-vs-DDA selection). Normal-seam polish is deferred; see the known issue below.
+This is **not yet faster than dense** on compact scenes, and the full-tape `menger2` bake/refine remains the Phase 6 bottleneck. A brick-local exact bracket search is in place. It improved Menger2 from 9.4 s to 7.7 s at 720p, but it did **not** remove the union-seam normal dots and reduced PSNR on some scenes (for example `smooth_maze`). It is therefore a performance experiment, not a fix for the deferred normal issue. The next Phase 4 work is traversal/performance tuning (binary BVH or tree-vs-DDA selection).
 
 ## License
 

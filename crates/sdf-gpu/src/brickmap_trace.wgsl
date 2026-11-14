@@ -129,31 +129,64 @@ struct Hit {
     d: f32,
 };
 
-fn refine(ro: vec3<f32>, rd: vec3<f32>, t0: f32, tmax: f32, voxel: f32) -> f32 {
-    var lo = max(t0 - 2.0 * voxel, 0.0);
-    var hi = min(t0 + 2.0 * voxel, tmax);
+/// Find an exact tape bracket inside a bounded brick interval.
+///
+/// Returns `(lo, hi)` with `tape(lo) > 0` and `tape(hi) <= 0`, or
+/// `(-1, -1)` if this sampling did not find a sign change. The initial
+/// endpoints are tested first; a short scan is only done when they do not
+/// already bracket the surface.
+fn scan_exact_bracket(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    lo_in: f32,
+    hi_in: f32,
+    step: f32,
+) -> vec2<f32> {
+    var lo = lo_in;
+    var hi = hi_in;
     var dlo = eval_tape(ro + rd * lo, params.grid_info.z);
     var dhi = eval_tape(ro + rd * hi, params.grid_info.z);
+    if (dlo > 0.0 && dhi <= 0.0) {
+        return vec2<f32>(lo, hi);
+    }
     if (dlo <= 0.0 && dhi > 0.0) {
-        let ts = lo;
-        lo = hi;
-        hi = ts;
-        let ds = dlo;
-        dlo = dhi;
-        dhi = ds;
+        return vec2<f32>(hi, lo);
     }
-    if (!(dlo > 0.0 && dhi <= 0.0)) {
-        return -1.0;
-    }
-    for (var i: u32 = 0u; i < 8u; i = i + 1u) {
-        let mid = 0.5 * (lo + hi);
-        if (eval_tape(ro + rd * mid, params.grid_info.z) > 0.0) {
-            lo = mid;
-        } else {
-            hi = mid;
+    let span = max(hi - lo, 0.0);
+    let count = min(u32(max(ceil(span / max(step, 1e-6)), 1.0)), 32u);
+    var prev_t = lo;
+    var prev_d = dlo;
+    for (var i: u32 = 1u; i <= count; i = i + 1u) {
+        let t = lo + span * (f32(i) / f32(count));
+        let d = eval_tape(ro + rd * t, params.grid_info.z);
+        if (prev_d > 0.0 && d <= 0.0) {
+            return vec2<f32>(prev_t, t);
         }
+        if (prev_d <= 0.0 && d > 0.0) {
+            return vec2<f32>(t, prev_t);
+        }
+        prev_t = t;
+        prev_d = d;
     }
-    return lo;
+    return vec2<f32>(-1.0, -1.0);
+}
+
+fn exact_hit(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    t: f32,
+    steps: u32,
+    normal_h: f32,
+) -> Hit {
+    let p = ro + rd * t;
+    return Hit(
+        true,
+        t,
+        p,
+        normal_tape(p, normal_h),
+        steps,
+        eval_tape(p, params.grid_info.z),
+    );
 }
 
 fn bisect_hit(ro: vec3<f32>, rd: vec3<f32>, lo_in: f32, hi_in: f32) -> f32 {
@@ -188,6 +221,7 @@ fn march_brick(
     var t = max(t_entry, 0.0);
     var prev_t = t;
     var prev_d = sample_brick(ro + rd * t, cell, slot, m.scale);
+    var searched_exact = false;
     for (var i: u32 = 0u; i < params.resolution.w; i = i + 1u) {
         *steps = *steps + 1u;
         if (t > t_exit) {
@@ -195,31 +229,19 @@ fn march_brick(
         }
         let p = ro + rd * t;
         let d = sample_brick(p, cell, slot, m.scale);
-        if (abs(d) < params.misc.z) {
-            let ht = refine(ro, rd, t, t_exit, h);
-            if (ht >= 0.0) {
-                let hp = ro + rd * ht;
-                hit.hit = true;
-                hit.t = ht;
-                hit.p = hp;
-                hit.normal = normal_tape(hp, normal_h);
-                hit.steps = *steps;
-                hit.d = eval_tape(hp, params.grid_info.z);
-                return hit;
+        if (abs(d) < params.misc.z || (d < 0.0 && prev_d > 0.0)) {
+            // Prefer the cheap narrow bracket around the grid sample.
+            let narrow_lo = max(t - 2.0 * h, t_entry);
+            let narrow_hi = min(t + 2.0 * h, t_exit);
+            var bracket = scan_exact_bracket(ro, rd, narrow_lo, narrow_hi, h * 0.5);
+            if (bracket.x < 0.0 && !searched_exact) {
+                searched_exact = true;
+                bracket = scan_exact_bracket(ro, rd, t_entry, t_exit, h);
             }
-        }
-        // A coarse step can jump from positive to negative without ever
-        // sampling inside the hit epsilon. Bisect that sign change exactly.
-        if (d < 0.0 && prev_d > 0.0) {
-            let ht = bisect_hit(ro, rd, prev_t, t);
-            let hp = ro + rd * ht;
-            hit.hit = true;
-            hit.t = ht;
-            hit.p = hp;
-            hit.normal = normal_tape(hp, normal_h);
-            hit.steps = *steps;
-            hit.d = eval_tape(hp, params.grid_info.z);
-            return hit;
+            if (bracket.x >= 0.0) {
+                let ht = bisect_hit(ro, rd, bracket.x, bracket.y);
+                return exact_hit(ro, rd, ht, *steps, normal_h);
+            }
         }
         if (d > 0.0) {
             prev_t = t;
