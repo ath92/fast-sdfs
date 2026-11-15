@@ -661,7 +661,7 @@ Status as of 2026-11-15 (`feature/brickmap`):
 
 - [x] CPU planner and tree tests pass. - `brickmap_plan` (7) + `brickmap_contract` (7).
 - [x] GPU bake is deterministic. - `gpu_brickmap_is_deterministic_and_within_budget`.
-- [x] Exact refine rejects false positives. - `exact_refine_rejects_false_positive_hits`
+- [x] Exact refine rejects false positives. - `gpu_exact_refine_rejects_false_positive_hits`
   checks every hit twice: the SDF the shader recorded at the hit, and the **global**
   tape evaluated at the reconstructed hit point. Worst observed error is 5.0e-4 on
   `smooth_maze`, against a 1e-3 threshold and a ~5e-3 voxel size. Before this test the

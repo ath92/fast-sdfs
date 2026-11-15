@@ -146,7 +146,7 @@ fn trace_shader_uses_the_shared_scan_window() {
 }
 
 #[test]
-fn trace_counters_describe_the_frame() {
+fn gpu_trace_counters_describe_the_frame() {
     // Counters are the only visibility into where the trace spends its exact-tape
     // evaluations; a silent regression to zero would hide a whole class of bugs.
     let ctx = GpuContext::new_metal().expect("Metal adapter required");
@@ -188,7 +188,7 @@ fn trace_counters_describe_the_frame() {
 /// recorded at the hit must be ~0, and - independently of the shader - the
 /// *global* tape evaluated at the reconstructed hit point must also be ~0.
 #[test]
-fn exact_refine_rejects_false_positive_hits() {
+fn gpu_exact_refine_rejects_false_positive_hits() {
     let ctx = GpuContext::new_metal().expect("Metal adapter required");
     let settings = settings();
     let camera = Camera::default();
@@ -273,4 +273,69 @@ fn exact_refine_rejects_false_positive_hits() {
             "{name}: a hit sits {worst_global:.3e} from the global surface"
         );
     }
+}
+
+/// Keep the Linux CI gate honest about which tests need a GPU.
+///
+/// `ci/gate.sh` runs on ubuntu-latest and skips Metal work with
+/// `cargo test --workspace -- --skip gpu_`. That makes the `gpu_` prefix a real
+/// contract: a test that needs an adapter but is not named `gpu_*` fails CI on a
+/// runner with no GPU instead of being skipped, which is exactly what happened
+/// when the counters and false-positive tests were first added.
+#[test]
+fn test_names_follow_the_linux_skip_convention() {
+    const GPU_FREE: [&str; 2] = [
+        "trace_shader_uses_the_shared_scan_window",
+        "test_names_follow_the_linux_skip_convention",
+    ];
+
+    fn test_names(source: &str) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut pending = false;
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if trimmed == "#[test]" {
+                pending = true;
+                continue;
+            }
+            if !pending {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("fn ") {
+                let name = rest.split(['(', '<']).next().unwrap_or("").trim();
+                if !name.is_empty() {
+                    names.push(name.to_string());
+                }
+                pending = false;
+            } else if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                // Attributes may sit between #[test] and the fn.
+                pending = trimmed.starts_with('#');
+            }
+        }
+        names
+    }
+
+    let files: [(&str, &str); 4] = [
+        ("brickmap.rs", include_str!("brickmap.rs")),
+        ("dense.rs", include_str!("dense.rs")),
+        ("gbuffer.rs", include_str!("gbuffer.rs")),
+        ("teacher.rs", include_str!("teacher.rs")),
+    ];
+    let mut offenders = Vec::new();
+    let mut checked = 0usize;
+    for (file, source) in files {
+        for name in test_names(source) {
+            checked += 1;
+            if name.starts_with("gpu_") || GPU_FREE.contains(&name.as_str()) {
+                continue;
+            }
+            offenders.push(format!("{file}::{name}"));
+        }
+    }
+    assert!(checked > 5, "source scan found only {checked} tests");
+    assert!(
+        offenders.is_empty(),
+        "these tests need a GPU but will not be skipped on the Linux CI runner; \
+         rename them to gpu_* or add them to GPU_FREE: {offenders:?}"
+    );
 }
