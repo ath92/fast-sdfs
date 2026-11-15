@@ -16,6 +16,7 @@ pub mod brickmap;
 pub mod error;
 pub mod gbuffer;
 pub mod golden;
+pub mod interval;
 pub mod math;
 pub mod ops;
 pub mod presets;
@@ -35,6 +36,7 @@ pub use brickmap::{
 pub use error::{CompileError, SceneError, TapeError};
 pub use gbuffer::GBuffer;
 pub use golden::{GOLDEN_COUNT, golden_scenes};
+pub use interval::Interval;
 pub use math::{Aabb, Mat4, Quat, Ray, Transform, Vec3};
 pub use presets::Preset;
 pub use primitive::Primitive;
