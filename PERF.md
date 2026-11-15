@@ -95,6 +95,15 @@ extra shell of empty bricks — the exact regression the plan calls out for
 wrong direction, so it is reverted. A correct version needs the smooth-interval
 rule tightened first.
 
+### Smaller per-scene register array — rejected
+
+The interpreter declares `var regs: array<f32, MAX_REGS>` with `MAX_REGS = 128`
+for every scene. Injecting the scene's real register count (e.g. 12) into the
+shader preamble looked like a free occupancy win. It is **30% slower**
+(min-of-3 interleaved: 21.3 ms → 27.8 ms on `csg`): a small dynamically indexed
+array gets promoted out of the scratch frame, which costs more than the
+occupancy saves. `MAX_REGS` stays 128.
+
 ### Removing the coverage scan — rejected
 
 Disabling it entirely is **3×** on `thousand_spheres` (285 → 96 ms) and ~25% on
