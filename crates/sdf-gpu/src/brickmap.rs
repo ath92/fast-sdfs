@@ -10,7 +10,7 @@ use bytemuck::{Pod, Zeroable};
 use sdf_core::brickmap::{
     BrickPlan, BrickTree, BrickTreeNode, DeduplicatedPrunedTapes, TREE_NODE_COUNT,
     build_deduplicated_csg_tapes, build_deduplicated_pruned_tapes, has_hard_difference,
-    plan_brickmap,
+    plan_brickmap, supports_pruned_union,
 };
 use sdf_core::{Aabb, Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile};
 
@@ -134,6 +134,7 @@ pub struct BrickmapRenderer {
     _tape_consts: wgpu::Buffer,
     _tape_info: wgpu::Buffer,
     tape_count: u32,
+    bake_pruned: bool,
     output_texture: wgpu::Texture,
     depth_texture: wgpu::Texture,
     normal_texture: wgpu::Texture,
@@ -158,6 +159,7 @@ impl BrickmapRenderer {
         plan: BrickPlan,
         tree: BrickTree,
         pruned: Option<DeduplicatedPrunedTapes>,
+        bake_pruned: bool,
         config: BrickmapConfig,
     ) -> Result<Self, String> {
         if config.width == 0 || config.height == 0 {
@@ -620,6 +622,7 @@ impl BrickmapRenderer {
             _tape_consts: tape_consts,
             _tape_info: tape_info,
             tape_count,
+            bake_pruned,
             output_texture,
             depth_texture,
             normal_texture,
@@ -809,7 +812,11 @@ impl BrickmapRenderer {
                 self.plan.side as f32,
                 self.plan.side as f32,
                 self.plan.side as f32,
-                self.tape_count as f32,
+                if self.bake_pruned {
+                    self.tape_count as f32
+                } else {
+                    0.0f32
+                },
             ],
             grid_info: [
                 self.grid,
@@ -1138,8 +1145,17 @@ impl GpuContext {
             ),
             None => None,
         };
-        BrickmapRenderer::new(&self.device, &self.queue, &tape, plan, tree, pruned, config)
-            .map(|renderer| renderer.with_step_scale(1.0 / scene.lipschitz().max(1.0) as f32))
+        BrickmapRenderer::new(
+            &self.device,
+            &self.queue,
+            &tape,
+            plan,
+            tree,
+            pruned,
+            supports_pruned_union(scene),
+            config,
+        )
+        .map(|renderer| renderer.with_step_scale(1.0 / scene.lipschitz().max(1.0) as f32))
     }
 }
 

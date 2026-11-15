@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use crate::error::CompileError;
+use crate::interval::Interval;
 use crate::math::{Aabb, Mat4, Vec3};
 use crate::scene::Node;
 use crate::tape::{Tape, compile};
@@ -827,15 +828,13 @@ pub fn build_deduplicated_csg_tapes(
     let mut by_key: HashMap<Vec<u8>, u32> = HashMap::new();
     by_key.insert(tape_key(&global), 0);
     let mut brick_tapes = Vec::with_capacity(plan.slots());
+    let mut cache = SubtreeIntervalCache::new();
     for slot in 0..plan.slots() {
         let brick = plan.brick_aabb(plan.brick_cells[slot]);
-        let pruned = prune_scene_for_brick(scene, brick, plan.h() * 2.0);
+        let pruned = prune_scene_intervals(scene, brick, plan.h() * 2.0, &mut cache);
         let tape = match pruned {
             Some(node) => {
                 let candidate = compile(&node)?;
-                // Sampling validation: a brick may only use a pruned tape if
-                // its sign field agrees with the global tape on the bake
-                // lattice. Otherwise the global tape is the safe fallback.
                 let origin = brick.min;
                 let step = (brick.max - brick.min) / 7.0;
                 let mut valid = true;
@@ -892,5 +891,163 @@ pub fn has_hard_difference(scene: &Node) -> bool {
         | Node::SmoothIntersection { a, b, .. }
         | Node::SmoothDifference { a, b, .. } => has_hard_difference(a) || has_hard_difference(b),
         Node::Primitive(_) => false,
+    }
+}
+
+struct SubtreeIntervalCache {
+    tapes: HashMap<usize, Tape>,
+}
+
+impl SubtreeIntervalCache {
+    fn new() -> Self {
+        Self {
+            tapes: HashMap::new(),
+        }
+    }
+
+    fn interval(&mut self, node: &Node, brick: Aabb) -> Option<Interval> {
+        let key = node as *const Node as usize;
+        if !self.tapes.contains_key(&key) {
+            self.tapes.insert(key, compile(node).ok()?);
+        }
+        let tape = self.tapes.get(&key)?;
+        Some(tape.eval_interval([
+            Interval::new(brick.min.x, brick.max.x),
+            Interval::new(brick.min.y, brick.max.y),
+            Interval::new(brick.min.z, brick.max.z),
+        ]))
+    }
+}
+
+fn prune_scene_intervals(
+    node: &Node,
+    brick: Aabb,
+    margin: f64,
+    cache: &mut SubtreeIntervalCache,
+) -> Option<Node> {
+    if node.aabb().expand(margin).intersection(&brick).is_empty() {
+        return None;
+    }
+    let interval = cache.interval(node, brick)?;
+    match node {
+        Node::Primitive(_) => {
+            if interval.is_positive() {
+                None
+            } else {
+                Some(node.clone())
+            }
+        }
+        Node::Transform { transform, child } => prune_scene_intervals(child, brick, margin, cache)
+            .map(|child| Node::Transform {
+                transform: *transform,
+                child: Box::new(child),
+            }),
+        Node::Union(children) => {
+            let mut kept = Vec::new();
+            for child in children {
+                let ci = cache.interval(child, brick)?;
+                if ci.is_positive() {
+                    continue;
+                }
+                if ci.is_negative() {
+                    kept.push(child.clone());
+                } else if let Some(pruned) = prune_scene_intervals(child, brick, margin, cache) {
+                    kept.push(pruned);
+                }
+            }
+            match kept.len() {
+                0 => None,
+                1 => kept.pop(),
+                _ => Some(Node::union(kept)),
+            }
+        }
+        Node::SmoothUnion { a, b, k } => {
+            let mut kept = Vec::new();
+            for child in [a, b] {
+                let ci = cache.interval(child, brick)?;
+                if ci.is_positive() {
+                    if ci.lo > *k {
+                        continue;
+                    }
+                    // A nearby positive operand still participates in the blend.
+                    kept.push((**child).clone());
+                } else if ci.is_negative() {
+                    kept.push((**child).clone());
+                } else if let Some(pruned) = prune_scene_intervals(child, brick, margin + *k, cache)
+                {
+                    kept.push(pruned);
+                }
+            }
+            match kept.len() {
+                0 => None,
+                1 => kept.pop(),
+                _ => Some(Node::smooth_union(kept.remove(0), kept.remove(0), *k)),
+            }
+        }
+        Node::Intersection(children) => {
+            for child in children {
+                if cache.interval(child, brick)?.is_positive() {
+                    return None;
+                }
+            }
+            Some(Node::intersection(children.iter().cloned()))
+        }
+        Node::SmoothIntersection { a, b, k } => {
+            let ai = cache.interval(a, brick)?;
+            let bi = cache.interval(b, brick)?;
+            if ai.lo > *k || bi.lo > *k {
+                return None;
+            }
+            Some(node.clone())
+        }
+        Node::Difference { a, b } => {
+            let ai = cache.interval(a, brick)?;
+            if ai.is_positive() {
+                return None;
+            }
+            let a = prune_scene_intervals(a, brick, margin, cache)?;
+            let bi = cache.interval(b, brick)?;
+            if bi.is_positive() {
+                Some(a)
+            } else {
+                Some(Node::difference(a, (**b).clone()))
+            }
+        }
+        Node::SmoothDifference { a, b, k } => {
+            let ai = cache.interval(a, brick)?;
+            if ai.is_positive() {
+                return None;
+            }
+            let a = prune_scene_intervals(a, brick, margin + *k, cache)?;
+            let bi = cache.interval(b, brick)?;
+            if bi.lo > *k {
+                Some(a)
+            } else {
+                Some(Node::smooth_difference(a, (**b).clone(), *k))
+            }
+        }
+        Node::Offset { child, distance } => {
+            prune_scene_intervals(child, brick, margin + distance.max(0.0), cache).map(|child| {
+                Node::Offset {
+                    child: Box::new(child),
+                    distance: *distance,
+                }
+            })
+        }
+        Node::Shell { child, thickness } => {
+            prune_scene_intervals(child, brick, margin + thickness.max(0.0), cache).map(|child| {
+                Node::Shell {
+                    child: Box::new(child),
+                    thickness: *thickness,
+                }
+            })
+        }
+        Node::Repeat { .. } => {
+            if interval.is_positive() {
+                None
+            } else {
+                Some(node.clone())
+            }
+        }
     }
 }
