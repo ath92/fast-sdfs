@@ -286,7 +286,7 @@ Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md). The
 
 **Parity (160×120, all 24 golden scenes):** PSNR 49–80 dB, hit IoU ≥ 0.9990, depth p95 ≤ 0.0005, normal p95 ≤ 0.18°.
 
-**Memory:** 129–133 MiB persistent, 257–273 MiB peak with the atlas staging buffer; the 128 MiB atlas is the fixed reservation.
+**Memory:** 129–139 MiB persistent, 257–274 MiB peak with the atlas staging buffer; the 128 MiB atlas is the fixed reservation.
 
 **720p frame time:** `csg` 68 ms, `smooth_blob` 68 ms, `smooth_maze` 363 ms, `trefoil_knot` 1.1 s, `orb_cluster` 1.4 s, `helix_tower` 526 ms, `menger2` 52 ms. Build/bake is 42 ms / 28 ms / 80 ms / 157 ms / 491 ms / 94 ms / 15.2 s respectively. `menger2` uses deduplicated per-brick pruned tapes for exact refinement; its bake remains the bottleneck.
 

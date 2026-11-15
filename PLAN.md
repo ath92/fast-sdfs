@@ -934,7 +934,7 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 - GPU bake via a 128 MiB staging buffer; exact tape refinement; DDA traversal fallback (the 64-way tree measured slower).
 - CLI `--backend brickmap --bricks 64`; teacher-vs-brickmap review pairs; 23-scene parity and determinism tests.
 - **Measured parity:** PSNR 49–80 dB, hit IoU ≥ 0.9990, depth p95 ≤ 0.0005, normal p95 ≤ 0.18°.
-- **Measured memory:** 129–133 MiB persistent, 257–273 MiB peak.
+- **Measured memory:** 129–139 MiB persistent, 257–274 MiB peak.
 - **No exact fallback:** the camera-level exact fallback was removed after review. The brickmap must resolve hits on its own; a two-path renderer was rejected because exact tracing would dominate the worst case.
 - **Menger cut experiment:** `menger_cut` builds the level-2 pattern as one large cube minus overshooting removed cells. It renders cleanly in teacher and brickmap, while the union `menger2` still shows the 9×9 crease. This isolates the residual seam to the union-of-cubes SDF, not the brickmap traversal.
 - **Deferred — union-seam normals:** sparse bright/dark pixels at union seams remain, and the harness normal p95/RGB PSNR hide them. Revisit after performance work with a normal-tail metric and per-scene normal-map review.
