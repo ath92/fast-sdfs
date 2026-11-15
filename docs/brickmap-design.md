@@ -42,7 +42,8 @@ The main open choices are the fixed 4³ tree vs a binary BVH, the atlas staging 
 ## 2. Non-goals for Phase 4
 
 - Incremental rebuilds and dirty-region updates — Phase 5.
-- Per-brick active primitive lists or pruned tapes — Phase 6.
+- ~~Per-brick active primitive lists or pruned tapes~~ — **in Phase 4 now**: every brick carries a value-exact pruned tape (see §5.5).
+- Per-path blend margins — Phase 6.
 - 10k/100k-primitive scenes — Phase 6.
 - Multiple cascades / large-world LOD.
 - Material baking or new shading models — Phase 7.
@@ -257,6 +258,42 @@ The AABBs use `vec4` here so the WGSL and Rust layouts match without hidden padd
 
 The fixed tree is cheap to build and has a tiny memory footprint. If traversal counters show too many child tests, the fallback is a binary BVH over allocated bricks; that can be swapped without changing the atlas or metadata.
 
+### 5.3b Per-brick pruned tapes and the pruning contract
+
+Every allocated brick stores a pointer to a pruned tape, compiled once per unique
+pruned CSG tree and shared between bricks (`build_brickmap` →
+`DeduplicatedPrunedTapes`). The bake and the trace both use it, so the contract has
+to hold for both:
+
+```
+E = brick_aabb.expand(PRUNE_MARGIN_H * h)
+PRUNE_MARGIN_H = TRACE_SCAN_H + 1 = 5 voxels
+for all p in E:  pruned(p) == global(p)          (value-exact)
+```
+
+* `TRACE_SCAN_H` (4) is how far the tracer scans outside a brick for a surface the
+  R8 field under-resolved. It is passed to the shader as `params.step_scale.y`;
+  `brickmap_trace.wgsl` must not contain a literal scan window (there is a test).
+* The extra voxel covers f32 drift between the planner's f64 intervals and the
+  shader's f32 evaluation.
+* Value exactness (rather than the weaker sign preservation the tracer needs) is what
+  makes the **pruned bake** legal: the 8³ lattice samples of a pruned tape are
+  identical to the global tape's.
+
+Pruning removes a `min`/`max` operand only when interval dominance proves it can
+never be selected over `E` (`a.lo - b.hi >= k` for a smooth union, `a.lo + b.lo >= k`
+for a smooth difference, and the hard min/max duals). It never removes an operand
+merely because it is positive, and it recurses through `Offset`/`Shell` by value
+(not by sign: `offset(f, d)` has a surface wherever `f == d`).
+
+The planner walks the 64³ grid hierarchically, classifies each block by interval,
+and descends only into blocks whose interval encloses zero, carrying the pruned tree
+down. A cell becomes a brick only that way, so empty bricks are never allocated and
+never handed a tape. `MAX_TAPE_INSTRUCTIONS` (6M instructions ≈ 120 MiB) bounds the
+corpus; past it the scene falls back to one global tape (`BrickPlan::tape_budget_exceeded`).
+
+`crates/sdf-core/tests/brickmap_contract.rs` is the acceptance test for this section.
+
 ### 5.4 Traversal stack
 
 A 64-way node can produce up to 64 child hits. With three levels, a fixed stack of **256** entries is sufficient. Children are sorted by ray-entry distance before traversal so the nearest brick is tested first.
@@ -415,6 +452,7 @@ while t < min(exit, t_max):
 - The `0.9` safety factor accounts for trilinear overshoot.
 - Clamp to the brick exit; never interpolate across brick boundaries.
 - If a brick is `UNCERTAIN`, run an exact tape march from the brick entry (bounded iterations) before trusting the stored field. This covers thin features between samples; do not free the brick because all samples are positive or negative. The stored-field march is the fallback if the exact march does not converge.
+- Exact-tape scans outside the brick use `params.step_scale.y * h` (see §5.3b), never a literal.
 
 ### 7.3 Exact refinement
 
@@ -543,10 +581,11 @@ Record per build:
 Record per frame:
 
 - frame p50/p95
-- bricks visited/ray
-- brick AABB tests/ray
-- exact refinements/ray
-- empty-brick skip rate
+- bricks visited/ray (`TraceCounters::bricks_per_ray`)
+- exact bracket scans/ray and near-hit scans/ray (`brackets_per_ray`, `near_scans_per_ray`)
+- surface-brick coverage scans/ray (`coverage_scans_per_ray`)
+- DDA steps/ray (G-buffer `steps`)
+- tape corpus size (`BrickmapStats::tape_bytes`) and whether the budget fell back
 
 These counters decide whether the fixed 4³ tree is good enough or a binary BVH is needed.
 
@@ -667,7 +706,7 @@ Estimated Phase 4 duration: **3–4 weeks**, matching the plan.
 These are intentionally left open until profiling or a spike answers them:
 
 1. **Atlas path:** staged R8 texture vs direct packed-buffer sampling. Recommendation: staged texture first; keep the buffer-sampling path as a fallback when the 128 MiB binding is rejected.
-2. **Tree:** fixed 4³ vs binary BVH. The fixed tree is built, but its 64-way child tests measured slower than DDA; the current renderer uses DDA. Next experiment: binary BVH or a hybrid tree/DDA selection.
+2. **Tree:** fixed 4³ vs binary BVH. The fixed tree is built, but its 64-way child tests measured slower than DDA; the current renderer uses DDA. Next experiment: binary BVH or a hybrid tree/DDA selection. Note the brick count dropped ~40% with the interval planner, which changes this trade again.
 3. **Tight AABB policy:** full brick first, tight leaf boxes after the first parity pass. Recommendation: implement tight metadata from the first bake, but allow the full box as a debug fallback.
 4. **Candidate margin:** global max blend radius vs path-aware. Recommendation: global for Phase 4; path-aware when capacity or bake time becomes a problem.
 5. **Atlas capacity overflow:** fail build vs reduce resolution. Recommendation: fail explicitly; a visible build error is better than silent holes.

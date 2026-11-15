@@ -27,11 +27,9 @@ pub mod tape;
 
 pub use bench::thousand_spheres;
 pub use brickmap::{
-    BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickTree, BrickTreeNode, BrickmapError,
-    DeduplicatedPrunedTapes, EMPTY_SLOT, NODE_LEAF, TREE_BRANCH, TREE_NODE_COUNT,
-    build_deduplicated_csg_tapes, build_deduplicated_pruned_tapes, build_tree,
-    compile_pruned_union, has_hard_difference, plan_brickmap, prune_scene_for_brick,
-    prune_union_scene, supports_pruned_union,
+    BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickTree, BrickTreeNode, BrickmapBuild,
+    BrickmapError, DeduplicatedPrunedTapes, EMPTY_SLOT, NODE_LEAF, PRUNE_MARGIN_H, TRACE_SCAN_H,
+    TREE_BRANCH, TREE_NODE_COUNT, build_brickmap, build_tree, plan_brickmap, prune_value_exact,
 };
 pub use error::{CompileError, SceneError, TapeError};
 pub use gbuffer::GBuffer;

@@ -135,6 +135,16 @@ impl Tape {
     /// conservative enclosure of every point evaluation in the box.
     pub fn eval_interval(&self, bounds: [Interval; 3]) -> Interval {
         let mut regs = vec![Interval::point(0.0); self.registers as usize];
+        self.eval_interval_into(bounds, &mut regs)
+    }
+
+    /// Evaluate the tape over the given input box into a caller-provided
+    /// scratch buffer. `regs.len()` must be at least [`Tape::register_count`].
+    ///
+    /// The brickmap planner prunes hundreds of thousands of bricks and reuses
+    /// one buffer instead of allocating per query.
+    pub fn eval_interval_into(&self, bounds: [Interval; 3], regs: &mut [Interval]) -> Interval {
+        debug_assert!(regs.len() >= self.registers as usize);
         for ins in &self.instrs {
             let a = || regs[ins.a as usize];
             let b = || regs[ins.b as usize];

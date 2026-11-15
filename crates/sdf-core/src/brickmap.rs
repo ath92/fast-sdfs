@@ -1,14 +1,37 @@
 //! CPU-side brickmap planning for the Phase 4 sparse renderer.
 //!
-//! This module deliberately has no GPU types. It owns the conservative
-//! candidate marking, compact brick-slot allocation, and the fixed 4³ AABB
-//! tree that the WGSL bake/trace shaders consume.
+//! This module deliberately has no GPU types. It owns conservative brick
+//! selection, compact slot allocation, per-brick pruned tapes, and the fixed 4³
+//! AABB tree that the WGSL bake/trace shaders consume.
+//!
+//! # The pruning contract
+//!
+//! A brick stores an 8³ R8 field, but the tracer does not stay inside the brick:
+//! when the stored field under-resolves a grazing surface it scans the exact tape
+//! up to [`TRACE_SCAN_H`] voxels outside the brick on either side. Every pruned
+//! tape must therefore be **value-exact over the brick's pruning domain**
+//!
+//! ```text
+//! E = brick_aabb.expand(PRUNE_MARGIN_H * h)
+//! ```
+//!
+//! which is the trace scan window plus a voxel of slack for f32 drift. Value
+//! exactness is stronger than the sign preservation the tracer strictly needs,
+//! and it is what lets the same tape drive the **bake**: the 8³ lattice samples
+//! are then bit-identical to the global tape's, so pruned bake is not a
+//! different field.
+//!
+//! Pruning only ever removes a `min`/`max` operand that can never be selected
+//! over `E` (interval dominance). It never removes an operand merely because it
+//! is positive, which was the mistake that broke smooth blends and hard
+//! differences in earlier attempts.
 
 use std::collections::HashMap;
 
 use crate::error::CompileError;
 use crate::interval::Interval;
-use crate::math::{Aabb, Mat4, Vec3};
+use crate::math::{Aabb, Transform, Vec3};
+use crate::ops::{smooth_max, smooth_min};
 use crate::scene::Node;
 use crate::tape::{Tape, compile};
 
@@ -27,6 +50,29 @@ pub const TREE_NODE_COUNT: usize = 1 + 64 + 4096;
 /// Leaf flag used by the GPU tree traversal.
 pub const NODE_LEAF: u32 = 1;
 
+/// How far the tracer scans outside a brick for a surface the R8 field missed,
+/// in voxel (`h`) units.
+///
+/// [`crate::brickmap_trace`]-style WGSL uses this value through
+/// `TraceParams::step_scale.y`; changing it here without changing the shader
+/// would break the pruning contract. `tests/brickmap_contract.rs` pins the two
+/// together.
+pub const TRACE_SCAN_H: f64 = 4.0;
+
+/// Pruning margin in `h` units: the trace scan window plus one voxel of slack so
+/// f32 shader evaluation cannot leave the proven domain.
+pub const PRUNE_MARGIN_H: f64 = TRACE_SCAN_H + 1.0;
+
+/// Cap on the deduplicated pruned-tape corpus, in instructions.
+///
+/// Each instruction is 20 bytes on the GPU, so this is a ~120 MiB ceiling on the
+/// per-brick tape buffers. Scenes whose bricks each need a *different* long tape
+/// (long smooth-blend chains, where every brick keeps a different operand
+/// window) would otherwise grow the corpus without bound. When a scene exceeds
+/// the budget the whole scene falls back to one global tape: correct, just less
+/// pruned. `BrickPlan::tape_budget_exceeded` records that this happened.
+pub const MAX_TAPE_INSTRUCTIONS: usize = 6 * 1024 * 1024;
+
 /// A conservative brickmap plan with compact slot allocation.
 #[derive(Clone, Debug)]
 pub struct BrickPlan {
@@ -39,16 +85,11 @@ pub struct BrickPlan {
     pub cells: Vec<u32>,
     /// slot -> cell index.
     pub brick_cells: Vec<u32>,
-    /// Flat per-brick active primitive index lists.
-    pub active_primitives: Vec<u32>,
-    /// `active_offsets[slot]..active_offsets[slot + 1]` is the active range.
-    /// All ranges are empty when `active_lists_supported` is false.
-    pub active_offsets: Vec<u32>,
-    /// True when the scene tree is union/smooth-union only, so AABB-based
-    /// primitive culling is sound. Intersection/difference scenes currently
-    /// fall back to evaluating every primitive.
-    pub active_lists_supported: bool,
+    /// Number of cells whose interval encloses zero (equal to `slots()`).
     pub candidate_count: usize,
+    /// True when the per-brick tape corpus exceeded [`MAX_TAPE_INSTRUCTIONS`] and
+    /// the scene fell back to a single global tape.
+    pub tape_budget_exceeded: bool,
 }
 
 impl BrickPlan {
@@ -79,10 +120,14 @@ impl BrickPlan {
         Aabb::new(origin, origin + Vec3::splat(self.cell_size))
     }
 
-    pub fn active_range(&self, slot: u32) -> std::ops::Range<usize> {
-        let start = self.active_offsets[slot as usize] as usize;
-        let end = self.active_offsets[slot as usize + 1] as usize;
-        start..end
+    /// World-space pruning margin (`PRUNE_MARGIN_H` voxels).
+    pub fn margin(&self) -> f64 {
+        self.h() * PRUNE_MARGIN_H
+    }
+
+    /// The domain over which a brick's pruned tape must equal the global tape.
+    pub fn prune_domain(&self, cell: u32) -> Aabb {
+        self.brick_aabb(cell).expand(self.margin())
     }
 }
 
@@ -110,12 +155,13 @@ impl BrickTree {
 }
 
 /// Errors that can stop a brickmap build before GPU work starts.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BrickmapError {
     UnsupportedGrid(u32),
     EmptySceneBounds,
     InfiniteSceneBounds,
     CapacityExceeded { candidates: usize, capacity: usize },
+    Compile(CompileError),
 }
 
 impl std::fmt::Display for BrickmapError {
@@ -133,15 +179,55 @@ impl std::fmt::Display for BrickmapError {
                 f,
                 "brick candidate count {candidates} exceeds atlas capacity {capacity}"
             ),
+            Self::Compile(e) => write!(f, "tape compilation failed: {e}"),
         }
     }
 }
 
 impl std::error::Error for BrickmapError {}
 
-/// Build a conservative plan and its fixed tree.
-pub fn plan_brickmap(scene: &Node, grid: u32) -> Result<(BrickPlan, BrickTree), BrickmapError> {
+impl From<CompileError> for BrickmapError {
+    fn from(error: CompileError) -> Self {
+        Self::Compile(error)
+    }
+}
+
+/// Deduplicated per-brick pruned tapes.
+///
+/// The tape is stored once per unique pruned CSG tree; `brick_tapes` maps a brick
+/// slot to that tape index.
+#[derive(Clone, Debug, Default)]
+pub struct DeduplicatedPrunedTapes {
+    pub tapes: Vec<Tape>,
+    pub brick_tapes: Vec<u32>,
+    pub total_instructions: usize,
+}
+
+impl DeduplicatedPrunedTapes {
+    pub fn unique_tapes(&self) -> usize {
+        self.tapes.len()
+    }
+
+    pub fn tape_for_slot(&self, slot: u32) -> Option<&Tape> {
+        let index = *self.brick_tapes.get(slot as usize)?;
+        self.tapes.get(index as usize)
+    }
+}
+
+/// Everything the GPU brickmap needs from the CPU side.
+#[derive(Clone, Debug)]
+pub struct BrickmapBuild {
+    pub plan: BrickPlan,
+    pub tree: BrickTree,
+    pub tapes: DeduplicatedPrunedTapes,
+}
+
+/// Plan a brickmap and compile its per-brick pruned tapes.
+pub fn build_brickmap(scene: &Node, grid: u32) -> Result<BrickmapBuild, BrickmapError> {
     if grid != BRICK_GRID {
+        return Err(BrickmapError::UnsupportedGrid(grid));
+    }
+    if grid == 0 || !grid.is_power_of_two() {
         return Err(BrickmapError::UnsupportedGrid(grid));
     }
 
@@ -159,44 +245,17 @@ pub fn plan_brickmap(scene: &Node, grid: u32) -> Result<(BrickPlan, BrickTree), 
         return Err(BrickmapError::EmptySceneBounds);
     }
     let grid_min = bounds.center() - Vec3::splat(side * 0.5);
-    // Top-level brick-cell size is 7h; cell_size = side / G.
     let cell_size = side / grid as f64;
 
-    // Stage 1: conservative AABB prefilter. This may include the entire
-    // interior of a large primitive.
-    let mut rough = CellBits::new(grid);
-    collect_candidate_aabbs(scene, Mat4::IDENTITY, 0.0, 0.0, &mut |aabb| {
-        rough.mark_aabb(aabb, grid_min, cell_size, grid);
-    });
+    let mut planner = Planner::new(grid_min, cell_size, grid);
+    let root = planner.intern_scene(scene)?;
+    let mut cell_tapes = vec![EMPTY_SLOT; (grid as usize).pow(3)];
+    planner.descend(root, [0, 0, 0], grid, &mut cell_tapes)?;
 
-    // Stage 2: keep only cells that could contain the surface. A cell center
-    // farther than roughly one cell diagonal from the surface cannot contain a
-    // 1-Lipschitz surface; use the scene Lipschitz bound for non-uniform scale.
-    // We keep a little extra margin so thin features are not filtered out.
-    let threshold = cell_size * scene.lipschitz().max(1.0);
-    let mut candidates = CellBits::new(grid);
-    let mut candidate_count = 0usize;
-    for cell in 0..rough.words.len() * 64 {
-        if !rough.get(cell) {
-            continue;
-        }
-        let (x, y, z) = (
-            cell % grid as usize,
-            (cell / grid as usize) % grid as usize,
-            cell / (grid as usize * grid as usize),
-        );
-        let p = grid_min
-            + Vec3::new(
-                (x as f64 + 0.5) * cell_size,
-                (y as f64 + 0.5) * cell_size,
-                (z as f64 + 0.5) * cell_size,
-            );
-        if scene.eval(p).abs() <= threshold {
-            candidates.set(cell);
-            candidate_count += 1;
-        }
-    }
-
+    let candidate_count = cell_tapes
+        .iter()
+        .filter(|index| **index != EMPTY_SLOT)
+        .count();
     let capacity = (grid as usize).pow(3);
     if candidate_count > capacity {
         return Err(BrickmapError::CapacityExceeded {
@@ -207,79 +266,561 @@ pub fn plan_brickmap(scene: &Node, grid: u32) -> Result<(BrickPlan, BrickTree), 
 
     let mut cells = vec![EMPTY_SLOT; capacity];
     let mut brick_cells = Vec::with_capacity(candidate_count);
-    for (cell, entry) in cells.iter_mut().enumerate() {
-        if candidates.get(cell) {
-            let slot = brick_cells.len() as u32;
-            *entry = slot;
-            brick_cells.push(cell as u32);
+    let mut brick_tapes = Vec::with_capacity(candidate_count);
+    for (cell, tape_index) in cell_tapes.iter().enumerate() {
+        if *tape_index == EMPTY_SLOT {
+            continue;
         }
+        let slot = brick_cells.len() as u32;
+        cells[cell] = slot;
+        brick_cells.push(cell as u32);
+        brick_tapes.push(*tape_index);
     }
 
-    // Prototype per-brick active lists. These are sound for union/smooth-union
-    // trees; intersection/difference fall back to all primitives until the
-    // CSG-aware pruning lands.
-    let primitive_aabbs = {
-        let mut aabbs = Vec::new();
-        collect_primitive_aabbs(scene, Mat4::IDENTITY, 0.0, 0.0, &mut aabbs);
-        // Normal evaluation samples a small neighbourhood around the hit.
-        // Keep primitives just outside the brick so the pruned tape still
-        // reproduces the finite-difference normal.
-        aabbs
-            .iter()
-            .map(|aabb| aabb.expand(cell_size * 0.05))
-            .collect::<Vec<_>>()
-    };
-    let union_only = is_union_only(scene);
-    let mut active_offsets = Vec::with_capacity(brick_cells.len() + 1);
-    let mut active_primitives = Vec::new();
-    active_offsets.push(0u32);
-    for &cell in &brick_cells {
-        let brick = Aabb::new(
-            grid_min
-                + Vec3::new(
-                    (cell % grid) as f64 * cell_size,
-                    ((cell / grid) % grid) as f64 * cell_size,
-                    (cell / (grid * grid)) as f64 * cell_size,
-                ),
-            grid_min
-                + Vec3::new(
-                    (cell % grid + 1) as f64 * cell_size,
-                    ((cell / grid) % grid + 1) as f64 * cell_size,
-                    (cell / (grid * grid) + 1) as f64 * cell_size,
-                ),
-        );
-        let start = active_primitives.len();
-        if union_only {
-            for (id, aabb) in primitive_aabbs.iter().enumerate() {
-                if !aabb.intersection(&brick).is_empty() {
-                    active_primitives.push(id as u32);
-                }
-            }
-            // A conservative surface candidate should touch at least one
-            // primitive; keep the list non-empty if rounding disagrees.
-            if active_primitives.len() == start {
-                for id in 0..primitive_aabbs.len() as u32 {
-                    active_primitives.push(id);
-                }
-            }
-        }
-        active_offsets.push(active_primitives.len() as u32);
-    }
-
-    let plan = BrickPlan {
+    let total_instructions: usize = planner.tapes.iter().map(Tape::instruction_count).sum();
+    let tape_budget_exceeded = total_instructions > MAX_TAPE_INSTRUCTIONS;
+    let mut plan = BrickPlan {
         grid,
         grid_min,
         side,
         cell_size,
         cells,
         brick_cells,
-        active_primitives,
-        active_offsets,
-        active_lists_supported: union_only,
         candidate_count,
+        tape_budget_exceeded,
     };
+    let mut tapes = DeduplicatedPrunedTapes {
+        tapes: planner.tapes,
+        brick_tapes,
+        total_instructions,
+    };
+    if tape_budget_exceeded {
+        // One global tape for every brick. Correct by construction (nothing is
+        // pruned), and bounded in memory.
+        let global = compile(scene)?;
+        plan.tape_budget_exceeded = true;
+        tapes.total_instructions = global.instruction_count();
+        tapes.tapes = vec![global];
+        tapes.brick_tapes = vec![0; plan.slots()];
+    }
     let tree = build_tree(&plan);
-    Ok((plan, tree))
+    Ok(BrickmapBuild { plan, tree, tapes })
+}
+
+/// Plan a brickmap without keeping the pruned tapes.
+///
+/// This runs the same work as [`build_brickmap`]; it exists for structural tests
+/// and callers that only need the slot layout.
+pub fn plan_brickmap(scene: &Node, grid: u32) -> Result<(BrickPlan, BrickTree), BrickmapError> {
+    build_brickmap(scene, grid).map(|build| (build.plan, build.tree))
+}
+
+/// Rewrite `scene` into a value-exact form over `domain`.
+///
+/// The returned node evaluates to exactly the same distance as the input for
+/// every point in `domain`. Equivalently: every `min`/`max` operand that was
+/// removed could never have been selected in that box.
+pub fn prune_value_exact(scene: &Node, domain: Aabb) -> Result<Node, CompileError> {
+    let mut planner = Planner::new(Vec3::ZERO, 1.0, 1);
+    let root = planner.intern_scene(scene)?;
+    let idx = planner.prune(root, &domain)?;
+    Ok(planner.to_node(idx))
+}
+
+/// Grow `domain` by a safety margin and return its interval bounds.
+fn interval_bounds(domain: &Aabb) -> [Interval; 3] {
+    [
+        Interval::new(domain.min.x, domain.max.x),
+        Interval::new(domain.min.y, domain.max.y),
+        Interval::new(domain.min.z, domain.max.z),
+    ]
+}
+
+/// Wrap `node` in a chain of its ancestor transforms.
+fn wrap(stack: &[Transform], node: &Node) -> Node {
+    let mut wrapped = node.clone();
+    for transform in stack.iter().rev() {
+        wrapped = Node::transform(*transform, wrapped);
+    }
+    wrapped
+}
+
+/// Structural identity of an interned CSG node.
+///
+/// Leaves are interned by the exact bytes of their compiled tape, so two leaves
+/// are the same node iff they compute the same field. Every other variant is
+/// keyed by its already-interned children, so identity is exact and cheap: no
+/// subtree hashing and no tape-byte comparison above the leaves.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum CsgKey {
+    Leaf(u32),
+    Union(Vec<usize>),
+    Intersection(Vec<usize>),
+    Difference(usize, usize),
+    SmoothUnion(usize, usize, u64),
+    SmoothIntersection(usize, usize, u64),
+    SmoothDifference(usize, usize, u64),
+    Offset(usize, u64),
+    Shell(usize, u64),
+}
+
+struct CsgNode {
+    key: CsgKey,
+    /// Index into `Planner::tapes`, compiled on demand.
+    tape: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct Memo {
+    generation: u32,
+    interval: Interval,
+}
+
+/// The planner: an interned, transform-free CSG arena plus a per-brick pruner.
+struct Planner {
+    nodes: Vec<CsgNode>,
+    keys: HashMap<CsgKey, usize>,
+    /// Leaf bodies (a primitive or a repeat subtree, with ancestor transforms).
+    leaves: Vec<Node>,
+    /// Leaf identity: exact tape bytes -> leaf index.
+    leaf_keys: HashMap<Vec<u8>, u32>,
+    tapes: Vec<Tape>,
+    memo: Vec<Memo>,
+    generation: u32,
+    domain: Option<Aabb>,
+    regs: Vec<Interval>,
+    grid_min: Vec3,
+    cell_size: f64,
+    grid: u32,
+}
+
+impl Planner {
+    fn new(grid_min: Vec3, cell_size: f64, grid: u32) -> Self {
+        Self {
+            nodes: Vec::new(),
+            keys: HashMap::new(),
+            leaves: Vec::new(),
+            leaf_keys: HashMap::new(),
+            tapes: Vec::new(),
+            memo: Vec::new(),
+            generation: 0,
+            domain: None,
+            regs: Vec::new(),
+            grid_min,
+            cell_size,
+            grid,
+        }
+    }
+
+    // --- arena construction ------------------------------------------------
+
+    /// Intern a leaf body (already carrying its ancestor transforms).
+    fn leaf(&mut self, body: &Node) -> Result<usize, CompileError> {
+        let tape = compile(body)?;
+        let key = tape_key(&tape);
+        if let Some(&id) = self.leaf_keys.get(&key) {
+            return Ok(self.intern(CsgKey::Leaf(id)));
+        }
+        let id = self.leaves.len() as u32;
+        self.leaves.push(body.clone());
+        self.tapes.push(tape);
+        let tape_index = self.tapes.len() - 1;
+        self.leaf_keys.insert(key, id);
+        let index = self.intern(CsgKey::Leaf(id));
+        self.nodes[index].tape = Some(tape_index);
+        Ok(index)
+    }
+
+    fn intern(&mut self, key: CsgKey) -> usize {
+        if let Some(&index) = self.keys.get(&key) {
+            return index;
+        }
+        let index = self.nodes.len();
+        self.nodes.push(CsgNode {
+            key: key.clone(),
+            tape: None,
+        });
+        self.memo.push(Memo {
+            generation: 0,
+            interval: Interval::point(0.0),
+        });
+        self.keys.insert(key, index);
+        index
+    }
+
+    /// Lower the scene into the arena, pushing transforms down to the leaves.
+    fn intern_scene(&mut self, scene: &Node) -> Result<usize, CompileError> {
+        let mut stack = Vec::new();
+        self.lower(scene, &mut stack)
+    }
+
+    fn lower(&mut self, node: &Node, stack: &mut Vec<Transform>) -> Result<usize, CompileError> {
+        match node {
+            Node::Primitive(_) => self.leaf(&wrap(stack, node)),
+            Node::Transform { transform, child } => {
+                stack.push(*transform);
+                let index = self.lower(child, stack);
+                stack.pop();
+                index
+            }
+            Node::Repeat { .. } => self.leaf(&wrap(stack, node)),
+            Node::Union(children) => {
+                let mut ids = Vec::with_capacity(children.len());
+                for child in children {
+                    let index = self.lower(child, stack)?;
+                    // Hard union is exact and associative: flatten nested
+                    // unions so dominance pruning can see every sibling.
+                    match &self.nodes[index].key {
+                        CsgKey::Union(nested) => ids.extend_from_slice(&nested.clone()),
+                        _ => ids.push(index),
+                    }
+                }
+                Ok(self.intern(CsgKey::Union(ids)))
+            }
+            Node::Intersection(children) => {
+                let mut ids = Vec::with_capacity(children.len());
+                for child in children {
+                    let index = self.lower(child, stack)?;
+                    match &self.nodes[index].key {
+                        CsgKey::Intersection(nested) => ids.extend_from_slice(&nested.clone()),
+                        _ => ids.push(index),
+                    }
+                }
+                Ok(self.intern(CsgKey::Intersection(ids)))
+            }
+            Node::Difference { a, b } => {
+                let a = self.lower(a, stack)?;
+                let b = self.lower(b, stack)?;
+                Ok(self.intern(CsgKey::Difference(a, b)))
+            }
+            Node::SmoothUnion { a, b, k } => {
+                let a = self.lower(a, stack)?;
+                let b = self.lower(b, stack)?;
+                Ok(self.intern(CsgKey::SmoothUnion(a, b, k.to_bits())))
+            }
+            Node::SmoothIntersection { a, b, k } => {
+                let a = self.lower(a, stack)?;
+                let b = self.lower(b, stack)?;
+                Ok(self.intern(CsgKey::SmoothIntersection(a, b, k.to_bits())))
+            }
+            Node::SmoothDifference { a, b, k } => {
+                let a = self.lower(a, stack)?;
+                let b = self.lower(b, stack)?;
+                Ok(self.intern(CsgKey::SmoothDifference(a, b, k.to_bits())))
+            }
+            Node::Offset { child, distance } => {
+                let child = self.lower(child, stack)?;
+                Ok(self.intern(CsgKey::Offset(child, distance.to_bits())))
+            }
+            Node::Shell { child, thickness } => {
+                let child = self.lower(child, stack)?;
+                Ok(self.intern(CsgKey::Shell(child, thickness.to_bits())))
+            }
+        }
+    }
+
+    // --- compilation -------------------------------------------------------
+
+    fn to_node(&self, index: usize) -> Node {
+        match &self.nodes[index].key {
+            CsgKey::Leaf(id) => self.leaves[*id as usize].clone(),
+            CsgKey::Union(children) => {
+                Node::union(children.iter().map(|&child| self.to_node(child)))
+            }
+            CsgKey::Intersection(children) => {
+                Node::intersection(children.iter().map(|&child| self.to_node(child)))
+            }
+            CsgKey::Difference(a, b) => Node::difference(self.to_node(*a), self.to_node(*b)),
+            CsgKey::SmoothUnion(a, b, k) => {
+                Node::smooth_union(self.to_node(*a), self.to_node(*b), f64::from_bits(*k))
+            }
+            CsgKey::SmoothIntersection(a, b, k) => {
+                Node::smooth_intersection(self.to_node(*a), self.to_node(*b), f64::from_bits(*k))
+            }
+            CsgKey::SmoothDifference(a, b, k) => {
+                Node::smooth_difference(self.to_node(*a), self.to_node(*b), f64::from_bits(*k))
+            }
+            CsgKey::Offset(child, distance) => {
+                Node::offset(self.to_node(*child), f64::from_bits(*distance))
+            }
+            CsgKey::Shell(child, thickness) => {
+                Node::shell(self.to_node(*child), f64::from_bits(*thickness))
+            }
+        }
+    }
+
+    fn tape_of(&mut self, index: usize) -> Result<usize, CompileError> {
+        if let Some(tape) = self.nodes[index].tape {
+            return Ok(tape);
+        }
+        let node = self.to_node(index);
+        let tape = compile(&node)?;
+        let tape_index = self.tapes.len();
+        self.tapes.push(tape);
+        self.nodes[index].tape = Some(tape_index);
+        Ok(tape_index)
+    }
+
+    // --- intervals ---------------------------------------------------------
+
+    /// Switch the memo to a new query box. The memo is keyed by node only, so it
+    /// is only valid within a single box.
+    fn set_domain(&mut self, domain: &Aabb) {
+        if self.domain.as_ref() != Some(domain) {
+            self.generation = self.generation.wrapping_add(1);
+            self.domain = Some(*domain);
+        }
+    }
+
+    /// Conservative interval of an interned node over `domain`.
+    ///
+    /// This walks the arena rather than compiling a tape per query. The
+    /// composition rules mirror what [`crate::tape::compile`] emits for the same
+    /// node (min/max folds, `Neg` before `Max` for differences, offset/shell as
+    /// a constant subtraction), so the result is the same enclosure the compiled
+    /// tape would produce - without materialising hundreds of thousands of
+    /// intermediate tapes.
+    fn interval(&mut self, index: usize, domain: &Aabb) -> Result<Interval, CompileError> {
+        self.set_domain(domain);
+        if self.memo[index].generation == self.generation {
+            return Ok(self.memo[index].interval);
+        }
+        let key = self.nodes[index].key.clone();
+        let interval = match key {
+            CsgKey::Leaf(_) => self.leaf_interval(index, domain)?,
+            CsgKey::Union(children) => {
+                let mut acc: Option<Interval> = None;
+                for child in children {
+                    let child = self.interval(child, domain)?;
+                    acc = Some(match acc {
+                        None => child,
+                        Some(a) => Interval::new(a.lo.min(child.lo), a.hi.min(child.hi)),
+                    });
+                }
+                acc.unwrap_or(Interval::point(0.0))
+            }
+            CsgKey::Intersection(children) => {
+                let mut acc: Option<Interval> = None;
+                for child in children {
+                    let child = self.interval(child, domain)?;
+                    acc = Some(match acc {
+                        None => child,
+                        Some(a) => Interval::new(a.lo.max(child.lo), a.hi.max(child.hi)),
+                    });
+                }
+                acc.unwrap_or(Interval::point(0.0))
+            }
+            CsgKey::Difference(a, b) => {
+                let (a, b) = (self.interval(a, domain)?, self.interval(b, domain)?);
+                Interval::new(a.lo.max(-b.hi), a.hi.max(-b.lo))
+            }
+            CsgKey::SmoothUnion(a, b, k) => {
+                let k = f64::from_bits(k);
+                let (a, b) = (self.interval(a, domain)?, self.interval(b, domain)?);
+                Interval::new(smooth_min(a.lo, b.lo, k), smooth_min(a.hi, b.hi, k))
+            }
+            CsgKey::SmoothIntersection(a, b, k) => {
+                let k = f64::from_bits(k);
+                let (a, b) = (self.interval(a, domain)?, self.interval(b, domain)?);
+                Interval::new(smooth_max(a.lo, b.lo, k), smooth_max(a.hi, b.hi, k))
+            }
+            CsgKey::SmoothDifference(a, b, k) => {
+                let k = f64::from_bits(k);
+                let (a, b) = (self.interval(a, domain)?, self.interval(b, domain)?);
+                Interval::new(smooth_max(a.lo, -b.hi, k), smooth_max(a.hi, -b.lo, k))
+            }
+            CsgKey::Offset(child, distance) => {
+                let d = f64::from_bits(distance);
+                let child = self.interval(child, domain)?;
+                Interval::new(child.lo - d, child.hi - d)
+            }
+            CsgKey::Shell(child, thickness) => {
+                let t = f64::from_bits(thickness);
+                let child = self.interval(child, domain)?.abs();
+                Interval::new(child.lo - t, child.hi - t)
+            }
+        };
+        self.memo[index] = Memo {
+            generation: self.generation,
+            interval,
+        };
+        Ok(interval)
+    }
+
+    fn leaf_interval(&mut self, index: usize, domain: &Aabb) -> Result<Interval, CompileError> {
+        let tape_index = self.tape_of(index)?;
+        let registers = self.tapes[tape_index].register_count() as usize;
+        if self.regs.len() < registers {
+            self.regs.resize(registers, Interval::point(0.0));
+        }
+        let bounds = interval_bounds(domain);
+        Ok(self.tapes[tape_index].eval_interval_into(bounds, &mut self.regs))
+    }
+
+    // --- pruning -----------------------------------------------------------
+
+    /// Value-exact rewrite of `index` over `domain`.
+    fn prune(&mut self, index: usize, domain: &Aabb) -> Result<usize, CompileError> {
+        let key = self.nodes[index].key.clone();
+        match key {
+            CsgKey::Leaf(_) => Ok(index),
+            // Offset/shell are monotone maps of their child, so pruning the
+            // child value-exactly is value-exact for the parent. (Pruning them
+            // by sign would be wrong: `offset(f, d)` has a surface wherever
+            // `f == d`, not only where `f == 0`.)
+            CsgKey::Offset(child, distance) => {
+                let child = self.prune(child, domain)?;
+                Ok(self.intern(CsgKey::Offset(child, distance)))
+            }
+            CsgKey::Shell(child, thickness) => {
+                let child = self.prune(child, domain)?;
+                Ok(self.intern(CsgKey::Shell(child, thickness)))
+            }
+            CsgKey::Union(children) => {
+                let mut intervals = Vec::with_capacity(children.len());
+                for &child in &children {
+                    intervals.push(self.interval(child, domain)?);
+                }
+                let min_hi = intervals.iter().map(|i| i.hi).fold(f64::INFINITY, f64::min);
+                let mut kept = Vec::with_capacity(children.len());
+                for (&child, interval) in children.iter().zip(&intervals) {
+                    if interval.lo <= min_hi {
+                        kept.push(self.prune(child, domain)?);
+                    }
+                }
+                if kept.is_empty() {
+                    return Ok(index);
+                }
+                Ok(self.intern(CsgKey::Union(kept)))
+            }
+            CsgKey::Intersection(children) => {
+                let mut intervals = Vec::with_capacity(children.len());
+                for &child in &children {
+                    intervals.push(self.interval(child, domain)?);
+                }
+                let max_lo = intervals
+                    .iter()
+                    .map(|i| i.lo)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let mut kept = Vec::with_capacity(children.len());
+                for (&child, interval) in children.iter().zip(&intervals) {
+                    if interval.hi >= max_lo {
+                        kept.push(self.prune(child, domain)?);
+                    }
+                }
+                if kept.is_empty() {
+                    return Ok(index);
+                }
+                Ok(self.intern(CsgKey::Intersection(kept)))
+            }
+            CsgKey::Difference(a, b) => {
+                let (ai, bi) = (self.interval(a, domain)?, self.interval(b, domain)?);
+                // max(a, -b) == a wherever a >= -b, i.e. where a + b >= 0.
+                if ai.lo + bi.lo >= 0.0 {
+                    return self.prune(a, domain);
+                }
+                let a = self.prune(a, domain)?;
+                let b = self.prune(b, domain)?;
+                Ok(self.intern(CsgKey::Difference(a, b)))
+            }
+            CsgKey::SmoothUnion(a, b, k) => {
+                let k = f64::from_bits(k);
+                let (ai, bi) = (self.interval(a, domain)?, self.interval(b, domain)?);
+                // smooth_min(a, b, k) == b once a - b >= k, because the blend
+                // term is exactly zero outside the blend band.
+                if ai.lo - bi.hi >= k {
+                    return self.prune(b, domain);
+                }
+                if bi.lo - ai.hi >= k {
+                    return self.prune(a, domain);
+                }
+                let a = self.prune(a, domain)?;
+                let b = self.prune(b, domain)?;
+                Ok(self.intern(CsgKey::SmoothUnion(a, b, k.to_bits())))
+            }
+            CsgKey::SmoothIntersection(a, b, k) => {
+                let k = f64::from_bits(k);
+                let (ai, bi) = (self.interval(a, domain)?, self.interval(b, domain)?);
+                if bi.lo - ai.hi >= k {
+                    return self.prune(b, domain);
+                }
+                if ai.lo - bi.hi >= k {
+                    return self.prune(a, domain);
+                }
+                let a = self.prune(a, domain)?;
+                let b = self.prune(b, domain)?;
+                Ok(self.intern(CsgKey::SmoothIntersection(a, b, k.to_bits())))
+            }
+            CsgKey::SmoothDifference(a, b, k) => {
+                let k = f64::from_bits(k);
+                let (ai, bi) = (self.interval(a, domain)?, self.interval(b, domain)?);
+                // smooth_max(a, -b, k) == a once a + b >= k.
+                if ai.lo + bi.lo >= k {
+                    return self.prune(a, domain);
+                }
+                let a = self.prune(a, domain)?;
+                let b = self.prune(b, domain)?;
+                Ok(self.intern(CsgKey::SmoothDifference(a, b, k.to_bits())))
+            }
+        }
+    }
+
+    // --- hierarchical brick selection --------------------------------------
+
+    /// Descend the grid, keeping only cells whose interval can contain a surface.
+    ///
+    /// `index` is already a value-exact form of the scene over the current
+    /// block's block-plus-margin domain, so children are classified and pruned
+    /// from an ever smaller tree: the cost per cell stays proportional to the
+    /// brick's own tape rather than to the whole scene.
+    fn descend(
+        &mut self,
+        index: usize,
+        min: [u32; 3],
+        size: u32,
+        cell_tapes: &mut [u32],
+    ) -> Result<(), CompileError> {
+        let margin = self.cell_size / BRICK_CELLS as f64 * PRUNE_MARGIN_H;
+        if size == 1 {
+            let domain = self.block_aabb(min, 1).expand(margin);
+            let pruned = self.prune(index, &domain)?;
+            let tape = self.tape_of(pruned)?;
+            cell_tapes[self.linear(min)] = tape as u32;
+            return Ok(());
+        }
+
+        let half = size / 2;
+        // Deterministic child order: z outer, then y, then x.
+        for dz in 0..2 {
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let child_min = [min[0] + dx * half, min[1] + dy * half, min[2] + dz * half];
+                    let block = self.block_aabb(child_min, half);
+                    // A cell can only need a brick if the field reaches zero
+                    // somewhere inside it; a positive or negative interval
+                    // proves there is no surface there.
+                    if !self.interval(index, &block)?.contains_zero() {
+                        continue;
+                    }
+                    let domain = block.expand(margin);
+                    let pruned = self.prune(index, &domain)?;
+                    self.descend(pruned, child_min, half, cell_tapes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn linear(&self, min: [u32; 3]) -> usize {
+        let grid = self.grid as usize;
+        min[0] as usize + grid * (min[1] as usize + grid * min[2] as usize)
+    }
+
+    fn block_aabb(&self, min: [u32; 3], size: u32) -> Aabb {
+        let origin =
+            self.grid_min + Vec3::new(min[0] as f64, min[1] as f64, min[2] as f64) * self.cell_size;
+        Aabb::new(origin, origin + Vec3::splat(size as f64 * self.cell_size))
+    }
 }
 
 /// Build the fixed tree from a plan. Full brick AABBs are used for internal
@@ -383,635 +924,19 @@ pub fn build_tree(plan: &BrickPlan) -> BrickTree {
     BrickTree { nodes }
 }
 
-fn is_union_only(node: &Node) -> bool {
-    match node {
-        Node::Primitive(_) => true,
-        Node::Transform { child, .. } => is_union_only(child),
-        Node::Union(children) => children.iter().all(is_union_only),
-        Node::SmoothUnion { a, b, .. } => is_union_only(a) && is_union_only(b),
-        Node::Offset { child, .. } | Node::Shell { child, .. } => is_union_only(child),
-        Node::Repeat { .. } => false,
-        _ => false,
-    }
-}
-
-fn collect_primitive_aabbs(
-    node: &Node,
-    parent: Mat4,
-    smooth_margin: f64,
-    path_margin: f64,
-    out: &mut Vec<Aabb>,
-) {
-    match node {
-        Node::Primitive(primitive) => {
-            let aabb = primitive.aabb().transform(&parent);
-            out.push(aabb.expand(smooth_margin + path_margin));
-        }
-        Node::Transform { transform, child } => {
-            collect_primitive_aabbs(
-                child,
-                parent * transform.to_mat4(),
-                smooth_margin,
-                path_margin,
-                out,
-            );
-        }
-        Node::Union(children) | Node::Intersection(children) => {
-            for child in children {
-                collect_primitive_aabbs(child, parent, smooth_margin, path_margin, out);
-            }
-        }
-        Node::Difference { a, b } => {
-            collect_primitive_aabbs(a, parent, smooth_margin, path_margin, out);
-            collect_primitive_aabbs(b, parent, smooth_margin, path_margin, out);
-        }
-        Node::SmoothUnion { a, b, k }
-        | Node::SmoothIntersection { a, b, k }
-        | Node::SmoothDifference { a, b, k } => {
-            let margin = smooth_margin.max(*k);
-            collect_primitive_aabbs(a, parent, margin, path_margin, out);
-            collect_primitive_aabbs(b, parent, margin, path_margin, out);
-        }
-        Node::Offset { child, distance } => {
-            collect_primitive_aabbs(
-                child,
-                parent,
-                smooth_margin,
-                path_margin + distance.max(0.0),
-                out,
-            );
-        }
-        Node::Shell { child, thickness } => {
-            collect_primitive_aabbs(
-                child,
-                parent,
-                smooth_margin,
-                path_margin + thickness.max(0.0),
-                out,
-            );
-        }
-        Node::Repeat { child, .. } => {
-            collect_primitive_aabbs(child, parent, smooth_margin, path_margin, out);
-        }
-    }
-}
-
-/// Collect world-space primitive/subtree AABBs, with conservative margins.
-fn collect_candidate_aabbs(
-    node: &Node,
-    parent: Mat4,
-    smooth_margin: f64,
-    path_margin: f64,
-    out: &mut impl FnMut(Aabb),
-) {
-    match node {
-        Node::Primitive(primitive) => {
-            let aabb = primitive.aabb().transform(&parent);
-            out(aabb.expand(smooth_margin + path_margin));
-        }
-        Node::Transform { transform, child } => {
-            collect_candidate_aabbs(
-                child,
-                parent * transform.to_mat4(),
-                smooth_margin,
-                path_margin,
-                out,
-            );
-        }
-        Node::Union(children) | Node::Intersection(children) => {
-            for child in children {
-                collect_candidate_aabbs(child, parent, smooth_margin, path_margin, out);
-            }
-        }
-        Node::Difference { a, b } => {
-            collect_candidate_aabbs(a, parent, smooth_margin, path_margin, out);
-            collect_candidate_aabbs(b, parent, smooth_margin, path_margin, out);
-        }
-        Node::SmoothUnion { a, b, k }
-        | Node::SmoothIntersection { a, b, k }
-        | Node::SmoothDifference { a, b, k } => {
-            let margin = smooth_margin.max(*k);
-            collect_candidate_aabbs(a, parent, margin, path_margin, out);
-            collect_candidate_aabbs(b, parent, margin, path_margin, out);
-        }
-        Node::Offset { child, distance } => {
-            collect_candidate_aabbs(
-                child,
-                parent,
-                smooth_margin,
-                path_margin + distance.max(0.0),
-                out,
-            );
-        }
-        Node::Shell { child, thickness } => {
-            collect_candidate_aabbs(
-                child,
-                parent,
-                smooth_margin,
-                path_margin + thickness.max(0.0),
-                out,
-            );
-        }
-        Node::Repeat { .. } => {
-            // A finite repeat is a grid of copies. Mark its full world AABB;
-            // this is conservative and avoids expanding every copy here.
-            let aabb = node
-                .aabb()
-                .transform(&parent)
-                .expand(smooth_margin + path_margin);
-            out(aabb);
-        }
-    }
-}
-
-struct CellBits {
-    words: Vec<u64>,
-    grid: u32,
-}
-
-impl CellBits {
-    fn new(grid: u32) -> Self {
-        let cells = (grid as usize).pow(3);
-        Self {
-            words: vec![0; cells.div_ceil(64)],
-            grid,
-        }
-    }
-
-    fn set(&mut self, cell: usize) {
-        self.words[cell / 64] |= 1u64 << (cell % 64);
-    }
-
-    fn get(&self, cell: usize) -> bool {
-        self.words[cell / 64] & (1u64 << (cell % 64)) != 0
-    }
-
-    fn mark_aabb(&mut self, aabb: Aabb, grid_min: Vec3, cell_size: f64, grid: u32) {
-        if aabb.is_empty() || !aabb.is_finite() {
-            return;
-        }
-        let g = grid as i64;
-        let inv = 1.0 / cell_size;
-        let min = ((aabb.min - grid_min) * inv).floor();
-        let max = ((aabb.max - grid_min) * inv).ceil();
-        let rx0 = min.x as i64;
-        let ry0 = min.y as i64;
-        let rz0 = min.z as i64;
-        let rx1 = max.x as i64;
-        let ry1 = max.y as i64;
-        let rz1 = max.z as i64;
-        if rx1 < 0 || ry1 < 0 || rz1 < 0 || rx0 >= g || ry0 >= g || rz0 >= g {
-            return;
-        }
-        let x0 = rx0.clamp(0, g - 1);
-        let y0 = ry0.clamp(0, g - 1);
-        let z0 = rz0.clamp(0, g - 1);
-        let x1 = rx1.clamp(0, g - 1);
-        let y1 = ry1.clamp(0, g - 1);
-        let z1 = rz1.clamp(0, g - 1);
-        if x0 > x1 || y0 > y1 || z0 > z1 {
-            return;
-        }
-        for z in z0..=z1 {
-            for y in y0..=y1 {
-                let row = x0 as usize
-                    + self.grid as usize * (y as usize + self.grid as usize * z as usize);
-                for x in x0..=x1 {
-                    let cell = row + (x - x0) as usize;
-                    self.set(cell);
-                }
-            }
-        }
-    }
-}
-
-/// Return true when the scene is a hard union tree whose primitive leaves can
-/// be pruned independently. Smooth unions and non-union nodes are excluded
-/// because removing one operand changes the blend/CSG result.
-pub fn supports_pruned_union(scene: &Node) -> bool {
-    match scene {
-        Node::Primitive(_) => true,
-        Node::Transform { child, .. } => supports_pruned_union(child),
-        Node::Union(children) => children.iter().all(supports_pruned_union),
-        _ => false,
-    }
-}
-
-fn prune_union_node(node: &Node, active: &[bool], next: &mut usize) -> Option<Node> {
-    match node {
-        Node::Primitive(_) => {
-            let id = *next;
-            *next += 1;
-            active
-                .get(id)
-                .copied()
-                .unwrap_or(false)
-                .then(|| node.clone())
-        }
-        Node::Transform { transform, child } => {
-            prune_union_node(child, active, next).map(|child| Node::Transform {
-                transform: *transform,
-                child: Box::new(child),
-            })
-        }
-        Node::Union(children) => {
-            let mut kept: Vec<Node> = children
-                .iter()
-                .filter_map(|child| prune_union_node(child, active, next))
-                .collect();
-            match kept.len() {
-                0 => None,
-                1 => kept.pop(),
-                _ => Some(Node::union(kept)),
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Build a pruned version of a hard-union scene containing only the primitives
-/// listed for a brick. Returns `None` when the scene is not a hard union.
-pub fn prune_union_scene(scene: &Node, active: &[u32]) -> Option<Node> {
-    if !supports_pruned_union(scene) {
-        return None;
-    }
-    let mut flags = vec![false; scene.primitive_count()];
-    for &id in active {
-        if let Some(flag) = flags.get_mut(id as usize) {
-            *flag = true;
-        }
-    }
-    let mut next = 0usize;
-    prune_union_node(scene, &flags, &mut next)
-}
-
-/// Compile a per-brick union tape. `Ok(None)` means the scene is not a hard
-/// union; `Err` is a tape-compilation failure.
-pub fn compile_pruned_union(scene: &Node, active: &[u32]) -> Result<Option<Tape>, CompileError> {
-    let Some(pruned) = prune_union_scene(scene, active) else {
-        return Ok(None);
-    };
-    compile(&pruned).map(Some)
-}
-
-/// Deduplicated union-only pruned tapes for a brick plan.
-///
-/// The tape is stored once per unique active primitive set; `brick_tapes`
-/// maps a brick slot to that tape index. This is a CPU-side prototype for
-/// deciding whether materialized per-brick tapes are viable at all.
-#[derive(Clone, Debug)]
-pub struct DeduplicatedPrunedTapes {
-    pub tapes: Vec<Tape>,
-    pub brick_tapes: Vec<u32>,
-    pub total_instructions: usize,
-}
-
-impl DeduplicatedPrunedTapes {
-    pub fn unique_tapes(&self) -> usize {
-        self.tapes.len()
-    }
-
-    pub fn tape_for_slot(&self, slot: u32) -> Option<&Tape> {
-        let index = *self.brick_tapes.get(slot as usize)?;
-        self.tapes.get(index as usize)
-    }
-}
-
-/// Build deduplicated pruned tapes. Returns `None` for non-hard-union scenes.
-pub fn build_deduplicated_pruned_tapes(
-    scene: &Node,
-    plan: &BrickPlan,
-) -> Result<Option<DeduplicatedPrunedTapes>, CompileError> {
-    if !supports_pruned_union(scene) {
-        return Ok(None);
-    }
-    let mut by_key: HashMap<Vec<u32>, u32> = HashMap::new();
-    let mut tapes = Vec::new();
-    let mut brick_tapes = Vec::with_capacity(plan.slots());
-    let mut total_instructions = 0usize;
-    for slot in 0..plan.slots() {
-        let range = plan.active_range(slot as u32);
-        let key = plan.active_primitives[range].to_vec();
-        let index = if let Some(&index) = by_key.get(&key) {
-            index
-        } else {
-            let tape = compile_pruned_union(scene, &key)?
-                .ok_or_else(|| CompileError::InvalidTape("non-union pruned tape".into()))?;
-            let index = tapes.len() as u32;
-            total_instructions += tape.instruction_count();
-            tapes.push(tape);
-            by_key.insert(key, index);
-            index
-        };
-        brick_tapes.push(index);
-    }
-    Ok(Some(DeduplicatedPrunedTapes {
-        tapes,
-        brick_tapes,
-        total_instructions,
-    }))
-}
-
-/// Prune a CSG tree to the part that can affect a brick. Returns `None` when
-/// the subtree cannot contribute inside the brick; callers fall back to the
-/// global tape for that brick.
-pub fn prune_scene_for_brick(scene: &Node, brick: Aabb, margin: f64) -> Option<Node> {
-    let overlaps = |node: &Node, extra: f64| {
-        !node
-            .aabb()
-            .expand(margin + extra)
-            .intersection(&brick)
-            .is_empty()
-    };
-    if !overlaps(scene, 0.0) {
-        return None;
-    }
-    match scene {
-        Node::Primitive(_) => Some(scene.clone()),
-        Node::Transform { transform, child } => {
-            prune_scene_for_brick(child, brick, margin).map(|child| Node::Transform {
-                transform: *transform,
-                child: Box::new(child),
-            })
-        }
-        Node::Union(children) => {
-            let mut kept: Vec<Node> = children
-                .iter()
-                .filter_map(|child| prune_scene_for_brick(child, brick, margin))
-                .collect();
-            match kept.len() {
-                0 => None,
-                1 => kept.pop(),
-                _ => Some(Node::union(kept)),
-            }
-        }
-        Node::SmoothUnion { a, b, k } => {
-            // Keep both operands intact: a positive operand can still create
-            // a surface through the smooth-min blend.
-            Some(Node::smooth_union((**a).clone(), (**b).clone(), *k))
-        }
-        Node::Intersection(children) => {
-            let mut kept = Vec::with_capacity(children.len());
-            for child in children {
-                kept.push(prune_scene_for_brick(child, brick, margin)?);
-            }
-            Some(Node::intersection(kept))
-        }
-        Node::Difference { a, b } => {
-            let a = prune_scene_for_brick(a, brick, margin)?;
-            match prune_scene_for_brick(b, brick, margin) {
-                Some(b) => Some(Node::difference(a, b)),
-                None => Some(a),
-            }
-        }
-        Node::SmoothIntersection { a, b, k } => {
-            let a = prune_scene_for_brick(a, brick, margin.max(*k))?;
-            let b = prune_scene_for_brick(b, brick, margin.max(*k))?;
-            Some(Node::smooth_intersection(a, b, *k))
-        }
-        Node::SmoothDifference { a, b, k } => {
-            let a = prune_scene_for_brick(a, brick, margin.max(*k))?;
-            match prune_scene_for_brick(b, brick, margin.max(*k)) {
-                Some(b) => Some(Node::smooth_difference(a, b, *k)),
-                None => Some(a),
-            }
-        }
-        Node::Offset { child, distance } => {
-            prune_scene_for_brick(child, brick, margin + distance.max(0.0)).map(|child| {
-                Node::Offset {
-                    child: Box::new(child),
-                    distance: *distance,
-                }
-            })
-        }
-        Node::Shell { child, thickness } => {
-            prune_scene_for_brick(child, brick, margin + thickness.max(0.0)).map(|child| {
-                Node::Shell {
-                    child: Box::new(child),
-                    thickness: *thickness,
-                }
-            })
-        }
-        Node::Repeat { .. } => Some(scene.clone()),
-    }
-}
-
+/// Exact byte key for a compiled tape, used to deduplicate leaf bodies.
 fn tape_key(tape: &Tape) -> Vec<u8> {
-    let mut key = Vec::with_capacity(tape.instrs().len() * 16 + tape.constants().len() * 8);
-    for i in tape.instrs() {
-        key.extend_from_slice(&(i.op as u16).to_le_bytes());
-        key.extend_from_slice(&i.dst.to_le_bytes());
-        key.extend_from_slice(&i.a.to_le_bytes());
-        key.extend_from_slice(&i.b.to_le_bytes());
-        key.extend_from_slice(&i.imm.to_le_bytes());
+    let mut key = Vec::with_capacity(tape.instrs().len() * 18 + tape.constants().len() * 8);
+    for instruction in tape.instrs() {
+        key.extend_from_slice(&(instruction.op as u16).to_le_bytes());
+        key.extend_from_slice(&instruction.dst.to_le_bytes());
+        key.extend_from_slice(&instruction.a.to_le_bytes());
+        key.extend_from_slice(&instruction.b.to_le_bytes());
+        key.extend_from_slice(&instruction.imm.to_le_bytes());
     }
-    for c in tape.constants() {
-        key.extend_from_slice(&c.to_bits().to_le_bytes());
+    key.push(0xff);
+    for constant in tape.constants() {
+        key.extend_from_slice(&constant.to_bits().to_le_bytes());
     }
     key
-}
-
-/// Build deduplicated pruned tapes for any CSG tree by pruning each brick's
-/// subtree and falling back to the global tape when the prune is empty.
-pub fn build_deduplicated_csg_tapes(
-    scene: &Node,
-    plan: &BrickPlan,
-) -> Result<DeduplicatedPrunedTapes, CompileError> {
-    let global = compile(scene)?;
-    let mut tapes = vec![global.clone()];
-    let mut total_instructions = global.instruction_count();
-    let mut by_key: HashMap<Vec<u8>, u32> = HashMap::new();
-    by_key.insert(tape_key(&global), 0);
-    let mut brick_tapes = Vec::with_capacity(plan.slots());
-    let mut cache = SubtreeIntervalCache::new();
-    for slot in 0..plan.slots() {
-        let brick = plan.brick_aabb(plan.brick_cells[slot]);
-        let pruned = prune_scene_intervals(scene, brick, plan.h() * 2.0, &mut cache);
-        let tape = match pruned {
-            Some(node) => compile(&node)?,
-            None => global.clone(),
-        };
-        let key = tape_key(&tape);
-        let index = if let Some(&index) = by_key.get(&key) {
-            index
-        } else {
-            let index = tapes.len() as u32;
-            total_instructions += tape.instruction_count();
-            tapes.push(tape);
-            by_key.insert(key, index);
-            index
-        };
-        brick_tapes.push(index);
-    }
-    Ok(DeduplicatedPrunedTapes {
-        tapes,
-        brick_tapes,
-        total_instructions,
-    })
-}
-
-/// True when the tree contains a hard difference. Generic CSG pruning keeps
-/// the global tape for those trees because a subtractor can reach a brick
-/// through a rotated primitive.
-pub fn has_hard_difference(scene: &Node) -> bool {
-    match scene {
-        Node::Difference { .. } => true,
-        Node::Transform { child, .. }
-        | Node::Offset { child, .. }
-        | Node::Shell { child, .. }
-        | Node::Repeat { child, .. } => has_hard_difference(child),
-        Node::Union(children) | Node::Intersection(children) => {
-            children.iter().any(has_hard_difference)
-        }
-        Node::SmoothUnion { a, b, .. }
-        | Node::SmoothIntersection { a, b, .. }
-        | Node::SmoothDifference { a, b, .. } => has_hard_difference(a) || has_hard_difference(b),
-        Node::Primitive(_) => false,
-    }
-}
-
-struct SubtreeIntervalCache {
-    tapes: HashMap<usize, Tape>,
-}
-
-impl SubtreeIntervalCache {
-    fn new() -> Self {
-        Self {
-            tapes: HashMap::new(),
-        }
-    }
-
-    fn interval(&mut self, node: &Node, brick: Aabb) -> Option<Interval> {
-        let key = node as *const Node as usize;
-        if !self.tapes.contains_key(&key) {
-            self.tapes.insert(key, compile(node).ok()?);
-        }
-        let tape = self.tapes.get(&key)?;
-        Some(tape.eval_interval([
-            Interval::new(brick.min.x, brick.max.x),
-            Interval::new(brick.min.y, brick.max.y),
-            Interval::new(brick.min.z, brick.max.z),
-        ]))
-    }
-}
-
-fn prune_scene_intervals(
-    node: &Node,
-    brick: Aabb,
-    margin: f64,
-    cache: &mut SubtreeIntervalCache,
-) -> Option<Node> {
-    if node.aabb().expand(margin).intersection(&brick).is_empty() {
-        return None;
-    }
-    let interval = cache.interval(node, brick)?;
-    match node {
-        Node::Primitive(_) => {
-            if interval.is_positive() {
-                None
-            } else {
-                Some(node.clone())
-            }
-        }
-        Node::Transform { transform, child } => prune_scene_intervals(child, brick, margin, cache)
-            .map(|child| Node::Transform {
-                transform: *transform,
-                child: Box::new(child),
-            }),
-        Node::Union(children) => {
-            let mut kept = Vec::new();
-            for child in children {
-                let ci = cache.interval(child, brick)?;
-                if ci.is_positive() {
-                    continue;
-                }
-                if ci.is_negative() {
-                    kept.push(child.clone());
-                } else if let Some(pruned) = prune_scene_intervals(child, brick, margin, cache) {
-                    kept.push(pruned);
-                }
-            }
-            match kept.len() {
-                0 => None,
-                1 => kept.pop(),
-                _ => Some(Node::union(kept)),
-            }
-        }
-        Node::SmoothUnion { a, b, k } => {
-            // Keep both operands intact: a positive operand can still create
-            // a surface through the smooth-min blend.
-            Some(Node::smooth_union((**a).clone(), (**b).clone(), *k))
-        }
-        Node::Intersection(children) => {
-            for child in children {
-                if cache.interval(child, brick)?.is_positive() {
-                    return None;
-                }
-            }
-            Some(Node::intersection(children.iter().cloned()))
-        }
-        Node::SmoothIntersection { a, b, k } => {
-            let ai = cache.interval(a, brick)?;
-            let bi = cache.interval(b, brick)?;
-            if ai.lo > *k || bi.lo > *k {
-                return None;
-            }
-            Some(node.clone())
-        }
-        Node::Difference { a, b } => {
-            let ai = cache.interval(a, brick)?;
-            if ai.is_positive() {
-                return None;
-            }
-            let a = prune_scene_intervals(a, brick, margin, cache)?;
-            if b.aabb().expand(margin).intersection(&brick).is_empty() {
-                return Some(a);
-            }
-            let bi = cache.interval(b, brick)?;
-            if bi.is_positive() {
-                Some(a)
-            } else {
-                Some(Node::difference(a, (**b).clone()))
-            }
-        }
-        Node::SmoothDifference { a, b, k } => {
-            let ai = cache.interval(a, brick)?;
-            if ai.is_positive() {
-                return None;
-            }
-            let a = prune_scene_intervals(a, brick, margin + *k, cache)?;
-            if b.aabb().expand(margin + *k).intersection(&brick).is_empty() {
-                return Some(a);
-            }
-            let bi = cache.interval(b, brick)?;
-            if bi.lo > *k {
-                Some(a)
-            } else {
-                Some(Node::smooth_difference(a, (**b).clone(), *k))
-            }
-        }
-        Node::Offset { child, distance } => {
-            prune_scene_intervals(child, brick, margin + distance.max(0.0), cache).map(|child| {
-                Node::Offset {
-                    child: Box::new(child),
-                    distance: *distance,
-                }
-            })
-        }
-        Node::Shell { child, thickness } => {
-            prune_scene_intervals(child, brick, margin + thickness.max(0.0), cache).map(|child| {
-                Node::Shell {
-                    child: Box::new(child),
-                    thickness: *thickness,
-                }
-            })
-        }
-        Node::Repeat { .. } => {
-            if interval.is_positive() {
-                None
-            } else {
-                Some(node.clone())
-            }
-        }
-    }
 }

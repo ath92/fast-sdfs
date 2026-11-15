@@ -223,7 +223,7 @@ Twenty-four scenes in `sdf-core/src/golden.rs`; all validate, compile, and rende
 | 1 — GPU teacher, debug views, 24 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
 | 3 — dense grid v0 | ✅ |
-| 4 — brickmap core | 🚧 core + parity + review bundle done; local hit refinement and perf tuning next; normal-seam polish deferred |
+| 4 — brickmap core | ✅ pruned-tape bake+trace, interval planner, contract tests, parity 49.8–81.9 dB; union-seam normal polish deferred |
 | 5 — incremental updates | pending |
 | 6 — complex CSG scaling | pending |
 | 7 — lighting/materials/shadows/AO parity | pending |
@@ -278,23 +278,29 @@ Full sweep data: [`harness/perf/dense_v0.json`](harness/perf/dense_v0.json). Qua
 
 **Menger seam experiment:** `menger_cut` is the same level-2 pattern built as one large cube minus overshooting removed cells, instead of a union of 400 surviving cubes. It renders cleanly in both the teacher and brickmap; the union `menger2` scene still shows a faint 9×9 crease. This isolates the residual crease to the union-of-cubes SDF seam rather than the brickmap traversal.
 
-## Phase 4 — brickmap core (in progress)
+## Phase 4 — brickmap core (complete)
 
-Implemented: 8³ bricks / 7³ cells, a 512³ R8 atlas staged through a 128 MiB buffer, compact brick slots, tight candidate filtering, exact tape refinement, the `--backend brickmap` CLI path, golden-scene parity tests, and teacher-vs-brickmap review pairs.
+Implemented: 8³ bricks / 7³ cells, a 512³ R8 atlas staged through a 128 MiB buffer, compact brick slots, a hierarchical interval-descent planner, per-brick **value-exact pruned tapes** (deduplicated, used by both the bake and the exact refinement), exact tape refinement, the `--backend brickmap` CLI path, golden-scene parity tests, trace counters, and teacher-vs-brickmap review pairs.
 
-Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md). The current traversal is the documented DDA fallback: the fixed 4³ tree is built and tested, but its 64-way child tests measured slower than DDA.
+Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md) §5.3b. The current traversal is the documented DDA fallback: the fixed 4³ tree is built and tested, but its 64-way child tests measured slower than DDA.
 
-**Parity (160×120, all 24 golden scenes):** PSNR 49–80 dB, hit IoU ≥ 0.9990, depth p95 ≤ 0.0005, normal p95 ≤ 0.18°.
+**Pruning contract.** A brick gets a pruned tape only if the scene's interval over that cell encloses zero, and the tape is a value-exact rewrite of the scene over `brick ± 5 voxels` (`PRUNE_MARGIN_H = TRACE_SCAN_H + 1`). The scan window reaches the shader as a uniform, so the pruner and the tracer cannot drift; `crates/sdf-core/tests/brickmap_contract.rs` pins the contract, and `crates/sdf-gpu/tests/brickmap.rs` rejects a literal scan window in the shader. Because the tapes are value-exact, the **bake** uses them too — smooth CSG and hard differences no longer need the global tape.
 
-**Memory:** 129–142 MiB persistent, 257–270 MiB peak with the atlas staging buffer; the 128 MiB atlas is the fixed reservation.
+**Parity (160×120, all 24 golden scenes):** PSNR 49.8–81.9 dB, hit IoU ≥ 0.9990, depth p95 ≤ 0.0004, normal p95 ≤ 0.17°. The GPU parity gate enforces PSNR > 45 dB and IoU > 0.995.
 
-**720p frame time:** `csg` 67 ms, `smooth_blob` 68 ms, `smooth_maze` 33 ms, `trefoil_knot` 1.0 s, `orb_cluster` 1.5 s, `helix_tower` 498 ms, `menger2` 52 ms. Build/bake is 45 ms / 28 ms / 81 ms / 161 ms / 504 ms / 96 ms / 1.63 s respectively. `menger2` uses deduplicated per-brick pruned tapes for both bake and exact refinement.
+**Memory:** 151–210 MiB persistent, 285–344 MiB peak. The per-brick tape corpus is capped at 6M instructions (~120 MiB) with a global-tape fallback; no golden scene hits the cap.
 
-The camera-level exact fallback was **removed** after review: it made the renderer a two-path system whose worst case was the exact teacher trace. The brickmap is now a single path again; seam artifacts are expected to return until the hit/normal sampling is fixed.
+**Performance capture conditions:** numbers are only comparable within one power state — Apple Silicon clocks down on battery by up to ~6% on these kernels. `brickmap_measure` records the conditions in `harness/perf/brickmap_v0.json` from `SDF_PERF_NOTES`; the committed run was captured on battery. The pre-fix comparison in [the research note](docs/brickmap-phase4-research.md) is a same-session A/B for that reason.
 
-**Known deferred issue — union-seam normals:** `menger2` still has sparse bright/dark pixels at the 9×9 union seams. The harness compares normal maps, but its p95 and RGB PSNR hide sub-5% outliers, and the review gallery shows shaded renders rather than per-scene normal pairs. This is not blocking the performance work. Revisit later with a normal-tail metric and per-scene normal-map review; `menger_cut` (single cube minus holes) is the diagnostic that isolates the union seam.
+**1280×720 build / render:** `csg` 35 / 35 ms, `smooth_blob` 25 / 33 ms, `smooth_maze` 47 / 44 ms, `helix_tower` 33 / 79 ms, `trefoil_knot` 125 / 255 ms, `orb_cluster` 364 / 340 ms, `menger2` 258 / 74 ms, `menger_cut` 276 / 69 ms. Compare the pre-fix checkpoint: `menger2` build was 1.63 s and `menger_cut` was 13.3 s build / 8.6 s render.
 
-This is **not yet faster than dense** on compact scenes, and the full-tape `menger2` bake/refine remains the Phase 6 bottleneck. The brick-local exact path now also performs a bounded exact scan when a surface brick exits without a hit. This fixed the `smooth_maze` dark holes. Hard-union scenes use deduplicated per-brick pruned tapes for exact refinement: `menger2` needs 2,121 unique tapes (~2.9 MiB), bakes in ~1.7 s, and renders at ~51 ms at 720p. Smooth CSG trees use interval-driven per-brick pruning without sampled validation; hard-difference trees still take the global-tape path. The residual `menger2` seam dots are normal outliers, not missing hits. Compared with dense-64, brickmap is much faster to render on Menger2 but slower to bake; compact scenes still favor dense.
+**Trace counters.** `read_counters()` reports bricks, bracket scans, near-hit scans and coverage scans per ray. For `menger2` that is ~14 exact-tape scan samples per ray against ~13 exact-tape evaluations per hit, so the remaining render cost is split between the correction nets and the hit refinement; the counters themselves cost < 3%.
+
+The camera-level exact fallback stays **removed**: the brickmap resolves hits through its own candidate/refinement path.
+
+**Known deferred issue — union-seam normals:** `menger2` still has sparse bright/dark pixels at the 9×9 union seams. The harness compares normal maps, but its p95 and RGB PSNR hide sub-5% outliers. `menger_cut` (single cube minus holes) is the diagnostic that isolates the union seam.
+
+**Remaining performance gap:** compact scenes are still ~2.5× slower to render than dense-256, and value-exact tapes cost `menger2`/`smooth_maze` roughly 40% more render time than the old sign-culled tapes. Next levers: gate or cheapen the surface-brick coverage scan, then evaluate a dual tape (sign-pruned for the trace, value-exact for the bake).
 
 ## License
 

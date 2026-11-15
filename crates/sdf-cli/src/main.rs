@@ -284,19 +284,35 @@ fn run() -> Result<(), String> {
         let stats = renderer.stats();
         fs::write(&args.out, frame.image.to_ppm())
             .map_err(|e| format!("failed to write '{}': {e}", args.out.display()))?;
+        let counters = renderer.read_counters().unwrap_or_default();
         println!(
-            "render (brickmap, grid {}, {}): {}x{}, build {:.1} ms (bake {:.1} ms), render {:.1} ms, slots {}/{}, persistent {:.1} MiB, peak {:.1} MiB",
+            "render (brickmap, grid {}, {}): {}x{}, build {:.1} ms (plan {:.1} ms, bake {:.1} ms), render {:.1} ms, slots {}/{}, tapes {} ({:.1} MiB{}), persistent {:.1} MiB, peak {:.1} MiB",
             args.bricks,
             debug.label(),
             settings.width,
             settings.height,
             build_ms,
+            stats.plan_ms,
             stats.bake_ms,
             render_ms,
             stats.slots,
             stats.capacity,
+            stats.tape_count,
+            stats.tape_bytes as f64 / (1024.0 * 1024.0),
+            if stats.tape_budget_exceeded {
+                ", tape budget exceeded: global tape"
+            } else {
+                ""
+            },
             stats.persistent_bytes as f64 / (1024.0 * 1024.0),
             stats.peak_bytes as f64 / (1024.0 * 1024.0)
+        );
+        println!(
+            "trace counters: {:.2} bricks/ray, {:.3} bracket scans/ray, {:.3} near-hit scans/ray, {:.3} coverage scans/ray",
+            counters.bricks_per_ray(),
+            counters.brackets_per_ray(),
+            counters.near_scans_per_ray(),
+            counters.coverage_scans_per_ray()
         );
         println!("wrote {}", args.out.display());
         return Ok(());

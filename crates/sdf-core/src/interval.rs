@@ -11,6 +11,7 @@ pub struct Interval {
     pub hi: f64,
 }
 
+#[allow(clippy::should_implement_trait)]
 impl Interval {
     pub fn new(lo: f64, hi: f64) -> Self {
         assert!(lo <= hi, "invalid interval [{lo}, {hi}]");

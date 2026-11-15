@@ -1,8 +1,6 @@
 use sdf_core::brickmap::{
-    BRICK_GRID, EMPTY_SLOT, NODE_LEAF, TREE_NODE_COUNT, compile_pruned_union, plan_brickmap,
-    supports_pruned_union,
+    BRICK_GRID, EMPTY_SLOT, NODE_LEAF, TREE_NODE_COUNT, build_brickmap, plan_brickmap,
 };
-use sdf_core::compile;
 use sdf_core::golden_scenes;
 
 #[test]
@@ -54,34 +52,19 @@ fn root_aabb_contains_every_allocated_brick() {
 #[test]
 fn every_golden_scene_plans_without_errors() {
     for (name, scene) in golden_scenes() {
-        let (plan, tree) =
-            plan_brickmap(&scene, BRICK_GRID).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(plan.slots() > 0, "{name}: no candidate bricks");
+        let build = build_brickmap(&scene, BRICK_GRID).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let plan = &build.plan;
+        assert!(plan.slots() > 0, "{name}: no bricks");
         assert!(plan.slots() <= plan.capacity(), "{name}: over capacity");
-        assert!(!tree.root().aabb.is_empty(), "{name}: empty root");
-        assert_eq!(tree.nodes.len(), TREE_NODE_COUNT);
-        assert_eq!(plan.active_offsets.len(), plan.slots() + 1);
-        let primitive_count = scene.primitive_count() as u32;
-        assert_eq!(plan.active_offsets[0], 0);
-        assert_eq!(
-            *plan.active_offsets.last().unwrap() as usize,
-            plan.active_primitives.len()
-        );
-        if plan.active_lists_supported {
-            for slot in 0..plan.slots() {
-                let start = plan.active_offsets[slot] as usize;
-                let end = plan.active_offsets[slot + 1] as usize;
-                assert!(start < end, "{name}: slot {slot} has no active primitives");
-                assert!(end <= plan.active_primitives.len());
-                assert!(
-                    plan.active_primitives[start..end]
-                        .iter()
-                        .all(|&id| id < primitive_count)
-                );
-            }
-        } else {
-            assert!(plan.active_primitives.is_empty());
-            assert!(plan.active_offsets.iter().all(|&offset| offset == 0));
+        assert_eq!(build.tree.nodes.len(), TREE_NODE_COUNT);
+        assert!(!build.tree.root().aabb.is_empty(), "{name}: empty root");
+        assert_eq!(build.tapes.brick_tapes.len(), plan.slots());
+        for slot in 0..plan.slots() {
+            let tape = build
+                .tapes
+                .tape_for_slot(slot as u32)
+                .unwrap_or_else(|| panic!("{name}: slot {slot} has no pruned tape"));
+            assert!(tape.instruction_count() > 0);
         }
     }
 }
@@ -97,9 +80,7 @@ fn plan_is_deterministic_and_handles_repeat() {
     let (b, _) = plan_brickmap(&scene, BRICK_GRID).unwrap();
     assert_eq!(a.cells, b.cells);
     assert_eq!(a.brick_cells, b.brick_cells);
-    assert_eq!(a.active_offsets, b.active_offsets);
-    assert_eq!(a.active_primitives, b.active_primitives);
-    assert_eq!(a.active_lists_supported, b.active_lists_supported);
+    assert_eq!(a.candidate_count, b.candidate_count);
     assert!(a.slots() > 0);
 }
 
@@ -131,74 +112,29 @@ fn empty_mask_slots_are_absent() {
 }
 
 #[test]
-fn pruned_union_tapes_are_smaller_and_preserve_brick_signs() {
-    let scene = golden_scenes()
-        .into_iter()
-        .find(|(name, _)| *name == "menger2")
-        .unwrap()
-        .1;
-    assert!(supports_pruned_union(&scene));
-    let global = compile(&scene).unwrap();
-    let (plan, _) = plan_brickmap(&scene, BRICK_GRID).unwrap();
-    let mut checked = 0usize;
-    let mut smaller = 0usize;
-    for slot in 0..plan.slots().min(200) {
-        let active = plan.active_range(slot as u32);
-        let ids = &plan.active_primitives[active];
-        let Some(tape) = compile_pruned_union(&scene, ids).unwrap() else {
-            panic!("menger2 should support pruned unions");
-        };
-        assert!(tape.instruction_count() <= global.instruction_count());
-        if tape.instruction_count() < global.instruction_count() {
-            smaller += 1;
-        }
-        let cell = plan.brick_cells[slot];
-        let brick = plan.brick_aabb(cell);
-        let p = brick.center();
-        assert_eq!(
-            global.eval(p) < 0.0,
-            tape.eval(p) < 0.0,
-            "slot {slot}: sign mismatch at brick center"
-        );
-        checked += 1;
-    }
-    assert!(checked > 0);
-    assert!(
-        smaller > 0,
-        "no pruned tape was smaller than the global tape"
-    );
-}
-
-#[test]
-fn pruned_union_rejects_smooth_csg() {
-    let scene = golden_scenes()
-        .into_iter()
-        .find(|(name, _)| *name == "smooth_maze")
-        .unwrap()
-        .1;
-    assert!(!supports_pruned_union(&scene));
-    assert!(compile_pruned_union(&scene, &[0]).unwrap().is_none());
-}
-
-#[test]
-fn deduplicated_pruned_tapes_reuse_shared_active_sets() {
+fn deduplicated_pruned_tapes_reuse_shared_bricks() {
     let scene = golden_scenes()
         .into_iter()
         .find(|(name, _)| *name == "menger")
         .unwrap()
         .1;
-    let (plan, _) = plan_brickmap(&scene, BRICK_GRID).unwrap();
-    let dedup = sdf_core::build_deduplicated_pruned_tapes(&scene, &plan)
-        .unwrap()
-        .expect("hard union should support deduplicated tapes");
-    assert_eq!(dedup.brick_tapes.len(), plan.slots());
-    assert!(dedup.unique_tapes() > 0);
-    assert!(dedup.unique_tapes() <= plan.slots());
-    assert_eq!(
-        dedup.total_instructions,
-        dedup.tapes.iter().map(|t| t.instruction_count()).sum()
+    let build = build_brickmap(&scene, BRICK_GRID).unwrap();
+    assert_eq!(build.tapes.brick_tapes.len(), build.plan.slots());
+    assert!(build.tapes.unique_tapes() > 0);
+    assert!(
+        build.tapes.unique_tapes() < build.plan.slots(),
+        "menger should share pruned tapes between bricks"
     );
-    for slot in 0..plan.slots() {
-        assert!(dedup.tape_for_slot(slot as u32).is_some());
+    assert_eq!(
+        build.tapes.total_instructions,
+        build
+            .tapes
+            .tapes
+            .iter()
+            .map(|t| t.instruction_count())
+            .sum::<usize>()
+    );
+    for slot in 0..build.plan.slots() {
+        assert!(build.tapes.tape_for_slot(slot as u32).is_some());
     }
 }

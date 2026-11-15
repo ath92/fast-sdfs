@@ -1,9 +1,64 @@
 # Phase 4 brickmap — findings and failed approaches
 
-Status: **incomplete**
+Status: **resolved** — see [Resolution](#resolution-2026-11-15) below; every blocker
+listed in this document turned out to be an implementation defect, not an open
+question. The body is kept as the record of what was tried and why it failed.
 Branch: `feature/brickmap`
-Stable checkpoint: `8129bf9` — *Use pure interval pruning for smooth CSG*
+Stable checkpoint: `8129bf9` — *Use pure interval pruning for smooth CSG* (pre-fix)
 Date: 2026-11-15
+
+## Resolution (2026-11-15)
+
+Analysis in [`brickmap-phase4-research.md`](brickmap-phase4-research.md) found that
+all four "blocked" items were bugs or over-conservative policy choices, and they
+are now fixed:
+
+| Was listed as blocked | Actual cause | Fix |
+|---|---|---|
+| Hard-difference pruning "has no sound bound yet … mechanism not isolated" | `prune_scene_intervals` recursed through `Transform` **without that transform's matrix**, so child intervals were evaluated in the wrong coordinate frame (2,549 in-brick sign errors on `csg`, 12,083 on `menger_cut`) | the planner now pushes a transform stack down to the leaves and interns a world-space CSG arena |
+| "…still changes quality" after cutter culling | pruned tapes were only valid **inside** the brick, while the tracer evaluates them up to 4 voxels outside it; a dropped cutter there adds material | pruning margin is now `PRUNE_MARGIN_H = TRACE_SCAN_H + 1` voxels, shared with the shader through `params.step_scale.y`, and pinned by tests |
+| "Smooth unions must be kept whole" / "smooth CSG speedup limited" | sign pruning was the wrong criterion; a `min`/`max` operand may be dropped whenever it can never be *selected* over the domain (interval dominance) | value-exact dominance pruning for every operator, which also makes the pruned **bake** legal for smooth CSG (Attempt 11's wall is gone) |
+| "Menger2 bake is dominated by per-brick tape/sample work" | 9.7% of bricks had no primitive overlap and were handed the **global** 16,306-instruction tape; they were provably empty and were 96.8% of bake work | hierarchical interval-descent planner: a cell gets a brick only if the field's interval over that cell encloses zero |
+
+Measured at 1280×720 (Apple M4 Pro, `harness/perf/brickmap_v0.json`), before → after:
+
+| Scene | Build ms | Render ms | Slots | Tape corpus |
+|---|---|---|---|---|
+| `menger2` | 1629 → **258** (plan 131 + bake 124) | 52 → 74 | 114,866 → 70,424 | 2,121 → 2,856 tapes, 7.2 MiB |
+| `menger_cut` | 13,329 → **276** (plan 133 + bake 143) | 8,609 → **69** | 129,624 → 75,544 | 2,672 tapes, 9.3 MiB |
+| `orb_cluster` | 504 → 364 | 1,478 → **340** | 33,210 → 25,904 | 5,142 tapes, 56 MiB |
+| `trefoil_knot` | 161 → 125 | 1,033 → **255** | 13,153 → 10,278 | 2,224 tapes, 16 MiB |
+| `helix_tower` | 96 → 33 | 498 → **79** | 10,503 → 6,381 | 331 tapes, 1.5 MiB |
+| `csg` | 45 → 35 | 67 → **35** | 17,090 → 12,280 | 9 tapes, 0.2 MiB |
+| `smooth_maze` | 81 → 47 | 33 → 44 | 10,216 → 7,384 | 956 tapes, 5.6 MiB |
+
+Quality is at or above the pre-fix checkpoint on all 24 golden scenes: PSNR
+49.8–81.9 dB, hit IoU ≥ 0.9990, depth p95 ≤ 0.0004, normal p95 ≤ 0.17°, with the
+GPU test gate raised from `PSNR > 20 / IoU > 0.90` to `PSNR > 45 / IoU > 0.995`.
+
+The before/after table above mixes two power states (the "before" column is the
+committed baseline). A controlled A/B - pre-fix commit `8e0a626` built in a worktree and
+both binaries run back-to-back on battery, twice each - confirms the direction and
+sharpens it: `csg` 1.9×, `smooth_blob` 2.3×, `helix_tower` 6.0×, `trefoil_knot` 3.7×,
+`orb_cluster` 4.7× faster to render; `menger2` 1.50× and `smooth_maze` 1.38× slower.
+Battery versus mains is only worth ~0–6% here, so the two regressions are real.
+
+Two honest regressions:
+
+- `menger2` and `smooth_maze` render ~40% slower than before. Value-exact tapes are
+  longer than the old sign-culled ones (menger2: mean 57 → 119 instructions) because
+  keeping an operand's *value* is a stronger requirement than keeping its sign.
+  That is the price of a pruned bake that reproduces the global field, and it is a
+  deliberate trade: `menger2` build fell 6.3× and `menger_cut` build fell 48×.
+- The tape corpus for long smooth-blend chains is large (`orb_cluster` 56 MiB) because
+  nearly every brick keeps a different operand window. `MAX_TAPE_INSTRUCTIONS`
+  (6M instructions ≈ 120 MiB) bounds it and falls back to one global tape past the
+  cap; no golden scene hits the cap today.
+
+New trace counters (`BrickmapRenderer::read_counters`) show the remaining trace cost
+is split roughly evenly between hit refinement (~13 exact-tape evaluations per hit)
+and the correctness nets (~14 scan samples per ray: bracketing, near-hit and the
+surface-brick coverage scan). The counters themselves cost < 3%.
 
 This document records the Phase 4 implementation work, the approaches that were tried, and why the remaining work is blocked. It is intended to prevent retrying approaches that already failed and to make the next decision explicit.
 
@@ -308,14 +363,17 @@ At `8129bf9`:
 - Hard-difference scenes remain on the global tape.
 - Hard-union `menger2` uses deduplicated pruned tapes for bake and trace.
 
-## Why the remaining work is blocked
+## Why the remaining work was blocked
+
+> **Superseded:** every item below was resolved on 2026-11-15 — see
+> [Resolution](#resolution-2026-11-15). Kept as the record of the incorrect diagnosis.
 
 1. Hard-difference pruning has no sound bound yet. The current interval arithmetic is conservative, but pruning cutters from `max(a, -b)` still changes quality. The exact mechanism is not isolated.
 2. The smooth-union fix deliberately keeps both operands, so smooth CSG speedup is limited.
 3. Menger2 bake is dominated by per-brick tape/sample work, not trace.
 4. Compact-scene performance still favors dense.
 
-## Next viable directions
+## Next viable directions (as of the blockage; all superseded)
 
 ### A. Dedicated hard-difference bound
 
@@ -349,7 +407,9 @@ That decision needs to be explicit.
 Build and test:
 
 ```bash
-cargo test -p sdf-gpu --test brickmap gpu_brickmap_renders_golden_scenes
+cargo test -p sdf-core --test brickmap_contract   # the pruning contract
+cargo test -p sdf-core --test brickmap_plan       # slot layout and tapes
+cargo test -p sdf-gpu --test brickmap             # teacher parity, counters, shader guard
 cargo test -p sdf-core --test interval
 ```
 
@@ -362,11 +422,12 @@ open review/index.html
 
 Key files:
 
-- `crates/sdf-core/src/brickmap.rs`
+- `crates/sdf-core/src/brickmap.rs` (planner + interned pruner)
 - `crates/sdf-core/src/interval.rs`
 - `crates/sdf-core/src/tape.rs`
 - `crates/sdf-gpu/src/brickmap.rs`
 - `crates/sdf-gpu/src/brickmap_bake.wgsl`
 - `crates/sdf-gpu/src/brickmap_trace.wgsl`
-- `docs/brickmap-design.md`
+- `docs/brickmap-design.md` §5.3b (the pruning contract)
+- `docs/brickmap-phase4-research.md` (the analysis that unblocked this)
 - `PLAN.md`

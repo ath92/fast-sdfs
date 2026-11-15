@@ -29,13 +29,24 @@ fn main() -> Result<(), String> {
         "trefoil_knot",
         "helix_tower",
         "menger2",
+        "menger_cut",
     ];
     let scenes = golden_scenes();
     let mut rows = Vec::new();
 
     println!(
-        "{:<16} {:>8} {:>10} {:>10} {:>9} {:>8}",
-        "scene", "slots", "build ms", "render ms", "p95 ms", "mem MiB"
+        "{:<16} {:>8} {:>9} {:>9} {:>9} {:>8} {:>7} {:>6} {:>6} {:>6} {:>6}",
+        "scene",
+        "slots",
+        "plan ms",
+        "bake ms",
+        "render",
+        "p95 ms",
+        "tapeMB",
+        "brk",
+        "brkts",
+        "near",
+        "cover"
     );
 
     for name in names {
@@ -72,26 +83,51 @@ fn main() -> Result<(), String> {
         let p50 = times[times.len() / 2];
         let p95 = *times.last().unwrap_or(&p50);
         let stats = renderer.stats();
-        let mem = stats.persistent_bytes as f64 / (1024.0 * 1024.0);
+        let counters = renderer.read_counters().unwrap_or_default();
         println!(
-            "{:<16} {:>8} {:>10.1} {:>10.1} {:>9.1} {:>8.1}",
-            name, stats.slots, build_ms, p50, p95, mem
+            "{:<16} {:>8} {:>9.1} {:>9.1} {:>9.1} {:>8.1} {:>7.1} {:>6.2} {:>6.2} {:>6.2} {:>6.2}",
+            name,
+            stats.slots,
+            stats.plan_ms,
+            stats.bake_ms,
+            p50,
+            p95,
+            stats.tape_bytes as f64 / (1024.0 * 1024.0),
+            counters.bricks_per_ray(),
+            counters.brackets_per_ray(),
+            counters.near_scans_per_ray(),
+            counters.coverage_scans_per_ray()
         );
         rows.push(format!(
-            "    {{\"scene\": \"{name}\", \"slots\": {}, \"build_ms\": {build_ms:.3}, \"bake_ms\": {:.3}, \"render_ms\": {p50:.3}, \"render_p95_ms\": {p95:.3}, \"persistent_bytes\": {}, \"peak_bytes\": {}}}",
+            "    {{\"scene\": \"{name}\", \"slots\": {}, \"plan_ms\": {:.3}, \"build_ms\": {:.3}, \"bake_ms\": {:.3}, \"render_ms\": {p50:.3}, \"render_p95_ms\": {p95:.3}, \"tape_count\": {}, \"tape_bytes\": {}, \"tape_fallback\": {}, \"bricks_per_ray\": {:.3}, \"brackets_per_ray\": {:.3}, \"near_scans_per_ray\": {:.3}, \"coverage_scans_per_ray\": {:.3}, \"persistent_bytes\": {}, \"peak_bytes\": {}}}",
             stats.slots,
+            stats.plan_ms,
+            build_ms,
             stats.bake_ms,
+            stats.tape_count,
+            stats.tape_bytes,
+            stats.tape_budget_exceeded,
+            counters.bricks_per_ray(),
+            counters.brackets_per_ray(),
+            counters.near_scans_per_ray(),
+            counters.coverage_scans_per_ray(),
             stats.persistent_bytes,
             stats.peak_bytes
         ));
     }
 
+    // Capture conditions matter: Apple Silicon clocks down on battery, which is
+    // worth several percent on these kernels. Set SDF_PERF_NOTES when capturing a
+    // baseline so a later comparison knows what it is comparing against.
+    let notes = std::env::var("SDF_PERF_NOTES")
+        .unwrap_or_else(|_| "unrecorded; set SDF_PERF_NOTES when capturing".to_string());
     let out = format!(
-        "{{\n  \"version\": 1,\n  \"adapter\": \"{}\",\n  \"backend\": \"{:?}\",\n  \"width\": {},\n  \"height\": {},\n  \"brick_grid\": 64,\n  \"cases\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"version\": 1,\n  \"adapter\": \"{}\",\n  \"backend\": \"{:?}\",\n  \"width\": {},\n  \"height\": {},\n  \"brick_grid\": 64,\n  \"notes\": \"{}\",\n  \"cases\": [\n{}\n  ]\n}}\n",
         info.name,
         info.backend,
         settings.width,
         settings.height,
+        notes,
         rows.join(",\n")
     );
     if let Some(parent) = std::path::Path::new(OUT).parent() {

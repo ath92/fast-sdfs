@@ -16,7 +16,7 @@ struct TraceParams {
     grid_info: vec4<u32>,
     // atlas width, 0, 0, 0
     atlas_info: vec4<u32>,
-    // 1 / Lipschitz, 0, 0, 0
+    // 1 / Lipschitz, trace scan window in voxels, 0, 0
     step_scale: vec4<f32>,
     // pruned tape count, enabled, 0, 0
     tape_info: vec4<u32>,
@@ -66,6 +66,7 @@ struct TapeInfo {
 @group(0) @binding(10) var<storage, read> tape_instrs: array<TapeInstr>;
 @group(0) @binding(11) var<storage, read> tape_consts: array<f32>;
 @group(0) @binding(12) var<storage, read> tape_info: array<TapeInfo>;
+@group(0) @binding(13) var counters_out: texture_storage_2d<rgba32uint, write>;
 
 const LEAF: u32 = 1u;
 const EMPTY: u32 = 0xffffffffu;
@@ -311,7 +312,9 @@ fn march_brick(
     t_entry: f32,
     t_exit: f32,
     steps: ptr<function, u32>,
+    counters: ptr<function, vec4<u32>>,
 ) -> Hit {
+    let scan = max(params.step_scale.y, 0.0);
     var hit = Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), *steps, 0.0);
     let grid = params.grid_info.x;
     let cell_size = params.grid_extent.x / f32(grid);
@@ -334,16 +337,19 @@ fn march_brick(
             // Prefer the cheap narrow bracket around the grid sample.
             let narrow_lo = max(t - 2.0 * h, t_entry);
             let narrow_hi = min(t + 2.0 * h, t_exit);
+            (*counters).y = (*counters).y + 1u;
             var bracket = scan_exact_bracket(ro, rd, narrow_lo, narrow_hi, h * 0.5, slot);
             if (bracket.x < 0.0 && !searched_exact) {
                 searched_exact = true;
                 // Brick AABBs are tight. A surface at a shared face can be
                 // just outside the interval, so search a small safety margin
                 // and use a finer sample step for the fallback scan.
-                let search_lo = max(t_entry - 4.0 * h, 0.0);
-                let search_hi = min(t_exit + 4.0 * h, params.misc.w);
+                let search_lo = max(t_entry - scan * h, 0.0);
+                let search_hi = min(t_exit + scan * h, params.misc.w);
+                (*counters).y = (*counters).y + 1u;
                 bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h * 0.5, slot);
                 if (bracket.x < 0.0) {
+                    (*counters).z = (*counters).z + 1u;
                     let near = scan_near_hit(ro, rd, search_lo, search_hi, h * 0.25, slot);
                     if (near >= 0.0) {
                         return exact_hit(ro, rd, near, *steps, normal_h, slot);
@@ -373,13 +379,15 @@ fn march_brick(
     // grazing intersection. Before giving up, scan the exact tape over this
     // brick interval once; this is bounded by the brick, not by the camera ray.
     if ((m.flags & 1u) != 0u && min_grid_d < h * 2.0 && !searched_exact) {
-        let search_lo = max(t_entry - 4.0 * h, 0.0);
-        let search_hi = min(t_exit + 4.0 * h, params.misc.w);
+        let search_lo = max(t_entry - scan * h, 0.0);
+        let search_hi = min(t_exit + scan * h, params.misc.w);
+        (*counters).w = (*counters).w + 1u;
         let bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h * 0.5, slot);
         if (bracket.x >= 0.0) {
             let ht = bisect_hit(ro, rd, bracket.x, bracket.y, slot);
             return exact_hit(ro, rd, ht, *steps, normal_h, slot);
         }
+        (*counters).z = (*counters).z + 1u;
         let near = scan_near_hit(ro, rd, search_lo, search_hi, h * 0.25, slot);
         if (near >= 0.0) {
             return exact_hit(ro, rd, near, *steps, normal_h, slot);
@@ -389,7 +397,7 @@ fn march_brick(
     return hit;
 }
 
-fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
+fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hit {
     var miss = Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0u, 0.0);
     let grid = params.grid_info.x;
     let bmin = params.grid_min.xyz;
@@ -431,7 +439,8 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
                 let bt = max(bb.x, 0.0);
                 let be = min(bb.y, t_exit);
                 if (bt <= be) {
-                    let hit = march_brick(ro, rd, cell_to_linear(cell, grid), slot, m, bt, be, &steps);
+                    (*counters).x = (*counters).x + 1u;
+                    let hit = march_brick(ro, rd, cell_to_linear(cell, grid), slot, m, bt, be, &steps, counters);
                     if (hit.hit) {
                         return hit;
                     }
@@ -488,7 +497,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             + params.right.xyz * ((uv.x * 2.0 - 1.0) * tan_half * aspect)
             + params.up.xyz * ((1.0 - uv.y * 2.0) * tan_half),
     );
-    let hit = trace(params.eye.xyz, dir);
+    var counters = vec4<u32>(0u, 0u, 0u, 0u);
+    let hit = trace(params.eye.xyz, dir, &counters);
     let debug = params.resolution.z;
     var color = background(dir);
     if (hit.hit) {
@@ -513,5 +523,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hit_flag = select(0.0, 1.0, hit.hit);
     textureStore(depth_hit, vec2<i32>(gid.xy), vec4<f32>(select(-1.0, hit.t, hit.hit), hit_flag, f32(hit.steps), hit.d));
     textureStore(normal_out, vec2<i32>(gid.xy), vec4<f32>(hit.normal * hit_flag, 0.0));
+    textureStore(counters_out, vec2<i32>(gid.xy), counters);
     textureStore(output, vec2<i32>(gid.xy), vec4<f32>(gamma(color), 1.0));
 }

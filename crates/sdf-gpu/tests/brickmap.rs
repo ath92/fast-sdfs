@@ -49,9 +49,13 @@ fn gpu_brickmap_renders_sphere() {
         brickmap.stats().bake_ms
     );
 
-    assert!(image.psnr > 20.0, "PSNR {:.2}", image.psnr);
-    assert!(geo.hit_iou > 0.90, "IoU {:.4}", geo.hit_iou);
+    assert!(image.psnr > 45.0, "PSNR {:.2}", image.psnr);
+    assert!(geo.hit_iou > 0.995, "IoU {:.4}", geo.hit_iou);
     assert!(brickmap.stats().slots > 0);
+    // Pruned tapes must be the only path: no brick may fall back to the global
+    // tape on a scene this small (the global tape is shorter than a brick tape
+    // only for single-primitive scenes).
+    assert!(!brickmap.stats().tape_budget_exceeded);
 }
 
 #[test]
@@ -91,8 +95,8 @@ fn gpu_brickmap_renders_golden_scenes() {
             brickmap.stats().slots,
             brickmap.stats().bake_ms
         );
-        assert!(geo.hit_iou > 0.90, "{name}: IoU {:.4}", geo.hit_iou);
-        assert!(image.psnr > 20.0, "{name}: PSNR {:.2}", image.psnr);
+        assert!(geo.hit_iou > 0.995, "{name}: IoU {:.4}", geo.hit_iou);
+        assert!(image.psnr > 45.0, "{name}: PSNR {:.2}", image.psnr);
     }
 }
 
@@ -122,4 +126,55 @@ fn gpu_brickmap_is_deterministic_and_within_budget() {
     assert_eq!(a.gbuffer.normal, b.gbuffer.normal);
     assert!(first.stats().persistent_bytes < 512 * 1024 * 1024);
     assert!(first.stats().peak_bytes < 512 * 1024 * 1024);
+}
+
+#[test]
+fn trace_shader_uses_the_shared_scan_window() {
+    // The pruner guarantees a pruned tape over brick +/- TRACE_SCAN_H voxels. If
+    // the shader widened its scan window with a literal instead of the uniform,
+    // the two would drift and omitted operands would reappear outside the proven
+    // domain (the classic hard-difference false hit).
+    let source = include_str!("../src/brickmap_trace.wgsl");
+    for line in source.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        assert!(
+            !code.contains("4.0 * h"),
+            "trace shader must take the scan window from params.step_scale.y, found: {line}"
+        );
+    }
+    assert!(source.contains("params.step_scale.y"));
+}
+
+#[test]
+fn trace_counters_describe_the_frame() {
+    // Counters are the only visibility into where the trace spends its exact-tape
+    // evaluations; a silent regression to zero would hide a whole class of bugs.
+    let ctx = GpuContext::new_metal().expect("Metal adapter required");
+    let scene = golden_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == "menger2")
+        .unwrap()
+        .1;
+    let settings = settings();
+    let config = BrickmapConfig {
+        brick_grid: 64,
+        width: settings.width as u32,
+        height: settings.height as u32,
+        exact_refine: true,
+    };
+    let mut brickmap = ctx
+        .brickmap_renderer(&scene, config)
+        .expect("brickmap renderer");
+    brickmap.build().expect("build");
+    brickmap
+        .render(&Camera::default(), &settings, DebugView::Shaded)
+        .expect("render");
+    let counters = brickmap.read_counters().expect("counters");
+    assert_eq!(
+        counters.pixels,
+        settings.width as u64 * settings.height as u64
+    );
+    assert!(counters.bricks > 0, "no bricks entered");
+    assert!(counters.bricks_per_ray() < 64.0, "implausible brick count");
+    assert!(counters.scan_samples_per_ray() < 4096.0);
 }

@@ -7,10 +7,10 @@ use std::mem::size_of;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
+use sdf_core::brickmap::TRACE_SCAN_H;
 use sdf_core::brickmap::{
-    BrickPlan, BrickTree, BrickTreeNode, DeduplicatedPrunedTapes, TREE_NODE_COUNT,
-    build_deduplicated_csg_tapes, build_deduplicated_pruned_tapes, has_hard_difference,
-    plan_brickmap, supports_pruned_union,
+    BrickPlan, BrickTree, BrickTreeNode, BrickmapBuild, DeduplicatedPrunedTapes, TREE_NODE_COUNT,
+    build_brickmap,
 };
 use sdf_core::{Aabb, Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile};
 
@@ -108,10 +108,55 @@ pub struct BrickmapStats {
     pub candidates: usize,
     pub slots: usize,
     pub capacity: usize,
+    pub plan_ms: f64,
     pub bake_ms: f64,
+    pub tape_count: usize,
+    pub tape_bytes: u64,
+    pub tape_budget_exceeded: bool,
     pub atlas_bytes: u64,
     pub persistent_bytes: u64,
     pub peak_bytes: u64,
+}
+
+/// Per-frame trace counters, summed over all pixels.
+///
+/// `steps` is not duplicated here: the G-buffer already carries per-pixel DDA
+/// steps, and hit counts come from the G-buffer hit mask.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TraceCounters {
+    pub pixels: u64,
+    /// Bricks whose AABB a ray entered.
+    pub bricks: u64,
+    /// Exact-tape bracket scans (narrow plus widened).
+    pub brackets: u64,
+    /// Near-hit scans for grazing rays with no sign change.
+    pub near_scans: u64,
+    /// End-of-march surface-brick coverage scans.
+    pub coverage_scans: u64,
+}
+
+impl TraceCounters {
+    pub fn bricks_per_ray(&self) -> f64 {
+        self.bricks as f64 / self.pixels.max(1) as f64
+    }
+
+    pub fn brackets_per_ray(&self) -> f64 {
+        self.brackets as f64 / self.pixels.max(1) as f64
+    }
+
+    pub fn near_scans_per_ray(&self) -> f64 {
+        self.near_scans as f64 / self.pixels.max(1) as f64
+    }
+
+    pub fn coverage_scans_per_ray(&self) -> f64 {
+        self.coverage_scans as f64 / self.pixels.max(1) as f64
+    }
+
+    /// Upper bound on exact-tape evaluations per ray from the scan nets alone.
+    pub fn scan_samples_per_ray(&self) -> f64 {
+        (self.brackets * 32 + self.near_scans * 64 + self.coverage_scans * 96) as f64
+            / self.pixels.max(1) as f64
+    }
 }
 
 /// A single-cascade brickmap renderer.
@@ -134,7 +179,7 @@ pub struct BrickmapRenderer {
     _tape_consts: wgpu::Buffer,
     _tape_info: wgpu::Buffer,
     tape_count: u32,
-    bake_pruned: bool,
+    counters_texture: wgpu::Texture,
     output_texture: wgpu::Texture,
     depth_texture: wgpu::Texture,
     normal_texture: wgpu::Texture,
@@ -156,12 +201,16 @@ impl BrickmapRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         tape: &Tape,
-        plan: BrickPlan,
-        tree: BrickTree,
-        pruned: Option<DeduplicatedPrunedTapes>,
-        bake_pruned: bool,
+        build: BrickmapBuild,
+        plan_ms: f64,
         config: BrickmapConfig,
     ) -> Result<Self, String> {
+        let BrickmapBuild {
+            plan,
+            tree,
+            tapes: pruned,
+        } = build;
+        let pruned = Some(pruned);
         if config.width == 0 || config.height == 0 {
             return Err("brickmap output size must be non-zero".to_string());
         }
@@ -229,6 +278,7 @@ impl BrickmapRenderer {
                 storage_texture_entry_2d(7, wgpu::TextureFormat::Rgba8Unorm),
                 storage_texture_entry_2d(8, wgpu::TextureFormat::Rgba32Float),
                 storage_texture_entry_2d(9, wgpu::TextureFormat::Rgba32Float),
+                storage_texture_entry_2d(13, wgpu::TextureFormat::Rgba32Uint),
                 storage_entry(10, true),
                 storage_entry(11, true),
                 storage_entry(12, true),
@@ -280,6 +330,9 @@ impl BrickmapRenderer {
         let instr_buffer = create_instr_buffer(device, queue, tape)?;
         let const_buffer = create_const_buffer(device, queue, tape);
 
+        let unique_tapes = pruned
+            .as_ref()
+            .map_or(0, DeduplicatedPrunedTapes::unique_tapes);
         let (mut gpu_tape_instrs, mut gpu_tape_consts, base_tape_info, brick_tape_indices) =
             if let Some(pruned) = &pruned {
                 let mut instrs: Vec<GpuInstr> = Vec::new();
@@ -480,6 +533,21 @@ impl BrickmapRenderer {
         let normal_texture =
             create_gbuffer_texture(device, config.width, config.height, "sdf-brickmap-normal");
         let normal_view = normal_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let counters_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sdf-brickmap-counters"),
+            size: wgpu::Extent3d {
+                width: config.width,
+                height: config.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Uint,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let counters_view = counters_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let map_view = brick_map.create_view(&wgpu::TextureViewDescriptor::default());
         let atlas_view = brick_atlas.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -570,6 +638,10 @@ impl BrickmapRenderer {
                     resource: wgpu::BindingResource::TextureView(&normal_view),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(&counters_view),
+                },
+                wgpu::BindGroupEntry {
                     binding: 10,
                     resource: tape_instrs.as_entire_binding(),
                 },
@@ -585,6 +657,9 @@ impl BrickmapRenderer {
         });
 
         let capacity = plan.capacity();
+        let tape_bytes = (gpu_tape_instrs.len() * size_of::<GpuInstr>()
+            + gpu_tape_consts.len() * 4
+            + gpu_tape_info.len() * size_of::<GpuTapeInfo>()) as u64;
         let persistent_bytes = atlas_bytes
             + meta_size
             + (cells.len() * 4) as u64
@@ -592,11 +667,16 @@ impl BrickmapRenderer {
             + (gpu_tape_instrs.len() * size_of::<GpuInstr>()) as u64
             + (gpu_tape_consts.len() * 4) as u64
             + (gpu_tape_info.len() * size_of::<GpuTapeInfo>()) as u64
-            + u64::from(plan.grid).pow(3) * 4;
+            + u64::from(plan.grid).pow(3) * 4
+            + u64::from(config.width) * u64::from(config.height) * 16;
         let stats = BrickmapStats {
             candidates: plan.candidate_count,
             slots: plan.slots(),
             capacity,
+            plan_ms,
+            tape_count: unique_tapes,
+            tape_bytes,
+            tape_budget_exceeded: plan.tape_budget_exceeded,
             atlas_bytes,
             persistent_bytes,
             peak_bytes: persistent_bytes + atlas_bytes,
@@ -622,7 +702,7 @@ impl BrickmapRenderer {
             _tape_consts: tape_consts,
             _tape_info: tape_info,
             tape_count,
-            bake_pruned,
+            counters_texture,
             output_texture,
             depth_texture,
             normal_texture,
@@ -812,11 +892,7 @@ impl BrickmapRenderer {
                 self.plan.side as f32,
                 self.plan.side as f32,
                 self.plan.side as f32,
-                if self.bake_pruned {
-                    self.tape_count as f32
-                } else {
-                    0.0f32
-                },
+                self.tape_count as f32,
             ],
             grid_info: [
                 self.grid,
@@ -937,7 +1013,7 @@ impl BrickmapRenderer {
                 u32::from(self.exact_refine),
             ],
             atlas_info: [self.atlas_width, 0, 0, 0],
-            step_scale: [self.step_scale, 0.0, 0.0, 0.0],
+            step_scale: [self.step_scale, TRACE_SCAN_H as f32, 0.0, 0.0],
             tape_info: [self.tape_count, u32::from(self.tape_count > 0), 0, 0],
         };
         self.queue
@@ -963,6 +1039,74 @@ impl BrickmapRenderer {
         }
         self.queue.submit(Some(encoder.finish()));
         Ok(())
+    }
+
+    /// Read the trace counters from the most recent [`Self::render`].
+    ///
+    /// The counters are per-pixel `u32`s, so a frame with extreme scans per ray
+    /// saturates rather than wrapping (a saturated pixel is reported as
+    /// `u32::MAX`, which is still "very large" and never "small").
+    pub fn read_counters(&self) -> Result<TraceCounters, String> {
+        let bytes_per_row = (self.width * 16 + 255) & !255;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-brickmap-counters-readback"),
+            size: u64::from(bytes_per_row) * u64::from(self.height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-brickmap-counters-copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.counters_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(self.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let data = self.map_buffer(&buffer)?;
+        let mut counters = TraceCounters {
+            pixels: u64::from(self.width) * u64::from(self.height),
+            ..Default::default()
+        };
+        for row in 0..self.height {
+            let start = (row * bytes_per_row) as usize;
+            for x in 0..self.width {
+                let i = start + (x * 16) as usize;
+                let read = |offset: usize| {
+                    u32::from_le_bytes([
+                        data[i + offset],
+                        data[i + offset + 1],
+                        data[i + offset + 2],
+                        data[i + offset + 3],
+                    ]) as u64
+                };
+                counters.bricks += read(0);
+                counters.brackets += read(4);
+                counters.near_scans += read(8);
+                counters.coverage_scans += read(12);
+            }
+        }
+        drop(data);
+        buffer.unmap();
+        Ok(counters)
     }
 
     pub fn read_frame(&self) -> Result<GpuFrame, String> {
@@ -1134,28 +1278,11 @@ impl GpuContext {
         config: BrickmapConfig,
     ) -> Result<BrickmapRenderer, String> {
         let tape = compile(scene).map_err(|e| format!("compile: {e}"))?;
-        let (plan, tree) = plan_brickmap(scene, config.brick_grid).map_err(|e| e.to_string())?;
-        let pruned = match build_deduplicated_pruned_tapes(scene, &plan)
-            .map_err(|e| format!("pruned tapes: {e}"))?
-        {
-            Some(tapes) => Some(tapes),
-            None if !has_hard_difference(scene) => Some(
-                build_deduplicated_csg_tapes(scene, &plan)
-                    .map_err(|e| format!("csg tapes: {e}"))?,
-            ),
-            None => None,
-        };
-        BrickmapRenderer::new(
-            &self.device,
-            &self.queue,
-            &tape,
-            plan,
-            tree,
-            pruned,
-            supports_pruned_union(scene),
-            config,
-        )
-        .map(|renderer| renderer.with_step_scale(1.0 / scene.lipschitz().max(1.0) as f32))
+        let plan_started = Instant::now();
+        let build = build_brickmap(scene, config.brick_grid).map_err(|e| e.to_string())?;
+        let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
+        BrickmapRenderer::new(&self.device, &self.queue, &tape, build, plan_ms, config)
+            .map(|renderer| renderer.with_step_scale(1.0 / scene.lipschitz().max(1.0) as f32))
     }
 }
 
