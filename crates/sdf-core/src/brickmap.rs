@@ -4,8 +4,10 @@
 //! candidate marking, compact brick-slot allocation, and the fixed 4³ AABB
 //! tree that the WGSL bake/trace shaders consume.
 
+use crate::error::CompileError;
 use crate::math::{Aabb, Mat4, Vec3};
 use crate::scene::Node;
+use crate::tape::{Tape, compile};
 
 /// Marker used by the GPU brick map for an empty top-level cell.
 pub const EMPTY_SLOT: u32 = u32::MAX;
@@ -572,4 +574,73 @@ impl CellBits {
             }
         }
     }
+}
+
+/// Return true when the scene is a hard union tree whose primitive leaves can
+/// be pruned independently. Smooth unions and non-union nodes are excluded
+/// because removing one operand changes the blend/CSG result.
+pub fn supports_pruned_union(scene: &Node) -> bool {
+    match scene {
+        Node::Primitive(_) => true,
+        Node::Transform { child, .. } => supports_pruned_union(child),
+        Node::Union(children) => children.iter().all(supports_pruned_union),
+        _ => false,
+    }
+}
+
+fn prune_union_node(node: &Node, active: &[bool], next: &mut usize) -> Option<Node> {
+    match node {
+        Node::Primitive(_) => {
+            let id = *next;
+            *next += 1;
+            active
+                .get(id)
+                .copied()
+                .unwrap_or(false)
+                .then(|| node.clone())
+        }
+        Node::Transform { transform, child } => {
+            prune_union_node(child, active, next).map(|child| Node::Transform {
+                transform: *transform,
+                child: Box::new(child),
+            })
+        }
+        Node::Union(children) => {
+            let mut kept: Vec<Node> = children
+                .iter()
+                .filter_map(|child| prune_union_node(child, active, next))
+                .collect();
+            match kept.len() {
+                0 => None,
+                1 => kept.pop(),
+                _ => Some(Node::union(kept)),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Build a pruned version of a hard-union scene containing only the primitives
+/// listed for a brick. Returns `None` when the scene is not a hard union.
+pub fn prune_union_scene(scene: &Node, active: &[u32]) -> Option<Node> {
+    if !supports_pruned_union(scene) {
+        return None;
+    }
+    let mut flags = vec![false; scene.primitive_count()];
+    for &id in active {
+        if let Some(flag) = flags.get_mut(id as usize) {
+            *flag = true;
+        }
+    }
+    let mut next = 0usize;
+    prune_union_node(scene, &flags, &mut next)
+}
+
+/// Compile a per-brick union tape. `Ok(None)` means the scene is not a hard
+/// union; `Err` is a tape-compilation failure.
+pub fn compile_pruned_union(scene: &Node, active: &[u32]) -> Result<Option<Tape>, CompileError> {
+    let Some(pruned) = prune_union_scene(scene, active) else {
+        return Ok(None);
+    };
+    compile(&pruned).map(Some)
 }

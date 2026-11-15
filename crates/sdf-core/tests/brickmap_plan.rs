@@ -1,4 +1,8 @@
-use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT, NODE_LEAF, TREE_NODE_COUNT, plan_brickmap};
+use sdf_core::brickmap::{
+    BRICK_GRID, EMPTY_SLOT, NODE_LEAF, TREE_NODE_COUNT, compile_pruned_union, plan_brickmap,
+    supports_pruned_union,
+};
+use sdf_core::compile;
 use sdf_core::golden_scenes;
 
 #[test]
@@ -124,4 +128,54 @@ fn empty_mask_slots_are_absent() {
         }
     }
     assert_eq!(recovered.iter().filter(|v| **v).count(), plan.slots());
+}
+
+#[test]
+fn pruned_union_tapes_are_smaller_and_preserve_brick_signs() {
+    let scene = golden_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == "menger2")
+        .unwrap()
+        .1;
+    assert!(supports_pruned_union(&scene));
+    let global = compile(&scene).unwrap();
+    let (plan, _) = plan_brickmap(&scene, BRICK_GRID).unwrap();
+    let mut checked = 0usize;
+    let mut smaller = 0usize;
+    for slot in 0..plan.slots().min(200) {
+        let active = plan.active_range(slot as u32);
+        let ids = &plan.active_primitives[active];
+        let Some(tape) = compile_pruned_union(&scene, ids).unwrap() else {
+            panic!("menger2 should support pruned unions");
+        };
+        assert!(tape.instruction_count() <= global.instruction_count());
+        if tape.instruction_count() < global.instruction_count() {
+            smaller += 1;
+        }
+        let cell = plan.brick_cells[slot];
+        let brick = plan.brick_aabb(cell);
+        let p = brick.center();
+        assert_eq!(
+            global.eval(p) < 0.0,
+            tape.eval(p) < 0.0,
+            "slot {slot}: sign mismatch at brick center"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0);
+    assert!(
+        smaller > 0,
+        "no pruned tape was smaller than the global tape"
+    );
+}
+
+#[test]
+fn pruned_union_rejects_smooth_csg() {
+    let scene = golden_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == "smooth_maze")
+        .unwrap()
+        .1;
+    assert!(!supports_pruned_union(&scene));
+    assert!(compile_pruned_union(&scene, &[0]).unwrap().is_none());
 }
