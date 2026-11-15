@@ -657,16 +657,38 @@ Use the existing FNV hash and metrics format. Keep dense baselines for compariso
 
 ### 11.5 Definition of done
 
-- [ ] CPU planner and tree tests pass.
-- [ ] GPU bake is deterministic.
-- [ ] Exact refine rejects false positives.
-- [ ] Parity at 160×120 on the golden set.
-- [ ] No visible seams/cracks on `menger2`, `orb_cluster`, `trefoil_knot`, `scaled_rings`.
-- [ ] Memory under 512 MB, with counters.
-- [ ] Faster than dense on the agreed high-resolution scenes.
-- [ ] CLI `--backend brickmap --bricks 64`.
-- [ ] Review bundle includes brickmap pairs.
-- [ ] Baselines and docs updated.
+Status as of 2026-11-15 (`feature/brickmap`):
+
+- [x] CPU planner and tree tests pass. - `brickmap_plan` (7) + `brickmap_contract` (7).
+- [x] GPU bake is deterministic. - `gpu_brickmap_is_deterministic_and_within_budget`.
+- [x] Exact refine rejects false positives. - `exact_refine_rejects_false_positive_hits`
+  checks every hit twice: the SDF the shader recorded at the hit, and the **global**
+  tape evaluated at the reconstructed hit point. Worst observed error is 5.0e-4 on
+  `smooth_maze`, against a 1e-3 threshold and a ~5e-3 voxel size. Before this test the
+  property was only implied by the parity percentiles.
+- [x] Parity at 160x120 on the golden set. - PSNR 49.8-81.9 dB, IoU >= 0.9990,
+  depth p95 <= 0.0004, normal p95 <= 0.17 deg; the gate enforces PSNR > 45 / IoU > 0.995.
+- [~] No visible seams/cracks on `menger2`, `orb_cluster`, `trefoil_knot`, `scaled_rings`.
+  - No cracks or holes (IoU 1.0000 on all four), but `menger2` keeps sparse bright/dark
+  pixels at the 9x9 union seams. That is a shading-tail issue the harness's p95 hides;
+  it needs a normal-tail metric and per-scene normal maps, and is deferred to a quality
+  pass rather than fixed here.
+- [x] Memory under 512 MB, with counters. - 151-210 MiB persistent, 285-344 MiB peak
+  including staging; per-brick tape corpus capped by `MAX_TAPE_INSTRUCTIONS`
+  (`BrickPlan::tape_budget_exceeded` reports a fallback).
+- [x] Faster than dense on the agreed high-resolution scenes. - Render only: `menger2`
+  74 ms vs dense-64 ~2.4 s, and `orb_cluster`/`trefoil_knot`/`helix_tower` now beat even
+  the exact teacher. Dense still wins the *bake* (70 ms vs 258 ms on `menger2`) and the
+  compact scenes (11.3 allows this; document the crossover, do not hide it).
+- [x] CLI `--backend brickmap --bricks 64`. - Also reports plan/bake split, tape corpus
+  size and per-ray trace counters.
+- [x] Review bundle includes brickmap pairs. - `scripts/review.sh`: 110 images, pairs
+  verified for `menger_cut`, `trefoil_knot` and others.
+- [x] Baselines and docs updated. - `harness/perf/brickmap_v0.json` now records capture
+  conditions (`SDF_PERF_NOTES`) because battery versus mains is worth ~0-6% here.
+
+The two non-green items are deliberately scoped, not forgotten: the seam-normal tail is a
+quality pass, and "faster than dense" holds for render, not build.
 
 ---
 

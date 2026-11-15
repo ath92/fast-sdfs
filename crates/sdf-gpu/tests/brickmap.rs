@@ -178,3 +178,99 @@ fn trace_counters_describe_the_frame() {
     assert!(counters.bricks_per_ray() < 64.0, "implausible brick count");
     assert!(counters.scan_samples_per_ray() < 4096.0);
 }
+
+/// The tracer must never accept a "hit" that is not actually on the surface.
+///
+/// The grid field can report a near-hit where the exact field is nowhere near
+/// zero (a grazing ray, a thin feature between samples, or a pruned tape that
+/// omitted something it should not have). Every hit therefore has to survive
+/// refinement, and this test checks that twice per pixel: the SDF the shader
+/// recorded at the hit must be ~0, and - independently of the shader - the
+/// *global* tape evaluated at the reconstructed hit point must also be ~0.
+#[test]
+fn exact_refine_rejects_false_positive_hits() {
+    let ctx = GpuContext::new_metal().expect("Metal adapter required");
+    let settings = settings();
+    let camera = Camera::default();
+    let scenes = golden_scenes();
+    // Thin features, hard differences, grazing tunnels and the high-curvature
+    // Menger are where a false positive would come from.
+    for name in ["thin_shell", "menger_cut", "smooth_maze", "menger2", "csg"] {
+        let scene = scenes
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, scene)| scene)
+            .unwrap_or_else(|| panic!("missing scene {name}"));
+        let global = sdf_core::compile(scene).expect("compile");
+        let config = BrickmapConfig {
+            brick_grid: 64,
+            width: settings.width as u32,
+            height: settings.height as u32,
+            exact_refine: true,
+        };
+        let mut brickmap = ctx
+            .brickmap_renderer(scene, config)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        brickmap.build().unwrap_or_else(|e| panic!("{name}: {e}"));
+        brickmap
+            .render(&camera, &settings, DebugView::Shaded)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let frame = brickmap
+            .read_frame()
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+
+        // Rebuild the shader's camera basis so a pixel's ray is reproducible.
+        let forward = (camera.target - camera.eye).normalize();
+        let right = forward.cross(camera.up).normalize();
+        let up = right.cross(forward);
+        let tan_half = (camera.fov_y * 0.5).tan();
+        let width = settings.width as f64;
+        let height = settings.height as f64;
+        let aspect = width / height;
+
+        let mut hits = 0usize;
+        let mut worst_reported = 0.0f64;
+        let mut worst_global = 0.0f64;
+        for y in 0..settings.height {
+            for x in 0..settings.width {
+                let pixel = y * settings.width + x;
+                if frame.gbuffer.hit[pixel] == 0 {
+                    continue;
+                }
+                hits += 1;
+                // 1. The shader's own SDF at the hit. `bisect_hit` returns the
+                //    outside end of the bracket, so this is small and positive.
+                let reported = f64::from(frame.gbuffer.sdf[pixel]).abs();
+                worst_reported = worst_reported.max(reported);
+
+                // 2. Independent check against the global tape, at the point the
+                //    G-buffer says the ray hit. A false positive shows up here as
+                //    a large |d| even if the shader's own bookkeeping agrees with
+                //    itself.
+                let uv = ((x as f64 + 0.5) / width, (y as f64 + 0.5) / height);
+                let dir = (forward
+                    + right * ((uv.0 * 2.0 - 1.0) * tan_half * aspect)
+                    + up * ((1.0 - uv.1 * 2.0) * tan_half))
+                    .normalize();
+                let point = camera.eye + dir * f64::from(frame.gbuffer.depth[pixel]);
+                let global = global.eval(point).abs();
+                worst_global = worst_global.max(global);
+            }
+        }
+        eprintln!(
+            "{name}: {hits} hits, worst |sdf| at hit {worst_reported:.2e}, worst global |d| {worst_global:.2e}"
+        );
+        assert!(hits > 0, "{name}: no hits to check");
+        // A false positive is at least a quarter voxel away from the surface
+        // (h = 7G/side ~ 5e-3 for these scenes); 1e-3 is well below that and
+        // well above f32 reconstruction noise.
+        assert!(
+            worst_reported < 1e-3,
+            "{name}: a hit was accepted with SDF {worst_reported:.3e}"
+        );
+        assert!(
+            worst_global < 1e-3,
+            "{name}: a hit sits {worst_global:.3e} from the global surface"
+        );
+    }
+}
