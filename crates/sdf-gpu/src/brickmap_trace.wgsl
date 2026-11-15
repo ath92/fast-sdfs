@@ -18,6 +18,8 @@ struct TraceParams {
     atlas_info: vec4<u32>,
     // 1 / Lipschitz, 0, 0, 0
     step_scale: vec4<f32>,
+    // pruned tape count, enabled, 0, 0
+    tape_info: vec4<u32>,
 };
 
 struct BrickMeta {
@@ -36,6 +38,22 @@ struct BrickNode {
     mask_hi: u32,
 };
 
+struct TapeInstr {
+    op: u32,
+    dst: u32,
+    a: u32,
+    b: u32,
+    imm: u32,
+};
+
+struct TapeInfo {
+    instr_offset: u32,
+    instr_count: u32,
+    const_offset: u32,
+    output_reg: u32,
+    registers: u32,
+};
+
 @group(0) @binding(0) var<uniform> params: TraceParams;
 @group(0) @binding(3) var brick_map: texture_3d<u32>;
 @group(0) @binding(4) var<storage, read> brick_meta: array<BrickMeta>;
@@ -44,6 +62,10 @@ struct BrickNode {
 @group(0) @binding(7) var output: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(8) var depth_hit: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(9) var normal_out: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(10) var<storage, read> tape_instrs: array<TapeInstr>;
+@group(0) @binding(11) var<storage, read> tape_consts: array<f32>;
+@group(0) @binding(12) var<storage, read> tape_info: array<TapeInfo>;
+@group(0) @binding(13) var<storage, read> brick_tape: array<u32>;
 
 const LEAF: u32 = 1u;
 const EMPTY: u32 = 0xffffffffu;
@@ -108,15 +130,54 @@ fn sample_brick(p: vec3<f32>, cell: u32, slot: u32, scale: f32) -> f32 {
     return (q - 0.5) * scale;
 }
 
-fn normal_tape(p: vec3<f32>, h: f32) -> vec3<f32> {
+fn eval_pruned_tape(p: vec3<f32>, index: u32) -> f32 {
+    var regs: array<f32, MAX_REGS>;
+    let info = tape_info[index];
+    let first = info.instr_offset;
+    let end = first + info.instr_count;
+    for (var pc: u32 = first; pc < end; pc = pc + 1u) {
+        let ins = tape_instrs[pc];
+        switch ins.op {
+            case 0u: { regs[ins.dst] = p.x; }
+            case 1u: { regs[ins.dst] = p.y; }
+            case 2u: { regs[ins.dst] = p.z; }
+            case 3u: { regs[ins.dst] = tape_consts[info.const_offset + ins.imm]; }
+            case 4u: { regs[ins.dst] = regs[ins.a] + regs[ins.b]; }
+            case 5u: { regs[ins.dst] = regs[ins.a] - regs[ins.b]; }
+            case 6u: { regs[ins.dst] = regs[ins.a] * regs[ins.b]; }
+            case 7u: { regs[ins.dst] = regs[ins.a] / regs[ins.b]; }
+            case 8u: { regs[ins.dst] = -regs[ins.a]; }
+            case 9u: { regs[ins.dst] = abs(regs[ins.a]); }
+            case 10u: { regs[ins.dst] = sqrt(max(regs[ins.a], 0.0)); }
+            case 11u: { let v = regs[ins.a]; regs[ins.dst] = v * v; }
+            case 12u: { regs[ins.dst] = min(regs[ins.a], regs[ins.b]); }
+            case 13u: { regs[ins.dst] = max(regs[ins.a], regs[ins.b]); }
+            case 14u: { regs[ins.dst] = smooth_min(regs[ins.a], regs[ins.b], tape_consts[info.const_offset + ins.imm]); }
+            case 15u: { regs[ins.dst] = smooth_max(regs[ins.a], regs[ins.b], tape_consts[info.const_offset + ins.imm]); }
+            case 16u: { regs[ins.dst] = regs[ins.a]; }
+            case 17u: { regs[ins.dst] = floor(regs[ins.a]); }
+            default: {}
+        }
+    }
+    return regs[info.output_reg];
+}
+
+fn eval_brick_tape(p: vec3<f32>, slot: u32) -> f32 {
+    if (params.tape_info.x == 0u) {
+        return eval_tape(p, params.grid_info.z);
+    }
+    return eval_pruned_tape(p, brick_tape[slot]);
+}
+
+fn normal_tape(p: vec3<f32>, h: f32, slot: u32) -> vec3<f32> {
     let k0 = vec3<f32>(1.0, -1.0, -1.0);
     let k1 = vec3<f32>(-1.0, -1.0, 1.0);
     let k2 = vec3<f32>(-1.0, 1.0, -1.0);
     let k3 = vec3<f32>(1.0, 1.0, 1.0);
-    var n = k0 * eval_tape(p + k0 * h, params.grid_info.z);
-    n += k1 * eval_tape(p + k1 * h, params.grid_info.z);
-    n += k2 * eval_tape(p + k2 * h, params.grid_info.z);
-    n += k3 * eval_tape(p + k3 * h, params.grid_info.z);
+    var n = k0 * eval_brick_tape(p + k0 * h, slot);
+    n += k1 * eval_brick_tape(p + k1 * h, slot);
+    n += k2 * eval_brick_tape(p + k2 * h, slot);
+    n += k3 * eval_brick_tape(p + k3 * h, slot);
     return normalize(n);
 }
 
@@ -141,11 +202,12 @@ fn scan_exact_bracket(
     lo_in: f32,
     hi_in: f32,
     step: f32,
+    slot: u32,
 ) -> vec2<f32> {
     var lo = lo_in;
     var hi = hi_in;
-    var dlo = eval_tape(ro + rd * lo, params.grid_info.z);
-    var dhi = eval_tape(ro + rd * hi, params.grid_info.z);
+    var dlo = eval_brick_tape(ro + rd * lo, slot);
+    var dhi = eval_brick_tape(ro + rd * hi, slot);
     // A surface exactly at a brick face is a valid zero, not a failed sign
     // test. Treat it as its own bracket; otherwise boundary rays miss.
     if (dlo == 0.0) {
@@ -166,7 +228,7 @@ fn scan_exact_bracket(
     var prev_d = dlo;
     for (var i: u32 = 1u; i <= count; i = i + 1u) {
         let t = lo + span * (f32(i) / f32(count));
-        let d = eval_tape(ro + rd * t, params.grid_info.z);
+        let d = eval_brick_tape(ro + rd * t, slot);
         if (d == 0.0) {
             return vec2<f32>(t, t);
         }
@@ -190,6 +252,7 @@ fn scan_near_hit(
     lo: f32,
     hi: f32,
     step: f32,
+    slot: u32,
 ) -> f32 {
     let span = max(hi - lo, 0.0);
     let count = min(u32(max(ceil(span / max(step, 1e-6)), 1.0)), 64u);
@@ -197,7 +260,7 @@ fn scan_near_hit(
     var best_d = params.misc.z;
     for (var i: u32 = 0u; i <= count; i = i + 1u) {
         let t = lo + span * (f32(i) / f32(count));
-        let d = abs(eval_tape(ro + rd * t, params.grid_info.z));
+        let d = abs(eval_brick_tape(ro + rd * t, slot));
         if (d < best_d) {
             best_d = d;
             best_t = t;
@@ -212,24 +275,25 @@ fn exact_hit(
     t: f32,
     steps: u32,
     normal_h: f32,
+    slot: u32,
 ) -> Hit {
     let p = ro + rd * t;
     return Hit(
         true,
         t,
         p,
-        normal_tape(p, normal_h),
+        normal_tape(p, normal_h, slot),
         steps,
-        eval_tape(p, params.grid_info.z),
+        eval_brick_tape(p, slot),
     );
 }
 
-fn bisect_hit(ro: vec3<f32>, rd: vec3<f32>, lo_in: f32, hi_in: f32) -> f32 {
+fn bisect_hit(ro: vec3<f32>, rd: vec3<f32>, lo_in: f32, hi_in: f32, slot: u32) -> f32 {
     var lo = lo_in;
     var hi = hi_in;
     for (var i: u32 = 0u; i < 8u; i = i + 1u) {
         let mid = 0.5 * (lo + hi);
-        if (eval_tape(ro + rd * mid, params.grid_info.z) > 0.0) {
+        if (eval_brick_tape(ro + rd * mid, slot) > 0.0) {
             lo = mid;
         } else {
             hi = mid;
@@ -270,7 +334,7 @@ fn march_brick(
             // Prefer the cheap narrow bracket around the grid sample.
             let narrow_lo = max(t - 2.0 * h, t_entry);
             let narrow_hi = min(t + 2.0 * h, t_exit);
-            var bracket = scan_exact_bracket(ro, rd, narrow_lo, narrow_hi, h * 0.5);
+            var bracket = scan_exact_bracket(ro, rd, narrow_lo, narrow_hi, h * 0.5, slot);
             if (bracket.x < 0.0 && !searched_exact) {
                 searched_exact = true;
                 // Brick AABBs are tight. A surface at a shared face can be
@@ -278,17 +342,17 @@ fn march_brick(
                 // and use a finer sample step for the fallback scan.
                 let search_lo = max(t_entry - 4.0 * h, 0.0);
                 let search_hi = min(t_exit + 4.0 * h, params.misc.w);
-                bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h * 0.5);
+                bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h * 0.5, slot);
                 if (bracket.x < 0.0) {
-                    let near = scan_near_hit(ro, rd, search_lo, search_hi, h * 0.25);
+                    let near = scan_near_hit(ro, rd, search_lo, search_hi, h * 0.25, slot);
                     if (near >= 0.0) {
-                        return exact_hit(ro, rd, near, *steps, normal_h);
+                        return exact_hit(ro, rd, near, *steps, normal_h, slot);
                     }
                 }
             }
             if (bracket.x >= 0.0) {
-                let ht = bisect_hit(ro, rd, bracket.x, bracket.y);
-                return exact_hit(ro, rd, ht, *steps, normal_h);
+                let ht = bisect_hit(ro, rd, bracket.x, bracket.y, slot);
+                return exact_hit(ro, rd, ht, *steps, normal_h, slot);
             }
         }
         if (d > 0.0) {
@@ -311,14 +375,14 @@ fn march_brick(
     if (m.flags == 1u && min_grid_d < h * 2.0 && !searched_exact) {
         let search_lo = max(t_entry - 4.0 * h, 0.0);
         let search_hi = min(t_exit + 4.0 * h, params.misc.w);
-        let bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h * 0.5);
+        let bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h * 0.5, slot);
         if (bracket.x >= 0.0) {
-            let ht = bisect_hit(ro, rd, bracket.x, bracket.y);
-            return exact_hit(ro, rd, ht, *steps, normal_h);
+            let ht = bisect_hit(ro, rd, bracket.x, bracket.y, slot);
+            return exact_hit(ro, rd, ht, *steps, normal_h, slot);
         }
-        let near = scan_near_hit(ro, rd, search_lo, search_hi, h * 0.25);
+        let near = scan_near_hit(ro, rd, search_lo, search_hi, h * 0.25, slot);
         if (near >= 0.0) {
-            return exact_hit(ro, rd, near, *steps, normal_h);
+            return exact_hit(ro, rd, near, *steps, normal_h, slot);
         }
     }
     hit.steps = *steps;

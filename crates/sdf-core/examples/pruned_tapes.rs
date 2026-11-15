@@ -1,7 +1,10 @@
 //! Measure the size reduction of union-only per-brick pruned tapes.
 use std::time::Instant;
 
-use sdf_core::brickmap::{BRICK_GRID, build_deduplicated_pruned_tapes, compile_pruned_union, plan_brickmap, supports_pruned_union};
+use sdf_core::brickmap::{
+    BRICK_GRID, build_deduplicated_pruned_tapes, compile_pruned_union, plan_brickmap,
+    supports_pruned_union,
+};
 use sdf_core::{compile, golden_scenes};
 
 fn measure(name: &str) {

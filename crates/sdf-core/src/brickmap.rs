@@ -220,7 +220,13 @@ pub fn plan_brickmap(scene: &Node, grid: u32) -> Result<(BrickPlan, BrickTree), 
     let primitive_aabbs = {
         let mut aabbs = Vec::new();
         collect_primitive_aabbs(scene, Mat4::IDENTITY, 0.0, 0.0, &mut aabbs);
+        // Normal evaluation samples a small neighbourhood around the hit.
+        // Keep primitives just outside the brick so the pruned tape still
+        // reproduces the finite-difference normal.
         aabbs
+            .iter()
+            .map(|aabb| aabb.expand(cell_size * 0.05))
+            .collect::<Vec<_>>()
     };
     let union_only = is_union_only(scene);
     let mut active_offsets = Vec::with_capacity(brick_cells.len() + 1);

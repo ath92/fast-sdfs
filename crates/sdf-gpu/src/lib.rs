@@ -17,7 +17,7 @@ pub use dense::DenseRenderer;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct GpuInstr {
+pub(crate) struct GpuInstr {
     op: u32,
     dst: u32,
     a: u32,
