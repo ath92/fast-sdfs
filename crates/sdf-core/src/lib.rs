@@ -30,7 +30,8 @@ pub use bench::{bench_scenes, ten_thousand_spheres, thousand_spheres};
 pub use brickmap::{
     BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickTree, BrickTreeNode, BrickmapBuild,
     BrickmapError, DeduplicatedPrunedTapes, EMPTY_SLOT, NODE_LEAF, PRUNE_MARGIN_H, TRACE_SCAN_H,
-    TREE_BRANCH, TREE_NODE_COUNT, build_brickmap, build_tree, plan_brickmap, prune_value_exact,
+    TREE_BRANCH, TREE_NODE_COUNT, build_brickmap, build_tree, plan_brickmap, plan_bricks_only,
+    prune_value_exact,
 };
 pub use error::{CompileError, SceneError, TapeError};
 pub use examples::{example_scenes, menger_mod};

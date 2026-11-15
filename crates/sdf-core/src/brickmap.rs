@@ -71,7 +71,7 @@ pub const PRUNE_MARGIN_H: f64 = TRACE_SCAN_H + 1.0;
 /// window) would otherwise grow the corpus without bound. When a scene exceeds
 /// the budget the whole scene falls back to one global tape: correct, just less
 /// pruned. `BrickPlan::tape_budget_exceeded` records that this happened.
-pub const MAX_TAPE_INSTRUCTIONS: usize = 40 * 1024 * 1024;
+pub const MAX_TAPE_INSTRUCTIONS: usize = 6 * 1024 * 1024;
 
 /// A conservative brickmap plan with compact slot allocation.
 #[derive(Clone, Debug)]
@@ -251,60 +251,117 @@ pub fn build_brickmap(scene: &Node, grid: u32) -> Result<BrickmapBuild, Brickmap
     let root = planner.intern_scene(scene)?;
     let mut cell_tapes = vec![EMPTY_SLOT; (grid as usize).pow(3)];
     planner.descend(root, [0, 0, 0], grid, &mut cell_tapes)?;
+    planner.finish(scene, grid_min, side, cell_size, cell_tapes)
+}
 
-    let candidate_count = cell_tapes
-        .iter()
-        .filter(|index| **index != EMPTY_SLOT)
-        .count();
-    let capacity = (grid as usize).pow(3);
-    if candidate_count > capacity {
-        return Err(BrickmapError::CapacityExceeded {
-            candidates: candidate_count,
-            capacity,
-        });
-    }
+impl Planner {
+    /// Assemble the plan, tree, and deduplicated pruned tapes.
+    fn finish(
+        self,
+        scene: &Node,
+        grid_min: Vec3,
+        side: f64,
+        cell_size: f64,
+        cell_tapes: Vec<u32>,
+    ) -> Result<BrickmapBuild, BrickmapError> {
+        let grid = self.grid;
 
-    let mut cells = vec![EMPTY_SLOT; capacity];
-    let mut brick_cells = Vec::with_capacity(candidate_count);
-    let mut brick_tapes = Vec::with_capacity(candidate_count);
-    for (cell, tape_index) in cell_tapes.iter().enumerate() {
-        if *tape_index == EMPTY_SLOT {
-            continue;
+        let candidate_count = cell_tapes
+            .iter()
+            .filter(|index| **index != EMPTY_SLOT)
+            .count();
+        let capacity = (grid as usize).pow(3);
+        if candidate_count > capacity {
+            return Err(BrickmapError::CapacityExceeded {
+                candidates: candidate_count,
+                capacity,
+            });
         }
-        let slot = brick_cells.len() as u32;
-        cells[cell] = slot;
-        brick_cells.push(cell as u32);
-        brick_tapes.push(*tape_index);
-    }
 
-    let total_instructions: usize = planner.tapes.iter().map(Tape::instruction_count).sum();
-    let tape_budget_exceeded = total_instructions > MAX_TAPE_INSTRUCTIONS;
-    let mut plan = BrickPlan {
-        grid,
-        grid_min,
-        side,
-        cell_size,
-        cells,
-        brick_cells,
-        candidate_count,
-        tape_budget_exceeded,
-    };
-    let mut tapes = DeduplicatedPrunedTapes {
-        tapes: planner.tapes,
-        brick_tapes,
-        total_instructions,
-    };
-    if tape_budget_exceeded {
-        // One global tape for every brick. Correct by construction (nothing is
-        // pruned), and bounded in memory.
-        let global = compile(scene)?;
-        plan.tape_budget_exceeded = true;
-        tapes.total_instructions = global.instruction_count();
-        tapes.tapes = vec![global];
-        tapes.brick_tapes = vec![0; plan.slots()];
+        let mut cells = vec![EMPTY_SLOT; capacity];
+        let mut brick_cells = Vec::with_capacity(candidate_count);
+        let mut brick_tapes = Vec::with_capacity(candidate_count);
+        for (cell, tape_index) in cell_tapes.iter().enumerate() {
+            if *tape_index == EMPTY_SLOT {
+                continue;
+            }
+            let slot = brick_cells.len() as u32;
+            cells[cell] = slot;
+            brick_cells.push(cell as u32);
+            brick_tapes.push(*tape_index);
+        }
+
+        let total_instructions: usize = self.tapes.iter().map(Tape::instruction_count).sum();
+        let tape_budget_exceeded = total_instructions > MAX_TAPE_INSTRUCTIONS;
+        let mut plan = BrickPlan {
+            grid,
+            grid_min,
+            side,
+            cell_size,
+            cells,
+            brick_cells,
+            candidate_count,
+            tape_budget_exceeded,
+        };
+        let mut tapes = DeduplicatedPrunedTapes {
+            tapes: self.tapes,
+            brick_tapes,
+            total_instructions,
+        };
+        if tape_budget_exceeded {
+            // One global tape for every brick. Correct by construction (nothing is
+            // pruned), and bounded in memory.
+            let global = compile(scene)?;
+            plan.tape_budget_exceeded = true;
+            tapes.total_instructions = global.instruction_count();
+            tapes.tapes = vec![global];
+            tapes.brick_tapes = vec![0; plan.slots()];
+        }
+        let tree = build_tree(&plan);
+        Ok(BrickmapBuild { plan, tree, tapes })
     }
-    let tree = build_tree(&plan);
-    Ok(BrickmapBuild { plan, tree, tapes })
+}
+
+/// Plan only the brick layout and the pruned *nodes*, skipping tape compilation.
+///
+/// Returns the number of distinct pruned nodes; the tapes are not built.
+pub fn plan_bricks_only(
+    scene: &Node,
+    grid: u32,
+) -> Result<(BrickPlan, BrickTree, usize), BrickmapError> {
+    if grid != BRICK_GRID || !grid.is_power_of_two() {
+        return Err(BrickmapError::UnsupportedGrid(grid));
+    }
+    let bounds = scene.aabb();
+    if bounds.is_empty() {
+        return Err(BrickmapError::EmptySceneBounds);
+    }
+    if !bounds.is_finite() {
+        return Err(BrickmapError::InfiniteSceneBounds);
+    }
+    let size = bounds.size();
+    let side = size.max_element() * 1.05;
+    let grid_min = bounds.center() - Vec3::splat(side * 0.5);
+    let cell_size = side / grid as f64;
+
+    let mut planner = Planner::new(grid_min, cell_size, grid);
+    planner.compile_tapes = false;
+    let root = planner.intern_scene(scene)?;
+    let mut cell_tapes = vec![EMPTY_SLOT; (grid as usize).pow(3)];
+    planner.descend(root, [0, 0, 0], grid, &mut cell_tapes)?;
+
+    // Distinct pruned nodes are what would each need a tape.
+    let mut pruned: Vec<u32> = cell_tapes
+        .iter()
+        .copied()
+        .filter(|index| *index != EMPTY_SLOT)
+        .collect();
+    pruned.sort_unstable();
+    pruned.dedup();
+    let unique = pruned.len();
+
+    let build = planner.finish(scene, grid_min, side, cell_size, cell_tapes)?;
+    Ok((build.plan, build.tree, unique))
 }
 
 /// Plan a brickmap without keeping the pruned tapes.
@@ -389,6 +446,9 @@ struct Planner {
     generation: u32,
     domain: Option<Aabb>,
     regs: Vec<Interval>,
+    /// When false, `tape_of` records the node index instead of compiling a tape.
+    /// Used by [`plan_bricks_only`] to measure the descent on its own.
+    compile_tapes: bool,
     grid_min: Vec3,
     cell_size: f64,
     grid: u32,
@@ -406,6 +466,7 @@ impl Planner {
             generation: 0,
             domain: None,
             regs: Vec::new(),
+            compile_tapes: true,
             grid_min,
             cell_size,
             grid,
@@ -556,6 +617,9 @@ impl Planner {
     fn tape_of(&mut self, index: usize) -> Result<usize, CompileError> {
         if let Some(tape) = self.nodes[index].tape {
             return Ok(tape);
+        }
+        if !self.compile_tapes {
+            return Ok(index);
         }
         let node = self.to_node(index);
         let tape = compile(&node)?;

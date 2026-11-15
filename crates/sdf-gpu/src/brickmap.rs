@@ -15,8 +15,8 @@ use sdf_core::brickmap::{
 use sdf_core::{Aabb, Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile};
 
 use crate::{
-    DebugView, GpuContext, GpuFrame, create_const_buffer, create_gbuffer_texture, pack_instr,
-    create_instr_buffer, create_texture,
+    DebugView, GpuContext, GpuFrame, create_const_buffer, create_gbuffer_texture,
+    create_instr_buffer, create_texture, pack_instr,
 };
 
 const TRACE_WORKGROUP: (u32, u32) = (8, 8);

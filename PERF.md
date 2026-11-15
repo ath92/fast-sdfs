@@ -1,0 +1,166 @@
+# Performance log — `perf/scale-and-throughput`
+
+Working notes for the performance pass on the brickmap renderer and the tape
+interpreter. Measurements are 1280×720 on the reference Apple M4 Pro (Metal).
+Baselines are checked in under `harness/perf/`.
+
+## Method (learned the hard way)
+
+The first experiment in this pass produced a **false 2.3× regression**: an
+interleaved A/B turned out to be two runs of the same code with the machine in a
+different state (46 ms vs 21 ms for the same binary, minutes apart). Since then:
+
+- Build both variants as **separate binaries**, run them **interleaved**, and
+  compare **min-of-N**. A single before/after pair is not evidence.
+- Treat <10% as noise unless the interleaved pairs agree.
+- `harness/perf/brickmap_measure` now takes a scene list so a single run can
+  cover golden and bench scenes, and writes a JSON baseline.
+
+## What landed
+
+### 1. Packed GPU tape instructions (20 B → 8 B)
+
+The GPU instruction stream was uploaded as the host struct
+(`op, dst, a, b, imm` as five `u32`s = 20 B). It is now two words per
+instruction (`op | dst<<8 | a<<16 | b<<24`, `imm`) decoded with bit operations in
+all three shader interpreters (teacher, brick bake, brick trace).
+
+Host keeps the readable struct; only the GPU path packs.
+
+| scene | 20 B | 8 B | tape memory |
+|---|---:|---:|---:|
+| csg | 39.4 ms | 35.4 ms | 0.2 MB |
+| thousand_spheres | 167.0 ms | 165.9 ms | 72.7 → **31.2 MB** |
+| menger2 bake | 26.2 ms | 26.4 ms | 7.2 → **3.7 MB** |
+
+Neutral-to-5% faster in the same-session A/B, **2.3× less tape memory**. The
+memory result is the point: the per-brick tape corpus is the thing that stops
+scenes above ~1k primitives (see "Walls" below).
+
+### 2. Coarser coverage-scan bracket
+
+`march_brick` runs an exact-tape scan when a surface brick's grid samples are all
+one sign (the crack safety net). It was sampling the bracket at `h/2`; it now
+samples at `h`, halving that scan's evaluations. The near-hit fallback is
+untouched, so the strictest quality paths are unchanged.
+
+| scene | before | after |
+|---|---:|---:|
+| csg | 54.2 ms | 44.6 ms |
+| menger2 | 131.4 ms | 121.8 ms |
+| orb_cluster | 505 ms | 469 ms |
+| thousand_spheres | 288.9 ms | 275.6 ms |
+
+24-scene parity (`cargo test -p sdf-gpu --test brickmap`) still passes, including
+the PSNR > 45 / IoU > 0.995 gates.
+
+### 3. Benchmark scaffolding
+
+- `sdf_core::ten_thousand_spheres()` (10,648 spheres) and `bench_scenes()`.
+- `brickmap_measure [out.json] [scene ...]` — any golden or bench scene.
+- `plan_bricks_only()` — plans bricks and pruned nodes without compiling tapes,
+  so descent and tape compilation can be timed separately.
+- `harness/perf/brickmap_v1.json` — the baseline after this pass.
+
+## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
+
+| scene | render v0 | render v1 | Δ | tape MB v0 → v1 |
+|---|---:|---:|---:|---:|
+| csg | 38.1 | 30.5 | −20% | 0.2 → 0.2 |
+| smooth_blob | 30.4 | 27.3 | −10% | 0.2 → 0.2 |
+| smooth_maze | 39.0 | 36.5 | −6% | 5.9 → 2.4 |
+| menger2 | 77.5 | 68.3 | −12% | 7.2 → 3.7 |
+| trefoil_knot | 271.6 | 213.6 | −21% | 15.9 → 6.8 |
+| orb_cluster | 333.5 | 298.1 | −11% | 55.7 → 23.7 |
+| helix_tower | 77.9 | 69.8 | −10% | 1.6 → 0.7 |
+| thousand_spheres | 165.4 | 136.3 | −18% | 72.7 → 31.2 |
+
+Build times are essentially unchanged (plan and bake do the same work; the
+packing only shrinks the upload).
+
+## Negative results (kept so nobody repeats them)
+
+### AABB fast path for leaf intervals — reverted
+
+Idea: for a leaf whose AABB is disjoint from the query block, return
+`[distance-to-AABB, max-corner-distance + AABB diagonal]` instead of
+interpreting the leaf's tape. Measured **2× faster descent** (1k: 313 → 158 ms,
+10k: 3.7 → 2.3 s) and a *smaller* tape corpus.
+
+It breaks `allocated_bricks_all_touch_the_surface`. The tighter lower bounds make
+sibling intervals numerically closer, so `smooth_min`'s interval rule
+(`min − k/4` inside the blend band) dips below zero and the planner allocates an
+extra shell of empty bricks — the exact regression the plan calls out for
+`menger2` ("97% of the bake work"). Trading bake waste for plan speed is the
+wrong direction, so it is reverted. A correct version needs the smooth-interval
+rule tightened first.
+
+### Removing the coverage scan — rejected
+
+Disabling it entirely is **3×** on `thousand_spheres` (285 → 96 ms) and ~25% on
+`csg`, but it is the crack safety net for grazing rays. Kept, just cheapened.
+
+## Walls
+
+### 10k primitives: per-brick tapes do not scale
+
+| scene | bricks | unique tapes | tape corpus | plan |
+|---|---:|---:|---:|---:|
+| thousand_spheres (1k) | 140,528 | 44,783 | 3.6M instr (69 MB) | 0.36 s |
+| ten_thousand_spheres | 206,768 | 212,640 | **94.2M instr (1.8 GB)** | 3.6 s |
+
+At 10k the corpus exceeds the 6M-instruction budget by 16×; the fallback is one
+global tape (188,759 instructions) for every brick, which makes the bake time out
+(`wgpu` submission timeout) and the trace hopeless. Packing helps the GPU side
+(94.2M × 8 B = 754 MB) but not the host side.
+
+Why it is inherent: a 64³ brick grid over an N-primitive scene has
+`(64/N^(1/3))` cells per primitive spacing, so a 7-cell brick always sees ~10–20
+primitives. `bricks × primitives-per-brick` grows with N.
+
+**The fix is Phase 6's active lists**, not a bigger budget: one shared tape plus
+a per-brick primitive list, evaluated with a loop, instead of a re-compiled tape
+per brick. That is the next structural step (see below).
+
+### Build time is dominated by the descent
+
+With `plan_bricks_only` vs `build_brickmap`:
+
+| scene | descent | tape compile + assemble |
+|---|---:|---:|
+| thousand_spheres | 313 ms (80%) | 76 ms |
+| ten_thousand_spheres | 2.27 s (58%) | 1.67 s |
+
+So build-time work should start at the descent (leaf interval evaluation), not at
+tape compilation. The AABB fast path above was the right target and needs the
+smooth-interval fix to be usable.
+
+## Next steps, in order
+
+1. **Tighten the smooth interval rule** so a tight lower bound cannot invent a
+   zero, then re-land the AABB leaf fast path (2× descent).
+2. **Per-brick active lists** (Phase 6): one global tape + a compact per-brick
+   primitive list, replacing the per-brick tape corpus. This is what makes 10k
+   bakeable and bounds memory.
+3. **Sign-pruned trace tape** (Phase 4's dual-tape note): value-exact tapes cost
+   `menger2`/`smooth_maze` ~40% render time; keep a sign-pruned tape for the
+   trace and a value-exact tape for the bake.
+4. **WGSL codegen** for the tape interpreter (~0.24 ms per tape instruction per
+   720p frame is the ceiling for every scene above; Phase 8).
+5. **Incremental updates** (Phase 5) on top of a cheaper plan/descent.
+
+## Reproduce
+
+```bash
+# baseline after this pass
+SDF_PERF_NOTES="M4 Pro" cargo run -p sdf-gpu --example brickmap_measure --release -- \
+  harness/perf/brickmap_v1.json csg smooth_blob smooth_maze menger2 trefoil_knot \
+  orb_cluster helix_tower thousand_spheres
+
+# teacher interpreter
+cargo run -p sdf-gpu --example bench_720p --release
+
+# parity gates
+cargo test -p sdf-gpu --test brickmap
+bash ci/metal_verify.sh
+```
