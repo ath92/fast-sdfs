@@ -940,6 +940,7 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 - **Deferred — union-seam normals:** sparse bright/dark pixels at union seams remain, and the harness normal p95/RGB PSNR hide them. Revisit after performance work with a normal-tail metric and per-scene normal-map review.
 - **Brick-local coverage:** surface bricks scan the exact tape once when grid marching exits without a hit. `smooth_maze` dark holes are gone and parity is PSNR 50–80 dB / IoU ≥ 0.9990. This costs render time on complex scenes (Menger2 10.8 s at 720p).
 - **Pruned-tape prototype:** union-only per-brick tapes can be compiled from the active lists. On an evenly sampled set of `menger2` bricks, the global tape is 16,306 instructions and the pruned tapes average ~1,520 instructions (about 10.7× smaller); some bricks still fall back to the full tape. This is CPU-side only and not yet consumed by the GPU.
+- **Deduplicated tapes:** hashing active sets makes per-brick tapes viable in memory. `menger2` needs 2,121 unique tapes / 253k instructions (~2.9 MiB instruction payload) for 114,866 bricks, built in 16.5 ms; `menger` needs 77 unique tapes (~0.1 MiB). The brick→tape table is ~0.5 MiB. GPU wiring is still pending.
 - **Open performance gap:** 720p is 71 ms–1.6 s on compact scenes and 10.8 s on `menger2`; full-tape bake is the Phase 6 bottleneck. Next: binary-BVH/tree-vs-DDA tuning and a per-brick tape/evaluator integration.
 - **Done criteria remain:** faster than dense on high-res/large scenes; memory <512 MB; no visible cracks.
 

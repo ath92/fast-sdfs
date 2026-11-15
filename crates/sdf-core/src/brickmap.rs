@@ -4,6 +4,8 @@
 //! candidate marking, compact brick-slot allocation, and the fixed 4³ AABB
 //! tree that the WGSL bake/trace shaders consume.
 
+use std::collections::HashMap;
+
 use crate::error::CompileError;
 use crate::math::{Aabb, Mat4, Vec3};
 use crate::scene::Node;
@@ -643,4 +645,62 @@ pub fn compile_pruned_union(scene: &Node, active: &[u32]) -> Result<Option<Tape>
         return Ok(None);
     };
     compile(&pruned).map(Some)
+}
+
+/// Deduplicated union-only pruned tapes for a brick plan.
+///
+/// The tape is stored once per unique active primitive set; `brick_tapes`
+/// maps a brick slot to that tape index. This is a CPU-side prototype for
+/// deciding whether materialized per-brick tapes are viable at all.
+#[derive(Clone, Debug)]
+pub struct DeduplicatedPrunedTapes {
+    pub tapes: Vec<Tape>,
+    pub brick_tapes: Vec<u32>,
+    pub total_instructions: usize,
+}
+
+impl DeduplicatedPrunedTapes {
+    pub fn unique_tapes(&self) -> usize {
+        self.tapes.len()
+    }
+
+    pub fn tape_for_slot(&self, slot: u32) -> Option<&Tape> {
+        let index = *self.brick_tapes.get(slot as usize)?;
+        self.tapes.get(index as usize)
+    }
+}
+
+/// Build deduplicated pruned tapes. Returns `None` for non-hard-union scenes.
+pub fn build_deduplicated_pruned_tapes(
+    scene: &Node,
+    plan: &BrickPlan,
+) -> Result<Option<DeduplicatedPrunedTapes>, CompileError> {
+    if !supports_pruned_union(scene) {
+        return Ok(None);
+    }
+    let mut by_key: HashMap<Vec<u32>, u32> = HashMap::new();
+    let mut tapes = Vec::new();
+    let mut brick_tapes = Vec::with_capacity(plan.slots());
+    let mut total_instructions = 0usize;
+    for slot in 0..plan.slots() {
+        let range = plan.active_range(slot as u32);
+        let key = plan.active_primitives[range].to_vec();
+        let index = if let Some(&index) = by_key.get(&key) {
+            index
+        } else {
+            let tape = compile_pruned_union(scene, &key)?
+                .ok_or_else(|| CompileError::InvalidTape("non-union pruned tape".into()))?;
+            let index = tapes.len() as u32;
+            total_instructions += tape.instruction_count();
+            tapes.push(tape);
+            by_key.insert(key, index);
+            index
+        };
+        brick_tapes.push(index);
+    }
+    Ok(Some(DeduplicatedPrunedTapes {
+        tapes,
+        brick_tapes,
+        total_instructions,
+    }))
 }

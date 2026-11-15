@@ -179,3 +179,26 @@ fn pruned_union_rejects_smooth_csg() {
     assert!(!supports_pruned_union(&scene));
     assert!(compile_pruned_union(&scene, &[0]).unwrap().is_none());
 }
+
+#[test]
+fn deduplicated_pruned_tapes_reuse_shared_active_sets() {
+    let scene = golden_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == "menger")
+        .unwrap()
+        .1;
+    let (plan, _) = plan_brickmap(&scene, BRICK_GRID).unwrap();
+    let dedup = sdf_core::build_deduplicated_pruned_tapes(&scene, &plan)
+        .unwrap()
+        .expect("hard union should support deduplicated tapes");
+    assert_eq!(dedup.brick_tapes.len(), plan.slots());
+    assert!(dedup.unique_tapes() > 0);
+    assert!(dedup.unique_tapes() <= plan.slots());
+    assert_eq!(
+        dedup.total_instructions,
+        dedup.tapes.iter().map(|t| t.instruction_count()).sum()
+    );
+    for slot in 0..plan.slots() {
+        assert!(dedup.tape_for_slot(slot as u32).is_some());
+    }
+}

@@ -1,7 +1,7 @@
 //! Measure the size reduction of union-only per-brick pruned tapes.
 use std::time::Instant;
 
-use sdf_core::brickmap::{BRICK_GRID, compile_pruned_union, plan_brickmap, supports_pruned_union};
+use sdf_core::brickmap::{BRICK_GRID, build_deduplicated_pruned_tapes, compile_pruned_union, plan_brickmap, supports_pruned_union};
 use sdf_core::{compile, golden_scenes};
 
 fn measure(name: &str) {
@@ -42,6 +42,18 @@ fn measure(name: &str) {
         max_instr,
         elapsed.as_secs_f64() * 1000.0
     );
+    let start = Instant::now();
+    if let Some(dedup) = build_deduplicated_pruned_tapes(&scene, &plan).unwrap() {
+        let record = std::mem::size_of::<sdf_core::Instr>();
+        println!(
+            "  dedup: {} unique tapes / {} bricks, {} total instr, ~{:.1} MiB, build {:.1} ms",
+            dedup.unique_tapes(),
+            dedup.brick_tapes.len(),
+            dedup.total_instructions,
+            (dedup.total_instructions * record) as f64 / 1048576.0,
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
 }
 
 fn main() {
