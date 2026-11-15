@@ -6,12 +6,12 @@
   "height": 720,
   "brick_grid": 64,
   "cases": [
-    {"scene": "csg", "slots": 17090, "build_ms": 41.585, "bake_ms": 41.584, "render_ms": 68.037, "render_p95_ms": 71.370, "persistent_bytes": 136149676, "peak_bytes": 270367404},
-    {"scene": "smooth_blob", "slots": 10770, "build_ms": 28.022, "bake_ms": 28.022, "render_ms": 68.012, "render_p95_ms": 70.326, "persistent_bytes": 135896876, "peak_bytes": 270114604},
-    {"scene": "smooth_maze", "slots": 10216, "build_ms": 80.422, "bake_ms": 80.422, "render_ms": 363.010, "render_p95_ms": 377.336, "persistent_bytes": 135874716, "peak_bytes": 270092444},
-    {"scene": "orb_cluster", "slots": 33210, "build_ms": 490.939, "bake_ms": 490.939, "render_ms": 1436.548, "render_p95_ms": 1497.741, "persistent_bytes": 136794476, "peak_bytes": 271012204},
-    {"scene": "trefoil_knot", "slots": 13153, "build_ms": 156.706, "bake_ms": 156.706, "render_ms": 1053.486, "render_p95_ms": 1121.502, "persistent_bytes": 135992196, "peak_bytes": 270209924},
-    {"scene": "helix_tower", "slots": 10503, "build_ms": 94.203, "bake_ms": 94.203, "render_ms": 526.293, "render_p95_ms": 572.715, "persistent_bytes": 135886196, "peak_bytes": 270103924},
-    {"scene": "menger2", "slots": 114866, "build_ms": 15236.861, "bake_ms": 15236.861, "render_ms": 51.746, "render_p95_ms": 56.692, "persistent_bytes": 145215132, "peak_bytes": 279432860}
+    {"scene": "csg", "slots": 17090, "build_ms": 51.716, "bake_ms": 51.716, "render_ms": 72.938, "render_p95_ms": 73.325, "persistent_bytes": 136354756, "peak_bytes": 270572484},
+    {"scene": "smooth_blob", "slots": 10770, "build_ms": 28.037, "bake_ms": 28.036, "render_ms": 69.556, "render_p95_ms": 70.032, "persistent_bytes": 136026116, "peak_bytes": 270243844},
+    {"scene": "smooth_maze", "slots": 10216, "build_ms": 80.933, "bake_ms": 80.932, "render_ms": 362.431, "render_p95_ms": 376.945, "persistent_bytes": 135997308, "peak_bytes": 270215036},
+    {"scene": "orb_cluster", "slots": 33210, "build_ms": 505.891, "bake_ms": 505.890, "render_ms": 1535.556, "render_p95_ms": 1674.606, "persistent_bytes": 137192996, "peak_bytes": 271410724},
+    {"scene": "trefoil_knot", "slots": 13153, "build_ms": 156.271, "bake_ms": 156.271, "render_ms": 927.024, "render_p95_ms": 989.397, "persistent_bytes": 136150032, "peak_bytes": 270367760},
+    {"scene": "helix_tower", "slots": 10503, "build_ms": 92.444, "bake_ms": 92.444, "render_ms": 499.833, "render_p95_ms": 527.573, "persistent_bytes": 136012232, "peak_bytes": 270229960},
+    {"scene": "menger2", "slots": 114866, "build_ms": 1631.466, "bake_ms": 1631.465, "render_ms": 47.828, "render_p95_ms": 51.282, "persistent_bytes": 148848424, "peak_bytes": 283066152}
   ]
 }

@@ -56,6 +56,8 @@ struct GpuBrickMeta {
     scale: f32,
     aabb_max: [f32; 3],
     flags: u32,
+    tape_index: u32,
+    _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -130,7 +132,6 @@ pub struct BrickmapRenderer {
     _tape_instrs: wgpu::Buffer,
     _tape_consts: wgpu::Buffer,
     _tape_info: wgpu::Buffer,
-    _brick_tape: wgpu::Buffer,
     tape_count: u32,
     output_texture: wgpu::Texture,
     depth_texture: wgpu::Texture,
@@ -179,8 +180,9 @@ impl BrickmapRenderer {
         let atlas_bytes = u64::from(atlas_width).pow(3);
 
         let bake_source = format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             include_str!("tape_eval.wgsl"),
+            include_str!("bake_tape_eval.wgsl"),
             include_str!("brickmap_bake.wgsl")
         );
         let trace_source = format!(
@@ -206,6 +208,9 @@ impl BrickmapRenderer {
                 storage_entry(3, true),
                 storage_entry(4, false),
                 storage_entry(5, false),
+                storage_entry(10, true),
+                storage_entry(11, true),
+                storage_entry(12, true),
             ],
         });
         let trace_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -224,7 +229,6 @@ impl BrickmapRenderer {
                 storage_entry(10, true),
                 storage_entry(11, true),
                 storage_entry(12, true),
-                storage_entry(13, true),
             ],
         });
 
@@ -273,7 +277,7 @@ impl BrickmapRenderer {
         let instr_buffer = create_instr_buffer(device, queue, tape)?;
         let const_buffer = create_const_buffer(device, queue, tape);
 
-        let (mut gpu_tape_instrs, mut gpu_tape_consts, mut gpu_tape_info, brick_tape) =
+        let (mut gpu_tape_instrs, mut gpu_tape_consts, base_tape_info, brick_tape_indices) =
             if let Some(pruned) = &pruned {
                 let mut instrs: Vec<GpuInstr> = Vec::new();
                 let mut consts: Vec<f32> = Vec::new();
@@ -317,6 +321,12 @@ impl BrickmapRenderer {
         if gpu_tape_consts.is_empty() {
             gpu_tape_consts.push(0.0);
         }
+        let mut gpu_tape_info = Vec::with_capacity(plan.slots().max(1));
+        for &index in &brick_tape_indices {
+            if let Some(info) = base_tape_info.get(index as usize) {
+                gpu_tape_info.push(*info);
+            }
+        }
         if gpu_tape_info.is_empty() {
             gpu_tape_info.push(GpuTapeInfo {
                 instr_offset: 0,
@@ -327,7 +337,7 @@ impl BrickmapRenderer {
             });
         }
         let tape_count = if pruned.is_some() {
-            gpu_tape_info.len() as u32
+            plan.slots() as u32
         } else {
             0
         };
@@ -352,13 +362,6 @@ impl BrickmapRenderer {
             mapped_at_creation: false,
         });
         queue.write_buffer(&tape_info, 0, bytemuck::cast_slice(&gpu_tape_info));
-        let brick_tape_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sdf-brickmap-brick-tape"),
-            size: (brick_tape.len().max(1) * 4) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&brick_tape_buffer, 0, bytemuck::cast_slice(&brick_tape));
 
         let brick_map = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sdf-brickmap-map"),
@@ -429,6 +432,18 @@ impl BrickmapRenderer {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let meta_init = vec![
+            GpuBrickMeta {
+                aabb_min: [0.0; 3],
+                scale: 0.0,
+                aabb_max: [0.0; 3],
+                flags: 0,
+                tape_index: 0,
+                _pad: [0; 3],
+            };
+            plan.slots().max(1)
+        ];
+        queue.write_buffer(&brick_meta, 0, bytemuck::cast_slice(&meta_init));
         let cells = if plan.brick_cells.is_empty() {
             vec![0u32; 1]
         } else {
@@ -493,6 +508,18 @@ impl BrickmapRenderer {
                     binding: 5,
                     resource: atlas_staging.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: tape_instrs.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: tape_consts.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: tape_info.as_entire_binding(),
+                },
             ],
         });
         let trace_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -551,10 +578,6 @@ impl BrickmapRenderer {
                     binding: 12,
                     resource: tape_info.as_entire_binding(),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 13,
-                    resource: brick_tape_buffer.as_entire_binding(),
-                },
             ],
         });
 
@@ -566,7 +589,6 @@ impl BrickmapRenderer {
             + (gpu_tape_instrs.len() * size_of::<GpuInstr>()) as u64
             + (gpu_tape_consts.len() * 4) as u64
             + (gpu_tape_info.len() * size_of::<GpuTapeInfo>()) as u64
-            + (brick_tape.len().max(1) * 4) as u64
             + u64::from(plan.grid).pow(3) * 4;
         let stats = BrickmapStats {
             candidates: plan.candidate_count,
@@ -596,7 +618,6 @@ impl BrickmapRenderer {
             _tape_instrs: tape_instrs,
             _tape_consts: tape_consts,
             _tape_info: tape_info,
-            _brick_tape: brick_tape_buffer,
             tape_count,
             output_texture,
             depth_texture,
@@ -787,7 +808,7 @@ impl BrickmapRenderer {
                 self.plan.side as f32,
                 self.plan.side as f32,
                 self.plan.side as f32,
-                0.0,
+                self.tape_count as f32,
             ],
             grid_info: [
                 self.grid,

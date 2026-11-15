@@ -13,12 +13,20 @@ struct BrickMeta {
     scale: f32,
     aabb_max: vec3<f32>,
     flags: u32,
+    tape_index: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: BakeParams;
 @group(0) @binding(3) var<storage, read> brick_cells: array<u32>;
 @group(0) @binding(4) var<storage, read_write> brick_meta: array<BrickMeta>;
 @group(0) @binding(5) var<storage, read_write> atlas: array<u32>;
+
+fn eval_brick_tape(p: vec3<f32>, slot: u32) -> f32 {
+    if (params.grid_extent.w == 0.0) {
+        return eval_tape(p, params.grid_info.z);
+    }
+    return eval_pruned_tape(p, slot);
+}
 
 var<workgroup> samples: array<f32, 512>;
 var<workgroup> brick_scale: f32;
@@ -54,7 +62,7 @@ fn main(
     for (var j: u32 = 0u; j < 4u; j = j + 1u) {
         let lx = x0 + j;
         let p = brick_min + vec3<f32>(f32(lx), f32(ty), f32(tz)) * h;
-        samples[lx + 8u * (ty + 8u * tz)] = eval_tape(p, params.grid_info.z);
+        samples[lx + 8u * (ty + 8u * tz)] = eval_brick_tape(p, slot);
     }
     workgroupBarrier();
 
@@ -69,7 +77,7 @@ fn main(
         let flags = select(2u, 1u, dmin <= 0.0 && dmax >= 0.0);
         let bmin = brick_min;
         let bmax = brick_min + vec3<f32>(cell_size);
-        brick_meta[slot] = BrickMeta(vec3<f32>(bmin), scale, vec3<f32>(bmax), flags);
+        brick_meta[slot] = BrickMeta(vec3<f32>(bmin), scale, vec3<f32>(bmax), flags, 0u);
         brick_scale = scale;
     }
     workgroupBarrier();

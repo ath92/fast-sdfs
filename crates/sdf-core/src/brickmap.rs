@@ -710,3 +710,145 @@ pub fn build_deduplicated_pruned_tapes(
         total_instructions,
     }))
 }
+
+/// Prune a CSG tree to the part that can affect a brick. Returns `None` when
+/// the subtree cannot contribute inside the brick; callers fall back to the
+/// global tape for that brick.
+pub fn prune_scene_for_brick(scene: &Node, brick: Aabb, margin: f64) -> Option<Node> {
+    let overlaps = |node: &Node, extra: f64| {
+        !node
+            .aabb()
+            .expand(margin + extra)
+            .intersection(&brick)
+            .is_empty()
+    };
+    if !overlaps(scene, 0.0) {
+        return None;
+    }
+    match scene {
+        Node::Primitive(_) => Some(scene.clone()),
+        Node::Transform { transform, child } => {
+            prune_scene_for_brick(child, brick, margin).map(|child| Node::Transform {
+                transform: *transform,
+                child: Box::new(child),
+            })
+        }
+        Node::Union(children) => {
+            let mut kept: Vec<Node> = children
+                .iter()
+                .filter_map(|child| prune_scene_for_brick(child, brick, margin))
+                .collect();
+            match kept.len() {
+                0 => None,
+                1 => kept.pop(),
+                _ => Some(Node::union(kept)),
+            }
+        }
+        Node::SmoothUnion { a, b, k } => {
+            let a = prune_scene_for_brick(a, brick, margin.max(*k));
+            let b = prune_scene_for_brick(b, brick, margin.max(*k));
+            match (a, b) {
+                (None, None) => None,
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (Some(a), Some(b)) => Some(Node::smooth_union(a, b, *k)),
+            }
+        }
+        Node::Intersection(children) => {
+            let mut kept = Vec::with_capacity(children.len());
+            for child in children {
+                kept.push(prune_scene_for_brick(child, brick, margin)?);
+            }
+            Some(Node::intersection(kept))
+        }
+        Node::Difference { a, b } => {
+            let a = prune_scene_for_brick(a, brick, margin)?;
+            match prune_scene_for_brick(b, brick, margin) {
+                Some(b) => Some(Node::difference(a, b)),
+                None => Some(a),
+            }
+        }
+        Node::SmoothIntersection { a, b, k } => {
+            let a = prune_scene_for_brick(a, brick, margin.max(*k))?;
+            let b = prune_scene_for_brick(b, brick, margin.max(*k))?;
+            Some(Node::smooth_intersection(a, b, *k))
+        }
+        Node::SmoothDifference { a, b, k } => {
+            let a = prune_scene_for_brick(a, brick, margin.max(*k))?;
+            match prune_scene_for_brick(b, brick, margin.max(*k)) {
+                Some(b) => Some(Node::smooth_difference(a, b, *k)),
+                None => Some(a),
+            }
+        }
+        Node::Offset { child, distance } => {
+            prune_scene_for_brick(child, brick, margin + distance.max(0.0)).map(|child| {
+                Node::Offset {
+                    child: Box::new(child),
+                    distance: *distance,
+                }
+            })
+        }
+        Node::Shell { child, thickness } => {
+            prune_scene_for_brick(child, brick, margin + thickness.max(0.0)).map(|child| {
+                Node::Shell {
+                    child: Box::new(child),
+                    thickness: *thickness,
+                }
+            })
+        }
+        Node::Repeat { .. } => Some(scene.clone()),
+    }
+}
+
+fn tape_key(tape: &Tape) -> Vec<u8> {
+    let mut key = Vec::with_capacity(tape.instrs().len() * 16 + tape.constants().len() * 8);
+    for i in tape.instrs() {
+        key.extend_from_slice(&(i.op as u16).to_le_bytes());
+        key.extend_from_slice(&i.dst.to_le_bytes());
+        key.extend_from_slice(&i.a.to_le_bytes());
+        key.extend_from_slice(&i.b.to_le_bytes());
+        key.extend_from_slice(&i.imm.to_le_bytes());
+    }
+    for c in tape.constants() {
+        key.extend_from_slice(&c.to_bits().to_le_bytes());
+    }
+    key
+}
+
+/// Build deduplicated pruned tapes for any CSG tree by pruning each brick's
+/// subtree and falling back to the global tape when the prune is empty.
+pub fn build_deduplicated_csg_tapes(
+    scene: &Node,
+    plan: &BrickPlan,
+) -> Result<DeduplicatedPrunedTapes, CompileError> {
+    let global = compile(scene)?;
+    let mut tapes = vec![global.clone()];
+    let mut total_instructions = global.instruction_count();
+    let mut by_key: HashMap<Vec<u8>, u32> = HashMap::new();
+    by_key.insert(tape_key(&global), 0);
+    let mut brick_tapes = Vec::with_capacity(plan.slots());
+    for slot in 0..plan.slots() {
+        let brick = plan.brick_aabb(plan.brick_cells[slot]);
+        let pruned = prune_scene_for_brick(scene, brick, plan.h() * 2.0);
+        let tape = match pruned {
+            Some(node) => compile(&node)?,
+            None => global.clone(),
+        };
+        let key = tape_key(&tape);
+        let index = if let Some(&index) = by_key.get(&key) {
+            index
+        } else {
+            let index = tapes.len() as u32;
+            total_instructions += tape.instruction_count();
+            tapes.push(tape);
+            by_key.insert(key, index);
+            index
+        };
+        brick_tapes.push(index);
+    }
+    Ok(DeduplicatedPrunedTapes {
+        tapes,
+        brick_tapes,
+        total_instructions,
+    })
+}

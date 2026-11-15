@@ -934,14 +934,16 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 - GPU bake via a 128 MiB staging buffer; exact tape refinement; DDA traversal fallback (the 64-way tree measured slower).
 - CLI `--backend brickmap --bricks 64`; teacher-vs-brickmap review pairs; 23-scene parity and determinism tests.
 - **Measured parity:** PSNR 49–80 dB, hit IoU ≥ 0.9990, depth p95 ≤ 0.0005, normal p95 ≤ 0.18°.
-- **Measured memory:** 129–139 MiB persistent, 257–274 MiB peak.
+- **Measured memory:** 129–142 MiB persistent, 257–270 MiB peak.
 - **No exact fallback:** the camera-level exact fallback was removed after review. The brickmap must resolve hits on its own; a two-path renderer was rejected because exact tracing would dominate the worst case.
 - **Menger cut experiment:** `menger_cut` builds the level-2 pattern as one large cube minus overshooting removed cells. It renders cleanly in teacher and brickmap, while the union `menger2` still shows the 9×9 crease. This isolates the residual seam to the union-of-cubes SDF, not the brickmap traversal.
 - **Deferred — union-seam normals:** sparse bright/dark pixels at union seams remain, and the harness normal p95/RGB PSNR hide them. Revisit after performance work with a normal-tail metric and per-scene normal-map review.
 - **Brick-local coverage:** surface bricks scan the exact tape once when grid marching exits without a hit. `smooth_maze` dark holes are gone and parity is PSNR 50–80 dB / IoU ≥ 0.9990. This costs render time on complex scenes (Menger2 10.8 s at 720p).
 - **Pruned-tape prototype:** union-only per-brick tapes can be compiled from the active lists. On an evenly sampled set of `menger2` bricks, the global tape is 16,306 instructions and the pruned tapes average ~1,520 instructions (about 10.7× smaller); some bricks still fall back to the full tape. This is CPU-side only and not yet consumed by the GPU.
-- **Deduplicated tapes on GPU:** the trace shader selects the deduplicated tape by brick slot for exact refinement. `menger2` uses 2,121 unique tapes (~2.9 MiB) and renders at ~52 ms at 720p; the bake remains ~15.2 s. `menger` uses 77 unique tapes. Smooth/difference scenes still take the global-tape path.
-- **Open performance gap:** 720p is 68 ms–1.4 s on compact scenes; `menger2` bake is the remaining bottleneck. Next: bake acceleration and CSG-aware pruning for smooth/difference trees.
+- **Deduplicated tapes on GPU:** the trace and bake shaders select the deduplicated tape by brick slot. `menger2` uses 2,121 unique tapes (~2.9 MiB), bakes in ~1.6 s, and renders at ~48 ms at 720p. `menger` uses 77 unique tapes. Smooth/difference scenes still take the global-tape path.
+- **CSG-pruning prototype:** subtree AABB pruning for smooth/difference trees is implemented but not wired; it produced visible errors on `smooth_maze`, so it is not accepted. CSG-aware pruning needs a correctness pass before use.
+- **Bake-off:** dense-64 Menger2 is 70 ms bake / 2.38 s render; brickmap is 1.63 s bake / 48 ms render. Compact scenes still favor dense (CSG ~9 ms vs 73 ms). Brickmap wins Menger2 rendering, not baking.
+- **Open performance gap:** compact scenes are 70 ms–1.5 s; Menger2 bake is 1.6 s. Next: verify/repair CSG pruning and continue bake work.
 - **Done criteria remain:** faster than dense on high-res/large scenes; memory <512 MB; no visible cracks.
 
 ### Phase 5 — Incremental updates (2 weeks)

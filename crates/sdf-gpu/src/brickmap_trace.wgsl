@@ -27,6 +27,7 @@ struct BrickMeta {
     scale: f32,
     aabb_max: vec3<f32>,
     flags: u32,
+    tape_index: u32,
 };
 
 struct BrickNode {
@@ -65,7 +66,6 @@ struct TapeInfo {
 @group(0) @binding(10) var<storage, read> tape_instrs: array<TapeInstr>;
 @group(0) @binding(11) var<storage, read> tape_consts: array<f32>;
 @group(0) @binding(12) var<storage, read> tape_info: array<TapeInfo>;
-@group(0) @binding(13) var<storage, read> brick_tape: array<u32>;
 
 const LEAF: u32 = 1u;
 const EMPTY: u32 = 0xffffffffu;
@@ -166,7 +166,7 @@ fn eval_brick_tape(p: vec3<f32>, slot: u32) -> f32 {
     if (params.tape_info.x == 0u) {
         return eval_tape(p, params.grid_info.z);
     }
-    return eval_pruned_tape(p, brick_tape[slot]);
+    return eval_pruned_tape(p, slot);
 }
 
 fn normal_tape(p: vec3<f32>, h: f32, slot: u32) -> vec3<f32> {
@@ -372,7 +372,7 @@ fn march_brick(
     // positive or negative because the R8/trilinear field under-resolves a
     // grazing intersection. Before giving up, scan the exact tape over this
     // brick interval once; this is bounded by the brick, not by the camera ray.
-    if (m.flags == 1u && min_grid_d < h * 2.0 && !searched_exact) {
+    if ((m.flags & 1u) != 0u && min_grid_d < h * 2.0 && !searched_exact) {
         let search_lo = max(t_entry - 4.0 * h, 0.0);
         let search_hi = min(t_exit + 4.0 * h, params.misc.w);
         let bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h * 0.5, slot);

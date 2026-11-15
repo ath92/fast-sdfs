@@ -28,8 +28,9 @@ pub use bench::thousand_spheres;
 pub use brickmap::{
     BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickTree, BrickTreeNode, BrickmapError,
     DeduplicatedPrunedTapes, EMPTY_SLOT, NODE_LEAF, TREE_BRANCH, TREE_NODE_COUNT,
-    build_deduplicated_pruned_tapes, build_tree, compile_pruned_union, plan_brickmap,
-    prune_union_scene, supports_pruned_union,
+    build_deduplicated_csg_tapes, build_deduplicated_pruned_tapes, build_tree,
+    compile_pruned_union, plan_brickmap, prune_scene_for_brick, prune_union_scene,
+    supports_pruned_union,
 };
 pub use error::{CompileError, SceneError, TapeError};
 pub use gbuffer::GBuffer;
