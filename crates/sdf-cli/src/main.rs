@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use sdf_core::{Camera, Preset, RenderSettings, Vec3, compile, golden_scenes, render};
+use sdf_core::{
+    Camera, Preset, RenderSettings, Vec3, compile, example_scenes, golden_scenes, render,
+};
 use sdf_gpu::{DebugView, GpuContext};
 
 #[derive(Debug)]
@@ -49,7 +51,7 @@ Usage:
   sdf-cli [render] [options]
 
 Options:
-  --scene <sphere|box|torus|csg|smooth>   Scene preset (default: csg)
+  --scene <name>                           Preset, golden:<name>, or example:<name> (default: csg)
   --width <pixels>                         Image width (default: 640)
   --height <pixels>                        Image height (default: 480)
   --out <path>                             Output PPM path (default: phase0.ppm)
@@ -60,7 +62,7 @@ Options:
   --debug <shaded|depth|normal|steps|hit|sdf>  GPU/dense/brickmap debug view (default: shaded)
   --grid <n>                               Dense grid resolution, 8..=512 (default: 256)
   --bricks <n>                             Brickmap top-level grid (Phase 4: 64)
-  --list-scenes                            List preset and golden scene names
+  --list-scenes                            List preset, golden, and example scene names
   -h, --help                               Show this help
 "
 }
@@ -201,6 +203,11 @@ fn run() -> Result<(), String> {
             print!("{name} ");
         }
         println!();
+        print!("examples: ");
+        for (name, _) in example_scenes() {
+            print!("{name} ");
+        }
+        println!();
         return Ok(());
     }
 
@@ -211,14 +218,33 @@ fn run() -> Result<(), String> {
             .map(|(_, scene)| scene)
             .ok_or_else(|| format!("unknown golden scene '{name}' (try --list-scenes)"))?;
         (format!("golden:{name}"), found)
-    } else {
-        let preset = Preset::from_name(&args.scene).ok_or_else(|| {
-            format!(
-                "unknown scene '{}' (expected sphere|box|torus|csg|smooth or golden:<name>)",
-                args.scene
-            )
-        })?;
+    } else if let Some(name) = args.scene.strip_prefix("example:") {
+        let found = example_scenes()
+            .into_iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, scene)| scene)
+            .ok_or_else(|| format!("unknown example scene '{name}' (try --list-scenes)"))?;
+        (format!("example:{name}"), found)
+    } else if let Some(preset) = Preset::from_name(&args.scene) {
         (preset.name().to_string(), preset.build())
+    } else {
+        // Bare golden/example names are accepted for convenience.
+        example_scenes()
+            .into_iter()
+            .find(|(n, _)| *n == args.scene)
+            .map(|(n, scene)| (format!("example:{n}"), scene))
+            .or_else(|| {
+                golden_scenes()
+                    .into_iter()
+                    .find(|(n, _)| *n == args.scene)
+                    .map(|(n, scene)| (format!("golden:{n}"), scene))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "unknown scene '{}' (expected a preset, golden:<name>, or example:<name>; try --list-scenes)",
+                    args.scene
+                )
+            })?
     };
     scene
         .validate()

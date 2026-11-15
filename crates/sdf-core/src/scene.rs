@@ -47,6 +47,19 @@ pub enum Node {
         child: Box<Node>,
         thickness: f64,
     },
+    /// Uniform scale that keeps distances in world units.
+    ///
+    /// A [`Node::Transform`] with a scale divides the point by the scale
+    /// without compensating, so shrinking a subtree multiplies its Lipschitz
+    /// bound by `1/|s|`. This node evaluates `|s| * child(p / s)` instead: the
+    /// exact SDF of the scaled shape, with the child's Lipschitz bound
+    /// unchanged. That matters when scaled fields are combined with
+    /// unscaled ones (a periodic tiling of a shrunken sponge, say): a
+    /// `1/|s|` bound would force `1/|s|`-sized steps through the whole scene.
+    ScaleExact {
+        scale: f64,
+        child: Box<Node>,
+    },
     /// A finite grid of copies, centered on the origin.
     ///
     /// The child must fit inside `±cell/2` on every axis when any count is
@@ -54,6 +67,20 @@ pub enum Node {
     Repeat {
         cell: Vec3,
         count: [u32; 3],
+        child: Box<Node>,
+    },
+    /// An unbounded periodic tiling of the child, centered on the origin.
+    ///
+    /// Unlike [`Node::Repeat`] there is no count: every coordinate is wrapped
+    /// with `mod` into one cell and the child is evaluated there, so the child
+    /// repeats over all space and this node's AABB is infinite. Intersect it
+    /// with a finite shape to bake it or to give a scene finite bounds.
+    ///
+    /// The child must fit inside `±cell/2` on every axis, which is what makes
+    /// the nearest-copy lookup exact; overlapping copies still tile correctly
+    /// (the menger example relies on copies meeting at the cell faces).
+    RepeatMod {
+        cell: Vec3,
         child: Box<Node>,
     },
 }
@@ -81,6 +108,11 @@ impl Node {
 
     pub fn plane(normal: Vec3, offset: f64) -> Self {
         Self::Primitive(Primitive::plane(normal, offset))
+    }
+
+    /// An axis-aligned slab `|p[axis]| <= half_width` (0/1/2 = x/y/z).
+    pub fn slab(axis: u8, half_width: f64) -> Self {
+        Self::Primitive(Primitive::slab(axis, half_width))
     }
 
     pub fn union(children: impl IntoIterator<Item = Node>) -> Self {
@@ -153,6 +185,14 @@ impl Node {
         Self::transform(Transform::from_scale(scale), child)
     }
 
+    /// Uniformly scale `child` about the origin, keeping world-space distances.
+    pub fn scale_exact(scale: f64, child: Node) -> Self {
+        Self::ScaleExact {
+            scale,
+            child: Box::new(child),
+        }
+    }
+
     pub fn offset(child: Node, distance: f64) -> Self {
         Self::Offset {
             child: Box::new(child),
@@ -175,10 +215,19 @@ impl Node {
         }
     }
 
+    /// Tile `child` periodically over all space, with period `cell`.
+    pub fn repeat_mod(cell: Vec3, child: Node) -> Self {
+        Self::RepeatMod {
+            cell,
+            child: Box::new(child),
+        }
+    }
+
     pub fn eval(&self, p: Vec3) -> f64 {
         match self {
             Self::Primitive(primitive) => primitive.eval(p),
             Self::Transform { transform, child } => child.eval(transform.world_to_local_point(p)),
+            Self::ScaleExact { scale, child } => child.eval(p / *scale) * scale.abs(),
             Self::Union(children) => children
                 .iter()
                 .map(|n| n.eval(p))
@@ -198,6 +247,11 @@ impl Node {
                 repeat_coordinate(p.y, cell.y, count[1]),
                 repeat_coordinate(p.z, cell.z, count[2]),
             )),
+            Self::RepeatMod { cell, child } => child.eval(Vec3::new(
+                repeat_mod_coordinate(p.x, cell.x),
+                repeat_mod_coordinate(p.y, cell.y),
+                repeat_mod_coordinate(p.z, cell.z),
+            )),
         }
     }
 
@@ -211,10 +265,12 @@ impl Node {
     fn max_blend_radius(&self) -> f64 {
         match self {
             Self::Primitive(_) => 0.0,
+            Self::ScaleExact { scale, child } => child.max_blend_radius() * scale.abs(),
             Self::Transform { child, .. }
             | Self::Offset { child, .. }
             | Self::Shell { child, .. }
-            | Self::Repeat { child, .. } => child.max_blend_radius(),
+            | Self::Repeat { child, .. }
+            | Self::RepeatMod { child, .. } => child.max_blend_radius(),
             Self::Union(children) | Self::Intersection(children) => children
                 .iter()
                 .map(Node::max_blend_radius)
@@ -233,6 +289,19 @@ impl Node {
             Self::Primitive(primitive) => primitive.aabb(),
             Self::Transform { transform, child } => {
                 child.aabb_no_smooth().transform(&transform.to_mat4())
+            }
+            Self::ScaleExact { scale, child } => {
+                let s = *scale;
+                let bounds = child.aabb_no_smooth();
+                if !bounds.is_finite() {
+                    return bounds;
+                }
+                let lo = bounds.min * s;
+                let hi = bounds.max * s;
+                Aabb {
+                    min: lo.min(hi),
+                    max: lo.max(hi),
+                }
             }
             Self::Union(children) => children
                 .iter()
@@ -254,6 +323,9 @@ impl Node {
                 }
             }
             Self::Shell { child, thickness } => child.aabb_no_smooth().expand(*thickness),
+            // A periodic tiling has no finite extent; clip it with an
+            // intersection to get usable bounds.
+            Self::RepeatMod { .. } => Aabb::infinite(),
             Self::Repeat { cell, count, child } => {
                 let child = child.aabb_no_smooth();
                 let half = Vec3::new(
@@ -289,8 +361,9 @@ impl Node {
             Self::SmoothUnion { a, b, .. }
             | Self::SmoothIntersection { a, b, .. }
             | Self::SmoothDifference { a, b, .. } => a.lipschitz().max(b.lipschitz()),
+            Self::ScaleExact { child, .. } => child.lipschitz(),
             Self::Offset { child, .. } | Self::Shell { child, .. } => child.lipschitz(),
-            Self::Repeat { child, .. } => child.lipschitz(),
+            Self::Repeat { child, .. } | Self::RepeatMod { child, .. } => child.lipschitz(),
         }
     }
 
@@ -345,6 +418,12 @@ impl Node {
                 a.validate_depth(depth + 1)?;
                 b.validate_depth(depth + 1)
             }
+            Self::ScaleExact { scale, child } => {
+                if !scale.is_finite() || *scale <= 0.0 {
+                    return Err(SceneError::ScaleExact(*scale));
+                }
+                child.validate_depth(depth + 1)
+            }
             Self::Offset { child, distance } => {
                 if !distance.is_finite() {
                     return Err(SceneError::Offset(*distance));
@@ -368,19 +447,18 @@ impl Node {
 
                 // The nearest-copy lookup is exact only when a copy cannot
                 // cross into a neighboring cell.
-                if count.iter().any(|&n| n > 1) {
-                    let half = *cell * 0.5;
-                    let bounds = child.aabb();
-                    let fits = bounds.is_finite()
-                        && bounds.min.x >= -half.x - 1e-9
-                        && bounds.min.y >= -half.y - 1e-9
-                        && bounds.min.z >= -half.z - 1e-9
-                        && bounds.max.x <= half.x + 1e-9
-                        && bounds.max.y <= half.y + 1e-9
-                        && bounds.max.z <= half.z + 1e-9;
-                    if !fits {
-                        return Err(SceneError::RepeatBounds(*cell));
-                    }
+                if count.iter().any(|&n| n > 1) && !fits_cell(child, *cell) {
+                    return Err(SceneError::RepeatBounds(*cell));
+                }
+                Ok(())
+            }
+            Self::RepeatMod { cell, child } => {
+                if !cell.is_finite() || cell.min_element() <= 0.0 {
+                    return Err(SceneError::RepeatCell(*cell));
+                }
+                child.validate_depth(depth + 1)?;
+                if !fits_cell(child, *cell) {
+                    return Err(SceneError::RepeatBounds(*cell));
                 }
                 Ok(())
             }
@@ -398,8 +476,11 @@ impl Node {
             | Self::SmoothUnion { a, b, .. }
             | Self::SmoothIntersection { a, b, .. }
             | Self::SmoothDifference { a, b, .. } => 1 + a.node_count() + b.node_count(),
-            Self::Offset { child, .. } | Self::Shell { child, .. } => 1 + child.node_count(),
-            Self::Repeat { child, .. } => 1 + child.node_count(),
+            Self::ScaleExact { child, .. }
+            | Self::Offset { child, .. }
+            | Self::Shell { child, .. }
+            | Self::Repeat { child, .. }
+            | Self::RepeatMod { child, .. } => 1 + child.node_count(),
         }
     }
 
@@ -414,7 +495,11 @@ impl Node {
             | Self::SmoothUnion { a, b, .. }
             | Self::SmoothIntersection { a, b, .. }
             | Self::SmoothDifference { a, b, .. } => a.primitive_count() + b.primitive_count(),
-            Self::Offset { child, .. } | Self::Shell { child, .. } => child.primitive_count(),
+            Self::ScaleExact { child, .. }
+            | Self::Offset { child, .. }
+            | Self::Shell { child, .. } => child.primitive_count(),
+            // There is no count to multiply by: this is the tape body.
+            Self::RepeatMod { child, .. } => child.primitive_count(),
             Self::Repeat { count, child, .. } => {
                 let copies = count
                     .iter()
@@ -425,6 +510,19 @@ impl Node {
     }
 }
 
+/// True when a copy cannot cross into a neighboring cell.
+fn fits_cell(child: &Node, cell: Vec3) -> bool {
+    let half = cell * 0.5;
+    let bounds = child.aabb();
+    bounds.is_finite()
+        && bounds.min.x >= -half.x - 1e-9
+        && bounds.min.y >= -half.y - 1e-9
+        && bounds.min.z >= -half.z - 1e-9
+        && bounds.max.x <= half.x + 1e-9
+        && bounds.max.y <= half.y + 1e-9
+        && bounds.max.z <= half.z + 1e-9
+}
+
 /// Map a world coordinate onto the nearest copy of a finite repeat.
 fn repeat_coordinate(value: f64, cell: f64, count: u32) -> f64 {
     if count <= 1 {
@@ -433,4 +531,9 @@ fn repeat_coordinate(value: f64, cell: f64, count: u32) -> f64 {
     let half = (count as f64 - 1.0) * 0.5;
     let nearest = ((value / cell) + 0.5).floor().clamp(-half, half);
     value - nearest * cell
+}
+
+/// Map a world coordinate onto the nearest copy of a periodic repeat.
+fn repeat_mod_coordinate(value: f64, cell: f64) -> f64 {
+    value - ((value / cell) + 0.5).floor() * cell
 }

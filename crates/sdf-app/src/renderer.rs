@@ -1,0 +1,237 @@
+//! Renderer backends for the viewer, behind one interface.
+//!
+//! All three GPU backends are built from the same scene and tape; only the
+//! acceleration structure differs. Keeping them behind this enum lets the UI
+//! switch backends without knowing anything about their GPU resources.
+
+use std::time::Instant;
+
+use sdf_core::{Camera, Node, RenderSettings, Tape, compile};
+use sdf_gpu::{BrickmapConfig, BrickmapRenderer, DebugView, DenseRenderer, GpuTeacher};
+
+use crate::scenes::SceneId;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Teacher,
+    Brickmap,
+    Dense,
+}
+
+impl Backend {
+    pub const ALL: [Self; 3] = [Self::Teacher, Self::Brickmap, Self::Dense];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Teacher => "Teacher (exact sphere trace)",
+            Self::Brickmap => "Brickmap",
+            Self::Dense => "Dense grid",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Teacher => "teacher",
+            Self::Brickmap => "brickmap",
+            Self::Dense => "dense",
+        }
+    }
+}
+
+/// Output resolution presets. The renderer is built for one size; the image is
+/// scaled to the window, so timings stay comparable across window sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputSize {
+    W360p,
+    W540p,
+    W720p,
+    W1080p,
+}
+
+impl OutputSize {
+    pub const ALL: [Self; 4] = [Self::W360p, Self::W540p, Self::W720p, Self::W1080p];
+
+    pub fn dims(self) -> (u32, u32) {
+        match self {
+            Self::W360p => (640, 360),
+            Self::W540p => (960, 540),
+            Self::W720p => (1280, 720),
+            Self::W1080p => (1920, 1080),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::W360p => "640×360",
+            Self::W540p => "960×540",
+            Self::W720p => "1280×720",
+            Self::W1080p => "1920×1080",
+        }
+    }
+}
+
+/// Everything needed to build one backend; kept in a struct so the constructor
+/// stays readable (and clippy-quiet).
+pub struct BuildRequest<'a> {
+    pub scene: &'a Node,
+    pub tape: &'a Tape,
+    pub backend: Backend,
+    pub width: u32,
+    pub height: u32,
+    pub dense_grid: u32,
+}
+
+pub struct Renderer {
+    kind: Kind,
+    backend: Backend,
+    build_ms: f64,
+}
+
+enum Kind {
+    Teacher(GpuTeacher),
+    Brickmap(Box<BrickmapRenderer>),
+    Dense(Box<DenseRenderer>),
+}
+
+impl Renderer {
+    /// Build (and, where needed, bake) the selected backend.
+    ///
+    /// This is the expensive step: a brickmap bake or a dense 256³ bake takes
+    /// hundreds of milliseconds, so the UI calls it only when the scene,
+    /// backend, output size, or grid resolution changes.
+    pub fn create(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        request: BuildRequest<'_>,
+    ) -> Result<Self, String> {
+        let BuildRequest {
+            scene,
+            tape,
+            backend,
+            width,
+            height,
+            dense_grid,
+        } = request;
+        let started = Instant::now();
+        let step_scale = 1.0 / scene.lipschitz().max(1.0) as f32;
+        let kind = match backend {
+            Backend::Teacher => Kind::Teacher(
+                GpuTeacher::new(device, queue, tape, width, height, step_scale)
+                    .map_err(|e| format!("teacher: {e}"))?,
+            ),
+            Backend::Brickmap => {
+                let plan_started = Instant::now();
+                let build = sdf_core::build_brickmap(scene, sdf_core::BRICK_GRID)
+                    .map_err(|e| format!("brickmap plan: {e}"))?;
+                let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
+                let config = BrickmapConfig {
+                    brick_grid: sdf_core::BRICK_GRID,
+                    width,
+                    height,
+                    exact_refine: true,
+                };
+                let mut renderer =
+                    BrickmapRenderer::new(device, queue, tape, build, plan_ms, config)
+                        .map_err(|e| format!("brickmap: {e}"))?
+                        .with_step_scale(step_scale);
+                renderer
+                    .build()
+                    .map_err(|e| format!("brickmap bake: {e}"))?;
+                Kind::Brickmap(Box::new(renderer))
+            }
+            Backend::Dense => {
+                let renderer = DenseRenderer::new(
+                    device,
+                    queue,
+                    tape,
+                    scene.aabb(),
+                    dense_grid,
+                    width,
+                    height,
+                    true,
+                    step_scale,
+                )
+                .map_err(|e| format!("dense: {e}"))?;
+                renderer.bake().map_err(|e| format!("dense bake: {e}"))?;
+                device
+                    .poll(wgpu::PollType::Wait)
+                    .map_err(|e| format!("dense bake poll: {e:?}"))?;
+                Kind::Dense(Box::new(renderer))
+            }
+        };
+        Ok(Self {
+            kind,
+            backend,
+            build_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    pub fn backend(&self) -> Backend {
+        self.backend
+    }
+
+    pub fn build_ms(&self) -> f64 {
+        self.build_ms
+    }
+
+    pub fn width(&self) -> u32 {
+        match &self.kind {
+            Kind::Teacher(r) => r.width(),
+            Kind::Brickmap(r) => r.width(),
+            Kind::Dense(r) => r.width(),
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match &self.kind {
+            Kind::Teacher(r) => r.height(),
+            Kind::Brickmap(r) => r.height(),
+            Kind::Dense(r) => r.height(),
+        }
+    }
+
+    pub fn texture_view(&self) -> &wgpu::TextureView {
+        match &self.kind {
+            Kind::Teacher(r) => r.texture_view(),
+            Kind::Brickmap(r) => r.texture_view(),
+            Kind::Dense(r) => r.texture_view(),
+        }
+    }
+
+    pub fn render(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+    ) -> Result<(), String> {
+        match &self.kind {
+            Kind::Teacher(r) => r.render(camera, settings, debug),
+            Kind::Brickmap(r) => r.render(camera, settings, debug),
+            Kind::Dense(r) => r.render(camera, settings, debug),
+        }
+    }
+
+    /// One-line acceleration-structure summary for the HUD.
+    pub fn details(&self) -> String {
+        match &self.kind {
+            Kind::Teacher(_) => "no acceleration · exact tape".to_string(),
+            Kind::Brickmap(r) => {
+                let stats = r.stats();
+                format!(
+                    "grid {} · {} bricks · plan {:.0} ms · bake {:.0} ms · {:.0} MiB",
+                    r.grid(),
+                    stats.slots,
+                    stats.plan_ms,
+                    stats.bake_ms,
+                    stats.persistent_bytes as f64 / (1024.0 * 1024.0),
+                )
+            }
+            Kind::Dense(r) => format!("grid {}³ · exact refine", r.resolution()),
+        }
+    }
+}
+
+/// Compile a scene's tape, reporting a scene-specific error string.
+pub fn compile_tape(scene: &Node, id: SceneId) -> Result<Tape, String> {
+    compile(scene).map_err(|e| format!("{}: {e}", id.label()))
+}

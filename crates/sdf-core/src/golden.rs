@@ -25,8 +25,8 @@ pub fn golden_scenes() -> Vec<(&'static str, Node)> {
         ("smooth_gear", smooth_gear()),
         ("sculpted_block", sculpted_block()),
         ("drilled", drilled()),
-        ("menger", menger(1, 1.8)),
-        ("menger2", menger(2, 1.85)),
+        ("menger", menger_sponge(1, 1.8)),
+        ("menger2", menger_sponge(2, 1.85)),
         ("menger_cut", menger_cut(2, 1.85)),
         ("thin_shell", thin_shell()),
         ("lattice_smooth", lattice_smooth()),
@@ -183,7 +183,12 @@ fn drilled() -> Node {
 }
 
 /// One level of a Menger sponge: the 20 sub-cubes that survive the centre cuts.
-fn menger(level: u32, size: f64) -> Node {
+/// The Menger sponge as a literal union of cubes (20 per level).
+///
+/// This is the representation that stresses culling: level 2 is 400 separate
+/// primitives and its tape is ~16k instructions. [`crate::menger_mod`] builds
+/// the same set from a periodic repeat in a few dozen instructions.
+pub fn menger_sponge(level: u32, size: f64) -> Node {
     if level == 0 {
         return Node::cuboid(Vec3::splat(size * 0.5));
     }
@@ -198,7 +203,7 @@ fn menger(level: u32, size: f64) -> Node {
                 }
                 cubes.push(Node::translate(
                     Vec3::new(x as f64 * child, y as f64 * child, z as f64 * child),
-                    menger(level - 1, child),
+                    menger_sponge(level - 1, child),
                 ));
             }
         }

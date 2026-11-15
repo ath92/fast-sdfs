@@ -14,6 +14,9 @@ pub enum SceneError {
     Cylinder(f64, f64),
     Torus(f64, f64),
     PlaneNormal(Vec3),
+    SlabAxis(u8),
+    SlabWidth(f64),
+    ScaleExact(f64),
     TransformScale(Vec3),
     TransformRotation,
     BlendRadius(f64),
@@ -48,6 +51,9 @@ impl fmt::Display for SceneError {
             Self::PlaneNormal(n) => {
                 write!(f, "plane normal must be finite and non-zero, got {n:?}")
             }
+            Self::SlabAxis(axis) => write!(f, "slab axis must be 0, 1, or 2, got {axis}"),
+            Self::SlabWidth(w) => write!(f, "slab half-width must be finite and > 0, got {w}"),
+            Self::ScaleExact(s) => write!(f, "uniform scale must be finite and > 0, got {s}"),
             Self::TransformScale(s) => {
                 write!(f, "transform scale must be finite and non-zero, got {s:?}")
             }

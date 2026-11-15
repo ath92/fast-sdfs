@@ -4,11 +4,11 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 
 ![GPU teacher app](artifacts/app_gpu_snapshot.png)
 
-*Documentation-only UI snapshot of the native shell. The renderer is the GPU teacher at 1280×720; the UI is captured through an offscreen wgpu readback, not OS screen recording.*
+*Documentation-only UI snapshot of the interactive viewer. The renderer is the GPU teacher at 1280×720 on the `smooth_blob` golden scene; the UI is captured through an offscreen wgpu readback, not OS screen recording.*
 
 ## What works
 
-- **Portable core** (`sdf-core`): primitives, CSG, smooth ops, transforms, finite repeat, offset/shell, conservative AABBs, Lipschitz bounds.
+- **Portable core** (`sdf-core`): primitives (incl. unbounded slabs), CSG, smooth ops, transforms, distance-preserving scale, finite and periodic (`RepeatMod`) repetition, offset/shell, conservative AABBs, Lipschitz bounds.
 - **SSA tape compiler** with register reuse and a validating f64 evaluator.
 - **Dense-grid v0** (`sdf-gpu`): 3D R32F bake, trilinear traversal, and optional exact tape refine.
 - **G-buffer + metrics harness**: one-pass hit/depth/normal capture plus PSNR, SSIM, hit IoU, depth/normal percentiles, deterministic baselines, and a performance HUD.
@@ -16,7 +16,7 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
 - **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit.
 - **Twenty-four golden scenes** used by CPU/GPU parity tests.
-- **Native app** (`sdf-app`): CPU/GPU backend toggle, debug-view picker, camera sliders, in-app UI snapshots.
+- **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/brickmap/dense backends, and read live frame times.
 - **Portability guardrails**: wasm32 check for the core, naga WGSL validation, native-API scan; not a verification tier.
 
 ## Try it
@@ -50,7 +50,7 @@ cargo run -p sdf-cli --release -- \
   --scene golden:menger --backend gpu --width 640 --height 480 \
   --out artifacts/menger.ppm
 
-# Native app
+# Interactive viewer (scene/backend/resolution pickers, orbit + WASD camera)
 cargo run -p sdf-app --release
 
 # Dense-grid v0 render (teacher comparison remains the default)
@@ -63,6 +63,11 @@ cargo run -p sdf-cli --release -- \
   --scene golden:repeat_lattice --backend brickmap --bricks 64 \
   --width 640 --height 480 --out artifacts/brickmap_repeat.ppm
 
+# Periodic-repeat Menger: 232 tape instructions instead of 16,306
+cargo run -p sdf-cli --release -- \
+  --scene example:menger_mod2 --backend gpu \
+  --width 1280 --height 720 --out artifacts/menger_mod2.ppm
+
 # 720p GPU benchmark
 cargo run -p sdf-gpu --example bench_720p --release
 
@@ -73,7 +78,47 @@ cargo run -p sdf-gpu --example bench --release -- 1920 1080 golden:smooth_cut
 cargo check -p sdf-core --target wasm32-unknown-unknown
 ```
 
-CLI options: `--scene`, `--backend cpu|gpu|dense|brickmap`, `--grid <n>` (dense only), `--bricks <n>` (brickmap only; Phase 4 requires 64), `--debug shaded|depth|normal|steps|hit|sdf`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`, `--list-scenes`.
+CLI options: `--scene <preset>|golden:<name>|example:<name>`, `--backend cpu|gpu|dense|brickmap`, `--grid <n>` (dense only), `--bricks <n>` (brickmap only; Phase 4 requires 64), `--debug shaded|depth|normal|steps|hit|sdf`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`, `--list-scenes`.
+
+## Two Menger sponges
+
+The level-2 Menger sponge is the project's stress case for primitive count, so
+it is committed twice:
+
+| Scene | How it is built | Tape | Lipschitz | Teacher @720p |
+|---|---|---|---:|---:|
+| `golden:menger2` | 400 literal cubes | 16,306 instr | 1.0 | ~4.7 s |
+| `example:menger_mod2` | periodic repeat + one cross | 232 instr | 1.0 | ~73 ms |
+| `example:menger_mod3` | one level deeper (8000 cubes' worth) | 340 instr | 1.0 | ~110 ms |
+
+`menger_mod` (`sdf-core/src/examples.rs`) tiles the previous level on a 3³ lattice
+with `Node::repeat_mod` and subtracts three orthogonal tunnels built from
+`Primitive::slab`:
+
+```text
+M_n = cube ∩ (tile_{size/3}(M_{n-1} / 3) − cross)
+```
+
+`Node::scale_exact` does the 1/3 shrink *with* distance compensation
+(`|s| · f(p/s)`), which is what keeps the Lipschitz bound at 1. With the plain
+`Node::scale` transform the bound is 3ⁿ and every ray takes ~9× more steps at
+level 2. The rendered image matches the 400-cube version to a mean absolute
+difference of 0.002/255, and CPU/GPU parity on the example is exact.
+
+![Level-2 Menger sponge from a periodic repeat](artifacts/menger_mod2_viewer.png)
+
+*The same sponge as `golden:menger2`, at 73 ms/frame instead of 4.6 s on the teacher
+(1280×720, 232 tape instructions, 15 primitives).*
+
+The example is deliberately **not** in the golden set: golden scenes are pinned
+by committed image and performance baselines.
+
+Why the brickmap still prefers the other form: it culls *per brick*, so 400
+cubes become a handful of primitives per brick (107 ms), while a periodic repeat
+is one tape that cannot be split (199 ms). The mod form wins on the teacher (63×)
+and loses on the brickmap — exactly the trade PLAN.md §5.3 predicts for
+per-brick pruning.
+
 
 ## Golden scenes
 
@@ -104,6 +149,7 @@ Verification runs on the reference Apple Silicon/Metal Mac. There is no CPU-only
 - 1920×1080 CSG: **~50 ms/frame (~20 fps)**.
 - 1920×1080 `smooth_cut`, 126 instructions: **~70 ms/frame (~14 fps)**.
 - 1920×1080 `menger2`, 400 primitives and 16,306 instructions: **~7.7 s/frame**; the heaviest golden scenes are offline verification cases, not interactive presets.
+- 1280×720 `example:menger_mod2` — the *same* level-2 sponge built with `RepeatMod` (232 instructions, Lipschitz 1.0): **~73 ms/frame**, 63× faster than the 400-cube form. See “Two Menger sponges” below.
 - The teacher is a reference, not the 60 fps target; simple scenes spend 50–100 ms/frame at 1080p, while the stress scenes can take seconds.
 - In the app, the GPU teacher runs at 1280×720; the CPU reference remains available at 480×360.
 
@@ -160,9 +206,49 @@ The scene list is discovered from `sdf-cli --list-scenes`; new golden scenes are
 
 Material IDs / a material tape are **not** implemented in Phase 1; they are deferred to Phase 7, where lighting and material parity are the focus. The current teacher uses a single clay material.
 
+## Interactive viewer
+
+`sdf-app` is a deliberately small shell around the three GPU backends: pick a scene, fly
+around, and watch the frame time. Everything it displays comes from the same renderers
+the harness verifies; only the camera controls and HUD are app-local.
+
+- **Scene:** the five presets plus all 24 golden scenes.
+- **Backend:** teacher (exact sphere trace, no acceleration), brickmap, or dense grid
+  (64³–384³). Switching rebuilds and bakes; the build time is in the HUD.
+- **Output:** 640×360 / 960×540 / 1280×720 / 1920×1080. The renderer is built for a fixed
+  size and the image is scaled to the window, so timings stay comparable across window sizes.
+- **Live:** render every frame (sustained timing). Turn it off to re-render only when the
+  camera moves.
+
+| Input | Action |
+|---|---|
+| Left drag | Orbit |
+| Right/middle drag, Shift+left drag | Pan |
+| Wheel / pinch | Zoom |
+| W / A / S / D | Fly forward/left/back/right |
+| Q / E | Down / up |
+| Shift (held during flight) | 4× fly speed |
+| F / R | Frame the scene / reset the camera |
+| Space | Pause or resume live rendering |
+| P | Save a UI snapshot |
+| Esc | Quit |
+
+The HUD reports last and rolling-average frame time (wall clock around submit +
+`poll(Wait)`, so it measures completed GPU work), FPS, renderer build time, scene/tape
+stats, and the acceleration-structure summary (brick count, plan/bake split, dense grid).
+
+Scripted launches use `SDF_SCENE` (preset name or golden name, with or without `golden:`)
+and `SDF_BACKEND` (`teacher`, `brickmap`, `dense`). `SDF_EXIT_AFTER_FRAMES` renders N
+frames, prints a one-line summary, and exits — useful as a smoke test:
+
+```bash
+SDF_SCENE=smooth_blob SDF_BACKEND=teacher \
+SDF_EXIT_AFTER_FRAMES=120 cargo run -p sdf-app --release
+```
+
 ## UI snapshots (documentation only)
 
-Press **S** or click **Save UI snapshot**. The app renders the current egui frame to an offscreen `wgpu` texture, copies it to a mapped readback buffer, converts padded BGRA/RGBA rows to RGB, and writes `artifacts/app_snapshot.ppm`.
+Press **P** or click **Snapshot**. The app renders the current egui frame to an offscreen `wgpu` texture, copies it to a mapped readback buffer, converts padded BGRA/RGBA rows to RGB, and writes `artifacts/app_snapshot.ppm`.
 
 No macOS screen-recording permission is involved. This readback path is native-shell code (`poll(Wait)` + `std::fs`); a future web shell would use async `map_async` and a download/OPFS sink, while `sdf-core` stays untouched.
 
@@ -170,6 +256,7 @@ For automated UI snapshots:
 
 ```bash
 SDF_SNAPSHOT_ON_START=1 \
+SDF_SNAPSHOT_FRAME=35 \
 SDF_SNAPSHOT_PATH="$PWD/artifacts/app_snapshot.ppm" \
 cargo run -p sdf-app --release
 ```
@@ -181,7 +268,7 @@ The UI snapshot is **documentation only**. Verification never compares UI frames
 - **CPU:** `sdf-cli` / `sdf_core::render` writes a pure RGB PPM. No egui, no window.
 - **GPU:** `sdf-cli --backend gpu` renders to an offscreen `rgba8unorm` texture and reads it back. No UI.
 - **Parity:** `sdf-gpu/tests/teacher.rs` compares CPU and Metal GPU RGB images and G-buffers across the twenty-four golden scenes; it hard-fails if no Metal adapter is available.
-- The app’s `Save UI snapshot` path is deliberately separate and is not used by the harness.
+- The app’s snapshot path is deliberately separate and is not used by the harness.
 
 ## Layout
 
@@ -189,7 +276,7 @@ The UI snapshot is **documentation only**. Verification never compares UI frames
 - `crates/sdf-gpu/` — WGSL tape interpreter, compute-shader teacher, dense-grid v0, headless readback, benchmarks.
 - `crates/sdf-cli/` — headless CPU/GPU/dense renderer and scene presets.
 - `crates/sdf-harness/` — image/G-buffer metrics and deterministic baseline hashes.
-- `crates/sdf-app/` — native `wgpu` + `egui` shell with CPU/GPU backend toggle, debug views, and UI snapshot readback.
+- `crates/sdf-app/` — interactive `wgpu` + `egui` viewer: scene/backend pickers, orbit + fly camera, live perf HUD, UI snapshot readback.
 - `ci/gate.sh` — CPU smoke gate; `ci/metal_verify.sh` — Metal verification; `scripts/review.sh` — visual review bundle.
 - `PLAN.md` — target architecture and milestones.
 - `WEB_PORTABILITY.md` — Apple/Metal v1 and later web-port contract and decision log.

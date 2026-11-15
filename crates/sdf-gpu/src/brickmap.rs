@@ -181,6 +181,7 @@ pub struct BrickmapRenderer {
     tape_count: u32,
     counters_texture: wgpu::Texture,
     output_texture: wgpu::Texture,
+    output_view: wgpu::TextureView,
     depth_texture: wgpu::Texture,
     normal_texture: wgpu::Texture,
     plan: BrickPlan,
@@ -704,6 +705,7 @@ impl BrickmapRenderer {
             tape_count,
             counters_texture,
             output_texture,
+            output_view,
             depth_texture,
             normal_texture,
             plan,
@@ -734,6 +736,11 @@ impl BrickmapRenderer {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// The rendered image, for direct display (e.g. an `egui` texture).
+    pub fn texture_view(&self) -> &wgpu::TextureView {
+        &self.output_view
     }
 
     pub fn stats(&self) -> BrickmapStats {

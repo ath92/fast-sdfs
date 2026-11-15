@@ -14,6 +14,7 @@
 pub mod bench;
 pub mod brickmap;
 pub mod error;
+pub mod examples;
 pub mod gbuffer;
 pub mod golden;
 pub mod interval;
@@ -32,8 +33,9 @@ pub use brickmap::{
     TREE_BRANCH, TREE_NODE_COUNT, build_brickmap, build_tree, plan_brickmap, prune_value_exact,
 };
 pub use error::{CompileError, SceneError, TapeError};
+pub use examples::{example_scenes, menger_mod};
 pub use gbuffer::GBuffer;
-pub use golden::{GOLDEN_COUNT, golden_scenes};
+pub use golden::{GOLDEN_COUNT, golden_scenes, menger_sponge};
 pub use interval::Interval;
 pub use math::{Aabb, Mat4, Quat, Ray, Transform, Vec3};
 pub use presets::Preset;

@@ -1,6 +1,6 @@
 [package]
 name = "sdf-app"
-description = "Phase 0 native window shell: wgpu surface + egui controls + CPU reference image"
+description = "Interactive SDF viewer: scene/backend pickers, orbit + WASD camera, live perf HUD"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

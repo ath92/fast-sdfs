@@ -6,11 +6,32 @@ use crate::math::{Aabb, Vec3};
 /// A closed-form SDF primitive in its own local space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Primitive {
-    Sphere { radius: f64 },
-    RoundedBox { half_extents: Vec3, rounding: f64 },
-    Cylinder { radius: f64, half_height: f64 },
-    Torus { major: f64, minor: f64 },
-    Plane { normal: Vec3, offset: f64 },
+    Sphere {
+        radius: f64,
+    },
+    RoundedBox {
+        half_extents: Vec3,
+        rounding: f64,
+    },
+    Cylinder {
+        radius: f64,
+        half_height: f64,
+    },
+    Torus {
+        major: f64,
+        minor: f64,
+    },
+    Plane {
+        normal: Vec3,
+        offset: f64,
+    },
+    /// An axis-aligned slab `|p[axis]| <= half_width`, unbounded on the other
+    /// two axes. Two intersecting slabs form an infinite beam, which is how the
+    /// Menger cross is built without six boxes.
+    Slab {
+        axis: u8,
+        half_width: f64,
+    },
 }
 
 impl Primitive {
@@ -47,6 +68,11 @@ impl Primitive {
         Self::Plane { normal, offset }
     }
 
+    /// An axis-aligned slab: `axis` 0/1/2 selects x/y/z.
+    pub fn slab(axis: u8, half_width: f64) -> Self {
+        Self::Slab { axis, half_width }
+    }
+
     pub fn eval(&self, p: Vec3) -> f64 {
         match *self {
             Self::Sphere { radius } => p.length() - radius,
@@ -72,6 +98,7 @@ impl Primitive {
                 (q * q + p.y * p.y).sqrt() - minor
             }
             Self::Plane { normal, offset } => p.dot(normal) - offset,
+            Self::Slab { axis, half_width } => p[axis as usize].abs() - half_width,
         }
     }
 
@@ -90,6 +117,11 @@ impl Primitive {
                 Aabb::from_center_half(Vec3::ZERO, Vec3::new(r, minor, r))
             }
             Self::Plane { .. } => Aabb::infinite(),
+            Self::Slab { axis, half_width } => {
+                let mut half = Vec3::splat(f64::INFINITY);
+                half[axis as usize] = half_width;
+                Aabb::from_center_half(Vec3::ZERO, half)
+            }
         }
     }
 
@@ -150,6 +182,17 @@ impl Primitive {
                 }
                 if normal.length_squared() < 1e-24 {
                     return Err(SceneError::PlaneNormal(normal));
+                }
+            }
+            Self::Slab { axis, half_width } => {
+                if axis > 2 {
+                    return Err(SceneError::SlabAxis(axis));
+                }
+                if !half_width.is_finite() {
+                    return Err(SceneError::NonFinite("slab half-width"));
+                }
+                if half_width <= 0.0 {
+                    return Err(SceneError::SlabWidth(half_width));
                 }
             }
         }

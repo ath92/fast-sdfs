@@ -474,6 +474,35 @@ impl Compiler {
                 let abs = self.builder.unary(Op::Abs, child)?;
                 self.sub_const(abs, *thickness)
             }
+            Node::ScaleExact { scale, child } => {
+                // p_local = p / s, f = |s| * child(p_local): the exact SDF of
+                // the scaled shape, so the Lipschitz bound does not grow.
+                let p_owned = ctx != Mat4::IDENTITY;
+                let p = if p_owned {
+                    self.transform_point(&ctx, point)?
+                } else {
+                    point
+                };
+                let scale_reg = self.builder.const_reg(*scale)?;
+                let mut q = [0; 3];
+                for axis in 0..3 {
+                    q[axis] = self.builder.emit(Op::Div, p[axis], scale_reg, 0)?;
+                }
+                self.builder.free(scale_reg);
+                if p_owned {
+                    for reg in p {
+                        self.builder.free(reg);
+                    }
+                }
+
+                let result = self.node(child, Mat4::IDENTITY, q)?;
+                for reg in q {
+                    self.builder.free(reg);
+                }
+
+                let scale_reg = self.builder.const_reg(*scale)?;
+                self.builder.binary(Op::Mul, result, scale_reg)
+            }
             Node::Repeat { cell, count, child } => {
                 // The repeat cell is defined in the node's local space, so
                 // first map the current point into that space.
@@ -484,6 +513,27 @@ impl Compiler {
                     point
                 };
                 let q = self.repeat_point(p, *cell, *count)?;
+                let result = self.node(child, Mat4::IDENTITY, q);
+                for reg in q {
+                    self.builder.free(reg);
+                }
+                if p_owned {
+                    for reg in p {
+                        self.builder.free(reg);
+                    }
+                }
+                result
+            }
+            Node::RepeatMod { cell, child } => {
+                // Same addressing as `Repeat`, but every coordinate wraps
+                // instead of clamping, so the tiling is unbounded.
+                let p_owned = ctx != Mat4::IDENTITY;
+                let p = if p_owned {
+                    self.transform_point(&ctx, point)?
+                } else {
+                    point
+                };
+                let q = self.repeat_mod_point(p, *cell)?;
                 let result = self.node(child, Mat4::IDENTITY, q);
                 for reg in q {
                     self.builder.free(reg);
@@ -574,6 +624,35 @@ impl Compiler {
             let cell_reg = self.builder.const_reg(cells[axis])?;
             let offset = self.builder.emit(Op::Mul, clamped, cell_reg, 0)?;
             self.builder.free(clamped);
+            self.builder.free(cell_reg);
+
+            let coord = self.builder.emit(Op::Sub, p[axis], offset, 0)?;
+            self.builder.free(offset);
+            q[axis] = coord;
+        }
+
+        Ok(q)
+    }
+
+    /// Wrap `p` into the periodic cell spanned by `cell`.
+    ///
+    /// `q = p - cell * floor(p / cell + 0.5)`, the standard `mod` domain
+    /// repetition. Distances stay in the child's local units.
+    fn repeat_mod_point(&mut self, p: [Reg; 3], cell: Vec3) -> Result<[Reg; 3], CompileError> {
+        let cells = [cell.x, cell.y, cell.z];
+        let mut q = [0; 3];
+
+        for axis in 0..3 {
+            let cell_reg = self.builder.const_reg(cells[axis])?;
+            let scaled = self.builder.emit(Op::Div, p[axis], cell_reg, 0)?;
+            self.builder.free(cell_reg);
+
+            let shifted = self.add_const(scaled, 0.5)?;
+            let floored = self.builder.unary(Op::Floor, shifted)?;
+
+            let cell_reg = self.builder.const_reg(cells[axis])?;
+            let offset = self.builder.emit(Op::Mul, floored, cell_reg, 0)?;
+            self.builder.free(floored);
             self.builder.free(cell_reg);
 
             let coord = self.builder.emit(Op::Sub, p[axis], offset, 0)?;
@@ -681,6 +760,10 @@ impl Compiler {
             Primitive::Plane { normal, offset } => {
                 let d = self.dot3(q[0], q[1], q[2], normal.x, normal.y, normal.z)?;
                 self.sub_const(d, offset)
+            }
+            Primitive::Slab { axis, half_width } => {
+                let abs = self.builder.unary(Op::Abs, q[axis as usize])?;
+                self.sub_const(abs, half_width)
             }
         }
     }

@@ -1,20 +1,33 @@
-//! Phase 0 native shell: wgpu surface, egui controls, and a CPU-rendered image.
+//! Interactive SDF viewer: load a scene, orbit/fly the camera, and feel the
+//! renderer's frame time on the three GPU backends (teacher, brickmap, dense).
 //!
-//! The renderer is still the CPU reference. The point of this crate is to prove
-//! the window/GPU/UI stack before the WGSL teacher arrives in Phase 1.
+//! Controls
+//! --------
+//! - Left drag: orbit · Right/middle drag (or Shift+left): pan · Wheel/pinch: zoom
+//! - W/A/S/D: fly forward/left/back/right · Q/E: down/up · Shift: 4× speed
+//! - F: frame the scene · R: reset the camera · Space: pause live rendering
+//! - P: save a UI snapshot of the current frame · Esc: quit
 //!
-//! The `Save UI snapshot` feature captures the egui frame for documentation. It is
-//! NOT a verification capture: verification renders raw scene/G-buffer output with
-//! no UI, via `sdf-cli` (Phase 0) or an offscreen GPU readback (Phase 1+).
+//! `P` saves the egui frame for documentation. It is NOT a verification capture:
+//! verification renders raw scene/G-buffer output with no UI, via `sdf-cli` /
+//! `sdf-gpu`'s harness, never this path.
 
+mod camera;
+mod renderer;
+mod scenes;
+
+use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use camera::OrbitCamera;
 use egui_wgpu::ScreenDescriptor;
-use sdf_core::{Camera, Preset, RenderSettings, Vec3, compile, render};
-use sdf_gpu::{DebugView, GpuTeacher};
+use renderer::{Backend, BuildRequest, OutputSize, Renderer};
+use scenes::{SceneEntry, SceneId};
+use sdf_core::{Node, Preset, RenderSettings, Tape};
+use sdf_gpu::DebugView;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -22,22 +35,8 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
-    Cpu,
-    Gpu,
-}
-
-impl Backend {
-    const ALL: [Self; 2] = [Self::Cpu, Self::Gpu];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Cpu => "CPU reference",
-            Self::Gpu => "GPU teacher",
-        }
-    }
-}
+const DENSE_GRIDS: [u32; 4] = [64, 128, 256, 384];
+const HISTORY_LEN: usize = 120;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
@@ -59,8 +58,8 @@ impl ApplicationHandler for App {
             return;
         }
         let attributes = Window::default_attributes()
-            .with_title("SDF Phase 0 — CPU reference")
-            .with_inner_size(LogicalSize::new(1040.0, 800.0));
+            .with_title("SDF viewer")
+            .with_inner_size(LogicalSize::new(1280.0, 800.0));
         let window = match event_loop.create_window(attributes) {
             Ok(window) => {
                 window.focus_window();
@@ -95,33 +94,36 @@ impl ApplicationHandler for App {
             event_loop.exit();
             return;
         }
-        if let WindowEvent::KeyboardInput {
-            event:
-                KeyEvent {
-                    physical_key: PhysicalKey::Code(KeyCode::Escape),
-                    state: ElementState::Pressed,
-                    ..
-                },
-            ..
-        } = &event
-        {
-            event_loop.exit();
-            return;
-        }
-        if let WindowEvent::KeyboardInput {
-            event:
-                KeyEvent {
-                    physical_key: PhysicalKey::Code(KeyCode::KeyS),
-                    state: ElementState::Pressed,
-                    repeat: false,
-                    ..
-                },
-            ..
-        } = &event
-        {
-            state.capture_requested = true;
-            state.window.request_redraw();
-            return;
+
+        if let Some(code) = pressed_key(&event) {
+            match code {
+                KeyCode::Escape => {
+                    event_loop.exit();
+                    return;
+                }
+                KeyCode::Space => {
+                    state.live = !state.live;
+                    state.render_needed = true;
+                    state.window.request_redraw();
+                    return;
+                }
+                KeyCode::KeyF => {
+                    state.frame_scene();
+                    return;
+                }
+                KeyCode::KeyR => {
+                    state.camera.reset();
+                    state.camera_dirty = true;
+                    state.window.request_redraw();
+                    return;
+                }
+                KeyCode::KeyP => {
+                    state.capture_requested = true;
+                    state.window.request_redraw();
+                    return;
+                }
+                _ => {}
+            }
         }
 
         let response = state
@@ -158,14 +160,59 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(state) = &self.state {
-            // Repaint only when egui asks for it; a static image should not spin.
-            if state.egui_ctx.has_requested_repaint() {
-                state.window.request_redraw();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(state) = &self.state else {
+            return;
+        };
+        if let Some(limit) = state.exit_after_frames {
+            if state.frame_index >= limit {
+                println!(
+                    "viewer: {} · {} · {} frames in {:?} · avg {:.2} ms ({:.1} fps) · last {:.2} ms",
+                    state.scene_id.label(),
+                    state.backend.short(),
+                    state.frame_index,
+                    state.started.elapsed(),
+                    state.average_ms(),
+                    if state.average_ms() > 0.0 {
+                        1000.0 / state.average_ms()
+                    } else {
+                        0.0
+                    },
+                    state.last_ms,
+                );
+                event_loop.exit();
+                return;
             }
         }
+        // Live mode renders continuously so the HUD reports sustained frame time;
+        // otherwise repaint only when egui asks for it.
+        event_loop.set_control_flow(if state.live {
+            ControlFlow::Poll
+        } else {
+            ControlFlow::Wait
+        });
+        if state.live || state.egui_ctx.has_requested_repaint() {
+            state.window.request_redraw();
+        }
     }
+}
+
+/// The key code of a non-repeat physical key press, if this event is one.
+fn pressed_key(event: &WindowEvent) -> Option<KeyCode> {
+    let WindowEvent::KeyboardInput {
+        event:
+            KeyEvent {
+                physical_key: PhysicalKey::Code(code),
+                state: ElementState::Pressed,
+                repeat: false,
+                ..
+            },
+        ..
+    } = event
+    else {
+        return None;
+    };
+    Some(*code)
 }
 
 struct State {
@@ -177,25 +224,41 @@ struct State {
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
-    texture: Option<egui::TextureHandle>,
-    gpu: Option<GpuTeacher>,
-    gpu_texture_id: Option<egui::TextureId>,
+
+    catalog: Vec<SceneEntry>,
+    scene_id: SceneId,
+    scene: Node,
+    tape: Tape,
+
+    camera: OrbitCamera,
     backend: Backend,
+    output: OutputSize,
+    dense_grid: u32,
     debug: DebugView,
-    scene_dirty: bool,
-    preset: Preset,
-    yaw: f32,
-    pitch: f32,
-    distance: f32,
-    render_requested: bool,
-    capture_requested: bool,
-    snapshot_path: PathBuf,
+
+    renderer: Option<Renderer>,
+    texture_id: Option<egui::TextureId>,
+    /// Texture ids freed after the current frame's egui pass is submitted.
+    retired_textures: Vec<egui::TextureId>,
+    needs_rebuild: bool,
+
+    live: bool,
+    camera_dirty: bool,
+    render_needed: bool,
     frame_index: u64,
     status: String,
-    /// Last measured renderer time and a rolling average for the HUD.
-    last_render_ms: f64,
-    avg_render_ms: f64,
-    render_samples: u64,
+
+    last_ms: f64,
+    history: VecDeque<f64>,
+    started: Instant,
+
+    capture_requested: bool,
+    snapshot_path: PathBuf,
+    /// Frame index at which a requested snapshot is taken (`SDF_SNAPSHOT_FRAME`).
+    snapshot_frame: u64,
+    /// `SDF_EXIT_AFTER_FRAMES`: render N frames, print a summary, and exit.
+    /// Used for smoke tests; unset in normal interactive use.
+    exit_after_frames: Option<u64>,
 }
 
 /// Documentation/UI snapshot of the egui frame. Verification captures are UI-free
@@ -273,8 +336,34 @@ impl State {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("artifacts/app_snapshot.ppm"));
         let capture_requested = std::env::var_os("SDF_SNAPSHOT_ON_START").is_some();
+        // egui needs a couple of frames to settle panel auto-sizing; later frames
+        // also give the HUD a settled average.
+        let snapshot_frame = std::env::var("SDF_SNAPSHOT_FRAME")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(2)
+            .max(2);
 
-        let mut state = Self {
+        let scene_id = std::env::var("SDF_SCENE")
+            .ok()
+            .and_then(|name| scene_id_from_env(&name))
+            .unwrap_or(SceneId::Preset(Preset::Csg));
+        let catalog = scenes::catalog();
+        let scene = scenes::build(scene_id).map_err(|e| format!("scene: {e}"))?;
+        scene
+            .validate()
+            .map_err(|e| format!("scene '{}': {e}", scene_id.label()))?;
+        let tape = renderer::compile_tape(&scene, scene_id)?;
+
+        let mut camera = OrbitCamera::default();
+        camera.frame(scene.aabb());
+
+        let backend = std::env::var("SDF_BACKEND")
+            .ok()
+            .and_then(|name| backend_from_env(&name))
+            .unwrap_or(Backend::Brickmap);
+
+        let state = Self {
             window,
             surface,
             device,
@@ -283,135 +372,161 @@ impl State {
             egui_ctx,
             egui_state,
             egui_renderer,
-            texture: None,
-            gpu: None,
-            gpu_texture_id: None,
-            backend: Backend::Gpu,
+            catalog,
+            scene_id,
+            scene,
+            tape,
+            camera,
+            backend,
+            output: OutputSize::W720p,
+            dense_grid: 256,
             debug: DebugView::Shaded,
-            scene_dirty: true,
-            preset: Preset::Csg,
-            yaw: 0.62,
-            pitch: 0.32,
-            distance: 4.6,
-            render_requested: false,
+            renderer: None,
+            texture_id: None,
+            retired_textures: Vec::new(),
+            needs_rebuild: true,
+            live: true,
+            camera_dirty: true,
+            render_needed: true,
+            frame_index: 0,
+            status: "building renderer…".to_string(),
+            last_ms: 0.0,
+            history: VecDeque::with_capacity(HISTORY_LEN),
+            started: Instant::now(),
             capture_requested,
             snapshot_path,
-            frame_index: 0,
-            status: "rendering…".to_string(),
-            last_render_ms: 0.0,
-            avg_render_ms: 0.0,
-            render_samples: 0,
+            snapshot_frame,
+            exit_after_frames: std::env::var("SDF_EXIT_AFTER_FRAMES")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .filter(|limit| *limit > 0),
         };
-        state.render_now();
-        state.init_gpu();
+        state.set_title();
         Ok(state)
     }
 
-    fn init_gpu(&mut self) {
-        let scene = self.preset.build();
-        let tape = match compile(&scene) {
-            Ok(tape) => tape,
-            Err(e) => {
-                self.backend = Backend::Cpu;
-                self.status = format!("GPU teacher unavailable: {e}");
-                return;
-            }
-        };
-        let step_scale = 1.0 / scene.lipschitz().max(1.0);
-        match GpuTeacher::new(
+    fn set_title(&self) {
+        self.window.set_title(&format!(
+            "SDF viewer — {} — {} — {}",
+            self.scene_id.label(),
+            self.backend.short(),
+            self.output.label()
+        ));
+    }
+
+    fn load_scene(&mut self, id: SceneId) {
+        if id == self.scene_id {
+            return;
+        }
+        match scenes::build(id) {
+            Ok(scene) => match renderer::compile_tape(&scene, id) {
+                Ok(tape) => {
+                    self.scene_id = id;
+                    self.scene = scene;
+                    self.tape = tape;
+                    self.camera.frame(self.scene.aabb());
+                    self.history.clear();
+                    self.needs_rebuild = true;
+                    self.render_needed = true;
+                    self.camera_dirty = true;
+                    self.set_title();
+                    self.status = format!("loading {}…", id.label());
+                }
+                Err(e) => self.status = e,
+            },
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn frame_scene(&mut self) {
+        self.camera.frame(self.scene.aabb());
+        self.camera_dirty = true;
+        self.render_needed = true;
+        self.window.request_redraw();
+    }
+
+    fn rebuild_renderer(&mut self) {
+        let (width, height) = self.output.dims();
+        match Renderer::create(
             &self.device,
             &self.queue,
-            &tape,
-            1280,
-            720,
-            step_scale as f32,
+            BuildRequest {
+                scene: &self.scene,
+                tape: &self.tape,
+                backend: self.backend,
+                width,
+                height,
+                dense_grid: self.dense_grid,
+            },
         ) {
-            Ok(gpu) => {
-                let id = self.egui_renderer.register_native_texture(
+            Ok(renderer) => {
+                if let Some(old) = self.texture_id.take() {
+                    self.retired_textures.push(old);
+                }
+                self.texture_id = Some(self.egui_renderer.register_native_texture(
                     &self.device,
-                    gpu.texture_view(),
+                    renderer.texture_view(),
                     wgpu::FilterMode::Linear,
-                );
-                self.gpu = Some(gpu);
-                self.gpu_texture_id = Some(id);
-                self.backend = Backend::Gpu;
-                self.scene_dirty = false;
+                ));
                 self.status = format!(
-                    "GPU teacher · 1280×720 · {} tape instructions",
-                    tape.instruction_count()
+                    "{} · {} built in {:.0} ms",
+                    renderer.backend().label(),
+                    self.output.label(),
+                    renderer.build_ms()
                 );
+                self.renderer = Some(renderer);
+                self.history.clear();
             }
             Err(e) => {
-                self.gpu = None;
-                self.gpu_texture_id = None;
-                self.backend = Backend::Cpu;
-                self.status = format!("GPU teacher unavailable: {e}");
+                self.renderer = None;
+                self.texture_id = None;
+                self.status = format!("renderer failed: {e}");
+                log::error!("renderer failed: {e}");
             }
         }
+        self.render_needed = true;
     }
 
-    fn camera(&self) -> Camera {
-        let pitch = self.pitch as f64;
-        let yaw = self.yaw as f64;
-        let distance = self.distance as f64;
-        let eye = Vec3::new(
-            distance * pitch.cos() * yaw.sin(),
-            distance * pitch.sin(),
-            distance * pitch.cos() * yaw.cos(),
-        );
-        Camera::new(eye, Vec3::ZERO, Vec3::Y, 45.0_f64.to_radians())
-    }
-
-    fn rebuild_gpu_tape(&mut self) {
-        let scene = self.preset.build();
-        let tape = match compile(&scene) {
-            Ok(tape) => tape,
-            Err(e) => {
-                self.status = format!("GPU compile failed: {e}");
-                return;
-            }
-        };
-        let step_scale = 1.0 / scene.lipschitz().max(1.0);
-        if let Some(gpu) = self.gpu.as_mut() {
-            if let Err(e) = gpu.set_tape(&tape, step_scale as f32) {
-                self.status = format!("GPU tape update failed: {e}");
-            }
-        }
-        self.scene_dirty = false;
-    }
-
-    fn render_gpu(&mut self) {
-        let Some(gpu) = self.gpu.as_ref() else {
+    /// Render one frame and block until the GPU is done, so the timing (and the
+    /// displayed image) correspond to work that actually finished.
+    fn render_scene(&mut self) {
+        let Some(renderer) = self.renderer.as_ref() else {
             return;
         };
-        let camera = self.camera();
+        let (width, height) = self.output.dims();
         let settings = RenderSettings {
-            width: gpu.width() as usize,
-            height: gpu.height() as usize,
+            width: width as usize,
+            height: height as usize,
             max_steps: 256,
             epsilon: 1e-4,
-            max_distance: 100.0,
+            max_distance: 1000.0,
         };
-
-        let start = Instant::now();
-        let result = gpu.render(&camera, &settings, self.debug);
-        if let Err(e) = self.device.poll(wgpu::PollType::Wait) {
-            self.status = format!("GPU poll failed: {e:?}");
-            return;
+        let started = Instant::now();
+        let result = renderer.render(&self.camera.to_camera(), &settings, self.debug);
+        if result.is_ok() {
+            if let Err(e) = self.device.poll(wgpu::PollType::Wait) {
+                self.status = format!("GPU poll failed: {e:?}");
+            }
         }
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        self.record_render_time(elapsed_ms);
-
+        self.record_frame(started.elapsed().as_secs_f64() * 1000.0);
         if let Err(e) = result {
-            self.status = format!("GPU render failed: {e}");
+            self.status = format!("render failed: {e}");
         }
     }
 
-    fn record_render_time(&mut self, ms: f64) {
-        self.last_render_ms = ms;
-        self.render_samples += 1;
-        let n = self.render_samples as f64;
-        self.avg_render_ms += (ms - self.avg_render_ms) / n;
+    fn record_frame(&mut self, ms: f64) {
+        self.last_ms = ms;
+        if self.history.len() == HISTORY_LEN {
+            self.history.pop_front();
+        }
+        self.history.push_back(ms);
+    }
+
+    fn average_ms(&self) -> f64 {
+        if self.history.is_empty() {
+            return 0.0;
+        }
+        self.history.iter().sum::<f64>() / self.history.len() as f64
     }
 
     fn reconfigure(&mut self) {
@@ -423,72 +538,28 @@ impl State {
         }
     }
 
-    fn render_now(&mut self) {
-        let scene = self.preset.build();
-        let camera = self.camera();
-        let settings = RenderSettings {
-            width: 480,
-            height: 360,
-            max_steps: 256,
-            epsilon: 1e-4,
-            max_distance: 100.0,
-        };
-
-        let start = Instant::now();
-        match render(&scene, &camera, &settings) {
-            Ok(result) => {
-                let image = egui::ColorImage::from_rgb(
-                    [settings.width, settings.height],
-                    &result.image.pixels,
-                );
-                self.texture = Some(self.egui_ctx.load_texture(
-                    "sdf-render",
-                    image,
-                    egui::TextureOptions::LINEAR,
-                ));
-                let hit_rate = if result.stats.rays == 0 {
-                    0.0
-                } else {
-                    result.stats.hits as f64 / result.stats.rays as f64 * 100.0
-                };
-                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-                self.record_render_time(elapsed_ms);
-                self.status = format!(
-                    "{} · {}x{} · {:.0} ms · {:.1}% hit · {:.1} steps/ray · {} primitives",
-                    self.preset.label(),
-                    settings.width,
-                    settings.height,
-                    elapsed_ms,
-                    hit_rate,
-                    result.stats.steps as f64 / result.stats.rays.max(1) as f64,
-                    scene.primitive_count(),
-                );
-            }
-            Err(e) => self.status = format!("render failed: {e}"),
-        }
-        self.egui_ctx.request_repaint();
-    }
-
-    fn ui(&mut self, ctx: &egui::Context) {
+    fn top_panel(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("controls").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.heading("SDF Phase 1");
-                ui.separator();
-                egui::ComboBox::from_id_salt("preset")
-                    .selected_text(self.preset.label())
+                ui.label("Scene");
+                egui::ComboBox::from_id_salt("scene")
+                    .width(230.0)
+                    .selected_text(self.scene_id.label())
                     .show_ui(ui, |ui| {
-                        for preset in Preset::ALL {
+                        for i in 0..self.catalog.len() {
+                            let entry = self.catalog[i];
                             if ui
-                                .selectable_value(&mut self.preset, preset, preset.label())
+                                .selectable_label(self.scene_id == entry.id, entry.label)
                                 .clicked()
                             {
-                                self.scene_dirty = true;
-                                self.render_requested = true;
+                                self.load_scene(entry.id);
                             }
                         }
                     });
+
                 ui.separator();
                 egui::ComboBox::from_id_salt("backend")
+                    .width(210.0)
                     .selected_text(self.backend.label())
                     .show_ui(ui, |ui| {
                         for backend in Backend::ALL {
@@ -496,107 +567,190 @@ impl State {
                                 .selectable_value(&mut self.backend, backend, backend.label())
                                 .clicked()
                             {
-                                self.render_requested = true;
+                                self.needs_rebuild = true;
+                                self.set_title();
                             }
                         }
                     });
-            });
 
-            ui.horizontal(|ui| {
-                if self.backend == Backend::Gpu {
-                    ui.label("Debug:");
-                    egui::ComboBox::from_id_salt("debug")
-                        .selected_text(self.debug.label())
+                ui.separator();
+                egui::ComboBox::from_id_salt("output")
+                    .width(110.0)
+                    .selected_text(self.output.label())
+                    .show_ui(ui, |ui| {
+                        for output in OutputSize::ALL {
+                            if ui
+                                .selectable_value(&mut self.output, output, output.label())
+                                .clicked()
+                            {
+                                self.needs_rebuild = true;
+                                self.set_title();
+                            }
+                        }
+                    });
+
+                if self.backend == Backend::Dense {
+                    ui.separator();
+                    ui.label("Grid");
+                    egui::ComboBox::from_id_salt("dense-grid")
+                        .width(70.0)
+                        .selected_text(format!("{}³", self.dense_grid))
                         .show_ui(ui, |ui| {
-                            for debug in DebugView::ALL {
+                            for grid in DENSE_GRIDS {
                                 if ui
-                                    .selectable_value(&mut self.debug, debug, debug.label())
+                                    .selectable_value(
+                                        &mut self.dense_grid,
+                                        grid,
+                                        format!("{grid}³"),
+                                    )
                                     .clicked()
                                 {
-                                    self.render_requested = true;
+                                    self.needs_rebuild = true;
                                 }
                             }
                         });
-                    ui.separator();
                 }
-                if ui.button("Render").clicked() {
-                    self.render_requested = true;
+
+                ui.separator();
+                ui.checkbox(&mut self.live, "Live");
+                if ui.button("Rebuild").clicked() {
+                    self.needs_rebuild = true;
                 }
-                if ui.button("Save UI snapshot").clicked() {
+                if ui.button("Frame").clicked() {
+                    self.frame_scene();
+                }
+                if ui.button("Reset").clicked() {
+                    self.camera.reset();
+                    self.camera_dirty = true;
+                }
+                if ui.button("Snapshot").clicked() {
                     self.capture_requested = true;
-                }
-                if ui.button("Reset camera").clicked() {
-                    self.yaw = 0.62;
-                    self.pitch = 0.32;
-                    self.distance = 4.6;
-                    self.render_requested = true;
                 }
             });
 
             ui.horizontal(|ui| {
-                let yaw = ui.add(egui::Slider::new(&mut self.yaw, -3.2..=3.2).text("yaw"));
-                let pitch = ui.add(egui::Slider::new(&mut self.pitch, -1.35..=1.35).text("pitch"));
-                let distance =
-                    ui.add(egui::Slider::new(&mut self.distance, 2.0..=12.0).text("distance"));
-                if yaw.drag_stopped() || pitch.drag_stopped() || distance.drag_stopped() {
-                    self.render_requested = true;
-                }
+                ui.label("Debug");
+                egui::ComboBox::from_id_salt("debug")
+                    .width(110.0)
+                    .selected_text(self.debug.label())
+                    .show_ui(ui, |ui| {
+                        for debug in DebugView::ALL {
+                            if ui
+                                .selectable_value(&mut self.debug, debug, debug.label())
+                                .clicked()
+                            {
+                                self.render_needed = true;
+                            }
+                        }
+                    });
+                ui.separator();
+                ui.small(
+                    "Drag: orbit · right/shift-drag: pan · wheel: zoom · WASD: fly · QE: down/up · \
+                     shift: fast · F: frame · R: reset · space: pause · P: snapshot · esc: quit",
+                );
             });
 
             ui.label(&self.status);
-            ui.label("GPU teacher: 1280×720 WGSL tape interpreter. CPU reference: 480×360. S saves a UI snapshot.");
         });
+    }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let image = match self.backend {
-                Backend::Gpu => self.gpu.as_ref().and_then(|gpu| {
-                    self.gpu_texture_id
-                        .map(|id| (id, egui::vec2(gpu.width() as f32, gpu.height() as f32)))
-                }),
-                Backend::Cpu => self
-                    .texture
+    fn viewport(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(8, 10, 14)))
+            .show(ctx, |ui| {
+                let Some(id) = self.texture_id else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(if self.renderer.is_none() {
+                            "Building renderer…"
+                        } else {
+                            "Rendering…"
+                        });
+                    });
+                    return;
+                };
+
+                let (width, height) = self
+                    .renderer
                     .as_ref()
-                    .map(|texture| (texture.id(), texture.size_vec2())),
-            };
+                    .map(|r| (r.width(), r.height()))
+                    .unwrap_or((1, 1));
+                let image_size = egui::vec2(width as f32, height as f32);
+                let available = ui.available_rect_before_wrap();
+                let scale = (available.width() / image_size.x)
+                    .min(available.height() / image_size.y)
+                    .max(0.01);
+                let rect = egui::Rect::from_center_size(available.center(), image_size * scale);
+                let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                ui.painter().image(
+                    id,
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
 
-            if let Some((id, size)) = image {
-                let available = ui.available_size();
-                let scale = (available.x / size.x).min(available.y / size.y).max(0.01);
-                ui.centered_and_justified(|ui| {
-                    ui.image(egui::load::SizedTexture::new(id, size * scale));
-                });
-            } else {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Rendering…");
-                });
-            }
-        });
+                let dt = ctx.input(|i| i.stable_dt as f64).clamp(1.0 / 240.0, 0.1);
+                if camera::apply_input(&mut self.camera, ctx, &response, dt) {
+                    self.camera_dirty = true;
+                }
+            });
+    }
 
-        let (width, height) = match self.backend {
-            Backend::Gpu => self
-                .gpu
-                .as_ref()
-                .map(|gpu| (gpu.width(), gpu.height()))
-                .unwrap_or((0, 0)),
-            Backend::Cpu => (480, 360),
-        };
-        let fps = if self.avg_render_ms > 0.0 {
-            1000.0 / self.avg_render_ms
-        } else {
-            0.0
-        };
-        egui::Window::new("Performance HUD")
+    fn hud(&mut self, ctx: &egui::Context) {
+        let avg = self.average_ms();
+        let fps = if avg > 0.0 { 1000.0 / avg } else { 0.0 };
+        let details = self
+            .renderer
+            .as_ref()
+            .map(|r| r.details())
+            .unwrap_or_else(|| "—".to_string());
+        let build_ms = self.renderer.as_ref().map(|r| r.build_ms()).unwrap_or(0.0);
+        let (width, height) = self.output.dims();
+        let eye = self.camera.eye();
+
+        egui::Window::new("Performance")
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.monospace(format!("{} · {}×{}", self.backend.label(), width, height));
-                ui.monospace(format!("last  {:>7.2} ms", self.last_render_ms));
+                // One line per metric: the HUD is a readout, not prose.
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 ui.monospace(format!(
-                    "avg   {:>7.2} ms  ({:.0} fps, {} samples)",
-                    self.avg_render_ms, fps, self.render_samples
+                    "{} · {} · {}×{}",
+                    self.scene_id.label(),
+                    self.backend.short(),
+                    width,
+                    height
+                ));
+                ui.monospace(format!("last  {:>8.2} ms", self.last_ms));
+                ui.monospace(format!(
+                    "avg   {:>8.2} ms  ({fps:>5.1} fps, n={})",
+                    avg,
+                    self.history.len()
+                ));
+                ui.monospace(format!("build {:>8.2} ms", build_ms));
+                ui.monospace(format!(
+                    "{} primitives · {} nodes · L {:.2}",
+                    self.scene.primitive_count(),
+                    self.scene.node_count(),
+                    self.scene.lipschitz()
+                ));
+                ui.monospace(format!(
+                    "tape  {} instr · {} regs",
+                    self.tape.instruction_count(),
+                    self.tape.register_count()
+                ));
+                ui.monospace(details);
+                ui.monospace(format!(
+                    "eye  {:.2} {:.2} {:.2} · d {:.2}",
+                    eye.x, eye.y, eye.z, self.camera.distance
                 ));
             });
+    }
+
+    fn ui(&mut self, ctx: &egui::Context) {
+        self.top_panel(ctx);
+        self.viewport(ctx);
+        self.hud(ctx);
     }
 
     fn begin_capture(
@@ -753,21 +907,20 @@ impl State {
         let egui_ctx = self.egui_ctx.clone();
         let full_output = egui_ctx.run(raw_input, |ctx| self.ui(ctx));
 
-        if self.backend == Backend::Gpu {
-            if self.gpu.is_none() {
-                self.init_gpu();
-            }
-            if self.backend == Backend::Gpu && self.gpu.is_some() {
-                if self.scene_dirty {
-                    self.rebuild_gpu_tape();
-                }
-                self.render_gpu();
+        if self.needs_rebuild {
+            self.needs_rebuild = false;
+            self.rebuild_renderer();
+        }
+        if self.live || self.render_needed || self.camera_dirty {
+            self.render_scene();
+            self.render_needed = false;
+            self.camera_dirty = false;
+            if !self.live {
+                // One extra UI frame so the HUD shows the timing of the frame just
+                // rendered; that frame does not render again (no flags set).
+                self.egui_ctx.request_repaint();
             }
         }
-        if self.backend == Backend::Cpu && self.render_requested {
-            self.render_now();
-        }
-        self.render_requested = false;
 
         self.egui_state
             .handle_platform_output(self.window.as_ref(), full_output.platform_output);
@@ -799,7 +952,7 @@ impl State {
 
         // egui needs a couple of frames to settle panel auto-sizing; capturing on
         // frame 0 can clip rows that appear on later frames.
-        let can_capture = self.frame_index >= 2;
+        let can_capture = self.frame_index >= self.snapshot_frame;
         let capture = if self.capture_requested && can_capture {
             self.capture_requested = false;
             match self.begin_capture(&mut encoder, &clipped, &screen) {
@@ -855,6 +1008,12 @@ impl State {
         );
         frame.present();
 
+        // The previous renderer's texture was retired after this frame's egui
+        // pass referenced it, so it is safe to drop now.
+        for id in self.retired_textures.drain(..) {
+            self.egui_renderer.free_texture(&id);
+        }
+
         if let Some(capture) = capture {
             self.finish_capture(capture);
         }
@@ -863,6 +1022,44 @@ impl State {
         }
         self.frame_index = self.frame_index.saturating_add(1);
         Ok(())
+    }
+}
+
+fn scene_id_from_env(name: &str) -> Option<SceneId> {
+    if let Some(golden) = name.strip_prefix("golden:") {
+        return scenes::golden_names()
+            .into_iter()
+            .find(|candidate| *candidate == golden)
+            .map(SceneId::Golden);
+    }
+    if let Some(preset) = Preset::from_name(name) {
+        return Some(SceneId::Preset(preset));
+    }
+    if let Some(example) = name.strip_prefix("example:") {
+        return scenes::example_names()
+            .into_iter()
+            .find(|candidate| *candidate == example)
+            .map(SceneId::Example);
+    }
+    // Bare scene names are convenient for scripts: SDF_SCENE=smooth_blob.
+    scenes::example_names()
+        .into_iter()
+        .find(|candidate| *candidate == name)
+        .map(SceneId::Example)
+        .or_else(|| {
+            scenes::golden_names()
+                .into_iter()
+                .find(|candidate| *candidate == name)
+                .map(SceneId::Golden)
+        })
+}
+
+fn backend_from_env(name: &str) -> Option<Backend> {
+    match name {
+        "teacher" | "gpu" => Some(Backend::Teacher),
+        "brickmap" | "brick" => Some(Backend::Brickmap),
+        "dense" => Some(Backend::Dense),
+        _ => None,
     }
 }
 

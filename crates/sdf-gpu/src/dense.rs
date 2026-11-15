@@ -52,6 +52,7 @@ pub struct DenseRenderer {
     trace_params: wgpu::Buffer,
     _grid_texture: wgpu::Texture,
     output_texture: wgpu::Texture,
+    output_view: wgpu::TextureView,
     depth_texture: wgpu::Texture,
     normal_texture: wgpu::Texture,
     width: u32,
@@ -271,6 +272,7 @@ impl DenseRenderer {
             trace_params,
             _grid_texture: grid_texture,
             output_texture,
+            output_view,
             depth_texture,
             normal_texture,
             width,
@@ -294,6 +296,11 @@ impl DenseRenderer {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// The rendered image, for direct display (e.g. an `egui` texture).
+    pub fn texture_view(&self) -> &wgpu::TextureView {
+        &self.output_view
     }
 
     pub fn grid_min(&self) -> Vec3 {

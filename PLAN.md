@@ -32,7 +32,7 @@ Build the system in three layers that share one geometry description:
 | Verification | Apple Silicon/Metal only; no NVIDIA/AMD or CPU-only/software-rasterizer tier | High | Cross-platform or non-Metal verification is required |
 | Scene scale | 10k primitives v1; 100k v2 | High | 10k proves too slow, or 100k becomes a hard v1 requirement |
 | Update rate | 30 Hz interactive drag; full-quality settle on mouse-up | High | Device/bake budget cannot sustain 30 Hz |
-| Repeat | Finite `Repeat` node; infinite repeat not planned | High | A concrete product case requires unbounded tiling |
+| Repeat | Finite `Repeat` node plus a bounded-use `RepeatMod` (periodic, clipped by an intersection) | High | A concrete product case requires unbounded geometry without a clip |
 | Shading | Deferred to Phase 7; clay teacher until then | High | Shading parity moves earlier |
 | Web portability | Contract + wasm CI + feature whitelist; long-term guardrail, not a v1 verification target (see [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md)) | High | A blocker is accepted without a fallback |
 | Primary accelerator | Sparse brickmap (8³ bricks, AABB tree) | Medium–high | Bake-off shows dense wins at your real resolution |
@@ -307,15 +307,17 @@ The v1 question is not only which ops are useful, but which ops can supply a **c
 
 | Category | v1 | Later | Constraint / note |
 |---|---|---|---|
-| Primitives | sphere, rounded box, cylinder, torus, plane | cone, capsule, ellipsoid, custom SDF | `plane` is unbounded; clip it to a finite domain before baking. Custom SDFs need declared bounds or `exact_only`. |
+| Primitives | sphere, rounded box, cylinder, torus, plane, axis-aligned slab | cone, capsule, ellipsoid, custom SDF | `plane` and `slab` are unbounded; clip them to a finite domain before baking. Custom SDFs need declared bounds or `exact_only`. |
 | Hard CSG | union, intersection, difference | — | `min`/`max`; exact and 1-Lipschitz. |
 | Smooth CSG | smooth union/intersection/difference | — | `k > 0`; bounds expand by `k`. |
-| Transforms | translate, rotate, uniform/non-uniform scale | mirror, twist/bend | Scaling down raises `L` by `1 / min(|s|)`; twist/bend need a declared bound. |
+| Transforms | translate, rotate, uniform/non-uniform scale, distance-preserving `ScaleExact` | mirror, twist/bend | Scaling down raises `L` by `1 / min(|s|)`; `ScaleExact` (uniform, `|s|·f(p/s)`) keeps `L` and is what composed scaled CSG needs; twist/bend need a declared bound. |
 | Offset / shell | offset, shell | onion | Bounds expand by offset/thickness. |
-| Repetition | finite `Repeat` node (explicit cell/count/clip region) | — (infinite repetition not planned) | Finite AABB is required for baking. |
+| Repetition | finite `Repeat` (cell/count) and unbounded `RepeatMod` (periodic `mod`) | — | `RepeatMod` has an infinite AABB, so clip it with an intersection before baking. |
 | Displacement / noise | not in v1 | bounded displacement with a declared `L`; unbounded = `exact_only` | Displacement breaks the 1-Lipschitz assumption and can defeat conservative baking. |
 
-**Repeat decision.** Use a finite `Repeat` node with cell size/count and a clip region: one tape, finite bounds, needs `floor`/clamp instructions. Author-time unrolling is rejected because tape length grows with copy count and does not scale to 10k. Infinite domain repetition is out of scope for v1.
+**Repeat decision.** Use a finite `Repeat` node with cell size/count and a clip region: one tape, finite bounds, needs `floor`/clamp instructions. Author-time unrolling is rejected because tape length grows with copy count and does not scale to 10k.
+
+**Periodic repeat (`RepeatMod`).** A `mod`-based tiling is the authoring idiom for self-similar structure — the Menger sponge is 20 cubes per level as a literal union (16,306 tape instructions at level 2) but ~230 instructions as `repeat_mod(scale_exact(1/3, M), cross)`. It is safe for baking when it is clipped by an intersection (finite scene AABB), and the child must fit inside `±cell/2` so the nearest-copy lookup stays exact. Its cost profile is the mirror image of the literal form: much shorter tape, but the pruner cannot split a repeat, so a brick carries the whole tiled body. See "Two Menger sponges" in [`README.md`](README.md).
 
 The finite `Repeat` node is implemented in `sdf-core`; `repeat_lattice` exercises it, while `lattice_smooth` remains an unrolled comparison case.
 
@@ -367,11 +369,13 @@ Track a conservative `L` per node:
 |---|---|
 | Primitive (exact SDF) | 1 |
 | Rigid transform | child `L` |
-| Uniform scale `s` | `child L / |s|` |
+| Uniform scale `s` (plain transform) | `child L / |s|` |
+| Distance-preserving uniform scale (`ScaleExact`) | `child L` |
 | Non-uniform scale `(sx,sy,sz)` | `child L / min(|sx|,|sy|,|sz|)` |
 | Union / intersection / difference | `max(L_a, L_b)` |
 | Smooth min/max with radius `k` | `max(L_a, L_b)` (the standard soft-min is 1-Lipschitz; verify per implementation) |
 | Finite repeat (translations) | child `L` (a translation is an isometry) |
+| Periodic repeat (`RepeatMod`) | child `L` (wrapping is an isometry inside a cell; the child must fit the cell) |
 | Twist/bend | `1 + max_angle × radius` bound |
 | Displacement `d + a·noise` | `1 + a × max(abs(∇noise))` (or mark unbakeable) |
 
@@ -393,7 +397,7 @@ AABBs must be conservative:
 - Difference: AABB of the left child (the cutter can only remove material).
 - Smooth ops: expand by the blend radius (and a small epsilon).
 - Shell/offset: expand by the shell thickness/offset distance.
-- Repeat: the finite repeated domain (explicit cell/count); unbounded repetition is not supported in v1.
+- Repeat: the finite repeated domain (explicit cell/count); `RepeatMod` is unbounded, so clip it with an intersection (or mark the scene teacher-only).
 - Displacement: expand by amplitude.
 
 **The surface is contained in the union of all primitive AABBs expanded by blend/displacement/shell margins.** This is the basis for conservative candidate bricks (§5.6).
