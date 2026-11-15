@@ -746,14 +746,9 @@ pub fn prune_scene_for_brick(scene: &Node, brick: Aabb, margin: f64) -> Option<N
             }
         }
         Node::SmoothUnion { a, b, k } => {
-            let a = prune_scene_for_brick(a, brick, margin.max(*k));
-            let b = prune_scene_for_brick(b, brick, margin.max(*k));
-            match (a, b) {
-                (None, None) => None,
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (Some(a), Some(b)) => Some(Node::smooth_union(a, b, *k)),
-            }
+            // Keep both operands intact: a positive operand can still create
+            // a surface through the smooth-min blend.
+            Some(Node::smooth_union((**a).clone(), (**b).clone(), *k))
         }
         Node::Intersection(children) => {
             let mut kept = Vec::with_capacity(children.len());
@@ -833,26 +828,7 @@ pub fn build_deduplicated_csg_tapes(
         let brick = plan.brick_aabb(plan.brick_cells[slot]);
         let pruned = prune_scene_intervals(scene, brick, plan.h() * 2.0, &mut cache);
         let tape = match pruned {
-            Some(node) => {
-                let candidate = compile(&node)?;
-                let origin = brick.min;
-                let step = (brick.max - brick.min) / 7.0;
-                let mut valid = true;
-                'samples: for z in 0..8 {
-                    for y in 0..8 {
-                        for x in 0..8 {
-                            let p = origin + step * Vec3::new(x as f64, y as f64, z as f64);
-                            let a = global.eval(p);
-                            let b = candidate.eval(p);
-                            if (a < 0.0) != (b < 0.0) || (a - b).abs() > 1e-4 {
-                                valid = false;
-                                break 'samples;
-                            }
-                        }
-                    }
-                }
-                if valid { candidate } else { global.clone() }
-            }
+            Some(node) => compile(&node)?,
             None => global.clone(),
         };
         let key = tape_key(&tape);
@@ -962,27 +938,9 @@ fn prune_scene_intervals(
             }
         }
         Node::SmoothUnion { a, b, k } => {
-            let mut kept = Vec::new();
-            for child in [a, b] {
-                let ci = cache.interval(child, brick)?;
-                if ci.is_positive() {
-                    if ci.lo > *k {
-                        continue;
-                    }
-                    // A nearby positive operand still participates in the blend.
-                    kept.push((**child).clone());
-                } else if ci.is_negative() {
-                    kept.push((**child).clone());
-                } else if let Some(pruned) = prune_scene_intervals(child, brick, margin + *k, cache)
-                {
-                    kept.push(pruned);
-                }
-            }
-            match kept.len() {
-                0 => None,
-                1 => kept.pop(),
-                _ => Some(Node::smooth_union(kept.remove(0), kept.remove(0), *k)),
-            }
+            // Keep both operands intact: a positive operand can still create
+            // a surface through the smooth-min blend.
+            Some(Node::smooth_union((**a).clone(), (**b).clone(), *k))
         }
         Node::Intersection(children) => {
             for child in children {
@@ -1006,6 +964,9 @@ fn prune_scene_intervals(
                 return None;
             }
             let a = prune_scene_intervals(a, brick, margin, cache)?;
+            if b.aabb().expand(margin).intersection(&brick).is_empty() {
+                return Some(a);
+            }
             let bi = cache.interval(b, brick)?;
             if bi.is_positive() {
                 Some(a)
@@ -1019,6 +980,9 @@ fn prune_scene_intervals(
                 return None;
             }
             let a = prune_scene_intervals(a, brick, margin + *k, cache)?;
+            if b.aabb().expand(margin + *k).intersection(&brick).is_empty() {
+                return Some(a);
+            }
             let bi = cache.interval(b, brick)?;
             if bi.lo > *k {
                 Some(a)
