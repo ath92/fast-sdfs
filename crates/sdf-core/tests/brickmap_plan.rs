@@ -1,0 +1,140 @@
+use sdf_core::brickmap::{
+    BRICK_GRID, EMPTY_SLOT, NODE_LEAF, TREE_NODE_COUNT, build_brickmap, plan_brickmap,
+};
+use sdf_core::golden_scenes;
+
+#[test]
+fn sphere_plan_allocates_compact_slots_and_tree() {
+    let scene = sdf_core::Node::sphere(1.0);
+    let (plan, tree) = plan_brickmap(&scene, BRICK_GRID).expect("plan");
+    let capacity = (BRICK_GRID as usize).pow(3);
+
+    assert_eq!(plan.grid, BRICK_GRID);
+    assert_eq!(plan.cells.len(), capacity);
+    assert_eq!(plan.slots(), plan.brick_cells.len());
+    assert!(plan.slots() > 0);
+    assert!(plan.slots() <= capacity);
+    assert_eq!(tree.nodes.len(), TREE_NODE_COUNT);
+    assert!(!tree.root().aabb.is_empty());
+
+    for (slot, &cell) in plan.brick_cells.iter().enumerate() {
+        assert_eq!(plan.cells[cell as usize], slot as u32);
+        let (x, y, z) = plan.cell_coords(cell);
+        let round_trip = x + plan.grid * (y + plan.grid * z);
+        assert_eq!(round_trip, cell);
+    }
+
+    let tree_slots: u32 = tree
+        .nodes
+        .iter()
+        .filter(|node| node.flags & NODE_LEAF != 0)
+        .map(|node| node.cell_mask.count_ones())
+        .sum();
+    assert_eq!(tree_slots as usize, plan.slots());
+}
+
+#[test]
+fn root_aabb_contains_every_allocated_brick() {
+    let scene = sdf_core::Node::sphere(1.0);
+    let (plan, tree) = plan_brickmap(&scene, BRICK_GRID).unwrap();
+    let root = tree.root().aabb;
+    for &cell in &plan.brick_cells {
+        let brick = plan.brick_aabb(cell);
+        assert!(
+            root.min.x <= brick.min.x && root.min.y <= brick.min.y && root.min.z <= brick.min.z
+        );
+        assert!(
+            root.max.x >= brick.max.x && root.max.y >= brick.max.y && root.max.z >= brick.max.z
+        );
+    }
+}
+
+#[test]
+fn every_golden_scene_plans_without_errors() {
+    for (name, scene) in golden_scenes() {
+        let build = build_brickmap(&scene, BRICK_GRID).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let plan = &build.plan;
+        assert!(plan.slots() > 0, "{name}: no bricks");
+        assert!(plan.slots() <= plan.capacity(), "{name}: over capacity");
+        assert_eq!(build.tree.nodes.len(), TREE_NODE_COUNT);
+        assert!(!build.tree.root().aabb.is_empty(), "{name}: empty root");
+        assert_eq!(build.tapes.brick_tapes.len(), plan.slots());
+        for slot in 0..plan.slots() {
+            let tape = build
+                .tapes
+                .tape_for_slot(slot as u32)
+                .unwrap_or_else(|| panic!("{name}: slot {slot} has no pruned tape"));
+            assert!(tape.instruction_count() > 0);
+        }
+    }
+}
+
+#[test]
+fn plan_is_deterministic_and_handles_repeat() {
+    let scene = golden_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == "repeat_lattice")
+        .unwrap()
+        .1;
+    let (a, _) = plan_brickmap(&scene, BRICK_GRID).unwrap();
+    let (b, _) = plan_brickmap(&scene, BRICK_GRID).unwrap();
+    assert_eq!(a.cells, b.cells);
+    assert_eq!(a.brick_cells, b.brick_cells);
+    assert_eq!(a.candidate_count, b.candidate_count);
+    assert!(a.slots() > 0);
+}
+
+#[test]
+fn unsupported_grid_is_rejected() {
+    let scene = sdf_core::Node::sphere(1.0);
+    assert!(plan_brickmap(&scene, 32).is_err());
+}
+
+#[test]
+fn empty_mask_slots_are_absent() {
+    let scene = sdf_core::Node::sphere(1.0);
+    let (plan, tree) = plan_brickmap(&scene, BRICK_GRID).unwrap();
+    let mut recovered = vec![false; plan.capacity()];
+    for node in tree.nodes.iter().filter(|n| n.flags & NODE_LEAF != 0) {
+        let base = node.first_child;
+        for bit in 0..64u32 {
+            if node.cell_mask & (1u64 << bit) != 0 {
+                let lx = bit & 3;
+                let ly = (bit >> 2) & 3;
+                let lz = (bit >> 4) & 3;
+                let cell = base + lx + plan.grid * (ly + plan.grid * lz);
+                recovered[cell as usize] = true;
+                assert_ne!(plan.cells[cell as usize], EMPTY_SLOT);
+            }
+        }
+    }
+    assert_eq!(recovered.iter().filter(|v| **v).count(), plan.slots());
+}
+
+#[test]
+fn deduplicated_pruned_tapes_reuse_shared_bricks() {
+    let scene = golden_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == "menger")
+        .unwrap()
+        .1;
+    let build = build_brickmap(&scene, BRICK_GRID).unwrap();
+    assert_eq!(build.tapes.brick_tapes.len(), build.plan.slots());
+    assert!(build.tapes.unique_tapes() > 0);
+    assert!(
+        build.tapes.unique_tapes() < build.plan.slots(),
+        "menger should share pruned tapes between bricks"
+    );
+    assert_eq!(
+        build.tapes.total_instructions,
+        build
+            .tapes
+            .tapes
+            .iter()
+            .map(|t| t.instruction_count())
+            .sum::<usize>()
+    );
+    for slot in 0..build.plan.slots() {
+        assert!(build.tapes.tape_for_slot(slot as u32).is_some());
+    }
+}

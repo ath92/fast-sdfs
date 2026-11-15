@@ -15,14 +15,14 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 - **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
 - **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit.
-- **Twenty-three golden scenes** used by CPU/GPU parity tests.
+- **Twenty-four golden scenes** used by CPU/GPU parity tests.
 - **Native app** (`sdf-app`): CPU/GPU backend toggle, debug-view picker, camera sliders, in-app UI snapshots.
 - **Portability guardrails**: wasm32 check for the core, naga WGSL validation, native-API scan; not a verification tier.
 
 ## Try it
 
 ```bash
-# All tests (43 tests; GPU parity requires Metal)
+# All tests (52 tests; GPU parity requires Metal)
 cargo test --workspace
 
 # CPU smoke gate (fmt/clippy/tests without GPU parity/wasm/reference render)
@@ -58,6 +58,11 @@ cargo run -p sdf-cli --release -- \
   --scene golden:repeat_lattice --backend dense --grid 256 \
   --width 640 --height 480 --out artifacts/dense_repeat.ppm
 
+# Phase 4 sparse brickmap render
+cargo run -p sdf-cli --release -- \
+  --scene golden:repeat_lattice --backend brickmap --bricks 64 \
+  --width 640 --height 480 --out artifacts/brickmap_repeat.ppm
+
 # 720p GPU benchmark
 cargo run -p sdf-gpu --example bench_720p --release
 
@@ -68,13 +73,13 @@ cargo run -p sdf-gpu --example bench --release -- 1920 1080 golden:smooth_cut
 cargo check -p sdf-core --target wasm32-unknown-unknown
 ```
 
-CLI options: `--scene`, `--backend cpu|gpu|dense`, `--grid <n>` (dense only), `--debug shaded|depth|normal|steps|hit|sdf`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`, `--list-scenes`.
+CLI options: `--scene`, `--backend cpu|gpu|dense|brickmap`, `--grid <n>` (dense only), `--bricks <n>` (brickmap only; Phase 4 requires 64), `--debug shaded|depth|normal|steps|hit|sdf`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`, `--list-scenes`.
 
 ## Golden scenes
 
 ![Golden scenes](artifacts/golden_scenes.png)
 
-Twenty-three committed scenes: sphere, box, torus, CSG, smooth blob, smooth cut, smooth intersection, smooth gear, sculpted block, drilled block, Menger sponge at two levels, thin shell, blended lattice, finite repeat lattice, scalloped ring, non-uniform scale, trefoil knot, tunnel maze, orb cluster, shell cage, scaled rings, and a spiral tower. They are defined in `sdf-core/src/golden.rs` and exercised by CPU/GPU parity tests.
+Twenty-four committed scenes: sphere, box, torus, CSG, smooth blob, smooth cut, smooth intersection, smooth gear, sculpted block, drilled block, Menger sponge at two levels, a cut-hole Menger, thin shell, blended lattice, finite repeat lattice, scalloped ring, non-uniform scale, trefoil knot, tunnel maze, orb cluster, shell cage, scaled rings, and a spiral tower. They are defined in `sdf-core/src/golden.rs` and exercised by CPU/GPU parity tests.
 
 The complex cases stress long smooth-union chains (a 72-bead trefoil), a 400-cube Menger level 2 (16,306 tape instructions), a 20-tunnel perforated block, a 96-sphere orb, a thin shell with windows, composed non-uniform scale (Lipschitz 2.0), a 27-copy finite repeat lattice (84 tape instructions), and a spiral tower with smooth-min tread fillets. The simple primitives remain as baselines.
 
@@ -94,7 +99,7 @@ Top-left: depth. Top-right: normals. Bottom-left: step count. Bottom-right: hit/
 
 Verification runs on the reference Apple Silicon/Metal Mac. There is no CPU-only or software-rasterizer verification pipeline; the f64 CPU renderer is an oracle for pointwise checks, not a separate tier.
 
-- Metal GPU vs CPU oracle at 160×120: **mean absolute difference 0.00/255** on all twenty-three golden scenes (same algorithm, f32 GPU vs f64 CPU, gamma-encoded RGBA8 output).
+- Metal GPU vs CPU oracle at 160×120: **mean absolute difference 0.00/255** on all twenty-four golden scenes (same algorithm, f32 GPU vs f64 CPU, gamma-encoded RGBA8 output).
 - 1280×720 CSG, 90 tape instructions, M1 Max: **~20.5 ms/frame (~49 fps)**.
 - 1920×1080 CSG: **~50 ms/frame (~20 fps)**.
 - 1920×1080 `smooth_cut`, 126 instructions: **~70 ms/frame (~14 fps)**.
@@ -107,7 +112,7 @@ Verification runs on the reference Apple Silicon/Metal Mac. There is no CPU-only
 - `compare_images`: PSNR, SSIM, and bad-pixel fraction.
 - `compare_gbuffers`: hit-mask IoU, depth p95, and normal p95 in degrees.
 - `difference_image`: red/blue hit mismatches and green depth/RGB error visualization.
-- Current teacher vs CPU oracle on the 23 scenes: **PSNR 78–96 dB, SSIM 1.00000, hit IoU 1.00000, depth p95 < 1e-4, normal p95 ≤ 0.02°**.
+- Current teacher vs CPU oracle on the 24 scenes: **PSNR 78–96 dB, SSIM 1.00000, hit IoU 1.00000, depth p95 < 1e-4, normal p95 ≤ 0.02°**.
 
 ### Metal baseline
 
@@ -141,9 +146,9 @@ The app shows a live performance HUD (last/avg ms, fps, sample count) in the bot
 bash scripts/review.sh
 ```
 
-This runs the full test suite, checks both baselines, renders every golden scene on GPU, CPU, and dense v0 (256³), captures all debug views, copies the curated images, and writes a browser-viewable `review/index.html`. The dense/teacher pairs are the first gallery section, one pair per scene.
+This runs the full test suite, checks both baselines, renders every golden scene on GPU, CPU, dense v0 (256³), and the Phase 4 brickmap (64³ bricks / 448³ effective), captures all debug views, copies the curated images, and writes a browser-viewable `review/index.html`. The dense/teacher and brickmap/teacher pair galleries are the first sections, one pair per scene.
 
-The scene list is discovered from `sdf-cli --list-scenes`; new golden scenes are picked up automatically. When a new render backend lands (e.g. the Phase 4 brickmap), add it to the pair section in `scripts/review.sh` so the manual review stays current. The `review/` folder is git-ignored. Requires macOS `sips` and a Metal adapter.
+The scene list is discovered from `sdf-cli --list-scenes`; new golden scenes are picked up automatically. When a new render backend lands, add it to the pair section in `scripts/review.sh` so the manual review stays current. The `review/` folder is git-ignored. Requires macOS `sips` and a Metal adapter.
 
 ### Verification resolution policy
 
@@ -175,7 +180,7 @@ The UI snapshot is **documentation only**. Verification never compares UI frames
 
 - **CPU:** `sdf-cli` / `sdf_core::render` writes a pure RGB PPM. No egui, no window.
 - **GPU:** `sdf-cli --backend gpu` renders to an offscreen `rgba8unorm` texture and reads it back. No UI.
-- **Parity:** `sdf-gpu/tests/teacher.rs` compares CPU and Metal GPU RGB images and G-buffers across the twenty-three golden scenes; it hard-fails if no Metal adapter is available.
+- **Parity:** `sdf-gpu/tests/teacher.rs` compares CPU and Metal GPU RGB images and G-buffers across the twenty-four golden scenes; it hard-fails if no Metal adapter is available.
 - The app’s `Save UI snapshot` path is deliberately separate and is not used by the harness.
 
 ## Layout
@@ -202,7 +207,7 @@ The tape is uploaded as an array of `{op, dst, a, b, imm}` records plus a consta
 
 ### Golden scenes
 
-Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and render on CPU. `sdf-gpu/tests/teacher.rs` renders each on CPU and GPU and compares RGB images and G-buffers.
+Twenty-four scenes in `sdf-core/src/golden.rs`; all validate, compile, and render on CPU. `sdf-gpu/tests/teacher.rs` renders each on CPU and GPU and compares RGB images and G-buffers.
 
 ### Portability guardrails
 
@@ -215,10 +220,10 @@ Twenty-three scenes in `sdf-core/src/golden.rs`; all validate, compile, and rend
 | Phase | Status |
 |---|---|
 | 0 — core, CPU reference, app shell | ✅ |
-| 1 — GPU teacher, debug views, 23 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
+| 1 — GPU teacher, debug views, 24 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
 | 3 — dense grid v0 | ✅ |
-| 4 — brickmap core | next |
+| 4 — brickmap core | ✅ pruned-tape bake+trace, interval planner, contract tests, parity 49.8–81.9 dB; union-seam normal polish deferred |
 | 5 — incremental updates | pending |
 | 6 — complex CSG scaling | pending |
 | 7 — lighting/materials/shadows/AO parity | pending |
@@ -269,11 +274,33 @@ Full sweep data: [`harness/perf/dense_v0.json`](harness/perf/dense_v0.json). Qua
 
 **Conclusion:** dense v0 is a useful baseline for compact scenes at 256³–384³, but it exceeds the memory budget at 512³ and collapses on complex CSG. That is the crossover point that motivates the Phase 4 brickmap.
 
-**Correctness notes:** scene bounds expand once by the maximum blend radius, so nested smooth unions no longer accumulate `k`; dense traversal uses `1 / Lipschitz` step scaling and validates grid hits with a bisection refine. These are required to keep the Menger seams and thin torus rings stable.
+**Correctness notes:** scene bounds expand once by the maximum blend radius, so nested smooth unions no longer accumulate `k`; dense traversal uses `1 / Lipschitz` step scaling and validates grid hits with a bisection refine. These are required to keep thin torus rings stable.
 
-## Next: Phase 4
+**Menger seam experiment:** `menger_cut` is the same level-2 pattern built as one large cube minus overshooting removed cells, instead of a union of 400 surviving cubes. It renders cleanly in both the teacher and brickmap; the union `menger2` scene still shows a faint 9×9 crease. This isolates the residual crease to the union-of-cubes SDF seam rather than the brickmap traversal.
 
-Brickmap core: 8³ bricks / 7³ cells, a 3D atlas, tight brick AABBs, and an AABB tree, with exact tape refinement at hits. Target: ≈448³ effective, under 512 MB, and faster than dense on high-resolution and complex scenes.
+## Phase 4 — brickmap core (complete)
+
+Implemented: 8³ bricks / 7³ cells, a 512³ R8 atlas staged through a 128 MiB buffer, compact brick slots, a hierarchical interval-descent planner, per-brick **value-exact pruned tapes** (deduplicated, used by both the bake and the exact refinement), exact tape refinement, the `--backend brickmap` CLI path, golden-scene parity tests, trace counters, and teacher-vs-brickmap review pairs.
+
+Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md) §5.3b. The current traversal is the documented DDA fallback: the fixed 4³ tree is built and tested, but its 64-way child tests measured slower than DDA.
+
+**Pruning contract.** A brick gets a pruned tape only if the scene's interval over that cell encloses zero, and the tape is a value-exact rewrite of the scene over `brick ± 5 voxels` (`PRUNE_MARGIN_H = TRACE_SCAN_H + 1`). The scan window reaches the shader as a uniform, so the pruner and the tracer cannot drift; `crates/sdf-core/tests/brickmap_contract.rs` pins the contract, and `crates/sdf-gpu/tests/brickmap.rs` rejects a literal scan window in the shader. Because the tapes are value-exact, the **bake** uses them too — smooth CSG and hard differences no longer need the global tape.
+
+**Parity (160×120, all 24 golden scenes):** PSNR 49.8–81.9 dB, hit IoU ≥ 0.9990, depth p95 ≤ 0.0004, normal p95 ≤ 0.17°. The GPU parity gate enforces PSNR > 45 dB and IoU > 0.995.
+
+**Memory:** 151–210 MiB persistent, 285–344 MiB peak. The per-brick tape corpus is capped at 6M instructions (~120 MiB) with a global-tape fallback; no golden scene hits the cap.
+
+**Performance capture conditions:** numbers are only comparable within one power state — Apple Silicon clocks down on battery by up to ~6% on these kernels. `brickmap_measure` records the conditions in `harness/perf/brickmap_v0.json` from `SDF_PERF_NOTES`; the committed run was captured on battery. The pre-fix comparison in [the research note](docs/brickmap-phase4-research.md) is a same-session A/B for that reason.
+
+**1280×720 build / render:** `csg` 35 / 35 ms, `smooth_blob` 25 / 33 ms, `smooth_maze` 47 / 44 ms, `helix_tower` 33 / 79 ms, `trefoil_knot` 125 / 255 ms, `orb_cluster` 364 / 340 ms, `menger2` 258 / 74 ms, `menger_cut` 276 / 69 ms. Compare the pre-fix checkpoint: `menger2` build was 1.63 s and `menger_cut` was 13.3 s build / 8.6 s render.
+
+**Trace counters.** `read_counters()` reports bricks, bracket scans, near-hit scans and coverage scans per ray. For `menger2` that is ~14 exact-tape scan samples per ray against ~13 exact-tape evaluations per hit, so the remaining render cost is split between the correction nets and the hit refinement; the counters themselves cost < 3%.
+
+The camera-level exact fallback stays **removed**: the brickmap resolves hits through its own candidate/refinement path.
+
+**Known deferred issue — union-seam normals:** `menger2` still has sparse bright/dark pixels at the 9×9 union seams. The harness compares normal maps, but its p95 and RGB PSNR hide sub-5% outliers. `menger_cut` (single cube minus holes) is the diagnostic that isolates the union seam.
+
+**Remaining performance gap:** compact scenes are still ~2.5× slower to render than dense-256, and value-exact tapes cost `menger2`/`smooth_maze` roughly 40% more render time than the old sign-culled tapes. Next levers: gate or cheapen the surface-brick coverage scan, then evaluate a dual tape (sign-pruned for the trace, value-exact for the bake).
 
 ## License
 

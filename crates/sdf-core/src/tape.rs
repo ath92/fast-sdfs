@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use crate::error::{CompileError, SceneError, TapeError};
+use crate::interval::Interval;
 use crate::math::{Mat4, Vec3};
 use crate::ops::{smooth_max, smooth_min};
 use crate::primitive::Primitive;
@@ -127,6 +128,54 @@ impl Tape {
             }
         }
 
+        regs[self.output as usize]
+    }
+
+    /// Evaluate the tape over the given input box. The returned interval is a
+    /// conservative enclosure of every point evaluation in the box.
+    pub fn eval_interval(&self, bounds: [Interval; 3]) -> Interval {
+        let mut regs = vec![Interval::point(0.0); self.registers as usize];
+        self.eval_interval_into(bounds, &mut regs)
+    }
+
+    /// Evaluate the tape over the given input box into a caller-provided
+    /// scratch buffer. `regs.len()` must be at least [`Tape::register_count`].
+    ///
+    /// The brickmap planner prunes hundreds of thousands of bricks and reuses
+    /// one buffer instead of allocating per query.
+    pub fn eval_interval_into(&self, bounds: [Interval; 3], regs: &mut [Interval]) -> Interval {
+        debug_assert!(regs.len() >= self.registers as usize);
+        for ins in &self.instrs {
+            let a = || regs[ins.a as usize];
+            let b = || regs[ins.b as usize];
+            let value = match ins.op {
+                Op::InputX => bounds[0],
+                Op::InputY => bounds[1],
+                Op::InputZ => bounds[2],
+                Op::Const => Interval::point(self.constants[ins.imm as usize]),
+                Op::Add => a().add(b()),
+                Op::Sub => a().sub(b()),
+                Op::Mul => a().mul(b()),
+                Op::Div => a().div(b()),
+                Op::Neg => a().neg(),
+                Op::Abs => a().abs(),
+                Op::Sqrt => a().sqrt(),
+                Op::Square => a().square(),
+                Op::Min => Interval::new(a().lo.min(b().lo), a().hi.min(b().hi)),
+                Op::Max => Interval::new(a().lo.max(b().lo), a().hi.max(b().hi)),
+                Op::SmoothMin => {
+                    let k = self.constants[ins.imm as usize];
+                    Interval::new(smooth_min(a().lo, b().lo, k), smooth_min(a().hi, b().hi, k))
+                }
+                Op::SmoothMax => {
+                    let k = self.constants[ins.imm as usize];
+                    Interval::new(smooth_max(a().lo, b().lo, k), smooth_max(a().hi, b().hi, k))
+                }
+                Op::Copy => a(),
+                Op::Floor => Interval::new(a().lo.floor(), a().hi.floor()),
+            };
+            regs[ins.dst as usize] = value;
+        }
         regs[self.output as usize]
     }
 

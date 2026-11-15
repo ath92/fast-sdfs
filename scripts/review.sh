@@ -30,7 +30,7 @@ case "$REVIEW" in
 esac
 
 rm -rf -- "$REVIEW"
-mkdir -p "$REVIEW"/{logs,data,golden/gpu,golden/cpu,golden/dense,debug,curated,raw/gpu,raw/cpu,raw/debug,raw/dense}
+mkdir -p "$REVIEW"/{logs,data,golden/gpu,golden/cpu,golden/dense,golden/brickmap,debug,curated,raw/gpu,raw/cpu,raw/debug,raw/dense,raw/brickmap}
 LOG="$REVIEW/logs"
 FAIL=0
 
@@ -102,10 +102,21 @@ for scene in $SCENES; do
     echo "failed: dense $scene" >>"$LOG/render.txt"
     FAIL=1
   fi
+
+  ppm="$REVIEW/raw/brickmap/$scene.ppm"
+  png="$REVIEW/golden/brickmap/$scene.png"
+  echo "render brickmap $scene" >>"$LOG/render.txt"
+  if "$BIN" --scene "golden:$scene" --backend brickmap --bricks 64 \
+    --width 640 --height 480 --out "$ppm" >>"$LOG/render.txt" 2>&1; then
+    ppm_to_png "$ppm" "$png" || FAIL=1
+  else
+    echo "failed: brickmap $scene" >>"$LOG/render.txt"
+    FAIL=1
+  fi
 done
 
 for scene in $SCENES; do
-  if [[ ! -f "$REVIEW/golden/gpu/$scene.png" || ! -f "$REVIEW/golden/dense/$scene.png" ]]; then
+  if [[ ! -f "$REVIEW/golden/gpu/$scene.png" || ! -f "$REVIEW/golden/dense/$scene.png" || ! -f "$REVIEW/golden/brickmap/$scene.png" ]]; then
     echo "missing pair: $scene" >&2
     FAIL=1
   fi
@@ -149,6 +160,29 @@ pair_gallery() {
     echo "<div class=\"pair-row\">"
     echo "<figure><a href=\"$teacher_rel\"><img src=\"$teacher_rel\" loading=\"lazy\"></a><figcaption>teacher</figcaption></figure>"
     echo "<figure><a href=\"$dense_rel\"><img src=\"$dense_rel\" loading=\"lazy\"></a><figcaption>dense ${grid}³</figcaption></figure>"
+    echo "</div>"
+    echo "</div>"
+  done
+  echo "</div>"
+}
+
+brickmap_pair_gallery() {
+  echo "<h2>Golden scenes — teacher vs brickmap</h2>"
+  echo "<p>Brickmap: 64³ top-level bricks = 448³ effective cells, 8³ samples per brick.</p>"
+  echo "<div class=\"pairs\">"
+  for teacher in "$REVIEW/golden/gpu"/*.png; do
+    [[ -e "$teacher" ]] || continue
+    local scene
+    scene="$(basename "$teacher" .png)"
+    local brickmap="$REVIEW/golden/brickmap/$scene.png"
+    [[ -e "$brickmap" ]] || continue
+    local teacher_rel="${teacher#"$REVIEW/"}"
+    local brickmap_rel="${brickmap#"$REVIEW/"}"
+    echo "<div class=\"pair\">"
+    echo "<div class=\"pair-title\">$scene</div>"
+    echo "<div class=\"pair-row\">"
+    echo "<figure><a href=\"$teacher_rel\"><img src=\"$teacher_rel\" loading=\"lazy\"></a><figcaption>teacher</figcaption></figure>"
+    echo "<figure><a href=\"$brickmap_rel\"><img src=\"$brickmap_rel\" loading=\"lazy\"></a><figcaption>brickmap</figcaption></figure>"
     echo "</div>"
     echo "</div>"
   done
@@ -215,8 +249,10 @@ HTML
   fi
   echo "</div>"
   pair_gallery
+  brickmap_pair_gallery
   gallery "Golden scenes — GPU teacher" "$REVIEW/golden/gpu"
   gallery "Golden scenes — CPU reference" "$REVIEW/golden/cpu"
+  gallery "Golden scenes — brickmap" "$REVIEW/golden/brickmap"
   gallery "Debug views — repeat_lattice" "$REVIEW/debug"
   gallery "Curated documentation images" "$REVIEW/curated"
   cat <<'HTML'

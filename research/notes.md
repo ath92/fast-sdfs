@@ -188,11 +188,46 @@ Why it matters: IA is the right tool for **proving a brick empty** or handling �
 - **SDF brickmap** (this project): a sparse 3D grid of bricks, each holding 8³ signed-distance samples; a brick map (indirection texture) maps grid cells to brick IDs; an AABB tree accelerates traversal.
 - **RenderMan brick map**: a point-based 3D texture cache (Christensen & Batali, 2004), unrelated to SDF bricks. Avoid confusing the two in code/comments.
 - **Brick / brixel**: a brick is the 8³ block; a brixel is one stored distance sample (Brixelizer terminology).
-- **Cascade / clipmap**: nested grids with increasing voxel size, centered on the camera/focus, used to cover large worlds with bounded memory.
+- **Cascade / clipmap**: nested grids with increasing voxel size, centered on the camera/focus, used to cover large worlds with bounded memory. The geometry-clipmap form (Losasso & Hoppe 2004, cited but not named in the Turitzin video) doubles each level in all dimensions and follows the focus, keeping on-screen cell size constant; §10.
 
 ---
 
-## 10. Numbers to keep in mind
+## 10. Mike Turitzin — dynamic SDF game engine (video, 2026)
+
+Sources:
+
+- Video, "I'm making a game engine based on dynamic signed distance fields (SDFs)", 19:00, 2026-01-06: <https://www.youtube.com/watch?v=il-TXbn5iMA>
+- Full transcript captured in this repo: [`turitzin-dynamic-sdf-engine-video.md`](turitzin-dynamic-sdf-engine-video.md) (auto-captions, timestamped, ASR glossary included)
+- Written coverage: <https://80.lv/articles/custom-dynamic-sdf-based-game-engine> · HN thread: <https://news.ycombinator.com/item?id=46539478>
+
+What it is: a solo game engine whose entire world is a dynamically editable SDF, running with clipmap LOD and incremental brick updates. It reaches the same target architecture as this plan, but from the Dreams lineage rather than from Brixelizer.
+
+Key details:
+
+- **Bricks are 8³** ("inspired by Dreams, works well"), allocated only for cells containing the surface, and stored in a large **texture atlas**. He describes the brick map's pointer grid as a trivial cost next to the atlas — the same qualitative point as §5.2 here, where a 1 MB pointer grid sits next to a 128 MB atlas.
+- **One byte per distance**, clamped to ±half the cell diagonal, on the explicit argument that only the surface matters.
+- **Clipmap LOD** replaces the single brick grid: nested grids where each level is **2× the previous in all dimensions**, all centered on the player and following movement, so a brick's on-screen size stays roughly constant regardless of distance. Measured pitch: a ~2.5 km draw distance at near-player resolution would need **>2×10¹³ cells** dense versus **~2×10⁷** with clipmaps, roughly 10⁷× less memory.
+- **No mesh for rendering.** He optimizes for the cost of *regenerating* geometry, not drawing it: a mesh is cheap to draw but expensive to rebuild at fidelity, and the trilinear brick field reconstructs curved, complex-topology surfaces, which lets the grid resolution stay low.
+- **Marching cubes is used, but only for physics**: collision meshes generated on CPU threads, chunked into Jolt, deliberately coarse. SDF-native collision was rejected as too hard without engine support.
+- **One AABB tree over SDF edits**, shared between CPU and GPU, does three jobs: raycast candidate narrowing, per-point evaluation culling, and deciding which bricks to re-evaluate after an edit. A debug mode colors the bricks regenerated each frame; he notes the vast majority of the world is reused.
+- Incremental regeneration is, in his words, **not mathematically correct** for reasons he declines to go into, but "works well enough" for the interactions his engine allows.
+- Terrain is a sequence of SDF edits rather than a heightfield, built progressively from noise octaves (attributed to Inigo Quilez), and fully 3D.
+- Edits can **volumetrically stamp material** (digging reveals ore deposits). The video does not say whether that is per-voxel material IDs or per-brick attribution, but either way it is the Dreams-style volume material cost that §3.4 item 1 deliberately avoids by shading material from the tape at the hit.
+
+Why it matters: independent, shipping confirmation that 8³ bricks + R8 atlas + clipmaps + incremental brick rebuild + a shared edit BVH compose into a working engine — essentially §5.2–§5.7 and §6.1–§6.2 of the plan, plus the v3 cascade step. It is also the one source in these notes with an **order-of-magnitude figure for why cascades are necessary** (10⁷× at 2.5 km), where §3.3 currently asserts the need without a magnitude. "Mesh for physics, never for rendering" is a sharper statement of §2.4 than the plan makes today.
+
+Caveat — what he does *not* have, and why this is not a benchmark:
+
+- **No exact refinement at the hit.** He shades the interpolated field, which is why the video shows corner wobble on a coarse grid and calls it expected. The plan's §5.5 exists precisely to remove that class of artifact.
+- **No thin-feature story**: no conservative candidate marking, no `UNCERTAIN` bricks, no interval proofs. This is §5.6 here, and it is the largest correctness gap in his system.
+- **No traversal or frame-time numbers**, no fast-path-vs-dense comparison. The video is an architecture witness, not a performance reference, so it does not settle the tree-vs-DDA question (`docs/brickmap-design.md` §7.0, open decision #2).
+- **No per-brick pruned tapes or active primitive lists** are described, so his primitive ceiling in the 10k–100k range is unstated (the plan's §5.3 v2).
+- He **accepts** the incremental-update approximation; this plan tests it instead (§6.4).
+- **Scope differs**: a game with open-world draw distance, physics, terrain, and gameplay versus a 1–100 m object-scale modeling renderer. Only the rendering architecture transfers.
+
+---
+
+## 11. Numbers to keep in mind
 
 | Quantity | Value | Source |
 |---|---|---|
@@ -206,5 +241,7 @@ Why it matters: IA is the right tool for **proving a brick empty** or handling �
 | Tight-box win | 20–31% frame time | EG 2023 |
 | UE5 per-mesh SDF | 128³, 8 MB | UE5 docs |
 | Fidget 1024³ raster | 23.6 ms, M1 Max | Fidget README |
+| Turitzin brick | 8³, one byte per distance, ±half cell diagonal | video 08:00–10:06 |
+| Turitzin clipmap cells at 2.5 km | ~2×10⁷ used vs >2×10¹³ dense (~10⁷×) | video 12:43 |
 
 These are context, not targets. The plan’s targets are in §8.2.

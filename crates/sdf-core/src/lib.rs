@@ -12,9 +12,11 @@
 #![forbid(unsafe_code)]
 
 pub mod bench;
+pub mod brickmap;
 pub mod error;
 pub mod gbuffer;
 pub mod golden;
+pub mod interval;
 pub mod math;
 pub mod ops;
 pub mod presets;
@@ -24,9 +26,15 @@ pub mod scene;
 pub mod tape;
 
 pub use bench::thousand_spheres;
+pub use brickmap::{
+    BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickTree, BrickTreeNode, BrickmapBuild,
+    BrickmapError, DeduplicatedPrunedTapes, EMPTY_SLOT, NODE_LEAF, PRUNE_MARGIN_H, TRACE_SCAN_H,
+    TREE_BRANCH, TREE_NODE_COUNT, build_brickmap, build_tree, plan_brickmap, prune_value_exact,
+};
 pub use error::{CompileError, SceneError, TapeError};
 pub use gbuffer::GBuffer;
 pub use golden::{GOLDEN_COUNT, golden_scenes};
+pub use interval::Interval;
 pub use math::{Aabb, Mat4, Quat, Ray, Transform, Vec3};
 pub use presets::Preset;
 pub use primitive::Primitive;

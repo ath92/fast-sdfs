@@ -10,12 +10,14 @@ use sdf_core::{Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile
 
 pub const MAX_REGS: u32 = 128;
 
+mod brickmap;
 mod dense;
+pub use brickmap::{BrickmapConfig, BrickmapRenderer, BrickmapStats};
 pub use dense::DenseRenderer;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct GpuInstr {
+pub(crate) struct GpuInstr {
     op: u32,
     dst: u32,
     a: u32,

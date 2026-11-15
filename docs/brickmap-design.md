@@ -1,0 +1,748 @@
+# Brickmap design — Phase 4
+
+**Status:** proposed, 2026-11-14  
+**Scope:** single-cascade sparse brickmap for the Phase 4 renderer  
+**Baseline:** dense v0 in [`crates/sdf-gpu/src/dense.rs`](../crates/sdf-gpu/src/dense.rs)
+
+This document turns the Phase 4 outline in [`PLAN.md`](../PLAN.md#L929-L934) into an implementation-ready design. It covers the chosen data layout, memory budget, build path, traversal, exact refinement, failure behaviour, and acceptance tests.
+
+## 0. Decision summary
+
+| Decision | Phase 4 choice |
+|---|---|
+| Cascade | One cascade |
+| Brick grid `G` | **64** (fixed for Phase 4; effective 448³) |
+| Brick samples / cells | **8³ samples / 7³ cells** |
+| Atlas | **512³ `r8unorm`**, 64³ brick slots |
+| Atlas write path | 128 MiB packed storage buffer → `copy_buffer_to_texture` |
+| Brick format | Per-brick R8 scale/bias, exact refine |
+| Cell → brick | `brick_map`, 64³ `r32uint` sampled texture, `0xFFFF_FFFF` empty |
+| Brick metadata | 32 B: tight AABB, scale, flags |
+| Hierarchy | Fixed 4³ tree built; DDA traversal selected after measurement |
+| Rebuild | Full rebuild, synchronous publish |
+| Refinement | Tape bisection, outside-biased, false hits rejected |
+
+The main open choices are the fixed 4³ tree vs a binary BVH, the atlas staging path vs direct buffer sampling, and the tight-AABB policy. Their defaults and fallbacks are in §14.
+
+---
+
+## 1. Goals
+
+- Replace the dense 3D texture with a sparse **8³-sample brickmap**.
+- Hit **≈448³ effective resolution** with a single cascade:
+  - 8³ samples per brick
+  - 7³ cells per brick
+  - 64³ brick cells
+  - `7 × 64 = 448` cells per axis
+- Keep **peak acceleration-structure memory under 512 MB**.
+- Be **faster than dense** on high-resolution or large scenes by skipping empty bricks.
+- Reuse the exact tape refinement already validated in dense v0.
+- Produce teacher-comparable G-buffers and add brickmap images to the manual review bundle.
+
+## 2. Non-goals for Phase 4
+
+- Incremental rebuilds and dirty-region updates — Phase 5.
+- ~~Per-brick active primitive lists or pruned tapes~~ — **in Phase 4 now**: every brick carries a value-exact pruned tape (see §5.5).
+- Per-path blend margins — Phase 6.
+- 10k/100k-primitive scenes — Phase 6.
+- Multiple cascades / large-world LOD.
+- Material baking or new shading models — Phase 7.
+- Hardware ray tracing.
+
+Phase 4 is a **correctness and baseline** milestone, not the final complex-CSG renderer.
+
+---
+
+## 3. Chosen layout
+
+### 3.1 Terms
+
+| Term | Meaning |
+|---|---|
+| `G` | Top-level brick-grid size per axis; default **64** |
+| cell | One top-level brick slot, world size `7h` |
+| brick | 8³ stored samples covering 7³ cells |
+| `h` | World-space cell size; `h = side / (7G)` |
+| slot | Compact brick allocation index; also the atlas slot |
+| atlas | 512³ `r8unorm` 3D texture holding 64³ bricks |
+
+With `G = 64`:
+
+- Effective resolution: `7G = 448`
+- Brick cells: `G³ = 262,144`
+- Samples per brick: `8³ = 512`
+- Sample capacity: `64³ × 8³ = 512³`
+
+### 3.2 World-space mapping
+
+The bake domain is a cube with the same convention as dense v0:
+
+```text
+side   = max(scene_aabb.size()) * 1.05
+center = scene_aabb.center()
+grid_min = center - side / 2
+h      = side / (7 * G)
+```
+
+For a top-level cell `(cx, cy, cz)`:
+
+```text
+cell_origin = grid_min + (cx, cy, cz) * 7h
+brick_aabb  = [cell_origin, cell_origin + 7h]
+sample(i,j,k) = cell_origin + (i,j,k) * h     // i,j,k in 0..8
+```
+
+Brick samples include both boundaries. Adjacent bricks **duplicate** the shared boundary samples, so a sample lookup never needs values from another brick.
+
+### 3.3 Why this shape
+
+- 8³ samples / 7³ cells is the JCGT/Dreams pattern used in the plan.
+- A single 512³ atlas fits WebGPU’s default 2048 maximum 3D texture dimension.
+- 448³ is “512³-class” without requiring a larger atlas.
+- The cube domain keeps the traversal math identical to dense v0 and simplifies the first implementation.
+- `G = 64` is the largest power-of-four brick grid that fits one 64³-slot atlas. `G = 74` would give 518³ effective, but needs 405,224 slots, more than the 262,144 available.
+
+**Memory nuance:** a dense 448³ R8 grid is only ~90 MB. At this resolution the brickmap is not primarily a memory win; the 128 MB atlas is a fixed reservation. Its advantages are **empty-space skipping, tight leaf boxes, local updates in Phase 5, and scaling to cascades in Phase 6**. That is why dense v0 remains the baseline and the brickmap must prove itself on performance, not just bytes.
+
+### 3.4 Alternatives considered
+
+| Option | Decision |
+|---|---|
+| Dense 448³ R8 | ~90 MB and simpler, but no empty-space skip or update locality; keep as the measured baseline |
+| R32F atlas | 512 MiB before metadata; over budget |
+| R16F atlas | Not a storage format; staged path would peak above 512 MiB |
+| 2D-slice atlas | Viable fallback if 3D binding/copy limits bite; more complex addressing |
+| Binary BVH | Fallback if the fixed 4³ tree’s child tests dominate; same atlas/metadata |
+| Hardware ray tracing | Out of scope and not portable |
+
+---
+
+## 4. GPU resources
+
+| Resource | Format / size | Persistent size | Purpose |
+|---|---|---:|---|
+| `brick_map` | 3D `r32uint` sampled texture, `G³` = 64³ | **1 MiB** | cell → slot, or `0xFFFF_FFFF` |
+| `brick_atlas` | 3D `r8unorm`, 512³ | **128 MiB** | 64³ bricks × 8³ samples |
+| `brick_meta` | storage buffer, 32 B/slot | **8 MiB** | tight AABB, scale, flags |
+| `brick_cells` | storage buffer, `u32`/slot | **1 MiB** | slot → cell, for bake/debug |
+| `brick_tree` | storage buffer, 48 B/node | **≈0.2 MiB** | fixed 4³ hierarchy |
+| tape / scene | existing buffers | KB–MB | bake + exact refine |
+
+**Persistent total:** ≈ **138 MiB** plus tape/scene.
+
+**Transient bake buffer:** a packed R8 staging buffer of **128 MiB**. Peak during bake is therefore ≈ **266 MiB**, still under 512 MB.
+
+### 4.1 Why R8 needs a staging buffer
+
+`r8unorm` is a valid **sampled** texture format but is **not a storage texture format** in WebGPU. The alternatives are worse:
+
+- `r32float` storage atlas: 512³ × 4 B = **512 MiB**, before metadata — over budget.
+- `rgba8unorm` storage atlas: also **512 MiB**.
+- `r16float` is not a storage format either.
+- `rgba16float` storage atlas: **1 GiB**.
+
+Therefore Phase 4 bakes into a **128 MiB packed storage buffer**, then copies it into the sampled `r8unorm` 3D texture. The staging buffer is dropped after the copy.
+
+```text
+bake shader ──> atlas_staging (128 MiB, u32-packed R8)
+                     │ copy_buffer_to_texture
+                     ▼
+              brick_atlas (512³ r8unorm)
+```
+
+**Risk:** 128 MiB is exactly the default `maxStorageBufferBindingSize`. If a device rejects the binding, split it into two 64 MiB buffers or fall back to sampling directly from the packed buffer. Record which path ran in the build report.
+
+### 4.2 R8 quantization
+
+Each brick stores its own scale, so quantization adapts to the local SDF range:
+
+```text
+scale = max(2 * max(|min|, |max|), 1e-4)
+q     = clamp(d / scale + 0.5, 0, 1)
+d'    = (q - 0.5) * scale
+```
+
+- 0.5 represents zero.
+- Quantization step is `scale / 255`.
+- Exact tape refinement absorbs the quantization error near hits.
+- `brick_meta.scale` is written from the bake workgroup's shared min/max reduction.
+
+R16F remains a debug/precision option only. It would need the same staging path at 256 MiB, making the peak 512+ MiB; it is not part of the Phase 4 acceptance configuration.
+
+### 4.3 Atlas layout
+
+A compact slot `s` maps to atlas coordinates:
+
+```text
+slice_x = (s      ) % 64
+slice_y = (s /  64) % 64
+slice_z = (s / 4096)
+```
+
+Brick sample `(i,j,k)` lives at:
+
+```text
+atlas(sample) = (slice_x*8 + i, slice_y*8 + j, slice_z*8 + k)
+```
+
+Empty cells have no slot and are not sampled. Empty atlas slots may contain 0.5 (zero) and are never referenced.
+
+---
+
+## 5. Metadata and tree
+
+### 5.1 `brick_meta`
+
+```wgsl
+struct BrickMeta {
+    aabb_min: vec3<f32>,   // offset  0, 12 B
+    scale: f32,            // offset 12,  4 B
+    aabb_max: vec3<f32>,   // offset 16, 12 B
+    flags: u32,            // offset 28,  4 B
+}                           // 32 B, align 16
+```
+
+The scalar is placed between the two `vec3` fields deliberately: this gives a 32-byte WGSL struct. Do not reorder these fields without updating the Rust `#[repr(C)]` mirror and the array stride.
+
+The slot is the brick ID; no separate atlas-offset field is needed.
+
+Flags:
+
+| Flag | Meaning |
+|---|---|
+| `SURFACE` | Samples contain a sign change |
+| `UNCERTAIN` | No sign change, but the brick is a conservative candidate |
+| `EXACT_ONLY` | Reserved for future non-bakeable operations |
+
+A brick is **never freed just because all samples are positive**. Thin features can sit between samples; that is exactly the `UNCERTAIN` case from PLAN §5.6.
+
+### 5.2 Tight AABBs
+
+- Start with the full `7h` brick AABB for tree construction.
+- After sampling, compute the AABB of cells with a sign change (or `|d| < h`).
+- Expand that box by one cell `h`.
+- If the brick is `UNCERTAIN`, keep the full brick AABB.
+- Leaf traversal tests the tight AABB; tree-internal AABBs may stay conservative in Phase 4.
+
+A later tree rebuild can consume the tight boxes for the 20–31% traversal win noted in the plan.
+
+### 5.3 Fixed 4³ AABB tree
+
+The tree builder remains in the CPU planner, but the first GPU traversal uses the DDA fallback in §7.0. The 64-way child test was slower than DDA on the compact golden scenes; the tree is retained for a future binary-BVH/tree experiment.
+
+Built for Phase 4:
+
+- 3 internal levels over a 64³ brick grid.
+- Root covers 64³ cells.
+- Level 1: 64 nodes, each covering 16³ cells.
+- Level 2: 4,096 nodes, each covering 4³ cells; its 64 children are brick cells.
+- Total internal nodes: `1 + 64 + 4096 = 4,161`.
+- Node size: 48 B → **≈200 KiB**.
+
+```wgsl
+struct BrickNode {
+    aabb_min: vec4<f32>,   // 16 B; w is unused
+    aabb_max: vec4<f32>,   // 16 B; w is unused
+    child_or_cell: u32,    //  4 B: first child node, or base cell at level 2
+    flags: u32,            //  4 B
+    mask_lo: u32,          //  4 B: leaf occupancy bits 0..31
+    mask_hi: u32,          //  4 B: leaf occupancy bits 32..63
+}                           // 48 B, align 16
+```
+
+The AABBs use `vec4` here so the WGSL and Rust layouts match without hidden padding. The extra 8 bytes per node are negligible at 4,161 nodes.
+
+- At levels 0/1, `child_or_cell` is the first child node index.
+- At level 2, it is the base linear cell index; `cell_mask` marks which of the 64 cells have slots.
+- A leaf child lookup is `brick_map[base + bit]`.
+
+The fixed tree is cheap to build and has a tiny memory footprint. If traversal counters show too many child tests, the fallback is a binary BVH over allocated bricks; that can be swapped without changing the atlas or metadata.
+
+### 5.3b Per-brick pruned tapes and the pruning contract
+
+Every allocated brick stores a pointer to a pruned tape, compiled once per unique
+pruned CSG tree and shared between bricks (`build_brickmap` →
+`DeduplicatedPrunedTapes`). The bake and the trace both use it, so the contract has
+to hold for both:
+
+```
+E = brick_aabb.expand(PRUNE_MARGIN_H * h)
+PRUNE_MARGIN_H = TRACE_SCAN_H + 1 = 5 voxels
+for all p in E:  pruned(p) == global(p)          (value-exact)
+```
+
+* `TRACE_SCAN_H` (4) is how far the tracer scans outside a brick for a surface the
+  R8 field under-resolved. It is passed to the shader as `params.step_scale.y`;
+  `brickmap_trace.wgsl` must not contain a literal scan window (there is a test).
+* The extra voxel covers f32 drift between the planner's f64 intervals and the
+  shader's f32 evaluation.
+* Value exactness (rather than the weaker sign preservation the tracer needs) is what
+  makes the **pruned bake** legal: the 8³ lattice samples of a pruned tape are
+  identical to the global tape's.
+
+Pruning removes a `min`/`max` operand only when interval dominance proves it can
+never be selected over `E` (`a.lo - b.hi >= k` for a smooth union, `a.lo + b.lo >= k`
+for a smooth difference, and the hard min/max duals). It never removes an operand
+merely because it is positive, and it recurses through `Offset`/`Shell` by value
+(not by sign: `offset(f, d)` has a surface wherever `f == d`).
+
+The planner walks the 64³ grid hierarchically, classifies each block by interval,
+and descends only into blocks whose interval encloses zero, carrying the pruned tree
+down. A cell becomes a brick only that way, so empty bricks are never allocated and
+never handed a tape. `MAX_TAPE_INSTRUCTIONS` (6M instructions ≈ 120 MiB) bounds the
+corpus; past it the scene falls back to one global tape (`BrickPlan::tape_budget_exceeded`).
+
+`crates/sdf-core/tests/brickmap_contract.rs` is the acceptance test for this section.
+
+### 5.4 Traversal stack
+
+A 64-way node can produce up to 64 child hits. With three levels, a fixed stack of **256** entries is sufficient. Children are sorted by ray-entry distance before traversal so the nearest brick is tested first.
+
+---
+
+## 6. Build pipeline
+
+Phase 4 does a **full rebuild** on every scene change.
+
+### 6.1 Candidate marking (CPU)
+
+1. Collect world-space AABBs for primitives/subtrees.
+2. Expand each by the global maximum blend radius (plus shell/offset margins already included in `Node::aabb()`).
+3. Convert each AABB to an inclusive cell range:
+   ```text
+   c0 = floor((aabb.min - grid_min) / 7h)
+   c1 = ceil ((aabb.max - grid_min) / 7h)
+   ```
+4. Clamp to `0..G-1` and set bits in a `G³` bitset (32 KiB).
+5. Count candidates.
+
+**Surface filter:** the AABB pass is only a prefilter. Each rough cell evaluates the scene at its center and is kept if `|d| <= cell_size * max(1, scene.lipschitz())`. This removes the interior of large primitives; the AABB pass alone would make a sphere allocate almost the whole grid. Thin features remain covered by the conservative margin and `UNCERTAIN` handling.
+
+**Conservative rule:** marking every primitive AABB, including difference cutters, can over-mark. That is allowed. Under-marking produces holes and is not allowed.
+
+Phase 4 uses a single global blend margin. Per-path margins (only the blends on the path to a primitive) are a Phase 6 refinement.
+
+### 6.2 Allocation
+
+Walk cells in `z, y, x` order; assign compact slots in that order:
+
+```text
+slot = next_slot++
+brick_map[cell] = slot
+brick_cells[slot] = cell
+```
+
+- `0xFFFF_FFFF` means empty in `brick_map`.
+- Deterministic order makes hashes and baselines stable.
+- Capacity is **262,144 slots**.
+- If candidates exceed capacity, **fail the build** with `BrickCapacityExceeded`; do not silently drop bricks. The UI/debug report must show the candidate count and the shortfall.
+
+### 6.3 GPU bake
+
+One workgroup per allocated brick.
+
+- Workgroup: `2 × 8 × 8 = 128` threads.
+- Shared memory: `array<f32, 512>` (2 KiB) for the brick's samples.
+- Each thread evaluates **4 samples along x**, one `u32` word after quantization.
+- Thread `(tx, ty, tz)` handles atlas sample coordinates:
+  ```text
+  x = slice_x*8 + tx*4 + 0..3
+  y = slice_y*8 + ty
+  z = slice_z*8 + tz
+  ```
+- Workgroup barrier; reduce min/max; compute `scale`.
+- Quantize the four samples and write one packed `u32` word to the staging buffer.
+- Thread 0 writes `brick_meta[slot]`: tight AABB (from the shared values), scale, flags.
+
+This avoids a 128 MB readback and a second full bake pass.
+
+### 6.4 Atlas upload
+
+```text
+copy_buffer_to_texture(
+  buffer = atlas_staging,
+  bytes_per_row = 512,
+  rows_per_image = 512,
+  depth = 512,
+  texture = brick_atlas
+)
+```
+
+512 is already 256-aligned, so no row padding is required. Drop `atlas_staging` after the copy and wait for the copy to complete before rendering.
+
+### 6.5 Tree build (CPU)
+
+The tree can be built from candidate cells and full brick AABBs without reading `brick_meta` back:
+
+1. Fill leaf masks from `brick_map != EMPTY`.
+2. Compute bottom-up node AABBs.
+3. Upload `brick_tree`.
+
+Tight leaf AABBs are already in `brick_meta`; the internal tree AABBs stay conservative. A later optimization can rebuild the tree from tight meta.
+
+### 6.6 Publish
+
+Phase 4 may do a full synchronous build:
+
+```text
+build → wait → swap resources → render
+```
+
+The resource swap must be atomic from the renderer's point of view. Phase 5 replaces this with double-buffered indirection and incremental updates.
+
+---
+
+## 7. Traversal
+
+### 7.0 Current traversal: DDA fallback
+
+The first Phase 4 renderer walks the 64³ `brick_map` with a standard Amanatides–Woo DDA, front-to-back:
+
+```text
+ray enters scene AABB
+cell = floor((p - grid_min) / cell_size)
+while cell is inside and t <= t_exit:
+    slot = brick_map[cell]
+    if slot != EMPTY:
+        meta = brick_meta[slot]
+        march the brick if its AABB is hit
+    advance to the next cell boundary
+```
+
+This was selected after measuring the fixed 4³ tree: the 64-way child tests cost more than the DDA on the compact golden scenes. The tree remains built and available for the binary-BVH experiment; the DDA path is the current correctness baseline.
+
+**No camera-level exact fallback:** an exact retrace from the camera was implemented temporarily to close seam misses, then removed. It turned the renderer into a two-path system whose worst case was the exact teacher trace. The production brickmap must resolve hits through its own candidate/refinement path; seam-normal and hit-placement fixes belong in that path.
+
+### 7.1 Top level (tree path, not currently selected)
+
+```text
+ray in world space
+root AABB test
+stack = [root]
+while stack not empty:
+    node = pop nearest
+    if node is leaf:
+        for each set bit in cell_mask:
+            cell = base + bit
+            slot = brick_map[cell]
+            if slot != EMPTY and ray hits brick_meta[slot].aabb:
+                march inside brick
+    else:
+        test 64 child AABBs; push hits sorted by entry distance
+```
+
+A ray can hit a brick without hitting the true surface; the brick march and exact refine decide.
+
+### 7.2 Inside a brick
+
+```text
+t = max(entry, t_min)
+while t < min(exit, t_max):
+    p = ray.origin + ray.dir * t
+    d = sample_brick_trilinear(p)
+    if abs(d) < eps:
+        hit = refine_exact(p, t)
+        if hit.valid: return hit
+        // false positive: continue
+    step = max(abs(d) * step_scale * 0.9, h * 0.25)
+    t += step
+```
+
+- `step_scale = 1 / scene.lipschitz()`.
+- The `0.9` safety factor accounts for trilinear overshoot.
+- Clamp to the brick exit; never interpolate across brick boundaries.
+- If a brick is `UNCERTAIN`, run an exact tape march from the brick entry (bounded iterations) before trusting the stored field. This covers thin features between samples; do not free the brick because all samples are positive or negative. The stored-field march is the fallback if the exact march does not converge.
+- Exact-tape scans outside the brick use `params.step_scale.y * h` (see §5.3b), never a literal.
+
+### 7.3 Exact refinement
+
+Reuse the dense-v0 bisection:
+
+1. Bracket `t0 ± 2h` along the ray.
+2. Evaluate the tape at both ends.
+3. Require a sign change from outside to inside.
+4. Bisect 8 times; return the outside-biased hit.
+5. If no sign change: treat the grid hit as a false positive and continue traversal.
+
+The exact tape remains the source of truth for depth and normals.
+
+### 7.4 Brick-boundary cracks
+
+- Adjacent bricks duplicate boundary samples.
+- A ray never samples across a brick boundary.
+- The march stops at the brick exit; the next brick restarts its own local field.
+- Exact refine runs at every candidate hit.
+- Explicitly test rays that cross brick faces at grazing angles.
+
+If cracks remain, the fallback is a one-cell overlap/skirt between adjacent bricks, at the cost of extra samples and atlas space. Do not add the skirt until the boundary tests show it is needed.
+
+---
+
+## 8. API and CLI
+
+Suggested API, parallel to `DenseRenderer`:
+
+```rust
+pub struct BrickmapConfig {
+    pub brick_grid: u32,      // Phase 4: must be 64
+    pub width: u32,
+    pub height: u32,
+    pub exact_refine: bool,
+}
+
+// Phase 4 rejects other brick_grid values with UnsupportedBrickGrid.
+// The fixed 4³ tree assumes G = 64; other values need cascades/adaptive trees.
+
+pub struct BrickmapRenderer { /* ... */ }
+
+impl BrickmapRenderer {
+    pub fn new(device, queue, tape, aabb, config) -> Result<Self, String>;
+    pub fn build(&self) -> Result<(), String>;
+    pub fn render(&self, camera, settings, debug) -> Result<(), String>;
+    pub fn read_frame(&self) -> Result<GpuFrame, String>;
+    pub fn stats(&self) -> BrickmapStats;
+}
+
+impl GpuContext {
+    pub fn brickmap_renderer(&self, scene: &Node, config: BrickmapConfig)
+        -> Result<BrickmapRenderer, String>;
+}
+```
+
+CLI:
+
+```bash
+sdf-cli --scene golden:menger2 --backend brickmap --bricks 64 \
+  --width 960 --height 720 --out artifacts/menger2_brickmap.ppm
+```
+
+- `--bricks 64` is the top-level `G`; effective resolution is `7G`.
+- `--grid` remains the dense-v0 resolution option.
+- `--debug` gains `brick_id`, `occupancy`, `brick_aabb`, and `brick_steps`.
+- `BrickmapStats` reports: candidates, allocated bricks, capacity, atlas occupancy, build ms, bake ms, tree ms, and allocation failures.
+
+---
+
+## 9. Debug and review
+
+### 9.1 Debug views
+
+Add backend-specific debug modes:
+
+- `brick_id`: hash the slot into a stable colour.
+- `occupancy`: `SURFACE`, `UNCERTAIN`, `EXACT_ONLY`, `EMPTY`.
+- `brick_aabb`: brick bounds / tree depth.
+- `brick_steps`: steps and bricks visited.
+
+The existing `depth`, `hit`, `normal`, `steps`, and `sdf` views remain useful.
+
+### 9.2 Review bundle
+
+Extend [`scripts/review.sh`](../scripts/review.sh) when the backend lands:
+
+- Render every golden scene with `--backend brickmap --bricks 64`.
+- Add a teacher/dense/brickmap trio section, or a brickmap-vs-teacher pair section.
+- Keep the scene list discovered from `sdf-cli --list-scenes`.
+- Fail the review run if any scene is missing a brickmap image.
+
+The review bundle is the manual acceptance path for seams, cracks, and thin features.
+
+---
+
+## 10. Memory and performance accounting
+
+### 10.1 Persistent memory at `G = 64`
+
+| Item | Size |
+|---|---:|
+| `brick_atlas` 512³ R8 | 128.0 MiB |
+| `brick_meta` 262,144 × 32 B | 8.0 MiB |
+| `brick_map` 64³ × 4 B | 1.0 MiB |
+| `brick_cells` 262,144 × 4 B | 1.0 MiB |
+| `brick_tree` 4,161 × 48 B | 0.19 MiB |
+| **Total** | **≈138.2 MiB** |
+
+Transient `atlas_staging` adds 128 MiB during bake; peak ≈266 MiB. Tape, scene constants, and G-buffer targets are already part of the renderer budget.
+
+This leaves headroom for Phase 5's second indirection buffer/tree and Phase 6's per-brick metadata.
+
+### 10.2 Counters
+
+Record per build:
+
+- candidate bricks
+- allocated bricks
+- capacity / allocation failures
+- atlas occupancy %
+- `SURFACE` / `UNCERTAIN` / `EXACT_ONLY` counts
+- bake ms, tree ms, total build ms
+- atlas staging peak
+
+Record per frame:
+
+- frame p50/p95
+- bricks visited/ray (`TraceCounters::bricks_per_ray`)
+- exact bracket scans/ray and near-hit scans/ray (`brackets_per_ray`, `near_scans_per_ray`)
+- surface-brick coverage scans/ray (`coverage_scans_per_ray`)
+- DDA steps/ray (G-buffer `steps`)
+- tape corpus size (`BrickmapStats::tape_bytes`) and whether the budget fell back
+
+These counters decide whether the fixed 4³ tree is good enough or a binary BVH is needed.
+
+---
+
+## 11. Tests and acceptance
+
+### 11.1 CPU tests
+
+- Candidate marking includes thin primitives and does not under-mark.
+- Empty cells have no slot.
+- Slot allocation is deterministic.
+- `brick_map` and `brick_cells` round-trip.
+- Tree node AABBs contain all descendant bricks.
+- Leaf masks match `brick_map`.
+- Capacity overflow returns an error, not a partial atlas.
+
+### 11.2 GPU correctness
+
+Compare against the Metal teacher at 160×120:
+
+- `sphere`, `box`, `torus`
+- `csg`, `smooth_blob`, `smooth_cut`
+- `thin_shell`, `repeat_lattice`
+- `menger2`, `orb_cluster`, `trefoil_knot`, `scaled_rings`
+
+Acceptance thresholds for compact scenes:
+
+| Metric | Target |
+|---|---|
+| PSNR | ≥ 35 dB |
+| SSIM | ≥ 0.98 |
+| Hit IoU | ≥ 0.98 |
+| Depth p95 | ≤ 0.005 |
+| Normal p95 | ≤ 3° |
+
+Menger/rings and other high-curvature scenes are judged for **visible seams and gaps**, not only aggregate metrics. Exact depth/normal should be close to the dense-v0 refined results.
+
+Also test:
+
+- deterministic image and G-buffer hashes across two builds,
+- DDA and tree traversal parity if both are retained,
+- rays crossing brick boundaries at grazing angles,
+- `UNCERTAIN` bricks with all-positive samples,
+- false-positive grid hits that must be rejected by exact refine.
+
+### 11.3 Performance acceptance
+
+At 1280×720, compare brickmap vs dense on:
+
+- `csg`
+- `smooth_blob`
+- `repeat_lattice`
+- `helix_tower`
+- `menger2`
+
+Report bake ms, frame p50/p95, memory, bricks/ray, and atlas occupancy.
+
+**Done criterion:** brickmap is faster than dense on the high-resolution/large scenes (especially `menger2` and `helix_tower`), while remaining within 512 MB. Simple compact scenes may be slower; that is acceptable if the crossover is documented.
+
+### 11.4 Baselines
+
+Add:
+
+- `harness/baselines/metal_brickmap_160x120.json`
+- `harness/perf/metal_brickmap_1280x720.json`
+
+Use the existing FNV hash and metrics format. Keep dense baselines for comparison.
+
+### 11.5 Definition of done
+
+Status as of 2026-11-15 (`feature/brickmap`):
+
+- [x] CPU planner and tree tests pass. - `brickmap_plan` (7) + `brickmap_contract` (7).
+- [x] GPU bake is deterministic. - `gpu_brickmap_is_deterministic_and_within_budget`.
+- [x] Exact refine rejects false positives. - `gpu_exact_refine_rejects_false_positive_hits`
+  checks every hit twice: the SDF the shader recorded at the hit, and the **global**
+  tape evaluated at the reconstructed hit point. Worst observed error is 5.0e-4 on
+  `smooth_maze`, against a 1e-3 threshold and a ~5e-3 voxel size. Before this test the
+  property was only implied by the parity percentiles.
+- [x] Parity at 160x120 on the golden set. - PSNR 49.8-81.9 dB, IoU >= 0.9990,
+  depth p95 <= 0.0004, normal p95 <= 0.17 deg; the gate enforces PSNR > 45 / IoU > 0.995.
+- [~] No visible seams/cracks on `menger2`, `orb_cluster`, `trefoil_knot`, `scaled_rings`.
+  - No cracks or holes (IoU 1.0000 on all four), but `menger2` keeps sparse bright/dark
+  pixels at the 9x9 union seams. That is a shading-tail issue the harness's p95 hides;
+  it needs a normal-tail metric and per-scene normal maps, and is deferred to a quality
+  pass rather than fixed here.
+- [x] Memory under 512 MB, with counters. - 151-210 MiB persistent, 285-344 MiB peak
+  including staging; per-brick tape corpus capped by `MAX_TAPE_INSTRUCTIONS`
+  (`BrickPlan::tape_budget_exceeded` reports a fallback).
+- [x] Faster than dense on the agreed high-resolution scenes. - Render only: `menger2`
+  74 ms vs dense-64 ~2.4 s, and `orb_cluster`/`trefoil_knot`/`helix_tower` now beat even
+  the exact teacher. Dense still wins the *bake* (70 ms vs 258 ms on `menger2`) and the
+  compact scenes (11.3 allows this; document the crossover, do not hide it).
+- [x] CLI `--backend brickmap --bricks 64`. - Also reports plan/bake split, tape corpus
+  size and per-ray trace counters.
+- [x] Review bundle includes brickmap pairs. - `scripts/review.sh`: 110 images, pairs
+  verified for `menger_cut`, `trefoil_knot` and others.
+- [x] Baselines and docs updated. - `harness/perf/brickmap_v0.json` now records capture
+  conditions (`SDF_PERF_NOTES`) because battery versus mains is worth ~0-6% here.
+
+The two non-green items are deliberately scoped, not forgotten: the seam-normal tail is a
+quality pass, and "faster than dense" holds for render, not build.
+
+---
+
+## 12. Risks and mitigations
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| R8 atlas cannot be a storage texture | Must add staging copy | Bake into a 128 MiB packed buffer; copy to `r8unorm`; split if binding limit |
+| 128 MiB staging buffer exactly at limit | Build fails on some devices | Two 64 MiB buffers or direct buffer sampling fallback |
+| 64-way tree traversal too costly | Brickmap slower than dense | Counters; fallback to binary BVH |
+| Candidate over-mark from global blend margin | Capacity overflow | Track candidates; per-path margins in Phase 6 |
+| 262,144-slot capacity exceeded | Holes / build failure | Fail build explicitly; reduce G or add cascades |
+| Thin features missed between samples | Gaps | Conservative candidates; `UNCERTAIN` bricks; exact refine |
+| Brick-boundary cracks | Visible seams | Duplicate borders; clamp to brick exit; grazing-angle tests; skirt only if needed |
+| Exact refine too expensive | Lower frame rate | Bisection only near hits; pruned tapes in Phase 6; profile |
+| Full tape at 10k–100k primitives | Bake too slow | Phase 6 culling; do not pretend Phase 4 solves it |
+| Quantization error | Slight depth/normal error | Per-brick scale; exact refine; R16 debug option |
+
+---
+
+## 13. Milestones
+
+| Milestone | Deliverable |
+|---|---|
+| M1 — CPU planner | Candidate bitset, slot allocation, `brick_map`, tree, capacity tests |
+| M2 — GPU bake | Workgroup bake, R8 staging, atlas copy, metadata, deterministic hash |
+| M3 — Traversal | Tree walk, brick march, exact refine, teacher parity |
+| M4 — Integration | CLI backend, debug views, review pairs, stats |
+| M5 — Acceptance | 448³ parity, memory report, brickmap vs dense performance, baselines |
+
+Estimated Phase 4 duration: **3–4 weeks**, matching the plan.
+
+---
+
+## 14. Open decisions
+
+These are intentionally left open until profiling or a spike answers them:
+
+1. **Atlas path:** staged R8 texture vs direct packed-buffer sampling. Recommendation: staged texture first; keep the buffer-sampling path as a fallback when the 128 MiB binding is rejected.
+2. **Tree:** fixed 4³ vs binary BVH. The fixed tree is built, but its 64-way child tests measured slower than DDA; the current renderer uses DDA. Next experiment: binary BVH or a hybrid tree/DDA selection. Note the brick count dropped ~40% with the interval planner, which changes this trade again.
+3. **Tight AABB policy:** full brick first, tight leaf boxes after the first parity pass. Recommendation: implement tight metadata from the first bake, but allow the full box as a debug fallback.
+4. **Candidate margin:** global max blend radius vs path-aware. Recommendation: global for Phase 4; path-aware when capacity or bake time becomes a problem.
+5. **Atlas capacity overflow:** fail build vs reduce resolution. Recommendation: fail explicitly; a visible build error is better than silent holes.
+6. **Boundary cracks:** duplicated samples vs overlap. Recommendation: duplicated samples first; add overlap only after explicit crack tests.
+
+---
+
+## 15. References in this repo
+
+- Phase 4 plan: [`PLAN.md`](../PLAN.md#L929-L934)
+- Brickmap details: [`PLAN.md`](../PLAN.md#L511-L570)
+- Traversal/refine: [`PLAN.md`](../PLAN.md#L572-L620)
+- Thin features: [`PLAN.md`](../PLAN.md#L623-L655)
+- Dense baseline implementation: [`crates/sdf-gpu/src/dense.rs`](../crates/sdf-gpu/src/dense.rs)
+- Dense shaders: [`dense_bake.wgsl`](../crates/sdf-gpu/src/dense_bake.wgsl), [`dense_trace.wgsl`](../crates/sdf-gpu/src/dense_trace.wgsl)
+- Shared tape interpreter: [`tape_eval.wgsl`](../crates/sdf-gpu/src/tape_eval.wgsl)
+- Review workflow: [`scripts/review.sh`](../scripts/review.sh)

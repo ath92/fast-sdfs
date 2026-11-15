@@ -23,6 +23,7 @@
     {"name": "drilled", "tape_hash": "a07056f1eeeb2f43", "rgb_hash": "962853b27d1fd0fc", "depth_hash": "6ffed78b4615949c", "normal_hash": "00cf35f7ad572abb", "hits": 3222},
     {"name": "menger", "tape_hash": "3dbf7793d66f1676", "rgb_hash": "fcf6dbb88b5ae7f5", "depth_hash": "a08f353a1192fbb2", "normal_hash": "9410fcb3fb740963", "hits": 3891},
     {"name": "menger2", "tape_hash": "3e7cc414aef3e4dc", "rgb_hash": "f21b4040fc2b2364", "depth_hash": "35dc20c3cd59c5ec", "normal_hash": "60e50dcbb37ef530", "hits": 4110},
+    {"name": "menger_cut", "tape_hash": "d9732f07d1815e7f", "rgb_hash": "997547fd55fa6eb6", "depth_hash": "5016bff99f73b185", "normal_hash": "78efa6ecabfb5fec", "hits": 4110},
     {"name": "thin_shell", "tape_hash": "1214e72f688b932f", "rgb_hash": "218f85460743e9cc", "depth_hash": "0dcc1cf1ae7426a3", "normal_hash": "aa8aada8b37728f9", "hits": 2001},
     {"name": "lattice_smooth", "tape_hash": "639174d8204abe7d", "rgb_hash": "364fee90d339152c", "depth_hash": "1c1d3d7830d7a29c", "normal_hash": "a92274a9cf058300", "hits": 2076},
     {"name": "repeat_lattice", "tape_hash": "194ee04308eaf04e", "rgb_hash": "447df4885b2eef0c", "depth_hash": "17df1a742bd0172d", "normal_hash": "3f3dc0e60a948bad", "hits": 5208},

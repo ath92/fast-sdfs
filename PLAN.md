@@ -896,12 +896,12 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 1 — Teacher renderer (2–3 weeks)
 
-**Status: complete (2026-10-18; golden set expanded to 23 scenes on 2026-11-14), except material IDs/material tape (deferred to Phase 7).** Implemented in `sdf-gpu` and wired into the app: WGSL tape interpreter, compute-shader sphere tracing, tetrahedral normals, clay lighting, CPU/GPU parity, twenty-three committed golden scenes, debug views, and a 1280×720 benchmark.
+**Status: complete (2026-10-18; golden set expanded to 24 scenes on 2026-11-14), except material IDs/material tape (deferred to Phase 7).** Implemented in `sdf-gpu` and wired into the app: WGSL tape interpreter, compute-shader sphere tracing, tetrahedral normals, clay lighting, CPU/GPU parity, twenty-four committed golden scenes, debug views, and a 1280×720 benchmark.
 
 - WGSL tape interpreter; sphere tracing; normals; clay lighting. *(Material tape deferred to Phase 7.)*
 - Debug views (steps, depth, normal, hit/miss, SDF). *(Material ID deferred to Phase 7.)*
-- Rust builder + 23 golden scenes (nested smooth unions, smooth intersections, smooth subtraction, sculpted/drilled/lattice/ring cases, a finite `Repeat` lattice, 96-sphere clusters, a 400-cube Menger level 2, deep CSG, and non-uniform scale).
-- **Done:** 720p ~49 fps on M1 Max for the CSG preset; GPU vs CPU mean absolute difference 0.00/255 on all 23 golden scenes; 23 golden scenes committed.
+- Rust builder + 24 golden scenes (nested smooth unions, smooth intersections, smooth subtraction, sculpted/drilled/lattice/ring cases, a finite `Repeat` lattice, 96-sphere clusters, a 400-cube Menger level 2, a single-cube Menger with cut holes, deep CSG, and non-uniform scale).
+- **Done:** 720p ~49 fps on M1 Max for the CSG preset; GPU vs CPU mean absolute difference 0.00/255 on all 24 golden scenes; 24 golden scenes committed.
 
 ### Phase 2 — Harness (1 week)
 
@@ -928,10 +928,21 @@ Do **not** start the brickmap until this slice is green. The brickmap is only wo
 
 ### Phase 4 — Brickmap core (3–4 weeks)
 
-- 8³ bricks / 7³ cells; 3D atlas; brick map; tight AABBs; AABB tree.
-- Build pipeline; traversal; exact refinement; debug views (brick ID, occupancy).
-- **Review bundle:** add brickmap-vs-teacher pairs to `scripts/review.sh` when the backend lands.
-- **Done:** parity at ≈448³ effective (512³-class); faster than dense on high-res/large scenes; memory <512 MB; no visible cracks on `csg_basic`/`smooth_blob`.
+**Status: complete (2026-11-15).** Design contract: [`docs/brickmap-design.md`](docs/brickmap-design.md). The investigation that unblocked it is in [`docs/brickmap-phase4-research.md`](docs/brickmap-phase4-research.md); the earlier record of failed approaches is [`docs/brickmap-phase4-findings.md`](docs/brickmap-phase4-findings.md).
+
+- 8³ bricks / 7³ cells; 512³ R8 atlas; compact brick map; hierarchical interval-descent planner; fixed 4³ tree builder.
+- GPU bake via a 128 MiB staging buffer; exact tape refinement; DDA traversal fallback (the 64-way tree measured slower).
+- CLI `--backend brickmap --bricks 64`; teacher-vs-brickmap review pairs; 24-scene parity and determinism tests.
+- **Pruning contract:** every brick stores a deduplicated **value-exact** pruned tape over `brick ± 5 voxels` (`PRUNE_MARGIN_H = TRACE_SCAN_H + 1`), shared by the bake and the trace. The scan window is a uniform, not a shader literal, and `crates/sdf-core/tests/brickmap_contract.rs` pins the whole contract.
+- **Planner:** only cells whose interval encloses zero become bricks. No empty bricks, no global-tape fallback, no per-cell `scene.eval` sweep. `menger2` allocates 70,424 bricks (was 114,866).
+- **Measured parity (720p, vs teacher):** PSNR 49.8–81.9 dB, hit IoU ≥ 0.9990, depth p95 ≤ 0.0004, normal p95 ≤ 0.17°. The GPU gate enforces PSNR > 45 / IoU > 0.995.
+- **Measured build/render (1280×720, `harness/perf/brickmap_v0.json`):** `menger2` build 258 ms (plan 131 + bake 124) / render 74 ms; `menger_cut` build 276 ms / render 69 ms; `orb_cluster` 364 / 340 ms; `trefoil_knot` 125 / 255 ms; `helix_tower` 33 / 79 ms; `csg` 35 / 35 ms; `smooth_maze` 47 / 44 ms.
+- **Measured memory:** 151–210 MiB persistent, 285–344 MiB peak. The per-brick tape corpus is bounded by `MAX_TAPE_INSTRUCTIONS` (6M instructions ≈ 120 MiB) with a global-tape fallback; no golden scene hits it.
+- **Trace counters:** per-pixel bricks/scans recorded into a storage texture and summed by `BrickmapRenderer::read_counters`; cost < 3%. Current split for `menger2`: ~14 scan samples per ray vs ~13 exact-tape evaluations per hit.
+- **Hard-difference scenes** (`csg`, `drilled`, `menger_cut`) now take the same pruned path as everything else; `menger_cut`'s build fell from 13.3 s to 276 ms and its render from 8.6 s to 69 ms.
+- **Deferred — union-seam normals:** sparse bright/dark pixels at union seams remain, and the harness normal p95/RGB PSNR hide them. Revisit with a normal-tail metric and per-scene normal-map review.
+- **Open performance gap:** compact scenes (`csg`, `smooth_blob`) are still ~2.5× slower to render than dense-256 (35 vs 13 ms), and value-exact tapes cost `menger2`/`smooth_maze` about 40% more render time than the old sign-culled tapes. Next levers, in order: gate or cheapen the surface-brick coverage scan, then consider a dual tape (sign-pruned for the trace, value-exact for the bake).
+- **Done criteria met:** faster than dense on high-res/large scenes (`menger2` render 74 ms vs dense-64 2.4 s; `orb_cluster`, `trefoil_knot`, `helix_tower` all beat the exact teacher), memory < 512 MB, no visible cracks.
 
 ### Phase 5 — Incremental updates (2 weeks)
 
