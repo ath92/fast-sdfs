@@ -5,14 +5,37 @@
 use std::fs;
 use std::time::Instant;
 
-use sdf_core::{Camera, RenderSettings, golden_scenes};
+use sdf_core::{Camera, RenderSettings, bench_scenes, golden_scenes};
 use sdf_gpu::{BrickmapConfig, DebugView, GpuContext};
 
-const OUT: &str = "harness/perf/brickmap_v0.json";
+const DEFAULT_OUT: &str = "harness/perf/brickmap_v0.json";
+const DEFAULT_SCENES: [&str; 8] = [
+    "csg",
+    "smooth_blob",
+    "smooth_maze",
+    "orb_cluster",
+    "trefoil_knot",
+    "helix_tower",
+    "menger2",
+    "menger_cut",
+];
 
 fn main() -> Result<(), String> {
+    // Usage: brickmap_measure [out.json] [scene ...]
+    // Scenes are golden names or bench names (thousand_spheres, ...).
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let out_path = if args.first().is_some_and(|a| a.ends_with(".json")) {
+        args.remove(0)
+    } else {
+        DEFAULT_OUT.to_string()
+    };
+    let names: Vec<String> = if args.is_empty() {
+        DEFAULT_SCENES.iter().map(|s| s.to_string()).collect()
+    } else {
+        args
+    };
+
     let ctx = GpuContext::new_metal().map_err(|e| format!("Metal context: {e}"))?;
-    let info = ctx.adapter_info();
     let settings = RenderSettings {
         width: 1280,
         height: 720,
@@ -21,17 +44,10 @@ fn main() -> Result<(), String> {
         max_distance: 100.0,
     };
     let camera = Camera::default();
-    let names = [
-        "csg",
-        "smooth_blob",
-        "smooth_maze",
-        "orb_cluster",
-        "trefoil_knot",
-        "helix_tower",
-        "menger2",
-        "menger_cut",
-    ];
-    let scenes = golden_scenes();
+    let info = ctx.adapter_info();
+    let golden = golden_scenes();
+    let bench = bench_scenes();
+    let scenes: Vec<(&'static str, sdf_core::Node)> = golden.into_iter().chain(bench).collect();
     let mut rows = Vec::new();
 
     println!(
@@ -49,10 +65,10 @@ fn main() -> Result<(), String> {
         "cover"
     );
 
-    for name in names {
+    for name in &names {
         let scene = scenes
             .iter()
-            .find(|(candidate, _)| *candidate == name)
+            .find(|(candidate, _)| candidate == name)
             .map(|(_, scene)| scene)
             .unwrap_or_else(|| panic!("missing scene {name}"));
         let config = BrickmapConfig {
@@ -130,10 +146,10 @@ fn main() -> Result<(), String> {
         notes,
         rows.join(",\n")
     );
-    if let Some(parent) = std::path::Path::new(OUT).parent() {
+    if let Some(parent) = std::path::Path::new(&out_path).parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
-    fs::write(OUT, out).map_err(|e| format!("write {OUT}: {e}"))?;
-    println!("wrote {OUT}");
+    fs::write(&out_path, out).map_err(|e| format!("write {out_path}: {e}"))?;
+    println!("wrote {out_path}");
     Ok(())
 }

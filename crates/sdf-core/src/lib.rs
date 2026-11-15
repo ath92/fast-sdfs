@@ -26,7 +26,7 @@ pub mod render;
 pub mod scene;
 pub mod tape;
 
-pub use bench::thousand_spheres;
+pub use bench::{bench_scenes, ten_thousand_spheres, thousand_spheres};
 pub use brickmap::{
     BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickTree, BrickTreeNode, BrickmapBuild,
     BrickmapError, DeduplicatedPrunedTapes, EMPTY_SLOT, NODE_LEAF, PRUNE_MARGIN_H, TRACE_SCAN_H,
