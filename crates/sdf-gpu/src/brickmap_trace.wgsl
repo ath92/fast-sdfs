@@ -39,14 +39,6 @@ struct BrickNode {
     mask_hi: u32,
 };
 
-struct TapeInstr {
-    op: u32,
-    dst: u32,
-    a: u32,
-    b: u32,
-    imm: u32,
-};
-
 struct TapeInfo {
     instr_offset: u32,
     instr_count: u32,
@@ -63,7 +55,7 @@ struct TapeInfo {
 @group(0) @binding(7) var output: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(8) var depth_hit: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(9) var normal_out: texture_storage_2d<rgba32float, write>;
-@group(0) @binding(10) var<storage, read> tape_instrs: array<TapeInstr>;
+@group(0) @binding(10) var<storage, read> tape_instrs: array<u32>;
 @group(0) @binding(11) var<storage, read> tape_consts: array<f32>;
 @group(0) @binding(12) var<storage, read> tape_info: array<TapeInfo>;
 @group(0) @binding(13) var counters_out: texture_storage_2d<rgba32uint, write>;
@@ -137,26 +129,31 @@ fn eval_pruned_tape(p: vec3<f32>, index: u32) -> f32 {
     let first = info.instr_offset;
     let end = first + info.instr_count;
     for (var pc: u32 = first; pc < end; pc = pc + 1u) {
-        let ins = tape_instrs[pc];
-        switch ins.op {
-            case 0u: { regs[ins.dst] = p.x; }
-            case 1u: { regs[ins.dst] = p.y; }
-            case 2u: { regs[ins.dst] = p.z; }
-            case 3u: { regs[ins.dst] = tape_consts[info.const_offset + ins.imm]; }
-            case 4u: { regs[ins.dst] = regs[ins.a] + regs[ins.b]; }
-            case 5u: { regs[ins.dst] = regs[ins.a] - regs[ins.b]; }
-            case 6u: { regs[ins.dst] = regs[ins.a] * regs[ins.b]; }
-            case 7u: { regs[ins.dst] = regs[ins.a] / regs[ins.b]; }
-            case 8u: { regs[ins.dst] = -regs[ins.a]; }
-            case 9u: { regs[ins.dst] = abs(regs[ins.a]); }
-            case 10u: { regs[ins.dst] = sqrt(max(regs[ins.a], 0.0)); }
-            case 11u: { let v = regs[ins.a]; regs[ins.dst] = v * v; }
-            case 12u: { regs[ins.dst] = min(regs[ins.a], regs[ins.b]); }
-            case 13u: { regs[ins.dst] = max(regs[ins.a], regs[ins.b]); }
-            case 14u: { regs[ins.dst] = smooth_min(regs[ins.a], regs[ins.b], tape_consts[info.const_offset + ins.imm]); }
-            case 15u: { regs[ins.dst] = smooth_max(regs[ins.a], regs[ins.b], tape_consts[info.const_offset + ins.imm]); }
-            case 16u: { regs[ins.dst] = regs[ins.a]; }
-            case 17u: { regs[ins.dst] = floor(regs[ins.a]); }
+        let word = tape_instrs[pc * 2u];
+        let imm = tape_instrs[pc * 2u + 1u];
+        let op = word & 0xFFu;
+        let dst = (word >> 8u) & 0xFFu;
+        let a = (word >> 16u) & 0xFFu;
+        let b = (word >> 24u) & 0xFFu;
+        switch op {
+            case 0u: { regs[dst] = p.x; }
+            case 1u: { regs[dst] = p.y; }
+            case 2u: { regs[dst] = p.z; }
+            case 3u: { regs[dst] = tape_consts[info.const_offset + imm]; }
+            case 4u: { regs[dst] = regs[a] + regs[b]; }
+            case 5u: { regs[dst] = regs[a] - regs[b]; }
+            case 6u: { regs[dst] = regs[a] * regs[b]; }
+            case 7u: { regs[dst] = regs[a] / regs[b]; }
+            case 8u: { regs[dst] = -regs[a]; }
+            case 9u: { regs[dst] = abs(regs[a]); }
+            case 10u: { regs[dst] = sqrt(max(regs[a], 0.0)); }
+            case 11u: { let v = regs[a]; regs[dst] = v * v; }
+            case 12u: { regs[dst] = min(regs[a], regs[b]); }
+            case 13u: { regs[dst] = max(regs[a], regs[b]); }
+            case 14u: { regs[dst] = smooth_min(regs[a], regs[b], tape_consts[info.const_offset + imm]); }
+            case 15u: { regs[dst] = smooth_max(regs[a], regs[b], tape_consts[info.const_offset + imm]); }
+            case 16u: { regs[dst] = regs[a]; }
+            case 17u: { regs[dst] = floor(regs[a]); }
             default: {}
         }
     }
@@ -382,7 +379,7 @@ fn march_brick(
         let search_lo = max(t_entry - scan * h, 0.0);
         let search_hi = min(t_exit + scan * h, params.misc.w);
         (*counters).w = (*counters).w + 1u;
-        let bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h * 0.5, slot);
+        let bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h, slot);
         if (bracket.x >= 0.0) {
             let ht = bisect_hit(ro, rd, bracket.x, bracket.y, slot);
             return exact_hit(ro, rd, ht, *steps, normal_h, slot);

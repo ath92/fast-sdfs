@@ -15,14 +15,28 @@ mod dense;
 pub use brickmap::{BrickmapConfig, BrickmapRenderer, BrickmapStats};
 pub use dense::DenseRenderer;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
-pub(crate) struct GpuInstr {
-    op: u32,
-    dst: u32,
-    a: u32,
-    b: u32,
-    imm: u32,
+/// Pack one tape instruction into two `u32` words for the GPU.
+///
+/// `word0 = op | dst << 8 | a << 16 | b << 24`, `word1 = imm`. The interpreter
+/// decodes with bit operations, so the tape traffic is 8 bytes per instruction
+/// instead of the 20 bytes of the host struct.
+pub(crate) fn pack_instr(instr: &sdf_core::Instr) -> [u32; 2] {
+    [
+        instr.op as u32
+            | ((instr.dst as u32) << 8)
+            | ((instr.a as u32) << 16)
+            | ((instr.b as u32) << 24),
+        instr.imm,
+    ]
+}
+
+/// Pack a whole tape into the flat word array the shaders read.
+pub(crate) fn pack_tape(tape: &Tape) -> Vec<u32> {
+    let mut words = Vec::with_capacity(tape.instruction_count() * 2);
+    for instr in tape.instrs() {
+        words.extend_from_slice(&pack_instr(instr));
+    }
+    words
 }
 
 #[repr(C)]
@@ -643,18 +657,11 @@ pub(crate) fn create_instr_buffer(
             tape.register_count()
         ));
     }
-    let instrs: Vec<GpuInstr> = tape
-        .instrs()
-        .iter()
-        .map(|i| GpuInstr {
-            op: i.op as u32,
-            dst: i.dst as u32,
-            a: i.a as u32,
-            b: i.b as u32,
-            imm: i.imm,
-        })
-        .collect();
-    let contents = bytemuck::cast_slice(&instrs);
+    let mut words = pack_tape(tape);
+    if words.is_empty() {
+        words.push(0);
+    }
+    let contents = bytemuck::cast_slice(&words);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("sdf-teacher-instrs"),
         size: contents.len().max(4) as u64,

@@ -15,7 +15,7 @@ use sdf_core::brickmap::{
 use sdf_core::{Aabb, Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile};
 
 use crate::{
-    DebugView, GpuContext, GpuFrame, GpuInstr, create_const_buffer, create_gbuffer_texture,
+    DebugView, GpuContext, GpuFrame, create_const_buffer, create_gbuffer_texture, pack_instr,
     create_instr_buffer, create_texture,
 };
 
@@ -336,20 +336,14 @@ impl BrickmapRenderer {
             .map_or(0, DeduplicatedPrunedTapes::unique_tapes);
         let (mut gpu_tape_instrs, mut gpu_tape_consts, base_tape_info, brick_tape_indices) =
             if let Some(pruned) = &pruned {
-                let mut instrs: Vec<GpuInstr> = Vec::new();
+                let mut instrs: Vec<u32> = Vec::new();
                 let mut consts: Vec<f32> = Vec::new();
                 let mut infos = Vec::with_capacity(pruned.tapes.len());
                 for tape in &pruned.tapes {
-                    let instr_offset = instrs.len() as u32;
+                    let instr_offset = (instrs.len() / 2) as u32;
                     let const_offset = consts.len() as u32;
                     for i in tape.instrs() {
-                        instrs.push(GpuInstr {
-                            op: i.op as u32,
-                            dst: i.dst as u32,
-                            a: i.a as u32,
-                            b: i.b as u32,
-                            imm: i.imm,
-                        });
+                        instrs.extend_from_slice(&pack_instr(i));
                     }
                     for &c in tape.constants() {
                         consts.push(c as f32);
@@ -367,13 +361,7 @@ impl BrickmapRenderer {
                 (Vec::new(), Vec::new(), Vec::new(), vec![0u32; plan.slots()])
             };
         if gpu_tape_instrs.is_empty() {
-            gpu_tape_instrs.push(GpuInstr {
-                op: 0,
-                dst: 0,
-                a: 0,
-                b: 0,
-                imm: 0,
-            });
+            gpu_tape_instrs.extend_from_slice(&[0, 0]);
         }
         if gpu_tape_consts.is_empty() {
             gpu_tape_consts.push(0.0);
@@ -400,7 +388,7 @@ impl BrickmapRenderer {
         };
         let tape_instrs = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-brickmap-pruned-instrs"),
-            size: (gpu_tape_instrs.len() * size_of::<GpuInstr>()) as u64,
+            size: (gpu_tape_instrs.len() * size_of::<u32>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -658,14 +646,14 @@ impl BrickmapRenderer {
         });
 
         let capacity = plan.capacity();
-        let tape_bytes = (gpu_tape_instrs.len() * size_of::<GpuInstr>()
+        let tape_bytes = (gpu_tape_instrs.len() * size_of::<u32>()
             + gpu_tape_consts.len() * 4
             + gpu_tape_info.len() * size_of::<GpuTapeInfo>()) as u64;
         let persistent_bytes = atlas_bytes
             + meta_size
             + (cells.len() * 4) as u64
             + (gpu_nodes.len() * size_of::<GpuBrickNode>()) as u64
-            + (gpu_tape_instrs.len() * size_of::<GpuInstr>()) as u64
+            + (gpu_tape_instrs.len() * size_of::<u32>()) as u64
             + (gpu_tape_consts.len() * 4) as u64
             + (gpu_tape_info.len() * size_of::<GpuTapeInfo>()) as u64
             + u64::from(plan.grid).pow(3) * 4

@@ -7,15 +7,10 @@
 
 const MAX_REGS: u32 = 128u;
 
-struct Instr {
-    op: u32,
-    dst: u32,
-    a: u32,
-    b: u32,
-    imm: u32,
-};
-
-@group(0) @binding(1) var<storage, read> instrs: array<Instr>;
+// Packed instruction stream: two u32 words per instruction.
+//   word0 = op | dst << 8 | a << 16 | b << 24
+//   word1 = imm (constant index)
+@group(0) @binding(1) var<storage, read> instrs: array<u32>;
 @group(0) @binding(2) var<storage, read> constants: array<f32>;
 
 fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
@@ -37,63 +32,68 @@ fn smooth_max(a: f32, b: f32, k: f32) -> f32 {
 fn eval_tape(p: vec3<f32>, output_reg: u32) -> f32 {
     var regs: array<f32, MAX_REGS>;
 
-    for (var pc: u32 = 0u; pc < arrayLength(&instrs); pc = pc + 1u) {
-        let ins = instrs[pc];
-        switch ins.op {
+    for (var pc: u32 = 0u; pc < arrayLength(&instrs); pc = pc + 2u) {
+        let word = instrs[pc];
+        let imm = instrs[pc + 1u];
+        let op = word & 0xFFu;
+        let dst = (word >> 8u) & 0xFFu;
+        let a = (word >> 16u) & 0xFFu;
+        let b = (word >> 24u) & 0xFFu;
+        switch op {
             case 0u: {
-                regs[ins.dst] = p.x;
+                regs[dst] = p.x;
             }
             case 1u: {
-                regs[ins.dst] = p.y;
+                regs[dst] = p.y;
             }
             case 2u: {
-                regs[ins.dst] = p.z;
+                regs[dst] = p.z;
             }
             case 3u: {
-                regs[ins.dst] = constants[ins.imm];
+                regs[dst] = constants[imm];
             }
             case 4u: {
-                regs[ins.dst] = regs[ins.a] + regs[ins.b];
+                regs[dst] = regs[a] + regs[b];
             }
             case 5u: {
-                regs[ins.dst] = regs[ins.a] - regs[ins.b];
+                regs[dst] = regs[a] - regs[b];
             }
             case 6u: {
-                regs[ins.dst] = regs[ins.a] * regs[ins.b];
+                regs[dst] = regs[a] * regs[b];
             }
             case 7u: {
-                regs[ins.dst] = regs[ins.a] / regs[ins.b];
+                regs[dst] = regs[a] / regs[b];
             }
             case 8u: {
-                regs[ins.dst] = -regs[ins.a];
+                regs[dst] = -regs[a];
             }
             case 9u: {
-                regs[ins.dst] = abs(regs[ins.a]);
+                regs[dst] = abs(regs[a]);
             }
             case 10u: {
-                regs[ins.dst] = sqrt(max(regs[ins.a], 0.0));
+                regs[dst] = sqrt(max(regs[a], 0.0));
             }
             case 11u: {
-                let v = regs[ins.a];
-                regs[ins.dst] = v * v;
+                let v = regs[a];
+                regs[dst] = v * v;
             }
             case 12u: {
-                regs[ins.dst] = min(regs[ins.a], regs[ins.b]);
+                regs[dst] = min(regs[a], regs[b]);
             }
             case 13u: {
-                regs[ins.dst] = max(regs[ins.a], regs[ins.b]);
+                regs[dst] = max(regs[a], regs[b]);
             }
             case 14u: {
-                regs[ins.dst] = smooth_min(regs[ins.a], regs[ins.b], constants[ins.imm]);
+                regs[dst] = smooth_min(regs[a], regs[b], constants[imm]);
             }
             case 15u: {
-                regs[ins.dst] = smooth_max(regs[ins.a], regs[ins.b], constants[ins.imm]);
+                regs[dst] = smooth_max(regs[a], regs[b], constants[imm]);
             }
             case 16u: {
-                regs[ins.dst] = regs[ins.a];
+                regs[dst] = regs[a];
             }
             case 17u: {
-                regs[ins.dst] = floor(regs[ins.a]);
+                regs[dst] = floor(regs[a]);
             }
             default: {
             }

@@ -71,7 +71,7 @@ pub const PRUNE_MARGIN_H: f64 = TRACE_SCAN_H + 1.0;
 /// window) would otherwise grow the corpus without bound. When a scene exceeds
 /// the budget the whole scene falls back to one global tape: correct, just less
 /// pruned. `BrickPlan::tape_budget_exceeded` records that this happened.
-pub const MAX_TAPE_INSTRUCTIONS: usize = 6 * 1024 * 1024;
+pub const MAX_TAPE_INSTRUCTIONS: usize = 40 * 1024 * 1024;
 
 /// A conservative brickmap plan with compact slot allocation.
 #[derive(Clone, Debug)]
