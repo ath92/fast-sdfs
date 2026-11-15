@@ -9,7 +9,8 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 use sdf_core::brickmap::{
     BrickPlan, BrickTree, BrickTreeNode, DeduplicatedPrunedTapes, TREE_NODE_COUNT,
-    build_deduplicated_pruned_tapes, plan_brickmap,
+    build_deduplicated_csg_tapes, build_deduplicated_pruned_tapes, has_hard_difference,
+    plan_brickmap,
 };
 use sdf_core::{Aabb, Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile};
 
@@ -1127,8 +1128,16 @@ impl GpuContext {
     ) -> Result<BrickmapRenderer, String> {
         let tape = compile(scene).map_err(|e| format!("compile: {e}"))?;
         let (plan, tree) = plan_brickmap(scene, config.brick_grid).map_err(|e| e.to_string())?;
-        let pruned = build_deduplicated_pruned_tapes(scene, &plan)
-            .map_err(|e| format!("pruned tapes: {e}"))?;
+        let pruned = match build_deduplicated_pruned_tapes(scene, &plan)
+            .map_err(|e| format!("pruned tapes: {e}"))?
+        {
+            Some(tapes) => Some(tapes),
+            None if !has_hard_difference(scene) => Some(
+                build_deduplicated_csg_tapes(scene, &plan)
+                    .map_err(|e| format!("csg tapes: {e}"))?,
+            ),
+            None => None,
+        };
         BrickmapRenderer::new(&self.device, &self.queue, &tape, plan, tree, pruned, config)
             .map(|renderer| renderer.with_step_scale(1.0 / scene.lipschitz().max(1.0) as f32))
     }

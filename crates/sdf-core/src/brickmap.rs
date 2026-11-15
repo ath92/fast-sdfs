@@ -831,7 +831,29 @@ pub fn build_deduplicated_csg_tapes(
         let brick = plan.brick_aabb(plan.brick_cells[slot]);
         let pruned = prune_scene_for_brick(scene, brick, plan.h() * 2.0);
         let tape = match pruned {
-            Some(node) => compile(&node)?,
+            Some(node) => {
+                let candidate = compile(&node)?;
+                // Sampling validation: a brick may only use a pruned tape if
+                // its sign field agrees with the global tape on the bake
+                // lattice. Otherwise the global tape is the safe fallback.
+                let origin = brick.min;
+                let step = (brick.max - brick.min) / 7.0;
+                let mut valid = true;
+                'samples: for z in 0..8 {
+                    for y in 0..8 {
+                        for x in 0..8 {
+                            let p = origin + step * Vec3::new(x as f64, y as f64, z as f64);
+                            let a = global.eval(p);
+                            let b = candidate.eval(p);
+                            if (a < 0.0) != (b < 0.0) || (a - b).abs() > 1e-4 {
+                                valid = false;
+                                break 'samples;
+                            }
+                        }
+                    }
+                }
+                if valid { candidate } else { global.clone() }
+            }
             None => global.clone(),
         };
         let key = tape_key(&tape);
@@ -851,4 +873,24 @@ pub fn build_deduplicated_csg_tapes(
         brick_tapes,
         total_instructions,
     })
+}
+
+/// True when the tree contains a hard difference. Generic CSG pruning keeps
+/// the global tape for those trees because a subtractor can reach a brick
+/// through a rotated primitive.
+pub fn has_hard_difference(scene: &Node) -> bool {
+    match scene {
+        Node::Difference { .. } => true,
+        Node::Transform { child, .. }
+        | Node::Offset { child, .. }
+        | Node::Shell { child, .. }
+        | Node::Repeat { child, .. } => has_hard_difference(child),
+        Node::Union(children) | Node::Intersection(children) => {
+            children.iter().any(has_hard_difference)
+        }
+        Node::SmoothUnion { a, b, .. }
+        | Node::SmoothIntersection { a, b, .. }
+        | Node::SmoothDifference { a, b, .. } => has_hard_difference(a) || has_hard_difference(b),
+        Node::Primitive(_) => false,
+    }
 }

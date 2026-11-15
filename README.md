@@ -288,13 +288,13 @@ Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md). The
 
 **Memory:** 129–142 MiB persistent, 257–270 MiB peak with the atlas staging buffer; the 128 MiB atlas is the fixed reservation.
 
-**720p frame time:** `csg` 73 ms, `smooth_blob` 70 ms, `smooth_maze` 362 ms, `trefoil_knot` 927 ms, `orb_cluster` 1.5 s, `helix_tower` 500 ms, `menger2` 48 ms. Build/bake is 52 ms / 28 ms / 81 ms / 156 ms / 506 ms / 92 ms / 1.63 s respectively. `menger2` uses deduplicated per-brick pruned tapes for both bake and exact refinement.
+**720p frame time:** `csg` 75 ms, `smooth_blob` 55 ms, `smooth_maze` 179 ms, `trefoil_knot` 919 ms, `orb_cluster` 1.55 s, `helix_tower` 516 ms, `menger2` 51 ms. Build/bake is 43 ms / 33 ms / 66 ms / 152 ms / 507 ms / 89 ms / 1.66 s respectively. `menger2` uses deduplicated per-brick pruned tapes for both bake and exact refinement.
 
 The camera-level exact fallback was **removed** after review: it made the renderer a two-path system whose worst case was the exact teacher trace. The brickmap is now a single path again; seam artifacts are expected to return until the hit/normal sampling is fixed.
 
 **Known deferred issue — union-seam normals:** `menger2` still has sparse bright/dark pixels at the 9×9 union seams. The harness compares normal maps, but its p95 and RGB PSNR hide sub-5% outliers, and the review gallery shows shaded renders rather than per-scene normal pairs. This is not blocking the performance work. Revisit later with a normal-tail metric and per-scene normal-map review; `menger_cut` (single cube minus holes) is the diagnostic that isolates the union seam.
 
-This is **not yet faster than dense** on compact scenes, and the full-tape `menger2` bake/refine remains the Phase 6 bottleneck. The brick-local exact path now also performs a bounded exact scan when a surface brick exits without a hit. This fixed the `smooth_maze` dark holes. Hard-union scenes use deduplicated per-brick pruned tapes for exact refinement: `menger2` needs 2,121 unique tapes (~2.9 MiB), bakes in ~1.6 s, and renders at ~48 ms at 720p. Smooth/difference scenes still use the global tape. The residual `menger2` seam dots are normal outliers, not missing hits. Compared with dense-64, brickmap is much faster to render on Menger2 but slower to bake; compact scenes still favor dense.
+This is **not yet faster than dense** on compact scenes, and the full-tape `menger2` bake/refine remains the Phase 6 bottleneck. The brick-local exact path now also performs a bounded exact scan when a surface brick exits without a hit. This fixed the `smooth_maze` dark holes. Hard-union scenes use deduplicated per-brick pruned tapes for exact refinement: `menger2` needs 2,121 unique tapes (~2.9 MiB), bakes in ~1.7 s, and renders at ~51 ms at 720p. Smooth CSG trees use validated per-brick pruning; hard-difference trees still take the global-tape path. The residual `menger2` seam dots are normal outliers, not missing hits. Compared with dense-64, brickmap is much faster to render on Menger2 but slower to bake; compact scenes still favor dense.
 
 ## License
 
