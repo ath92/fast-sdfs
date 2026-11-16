@@ -897,7 +897,9 @@ impl ClipmapRenderer {
                 let mut job_words: Vec<u32> = Vec::with_capacity(chunk.len() * 4);
                 let mut refs: Vec<u32> = Vec::new();
                 for job in chunk {
-                    let first = (self.stream_ref_base + refs.len() / 2) as u32;
+                    // `stream_ref_base` is a word offset; the shader indexes
+                    // references, two words each.
+                    let first = (self.stream_ref_base / 2 + refs.len() / 2) as u32;
                     for &id in &job.active {
                         let opk =
                             self.edit_opk.get(id as usize).copied().ok_or_else(|| {
