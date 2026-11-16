@@ -106,35 +106,45 @@ oracle failure (§8), which is exactly the split we want.
   accidental change to the generator fails that test rather than silently
   moving every baseline.
 
-## 6. Capacity hypothesis (to be measured, not trusted)
+## 6. Capacity: measured, not estimated
 
-Method: at level `L` the brick edge is `extent_L / 64`; a heightfield surface
-occupies ~2.5 brick layers per column; a level has at most 64² = 4096 columns,
-fewer once the level outgrows the 2 km world. Buildings contribute surface area
-divided by brick face area, clipped to the level's footprint.
+`cargo run --release --example large_world_counts -p sdf-core -- 1.0` plans every
+level around a camera pose and counts candidate bricks. Measured 2026-11-16 on
+`seed = 0`, `density = 1.0` (1504 edits, fingerprint `0x010e0ec3745daa87`):
 
-| Level | Extent | Brick | Terrain bricks | Structure bricks | ≈ Total |
-|---:|---:|---:|---:|---:|---:|
-| 0 | 32 m | 0.5 m | ~10k | ~4k | 14k |
-| 1 | 64 m | 1 m | ~10k | ~4k | 14k |
-| 2 | 128 m | 2 m | ~10k | ~3k | 13k |
-| 3 | 256 m | 4 m | ~10k | ~2k | 12k |
-| 4 | 512 m | 8 m | ~10k | ~1k | 11k |
-| 5 | 1024 m | 16 m | ~10k | ~0.5k | 10.5k |
-| 6 | 2048 m | 32 m | ~9.8k | ~0.2k | 10k |
-| 7 | 4096 m | 64 m | ~2.4k | ~0.1k | 2.5k |
+| Level | Extent | Brick | `hero_air` | `far_eye` |
+|---:|---:|---:|---:|---:|
+| 0 | 32 m | 0.5 m | 0 | 6,643 |
+| 1 | 64 m | 1 m | 1,436 | 7,356 |
+| 2 | 128 m | 2 m | 7,667 | 9,038 |
+| 3 | 256 m | 4 m | 14,808 | 12,845 |
+| 4 | 512 m | 8 m | 16,047 | 10,671 |
+| 5 | 1024 m | 16 m | 22,148 | 9,354 |
+| 6 | 2048 m | 32 m | 19,640 | 6,428 |
+| 7 | 4096 m | 64 m | 4,186 | 4,186 |
+| **Total** | | | **85,932 (32.8 %)** | **66,521 (25.4 %)** |
 
-≈ 74k bricks, ~38 MB of brick payload, against 262,144 slots in a 512³ atlas
-(28% occupancy). **Hypothesis: 512³ is enough and the 1 GB atlas in PLAN §5.2 is
-not needed.** Ring ownership would cut this further. If the spike measures more
-than ~180k bricks, the level table — not the atlas — is what changes first.
+**Conclusion: a 512³ atlas is enough; the 1 GB atlas in PLAN §5.2 is not
+needed.** The worst measured pose uses a third of the slots (43 MB of brick
+payload) with no ring ownership and no eviction. Ring ownership cuts it further,
+so there is ~3× headroom before the atlas — rather than the level table — becomes
+the thing to change.
 
-Terrain dominates every level and is irreducible while the level fits inside the
-world: a 32 m level has the same 64² columns as a 2048 m one, so "fewer bricks at
-coarse levels" is false for heightfields. The outermost level is the exception —
-it is larger than the world, so the world's footprint (976 columns at 64 m
-bricks) bounds it. That is the number that keeps the atlas bounded, and it is
-flat in level count.
+Three things the measurement settled that the estimate had wrong:
+
+- **Level 0 can be empty.** An aerial eye 40 m up sees only sky in a 32 m box, so
+  the fine level had zero candidates. Level occupancy is a property of the
+  camera, not of the world; capacity planning must use the worst pose, not a
+  nominal one.
+- **Terrain is not the whole story.** Levels 3–6 land at 15–22k bricks, not the
+  ~10k a bare heightfield predicts, because structures and their cutouts fill in
+  above the ground. The outermost level (4096 m) is the cheap one at 4.2k: it
+  outgrows the 2 km world, so the world's own footprint bounds it.
+- **Planning is the slow part, not baking.** Level 6 took 318 ms and level 7
+  275 ms to classify, against 7 ms for level 1, with tape compilation disabled.
+  The folding tree has ~1500 edits and interval evaluation is O(tree) per block,
+  so a full 8-level plan costs ~1 s. That is the cost active lists are meant to
+  remove, and it is the first number to watch in step 4.
 
 ## 7. Camera poses
 

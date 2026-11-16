@@ -13,11 +13,13 @@
 
 pub mod bench;
 pub mod brickmap;
+pub mod edit;
 pub mod error;
 pub mod examples;
 pub mod gbuffer;
 pub mod golden;
 pub mod interval;
+pub mod large_world;
 pub mod math;
 pub mod ops;
 pub mod presets;
@@ -33,11 +35,13 @@ pub use brickmap::{
     TRACE_SCAN_H, TREE_BRANCH, TREE_NODE_COUNT, build_brickmap, build_brickmap_in_domain,
     build_tree, plan_brickmap, plan_bricks_in_domain, plan_bricks_only, prune_value_exact,
 };
+pub use edit::{Edit, EditError, EditId, EditList, EditOp};
 pub use error::{CompileError, SceneError, TapeError};
 pub use examples::{example_scenes, menger_mod};
 pub use gbuffer::GBuffer;
 pub use golden::{GOLDEN_COUNT, golden_scenes, menger_sponge};
 pub use interval::Interval;
+pub use large_world::{BandCounts, CameraPose, LargeWorld, LargeWorldParams, default_poses};
 pub use math::{Aabb, Mat4, Quat, Ray, Transform, Vec3};
 pub use presets::Preset;
 pub use primitive::Primitive;
