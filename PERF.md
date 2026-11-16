@@ -108,6 +108,45 @@ SDF_BRICKMAP_MODE=lossy cargo run -p sdf-gpu --example brickmap_measure --releas
   /tmp/lossy.json csg smooth_blob smooth_maze menger2 trefoil_knot orb_cluster helix_tower scaled_rings
 ```
 
+### 5. Multi-level clipmap (Phase 6)
+
+The clipmap is a new renderer, not a mode of the single-cascade brickmap, so its
+numbers are a separate baseline: [`harness/perf/clipmap_seed0.json`](harness/perf/clipmap_seed0.json).
+Eight levels, 32 m base extent, ring ownership, one 512³ R8 atlas, active-edit
+bake, full rebuild per pose, 1920×1080 lossy on the reference M4 Pro:
+
+| pose | bricks | plan | bake | render p50 | atlas | bricks/ray |
+|---|---:|---:|---:|---:|---:|---:|
+| `hero_eye` | 92,080 | 1.04 s | 1.63 s | 28.8 ms | 35.1 % | 8.04 |
+| `hero_air` | 69,306 | 0.88 s | 1.48 s | 25.4 ms | 26.4 % | 4.28 |
+| `mid_air` | 29,270 | 0.62 s | 0.70 s | 27.9 ms | 11.2 % | 3.67 |
+| `far_eye` | 60,379 | 0.56 s | 0.72 s | 23.9 ms | 23.0 % | 6.78 |
+| `edge_out` | 54,139 | 0.54 s | 0.75 s | 20.4 ms | 20.7 % | 2.54 |
+| `cave` | 99,095 | 0.98 s | 1.94 s | 8.9 ms | 37.8 % | 1.61 |
+
+What the numbers say:
+
+- **Ring ownership is worth taking.** Full nested plans 88,062 bricks at
+  `hero_air` (33.6 % of the atlas); ring plans 69,306 (26.4 %) and renders the
+  same surface at IoU > 0.99. Ring is the default; full nested is kept for A/B.
+- **The atlas is not the wall.** The worst measured pose uses 38 % of a 512³
+  atlas with no eviction, which confirms the `docs/large-world-scene.md` §6
+  estimate. Capacity failures are a loud `AtlasCapacity`, never a dropped brick.
+- **The 1080p target is Phase 9's.** 9–29 ms p50 is the Phase 6 result; 60 fps is
+  not claimed here. p95 is three samples per pose and noisier than the p50.
+- **Bake is the larger half of the build** at the hero pose (1.7 s versus 1.0 s
+  of planning), which is the expected consequence of rebuilding all eight levels
+  from a full edit corpus. Phase 7 removes the full rebuild; Phase 9 profiles the
+  bake.
+
+Reproduce:
+
+```bash
+cargo run --release -p sdf-gpu --example clipmap_measure -- \
+  harness/perf/clipmap_seed0.json
+cargo test -p sdf-gpu --test clipmap
+```
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |

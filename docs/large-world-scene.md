@@ -241,9 +241,10 @@ the perf JSON so a scene change never masquerades as a renderer regression.
 
 ## 12. Viewer preview
 
-The clipmap does not exist yet, so the viewer renders a **single-cascade crop**:
-one 64³ brick grid planned at an explicit domain around the camera. That is
-enough to inspect the world's content by hand, and it exercises the domain API.
+**Phase 6 update (2026-11-16):** the multi-level clipmap exists and is the
+default backend for this scene; see [`clipmap.md`](clipmap.md). The
+single-cascade crop described below is kept as a comparison backend, and it is
+still the fastest way to inspect one region at a fixed resolution.
 
 ```bash
 SDF_SCENE=large_world cargo run --release -p sdf-app            # 512 m crop
@@ -256,7 +257,8 @@ camera; the crop rebakes automatically once the camera reaches 32 % of the crop
 from its centre. `SDF_WORLD_POSE=0..5` selects a committed pose (see §7) and
 `SDF_WORLD_CROP` sets the crop, which is what headless captures use.
 
-Known limitations of this preview, all of which the clipmap removes:
+Known limitations of the crop preview (the clipmap removes the LOD limits; its
+own limits are in [`clipmap.md`](clipmap.md) §8):
 
 - **No streaming.** A rebake is a full rebuild of one cascade (~150–600 ms
   including tape compilation), so flying produces occasional stalls. There is no

@@ -523,6 +523,10 @@ Two implementations:
 
 Plan: implement full nested grids first for visual validation, then switch to ring ownership if memory measurements show duplication matters. Keep a debug flag to switch modes for comparison.
 
+**Measured (2026-11-16):** both modes are implemented. Ring removes 21 % of the
+bricks at `hero_air` (69,306 versus 88,062) with the same rendered surface, so it
+is the default; full nested remains the debugging mode.
+
 ### 6.4 Traversal across levels
 
 For a primary ray:
@@ -781,6 +785,16 @@ The current repo already has Phases 0–4 (teacher, dense, single-cascade brickm
 - Lossy rendering at 1080p for the large-world scene.
 - **Done:** multi-level clipmap renders the 2 km scene, near/far detail is correct, and level transitions are visually acceptable.
 
+**Status (2026-11-16):** landed. Eight levels at a 32 m base reach ±2048 m on one
+512³ R8 atlas. Ring ownership is the default (69,306 bricks at `hero_air`,
+26.4 % of the atlas) with full nested grids kept behind a flag (88,062, 33.6 %;
+same surface at IoU > 0.99). The bake packs one edit corpus into per-brick active
+lists across all levels; traversal is fine-to-coarse and focus-relative. All six
+committed poses render at 1080p in 9–29 ms p50 (60 fps is Phase 9's target). The
+viewer opens the world on the clipmap backend and `B` rebuilds around the camera;
+streaming and incremental updates remain Phases 7–8. Design, measurements, and
+known thin-feature limits: [`docs/clipmap.md`](docs/clipmap.md).
+
 ### Phase 7 — Camera-following streaming (2–3 weeks)
 
 - Recenter in brick-sized steps with hysteresis.
@@ -850,7 +864,9 @@ The current repo already has Phases 0–4 (teacher, dense, single-cascade brickm
 ### Open, to settle by measurement
 
 1. **Base extent and level count** for 2 km (settled: 32 m, 8 levels reaching ±2048 m).
-2. **Ring vs full nested grids** for V1 (prototype full, measure memory, then ring).
+2. **Ring vs full nested grids** for V1 — **settled 2026-11-16:** ring is the
+   default (69,306 bricks versus 88,062 at `hero_air`, same surface at IoU >
+   0.99). Full nested stays as a selectable debugging mode.
 3. **Atlas size/format** (512³ R8 vs 1024³ R8; 1 GB cap).
 4. **Brick size** (8³ vs smaller near-field bricks).
 5. **Active-list evaluator vs pruned-program evaluator** after Phase 5 measurements.
@@ -864,7 +880,7 @@ No open question blocks Phase 5; the baseline assumes the recommended defaults.
 
 ## 13. References
 
-**Project documents:** [PLAN.md](PLAN.md) · [research notes](research/notes.md) · [Turitzin transcript](research/turitzin-dynamic-sdf-engine-video.md) · [brickmap design](docs/brickmap-design.md) · [portability contract](WEB_PORTABILITY.md) · [performance log](PERF.md)
+**Project documents:** [PLAN.md](PLAN.md) · [clipmap design and Phase 6 results](docs/clipmap.md) · [research notes](research/notes.md) · [Turitzin transcript](research/turitzin-dynamic-sdf-engine-video.md) · [brickmap design](docs/brickmap-design.md) · [portability contract](WEB_PORTABILITY.md) · [performance log](PERF.md)
 
 **Video and production systems**
 
