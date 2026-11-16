@@ -63,7 +63,7 @@ the per-frame brick budget to **8192** (`SDF_STREAM_BUDGET`), and the renderer
 spends up to 20 ms per frame planning edge cells before submitting the bake.
 Shift multiplies speed by 4, which is expected to exceed the cap. The HUD
 reports skipped recenters, and `B` does a full rebuild at the current camera.
-Two recovery paths keep a fast camera from being stuck forever: after 90
+Two recovery paths keep a fast camera from being stuck forever: after 30
 consecutive skips the stream allows one oversized catch-up update, and once the
 camera has been still for 45 frames the viewer rebuilds around it.
 

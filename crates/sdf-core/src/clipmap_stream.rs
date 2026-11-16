@@ -202,7 +202,8 @@ pub struct ClipmapStream {
     /// published stack instead of starting an update that cannot finish.
     max_edge: usize,
     /// Consecutive skipped recenters after which one oversized catch-up update
-    /// is allowed; without it a fast camera can stay skipped forever.
+    /// is allowed; without it a fast camera can stay skipped forever. Half a
+    /// second at 60 fps is short enough to feel responsive.
     force_after_skips: u64,
     skipped_run: u64,
     stats: StreamStats,
@@ -269,7 +270,7 @@ impl ClipmapStream {
             pending: None,
             allocator,
             max_edge: 60_000,
-            force_after_skips: 90,
+            force_after_skips: 30,
             skipped_run: 0,
             stats: StreamStats::default(),
         })
