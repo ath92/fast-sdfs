@@ -201,6 +201,17 @@ impl EditList {
             .fold(Aabb::empty(), |acc, edit| acc.union(&edit.aabb))
     }
 
+    /// Largest blend radius in the list.
+    ///
+    /// Smooth selection needs it: the blend can be live up to `k` away from a
+    /// shape, so the active-list query for smooth edits is `k` wider.
+    pub fn max_blend_radius(&self) -> f64 {
+        self.edits
+            .iter()
+            .map(|edit| edit.op.blend())
+            .fold(0.0, f64::max)
+    }
+
     /// Number of edits with a finite box, i.e. the active-list candidates.
     pub fn finite_edits(&self) -> usize {
         self.edits

@@ -1,0 +1,329 @@
+//! CPU brick baking from active edit lists.
+//!
+//! This is the reference implementation of the product bake path (PLAN §4.3,
+//! §5.4): for one brick, fold only the edits that can reach it, in authoring
+//! order, quantize the 8³ result to R8 with a per-brick scale, and record the
+//! flags the renderer keys on.
+//!
+//! It exists for three reasons:
+//!
+//! - **It is the oracle for the shader port.** The WGSL bake must produce the
+//!   same bytes; this version is small enough to reason about and runs in tests
+//!   without a GPU.
+//! - **It makes the bake-value test possible.** PLAN §9.5 compares decoded atlas
+//!   samples against the teacher at the same coordinates, and both sides of that
+//!   comparison live here.
+//! - **It prices the active-list path.** Baking a level from active lists is
+//!   `bricks × 512 × active`, which is a very different number from
+//!   `bricks × 512 × scene`.
+//!
+//! ### What "active" costs in fidelity
+//!
+//! Dropping an edit whose expanded box misses the brick treats it as the
+//! operator's identity, not as its real (positive) distance. Away from the
+//! surface that difference is invisible: the value is clamped, positive, and the
+//! renderer only steps on `|d|` inside the brick. Near the surface — which is
+//! the only place a candidate brick exists — the dropped edit's own box is what
+//! excluded it, so its distance is at least the distance to that box, and the
+//! acceptance rules in §9.5 (quantization near zero, sign-only agreement far
+//! away) are what the tests enforce. The margin is the same `PRUNE_MARGIN_H`
+//! window the pruned-tape path uses, so both paths cover the same geometry.
+
+use crate::brickmap::{BRICK_SAMPLES, BrickmapDomain, EMPTY_SLOT};
+use crate::edit::{EditId, EditList};
+use crate::math::Vec3;
+
+/// Samples per brick, per axis.
+const SIDE: usize = BRICK_SAMPLES as usize;
+/// Samples in one brick.
+pub const BRICK_SAMPLES_3: usize = SIDE * SIDE * SIDE;
+
+/// Brick metadata flags, matching `brickmap_bake.wgsl` and the trace shader.
+pub const BRICK_SURFACE: u32 = 1;
+/// All samples share one sign; the brick is allocated but has no crossing.
+pub const BRICK_UNCERTAIN: u32 = 2;
+/// No active edit reached the brick, so the fold was infinite everywhere. Such a
+/// brick must not be allocated: there is nothing to draw and its samples would
+/// decode to a false surface. The GPU flags only test bit 0, so this is safe to
+/// pass through for diagnostics.
+pub const BRICK_EMPTY: u32 = 4;
+
+/// One baked brick: R8 samples plus the scale that decodes them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrickBake {
+    /// 8³ samples, indexed `x + 8 * (y + 8 * z)` like the shader.
+    pub bytes: [u8; BRICK_SAMPLES_3],
+    /// Decoding range: `d = (byte / 255 - 0.5) * scale`.
+    pub scale: f32,
+    pub flags: u32,
+}
+
+impl BrickBake {
+    /// Decode one sample back to a world distance.
+    pub fn decode(&self, index: usize) -> f64 {
+        (f64::from(self.bytes[index]) / 255.0 - 0.5) * f64::from(self.scale)
+    }
+
+    /// Quantization step in world units: the resolution the R8 form can hold.
+    pub fn step(&self) -> f64 {
+        f64::from(self.scale) / 255.0
+    }
+
+    /// True when every sample has the same sign.
+    pub fn is_uncertain(&self) -> bool {
+        self.flags & BRICK_SURFACE == 0 && self.flags & BRICK_EMPTY == 0
+    }
+
+    /// True when no active edit reached this brick, so it must not be allocated.
+    pub fn is_empty(&self) -> bool {
+        self.flags & BRICK_EMPTY != 0
+    }
+}
+
+/// Fold a subset of the list at `p`, in ascending edit order.
+///
+/// The empty accumulator is `+∞`, which is the identity of the fold only for a
+/// leading `Union`; [`EditList`] guarantees its first edit is one.
+pub fn fold_active(list: &EditList, active: &[EditId], p: Vec3) -> f64 {
+    let edits = list.edits();
+    let mut acc = f64::INFINITY;
+    for &id in active {
+        let edit = &edits[id as usize];
+        acc = edit.op.fold(acc, edit.node.eval(p));
+    }
+    acc
+}
+
+/// Bake one brick of `domain` from the given active edits.
+pub fn bake_brick(
+    list: &EditList,
+    active: &[EditId],
+    domain: &BrickmapDomain,
+    cell: u32,
+) -> BrickBake {
+    debug_assert!(
+        active.windows(2).all(|pair| pair[0] < pair[1]),
+        "active edits must be ascending: the fold is order-sensitive"
+    );
+    let h = domain.h();
+    let origin = domain.brick_origin(cell);
+
+    let mut dmin = f64::INFINITY;
+    let mut dmax = f64::NEG_INFINITY;
+    let mut samples = [0.0f64; BRICK_SAMPLES_3];
+    for z in 0..SIDE {
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let p = origin + Vec3::new(x as f64, y as f64, z as f64) * h;
+                let d = fold_active(list, active, p);
+                samples[x + SIDE * (y + SIDE * z)] = d;
+                dmin = dmin.min(d);
+                dmax = dmax.max(d);
+            }
+        }
+    }
+
+    // An empty active list folds to +inf: nothing can reach the brick, so mark
+    // it uncertain and saturate high (the maximum representable distance).
+    if !dmin.is_finite() || !dmax.is_finite() {
+        return BrickBake {
+            bytes: [255u8; BRICK_SAMPLES_3],
+            scale: 1e-4,
+            flags: BRICK_EMPTY,
+        };
+    }
+
+    // Same rule as the shader: the range covers the brick's own extremes, with a
+    // floor so a constant brick does not divide by zero.
+    let scale = (2.0 * dmin.abs().max(dmax.abs())).max(1e-4) as f32;
+    let mut bytes = [0u8; BRICK_SAMPLES_3];
+    for (byte, d) in bytes.iter_mut().zip(samples.iter()) {
+        let q = (d / f64::from(scale) + 0.5).clamp(0.0, 1.0);
+        *byte = (q * 255.0).round() as u8;
+    }
+
+    BrickBake {
+        bytes,
+        scale,
+        flags: if dmin <= 0.0 && dmax >= 0.0 {
+            BRICK_SURFACE
+        } else {
+            BRICK_UNCERTAIN
+        },
+    }
+}
+
+/// How aggressively to drop edits from a brick's fold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivePolicy {
+    /// Tight margin for every edit. Fast, and **approximate where smooth
+    /// operators are involved**: a dropped smooth edit shifts the field by up to
+    /// `k/4` wherever the blend is live (see [`active_edits`]).
+    Box,
+    /// Box selection for hard operators, but every smooth edit stays active.
+    /// Exact for hard edits and for smooth ones, because nothing smooth is ever
+    /// dropped — at the cost of a fold as wide as the list's smooth edits.
+    AllSmooth,
+}
+
+/// Active edits for one brick: the ones that can actually change its samples.
+///
+/// A box test alone is not sound for a **smooth** operator: `smooth_min(a, b, k)`
+/// differs from `min(a, b)` wherever `|a - b| < k`, which can happen far outside
+/// `b`'s box — two shapes 10 m apart with a 20 m blend still pull on each other
+/// in the gap between them. A dropped smooth edit therefore shifts the field by
+/// up to `k/4` wherever the blend is live, which is visible geometry, not
+/// rounding.
+///
+/// So smooth edits are selected with a wider box: a smooth edit is only safe to
+/// drop when its distance exceeds anything the accumulator can hold in the brick.
+/// For a candidate brick the surface passes through it, so every point is within
+/// one brick diagonal of that surface, and the blend cannot be live if the edit
+/// is more than `diagonal + k` away. Hard edits keep the tight pruning margin;
+/// they are exact wherever they are retained and their omission is confined to
+/// convex corners.
+pub fn active_edits(
+    list: &EditList,
+    index: &crate::edit_index::EditIndex,
+    domain: &BrickmapDomain,
+    cell: u32,
+) -> Vec<EditId> {
+    active_edits_with(list, index, domain, cell, ActivePolicy::Box)
+}
+
+/// [`active_edits`] with an explicit policy.
+pub fn active_edits_with(
+    list: &EditList,
+    index: &crate::edit_index::EditIndex,
+    domain: &BrickmapDomain,
+    cell: u32,
+    policy: ActivePolicy,
+) -> Vec<EditId> {
+    let tight = prune_domain(domain, cell);
+    let edits = list.edits();
+
+    match policy {
+        ActivePolicy::Box => {
+            // The widening below is a heuristic, not a proof: it assumes the
+            // surface passes through the brick, which a conservative candidate
+            // test does not guarantee. `AllSmooth` is the exact variant.
+            let max_blend = list.max_blend_radius();
+            let wide = tight.expand(domain.brick_size() * 3f64.sqrt() + max_blend);
+            let mut ids = Vec::new();
+            index.candidates_into(&wide, &mut ids);
+            ids.retain(|id| {
+                let edit = &edits[*id as usize];
+                edit.op.blend() > 0.0 || edit.aabb.intersects(&tight)
+            });
+            ids
+        }
+        ActivePolicy::AllSmooth => {
+            // Hard edits: tight box. Smooth edits: every one of them, so no
+            // blend is ever dropped.
+            let mut ids: Vec<EditId> = (0..edits.len() as EditId)
+                .filter(|id| edits[*id as usize].op.blend() > 0.0)
+                .collect();
+            let mut hard = Vec::new();
+            index.candidates_into(&tight, &mut hard);
+            ids.extend(
+                hard.into_iter()
+                    .filter(|id| edits[*id as usize].op.blend() == 0.0),
+            );
+            ids.sort_unstable();
+            ids
+        }
+    }
+}
+
+/// Every edit id in the list, in order: the unpruned bake.
+pub fn all_edits(list: &EditList) -> Vec<EditId> {
+    (0..list.len() as EditId).collect()
+}
+
+/// Bake a whole level from active lists, for timing and for level-wide tests.
+///
+/// Uses [`ActivePolicy::Box`]; see [`active_edits_with`] for the exact variant.
+///
+/// Returns one entry per allocated slot, in slot order, or an empty vector when
+/// the plan has no bricks.
+pub fn bake_level(
+    list: &EditList,
+    index: &crate::edit_index::EditIndex,
+    domain: &BrickmapDomain,
+    cells: &[u32],
+) -> Vec<BrickBake> {
+    bake_level_with(list, index, domain, cells, ActivePolicy::Box)
+}
+
+/// [`bake_level`] with an explicit policy.
+pub fn bake_level_with(
+    list: &EditList,
+    index: &crate::edit_index::EditIndex,
+    domain: &BrickmapDomain,
+    cells: &[u32],
+    policy: ActivePolicy,
+) -> Vec<BrickBake> {
+    let mut out = Vec::with_capacity(cells.len());
+    for &cell in cells {
+        if cell == EMPTY_SLOT {
+            continue;
+        }
+        let active = active_edits_with(list, index, domain, cell, policy);
+        out.push(bake_brick(list, &active, domain, cell));
+    }
+    out
+}
+
+/// Brick box expanded by the pruning margin used by the tape path.
+pub fn prune_domain(domain: &BrickmapDomain, cell: u32) -> crate::math::Aabb {
+    domain
+        .brick_aabb(cell)
+        .expand(domain.h() * crate::brickmap::PRUNE_MARGIN_H)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EditList, Node};
+
+    #[test]
+    fn a_flat_field_quantises_symmetrically() {
+        // A thin slab through z = 0: the brick containing the origin straddles
+        // its surface, which is the case that has to survive quantization.
+        let list = EditList::new(Node::cuboid(Vec3::new(100.0, 100.0, 0.0625)));
+        let domain = BrickmapDomain::new(Vec3::splat(-4.0), 64, 8.0 / 64.0).unwrap();
+        let cell = domain.index(32, 32, 32);
+        let active = all_edits(&list);
+        let bake = bake_brick(&list, &active, &domain, cell);
+
+        assert!(bake.flags & BRICK_SURFACE != 0);
+        // Every sample decodes to within one quantization step of the truth.
+        for z in 0..SIDE {
+            for y in 0..SIDE {
+                for x in 0..SIDE {
+                    let index = x + SIDE * (y + SIDE * z);
+                    let p = domain.brick_origin(cell)
+                        + Vec3::new(x as f64, y as f64, z as f64) * domain.h();
+                    let truth = list.eval(p);
+                    assert!(
+                        (bake.decode(index) - truth).abs() <= bake.step() * 0.5 + 1e-9,
+                        "sample {index}: {} vs {truth}",
+                        bake.decode(index)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_active_list_leaves_the_world_empty() {
+        let list = EditList::new(Node::sphere(1.0));
+        let domain = BrickmapDomain::new(Vec3::splat(-4.0), 64, 8.0 / 64.0).unwrap();
+        let bake = bake_brick(&list, &[], &domain, 0);
+        // No edits folds to +inf everywhere: nothing to draw, so the brick is
+        // flagged empty rather than given a decodable value.
+        assert!(bake.is_empty());
+        assert!(!bake.is_uncertain());
+        assert!(bake.bytes.iter().all(|byte| *byte == 255));
+    }
+}

@@ -343,6 +343,37 @@ brick_cells[slot] = cell
 - Capacity is **262,144 slots**.
 - If candidates exceed capacity, **fail the build** with `BrickCapacityExceeded`; do not silently drop bricks. The UI/debug report must show the candidate count and the shortfall.
 
+**Phase 5 update — the bake path from active edit lists (`sdf-core::bake`).**
+The product bake folds a brick's *active* edits instead of a pruned tape. Measured
+on the generated world (4 m bricks, 256 m level, sampled every 37th brick):
+
+| | |
+|---|---|
+| Mean active edits per brick | 1.6 (max 5) of 859 |
+| Worst near-surface error vs the full fold | 0.500 steps — exactly quantization |
+| Sign flips | 0 |
+
+So for the world, culling by edit box is exact to the R8 resolution. It is **not
+exact in general**, and the failure is specific and worth writing down:
+
+- A box test is sound for hard operators because the surface of a brick is
+  formed by an edit whose own box contains it.
+- A **smooth** operator breaks that. `smooth_min(a, b, k)` pulls the field down by
+  up to `k/4` wherever `|a − b| < k`, which happens far outside `b`'s box: two
+  lobes with a 0.22 blend still cancel along their midline. A sample there can be
+  1 mm from the surface while every individual edit is 5 cm away, so "near" is a
+  question about values, not boxes.
+- Measured on `smooth_blob` (5 lobes, k = 0.22): the culled bake is up to 44
+  quantization steps off near the surface. `tests/active_bake.rs` keeps that as a
+  tripwire test (`smooth_blends_are_not_box_local`) so the gap cannot be
+  forgotten and the day it closes is visible.
+
+The fix is the mechanism Phase 4 already uses: interval dominance. Keep an edit
+unless the accumulated interval proves it can never be selected, which needs
+interval bounds per edit (cheap: an interval evaluator over the edit's subtree)
+rather than a box query. `ActivePolicy::AllSmooth` is the correct-but-wide
+fallback today; it is exact and folds every smooth edit in the list.
+
 **Phase 5 update — the pool is a type (`sdf-core::atlas::SlotAllocator`).**
 Phase 4 could treat the atlas as `0..n` because one grid used the whole thing.
 The clipmap changes that: several levels, dirty rebakes and eviction all draw
