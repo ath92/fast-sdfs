@@ -7,6 +7,8 @@ struct BakeParams {
     // grid, slot count, output register, atlas width
     grid_info: vec4<u32>,
     // bake source: 0 = pruned tapes, 1 = active edit lists, 2 = global tape, 0, 0
+    // bake source: 0 = pruned tapes, 1 = active edit lists, 2 = global tape;
+    // then the first slot to bake, for dirty-region updates.
     bake_info: vec4<u32>,
 };
 
@@ -44,7 +46,7 @@ fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let slot = wid.x + wid.y * 65535u;
+    let slot = params.bake_info.y + wid.x + wid.y * 65535u;
     if (slot >= params.grid_info.y) {
         return;
     }

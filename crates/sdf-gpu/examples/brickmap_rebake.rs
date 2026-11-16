@@ -1,0 +1,133 @@
+//! Dirty-brick rebake A/B: pruned tapes vs active edit lists.
+//!
+//! The question Phase 7/8 actually asks: when K bricks go dirty, what does it
+//! cost to get them back into the atlas? `brickmap_bake_ab` answers this for a
+//! full build, which favours tapes 8x. This measures the update path.
+//!
+//! ```text
+//! cargo run --release --example brickmap_rebake -p sdf-gpu
+//! ```
+
+use std::time::Instant;
+
+use sdf_core::bake::{ActivePolicy, active_edits_with};
+use sdf_core::brickmap::{BRICK_GRID, BrickmapDomain, build_brickmap_in_domain};
+use sdf_core::large_world::{LargeWorld, LargeWorldParams};
+use sdf_core::{EditIndex, EditList, Vec3};
+use sdf_gpu::{BakeSource, BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, GpuContext};
+
+fn config(source: BakeSource) -> BrickmapConfig {
+    BrickmapConfig {
+        bake_source: source,
+        brick_grid: BRICK_GRID,
+        width: 64,
+        height: 64,
+        render_mode: BrickmapRenderMode::Lossy,
+    }
+}
+
+fn main() -> Result<(), String> {
+    let world = LargeWorld::generate(LargeWorldParams::default());
+    println!("{}", world.summary());
+    let node = world.edits.to_node();
+    let ctx = GpuContext::new_metal().map_err(|e| e.to_string())?;
+
+    // Level 3: 256 m, 4 m bricks, ~20k bricks.
+    let extent = 256.0;
+    let brick = extent / f64::from(BRICK_GRID);
+    let snapped = BrickmapDomain::new(Vec3::ZERO, BRICK_GRID, brick)
+        .map_err(|e| e.to_string())?
+        .snap_origin(world.poses[1].eye);
+    let domain = BrickmapDomain::new(snapped, BRICK_GRID, brick).map_err(|e| e.to_string())?;
+
+    let started = Instant::now();
+    let build = build_brickmap_in_domain(&node, domain).map_err(|e| e.to_string())?;
+    let plan_ms = started.elapsed().as_secs_f64() * 1e3;
+    let slots = build.plan.slots();
+    let brick_cells = build.plan.brick_cells.clone();
+    let tape = sdf_core::compile(&node).map_err(|e| e.to_string())?;
+    let list = EditList::from_node(&node).map_err(|e| e.to_string())?;
+    let index = EditIndex::build(&list);
+
+    let mut tapes = BrickmapRenderer::new(
+        ctx.device(),
+        ctx.queue(),
+        &tape,
+        build,
+        plan_ms,
+        config(BakeSource::PrunedTapes),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    tapes.build().map_err(|e| e.to_string())?;
+
+    let build = build_brickmap_in_domain(&node, domain).map_err(|e| e.to_string())?;
+    let mut edits = BrickmapRenderer::new(
+        ctx.device(),
+        ctx.queue(),
+        &tape,
+        build,
+        plan_ms,
+        config(BakeSource::ActiveEdits),
+        Some((&list, &index)),
+    )
+    .map_err(|e| e.to_string())?;
+    edits.build().map_err(|e| e.to_string())?;
+
+    // Marginal CPU costs from two plan sizes: the difference removes the fixed
+    // per-plan work (interning the scene, building the tree).
+    let small = BrickmapDomain::new(Vec3::ZERO, BRICK_GRID, 128.0 / f64::from(BRICK_GRID))
+        .map_err(|e| e.to_string())?;
+    let small = BrickmapDomain::new(
+        small.snap_origin(world.poses[1].eye),
+        BRICK_GRID,
+        128.0 / f64::from(BRICK_GRID),
+    )
+    .map_err(|e| e.to_string())?;
+    let started = Instant::now();
+    let small_build = build_brickmap_in_domain(&node, small).map_err(|e| e.to_string())?;
+    let small_ms = started.elapsed().as_secs_f64() * 1e3;
+    let small_slots = small_build.plan.slots();
+    let prune_us = ((plan_ms - small_ms) / (slots as f64 - small_slots as f64)) * 1000.0;
+
+    println!(
+        "\nlevel 3: {slots} bricks, plan {plan_ms:.0} ms, marginal prune+compile {prune_us:.2} us/brick"
+    );
+    println!(
+        "\n{:>7} {:>12} {:>12} {:>12} {:>12} {:>12}",
+        "dirty", "list cpu", "edit gpu", "edit total", "tape cpu", "tape gpu"
+    );
+
+    for dirty in [100u32, 1_000, 10_000] {
+        // CPU: rebuild the active list for each dirty brick (what an edit update
+        // actually does; the per-edit tape corpus is already resident).
+        let started = Instant::now();
+        let mut total_edits = 0usize;
+        for cell in brick_cells.iter().take(dirty as usize) {
+            let active = active_edits_with(&list, &index, &domain, *cell, ActivePolicy::Interval);
+            total_edits += active.len();
+        }
+        let list_cpu = started.elapsed().as_secs_f64() * 1e3;
+
+        let started = Instant::now();
+        edits.bake_slots(0, dirty).map_err(|e| e.to_string())?;
+        let edit_gpu = started.elapsed().as_secs_f64() * 1e3;
+
+        let started = Instant::now();
+        tapes.bake_slots(0, dirty).map_err(|e| e.to_string())?;
+        let tape_gpu = started.elapsed().as_secs_f64() * 1e3;
+
+        let tape_cpu = dirty as f64 * prune_us / 1000.0;
+        println!(
+            "{dirty:>7} {list_cpu:>10.2}ms {edit_gpu:>10.2}ms {:>10.2}ms {tape_cpu:>10.2}ms {tape_gpu:>10.2}ms",
+            list_cpu + edit_gpu,
+        );
+        let _ = total_edits;
+    }
+
+    println!(
+        "\nFor reference, today's tape path has no partial planner: a dirty update\n\
+         replans and rebakes the level, {plan_ms:.0} ms plan + full bake."
+    );
+    Ok(())
+}

@@ -1069,6 +1069,22 @@ impl BrickmapRenderer {
 
     pub fn build(&mut self) -> Result<(), String> {
         let start = Instant::now();
+        self.bake_slots(0, self.plan.slots() as u32)?;
+        self.copy_atlas()?;
+        self.stats.bake_ms = start.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    }
+
+    /// Re-bake slots `[base, base + count)` without copying the atlas.
+    ///
+    /// Dirty-region updates need this: the work is a handful of bricks, and the
+    /// full 128 MiB staging copy would dominate it (PLAN §5.3). The caller
+    /// decides when to publish (`copy_atlas`).
+    pub fn bake_slots(&mut self, base: u32, count: u32) -> Result<(), String> {
+        if count == 0 || base >= self.plan.slots() as u32 {
+            return Ok(());
+        }
+        let count = count.min(self.plan.slots() as u32 - base);
         let params = BakeParams {
             grid_min: [
                 self.plan.grid_min().x as f32,
@@ -1088,12 +1104,12 @@ impl BrickmapRenderer {
                 self.output_reg,
                 self.atlas_width,
             ],
-            bake_info: [self.bake_source, 0, 0, 0],
+            bake_info: [self.bake_source, base, 0, 0],
         };
         self.queue
             .write_buffer(&self.bake_params, 0, bytemuck::bytes_of(&params));
 
-        if self.plan.slots() > 0 {
+        if count > 0 {
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1106,15 +1122,18 @@ impl BrickmapRenderer {
                 });
                 pass.set_pipeline(&self.bake_pipeline);
                 pass.set_bind_group(0, &self.bake_bind_group, &[]);
-                let slots = self.plan.slots() as u32;
-                let groups_x = slots.min(65535);
-                let groups_y = slots.div_ceil(65535);
+                let groups_x = count.min(65535);
+                let groups_y = count.div_ceil(65535);
                 pass.dispatch_workgroups(groups_x, groups_y, 1);
             }
             self.queue.submit(Some(encoder.finish()));
             self.wait()?;
         }
+        Ok(())
+    }
 
+    /// Publish the staging buffer to the sampled atlas texture.
+    pub fn copy_atlas(&mut self) -> Result<(), String> {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1143,7 +1162,6 @@ impl BrickmapRenderer {
         );
         self.queue.submit(Some(encoder.finish()));
         self.wait()?;
-        self.stats.bake_ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
 

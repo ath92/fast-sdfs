@@ -431,6 +431,40 @@ That does not make the port wasted, but it moves where the value is:
   (a switch on primitive kind with no register file), which removes the
   invocation overhead entirely.
 
+**Phase 5 update — dirty-brick rebake A/B (the update path).**
+`cargo run --release --example brickmap_rebake -p sdf-gpu`, same level-3 plan
+(20,189 bricks), K slots re-baked after an edit dirties them:
+
+| dirty | list CPU | edit GPU | **edit total** | tape CPU | tape GPU | **tape total** |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 0.55 ms | 7.74 ms | 8.30 ms | 0.47 ms | 1.36 ms | **1.83 ms** |
+| 1,000 | 4.85 ms | 35.2 ms | 40.0 ms | 4.71 ms | 2.62 ms | **7.33 ms** |
+| 10,000 | 43.7 ms | 231 ms | 275 ms | 47.1 ms | 16.6 ms | **63.7 ms** |
+
+Two things this settles:
+
+- **The CPU sides are the same.** Building a brick's active list by interval
+  dominance (4.7 µs/brick marginal) costs what pruning and compiling its tape
+  costs (4.7 µs/brick). Both are O(scene) per brick, and neither is free.
+- **The GPU side decides it, and it favours tapes 5–13×.** The interpreter-per-edit
+  fold is the whole difference (see the full-build A/B above), and it does not
+  shrink when the dirty set is small.
+
+So the active-list path loses on *speed* for both full builds and dirty rebakes on
+this GPU. It keeps two real advantages, neither of which is bake throughput:
+
+- **Tape memory.** The pruned corpus is 1.14M instructions for the level (~9 MB);
+  the per-edit corpus is 1,503 tapes (~45k instructions, 0.4 MB). Across eight
+  levels that is tens of MB of atlas budget the list path does not spend.
+- **No per-brick compilation.** A list is data; a tape is compiled code. If a
+  scene's topology changes often enough that tapes cannot be cached, the list
+  path has no analogue of tape compilation.
+
+The decision that follows: keep **pruned tapes as the bake path** for now, and
+keep the edit list as the authoring and dirty-set representation. Revisit when
+either (a) an analytic edit-record evaluator removes the interpreter overhead, or
+(b) atlas memory pressure makes the 9 MB/level tape corpus matter.
+
 **Phase 5 update — the pool is a type (`sdf-core::atlas::SlotAllocator`).**
 Phase 4 could treat the atlas as `0..n` because one grid used the whole thing.
 The clipmap changes that: several levels, dirty rebakes and eviction all draw
