@@ -1,10 +1,14 @@
 # Brickmap design — Phase 4
 
-**Status:** proposed, 2026-11-14  
-**Scope:** single-cascade sparse brickmap for the Phase 4 renderer  
+**Status:** proposed, 2026-11-14
+
+**Scope:** single-cascade sparse brickmap for the Phase 4 renderer
+
 **Baseline:** dense v0 in [`crates/sdf-gpu/src/dense.rs`](../crates/sdf-gpu/src/dense.rs)
 
-This document turns the Phase 4 outline in [`PLAN.md`](../PLAN.md#L929-L934) into an implementation-ready design. It covers the chosen data layout, memory budget, build path, traversal, exact refinement, failure behaviour, and acceptance tests.
+**Plan note:** this is the single-cascade baseline. The new game-world direction adds multi-level clipmaps, a shared atlas, active edit lists, and incremental updates; see [`PLAN.md`](../PLAN.md).
+
+This document turns the Phase 4 outline in [`PLAN.md`](../PLAN.md) into an implementation-ready design. It covers the chosen data layout, memory budget, build path, traversal, exact refinement, failure behaviour, and acceptance tests.
 
 ## 0. Decision summary
 
@@ -20,7 +24,7 @@ This document turns the Phase 4 outline in [`PLAN.md`](../PLAN.md#L929-L934) int
 | Brick metadata | 32 B: tight AABB, scale, flags |
 | Hierarchy | Fixed 4³ tree built; DDA traversal selected after measurement |
 | Rebuild | Full rebuild, synchronous publish |
-| Refinement | Tape bisection, outside-biased, false hits rejected |
+| Refinement | Tape bisection, outside-biased, false hits rejected (exact mode); field-only lossy mode |
 
 The main open choices are the fixed 4³ tree vs a binary BVH, the atlas staging path vs direct buffer sampling, and the tight-AABB policy. Their defaults and fallbacks are in §14.
 
@@ -476,6 +480,22 @@ The exact tape remains the source of truth for depth and normals.
 
 If cracks remain, the fallback is a one-cell overlap/skirt between adjacent bricks, at the cost of extra samples and atlas space. Do not add the skirt until the boundary tests show it is needed.
 
+### 7.5 Field-only lossy mode
+
+`BrickmapRenderMode::Lossy` is the deliberate quality escape hatch described in the Turitzin video: render the stored distances themselves and skip the exact tape. It is a *mode*, not a replacement for the Phase 4 path; `Exact` remains the library/CLI default and the parity reference, while the interactive viewer starts in lossy.
+
+The same traversal and brick march are used. Only the hit resolution changes:
+
+1. A hit is the first interpolated sample below the hit epsilon, including samples inside the surface. There is no exact sign test and no false-positive rejection.
+2. The hit point is placed between the previous outside sample and this sample by linearly interpolating the epsilon crossing. This is still purely the stored field; it just removes half-voxel stair-stepping in depth and silhouettes.
+3. The normal is the analytic gradient of the trilinear interpolant in the cell containing the hit, not a tape gradient or a finite difference. It is discontinuous at voxel boundaries, which is visible as faceting/banding and is the expected trade.
+4. A bounded field-only scan over the brick interval closes grazing and brick-boundary silhouettes that never produce a sample below epsilon. It uses `sample_brick` only; the fourth trace counter records how often it runs.
+5. No bracket scan, near-hit scan, bisection, coverage tape scan, or tape normal is allowed on this path. `gpu_brickmap_lossy_mode_is_field_only` pins that contract by asserting both exact-scan counters are zero.
+
+Why it is fast: exact mode pays a handful of tape evaluations per hit, and the cost scales with the pruned tape length. At 1280×720 on the reference M4 Pro, exact mode is 22.8–307.4 ms on the measured scenes while lossy is 1.4–3.9 ms — the fixed brick traversal dominates lossy. The price is visible interpolation error, not a different object: lossy-vs-exact at 160×120 is PSNR 47–56 dB and IoU 0.9989–1.0000 on `thin_shell`, `smooth_maze` and `scaled_rings`, with normal p95 2.2–4.7°.
+
+The mode is selected at construction and can be changed with `BrickmapRenderer::set_render_mode`; only the trace uniform changes, so the viewer can A/B modes without rebaking. The CLI exposes `--brickmap-mode exact|lossy` and the app exposes a mode combo, the **M** key, and `SDF_BRICKMAP_MODE`.
+
 ---
 
 ## 8. API and CLI
@@ -483,11 +503,16 @@ If cracks remain, the fallback is a one-cell overlap/skirt between adjacent bric
 Suggested API, parallel to `DenseRenderer`:
 
 ```rust
+pub enum BrickmapRenderMode {
+    Exact, // tape bisection + tape normal (Phase 4 quality path)
+    Lossy, // trilinear field hit + field gradient (video-style preview)
+}
+
 pub struct BrickmapConfig {
     pub brick_grid: u32,      // Phase 4: must be 64
     pub width: u32,
     pub height: u32,
-    pub exact_refine: bool,
+    pub render_mode: BrickmapRenderMode,
 }
 
 // Phase 4 rejects other brick_grid values with UnsupportedBrickGrid.
@@ -514,6 +539,10 @@ CLI:
 ```bash
 sdf-cli --scene golden:menger2 --backend brickmap --bricks 64 \
   --width 960 --height 720 --out artifacts/menger2_brickmap.ppm
+
+# field-only preview (same brickmap, no exact tape at the hit)
+sdf-cli --scene golden:menger2 --backend brickmap --bricks 64 \
+  --brickmap-mode lossy --width 960 --height 720 --out artifacts/menger2_lossy.ppm
 ```
 
 - `--bricks 64` is the top-level `G`; effective resolution is `7G`.
@@ -541,7 +570,8 @@ The existing `depth`, `hit`, `normal`, `steps`, and `sdf` views remain useful.
 Extend [`scripts/review.sh`](../scripts/review.sh) when the backend lands:
 
 - Render every golden scene with `--backend brickmap --bricks 64`.
-- Add a teacher/dense/brickmap trio section, or a brickmap-vs-teacher pair section.
+- Render every golden scene in both `--brickmap-mode exact` and `--brickmap-mode lossy`.
+- Add a teacher/dense/brickmap trio section, or a brickmap-vs-teacher pair section plus an exact-vs-lossy pair section.
 - Keep the scene list discovered from `sdf-cli --list-scenes`.
 - Fail the review run if any scene is missing a brickmap image.
 
@@ -583,7 +613,7 @@ Record per frame:
 - frame p50/p95
 - bricks visited/ray (`TraceCounters::bricks_per_ray`)
 - exact bracket scans/ray and near-hit scans/ray (`brackets_per_ray`, `near_scans_per_ray`)
-- surface-brick coverage scans/ray (`coverage_scans_per_ray`)
+- surface-brick coverage scans/ray (`coverage_scans_per_ray`; in lossy mode this becomes field-only coverage scans and the exact-scan counters must be zero)
 - DDA steps/ray (G-buffer `steps`)
 - tape corpus size (`BrickmapStats::tape_bytes`) and whether the budget fell back
 
@@ -630,7 +660,8 @@ Also test:
 - DDA and tree traversal parity if both are retained,
 - rays crossing brick boundaries at grazing angles,
 - `UNCERTAIN` bricks with all-positive samples,
-- false-positive grid hits that must be rejected by exact refine.
+- false-positive grid hits that must be rejected by exact refine,
+- lossy mode runs no exact-tape scans (`gpu_brickmap_lossy_mode_is_field_only`) and still tracks exact silhouettes/depth on `thin_shell`, `smooth_maze` and `scaled_rings` (`gpu_brickmap_lossy_mode_tracks_exact_geometry`).
 
 ### 11.3 Performance acceptance
 
@@ -686,6 +717,9 @@ Status as of 2026-11-15 (`feature/brickmap`):
   verified for `menger_cut`, `trefoil_knot` and others.
 - [x] Baselines and docs updated. - `harness/perf/brickmap_v0.json` now records capture
   conditions (`SDF_PERF_NOTES`) because battery versus mains is worth ~0-6% here.
+- [x] Field-only lossy mode. - `BrickmapRenderMode::Lossy`, `--brickmap-mode`,
+  `SDF_BRICKMAP_MODE`, the viewer mode combo/**M**, exact/lossy review pairs, and a
+  zero-exact-scan counter gate. See §7.5; exact mode remains the default and the parity gate.
 
 The two non-green items are deliberately scoped, not forgotten: the seam-normal tail is a
 quality pass, and "faster than dense" holds for render, not build.
@@ -738,10 +772,11 @@ These are intentionally left open until profiling or a spike answers them:
 
 ## 15. References in this repo
 
-- Phase 4 plan: [`PLAN.md`](../PLAN.md#L929-L934)
-- Brickmap details: [`PLAN.md`](../PLAN.md#L511-L570)
-- Traversal/refine: [`PLAN.md`](../PLAN.md#L572-L620)
-- Thin features: [`PLAN.md`](../PLAN.md#L623-L655)
+- Plan v2 (game-world/clipmap direction): [`PLAN.md`](../PLAN.md)
+- Brickmap and shared atlas: [`PLAN.md`](../PLAN.md#5-brickmap-and-shared-atlas)
+- Field-only traversal: [`PLAN.md`](../PLAN.md#55-traversal-inside-a-brick)
+- Thin features: [`PLAN.md`](../PLAN.md#45-thin-features)
+- Clipmap LOD: [`PLAN.md`](../PLAN.md#6-multi-level-clipmap-lod)
 - Dense baseline implementation: [`crates/sdf-gpu/src/dense.rs`](../crates/sdf-gpu/src/dense.rs)
 - Dense shaders: [`dense_bake.wgsl`](../crates/sdf-gpu/src/dense_bake.wgsl), [`dense_trace.wgsl`](../crates/sdf-gpu/src/dense_trace.wgsl)
 - Shared tape interpreter: [`tape_eval.wgsl`](../crates/sdf-gpu/src/tape_eval.wgsl)

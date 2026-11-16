@@ -7,7 +7,9 @@
 use std::time::Instant;
 
 use sdf_core::{Camera, Node, RenderSettings, Tape, compile};
-use sdf_gpu::{BrickmapConfig, BrickmapRenderer, DebugView, DenseRenderer, GpuTeacher};
+use sdf_gpu::{
+    BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, DebugView, DenseRenderer, GpuTeacher,
+};
 
 use crate::scenes::SceneId;
 
@@ -79,6 +81,7 @@ pub struct BuildRequest<'a> {
     pub width: u32,
     pub height: u32,
     pub dense_grid: u32,
+    pub brickmap_mode: BrickmapRenderMode,
 }
 
 pub struct Renderer {
@@ -88,7 +91,7 @@ pub struct Renderer {
 }
 
 enum Kind {
-    Teacher(GpuTeacher),
+    Teacher(Box<GpuTeacher>),
     Brickmap(Box<BrickmapRenderer>),
     Dense(Box<DenseRenderer>),
 }
@@ -111,14 +114,15 @@ impl Renderer {
             width,
             height,
             dense_grid,
+            brickmap_mode,
         } = request;
         let started = Instant::now();
         let step_scale = 1.0 / scene.lipschitz().max(1.0) as f32;
         let kind = match backend {
-            Backend::Teacher => Kind::Teacher(
+            Backend::Teacher => Kind::Teacher(Box::new(
                 GpuTeacher::new(device, queue, tape, width, height, step_scale)
                     .map_err(|e| format!("teacher: {e}"))?,
-            ),
+            )),
             Backend::Brickmap => {
                 let plan_started = Instant::now();
                 let build = sdf_core::build_brickmap(scene, sdf_core::BRICK_GRID)
@@ -128,7 +132,7 @@ impl Renderer {
                     brick_grid: sdf_core::BRICK_GRID,
                     width,
                     height,
-                    exact_refine: true,
+                    render_mode: brickmap_mode,
                 };
                 let mut renderer =
                     BrickmapRenderer::new(device, queue, tape, build, plan_ms, config)
@@ -172,6 +176,13 @@ impl Renderer {
 
     pub fn build_ms(&self) -> f64 {
         self.build_ms
+    }
+
+    /// Switch the brickmap hit mode in place; no rebuild or rebake.
+    pub fn set_brickmap_mode(&mut self, mode: BrickmapRenderMode) {
+        if let Kind::Brickmap(r) = &mut self.kind {
+            r.set_render_mode(mode);
+        }
     }
 
     pub fn width(&self) -> u32 {
@@ -218,9 +229,10 @@ impl Renderer {
             Kind::Brickmap(r) => {
                 let stats = r.stats();
                 format!(
-                    "grid {} · {} bricks · plan {:.0} ms · bake {:.0} ms · {:.0} MiB",
+                    "grid {} · {} bricks · {} · plan {:.0} ms · bake {:.0} ms · {:.0} MiB",
                     r.grid(),
                     stats.slots,
+                    r.render_mode().label(),
                     stats.plan_ms,
                     stats.bake_ms,
                     stats.persistent_bytes as f64 / (1024.0 * 1024.0),

@@ -1,26 +1,33 @@
-# Fast SDF renderer for a CSG modeling app
+# Fast dynamic-SDF game renderer — plan v2
 
-**Status:** draft v1 · **Target:** interactive modeling of complex CSG scenes with semi-frequent edits
+**Status:** new direction, 2026-11-16
 
-**Companion notes:** [`research/notes.md`](research/notes.md) (sources, numbers, quotes)
+**Target:** 60 fps at 1080p on Apple Silicon/Metal, with a ~2.5 km draw distance and runtime SDF edits
 
-**Platform:** Apple Silicon/Metal for v1; the later web port is guarded by [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) (contract, feature whitelist, decision log).
+**Rendering model:** lossy, field-only brickmap rendering. No exact per-pixel tape evaluation.
+
+**Companion notes:** [`research/notes.md`](research/notes.md), [`research/turitzin-dynamic-sdf-engine-video.md`](research/turitzin-dynamic-sdf-engine-video.md)
+
+**Historical plan:** see the git history of this file for the earlier modeling-first plan.
 
 ---
 
 ## 0. TL;DR
 
-Build the system in three layers that share one geometry description:
+Build a game-world renderer, not a high-precision modeling renderer.
 
-1. **A tiny CSG IR ("tape")** — an SSA straight-line program plus a scene graph with AABBs, Lipschitz bounds, and material IDs. The tape is the single source of truth for geometry.
-2. **A deliberately simple teacher renderer** — sphere-traces the tape directly, no acceleration, reduced resolution, exact semantics. It is the reference for images, depth, normals, and pointwise distance queries.
-3. **A fast renderer** — bakes the tape into an **8³ sparse brickmap** with a brick AABB tree, marches rays through bricks, and switches to **exact tape evaluation near hits** for crisp geometry and normals.
+1. **World = ordered SDF edits.** Geometry is a mutable list of shaped edits with union/subtract/smooth operations. An AABB tree over those edits is shared by the CPU and GPU.
+2. **Field-only renderer.** Bake 8³ R8 distance bricks into one shared atlas, then render by interpolating those stored distances. Hit points and normals come from the trilinear field. There is no exact tape evaluation at the hit.
+3. **Multi-level clipmap LOD.** A stack of nested 64³ brick-pointer grids, each 2× the extent of the previous one, centered on the camera and following it. The near level has small cells; far levels have larger cells, keeping screen-space brick size roughly constant.
+4. **Fast updates.** Edits invalidate only the bricks whose world AABBs changed. Camera movement reuses nearly all bricks and bakes only the new edge bands. Updates are budgeted across frames so rendering stays at 60 fps.
+5. **Optional oracles only.** The existing teacher, dense grid, and exact brickmap modes remain useful for debugging and visual spot checks. They are not product paths, not performance targets, and not correctness gates.
 
-**Recommended stack:** Rust + `wgpu` on Apple Silicon/Metal, with `egui` for the app. The same core can be compiled to WebAssembly later as a portability guardrail. Dense 3D grid is the v0 baseline; sparse brickmap is the likely long-term winner for your constraints. Build both behind one interface and let a benchmark decide, rather than choosing on intuition.
+**The two hard problems are not the brick shader.** They are:
 
-**The one non-obvious requirement:** a brickmap alone does not make *complex CSG* fast. You also need **build-time CSG culling** (per-brick active-primitive lists, ideally per-brick pruned tapes) so you never evaluate 100k primitives at every voxel. Dreams is the proof: 54k primitives in 0.227 s, using octree culling + interval arithmetic, then 8³ bricks for rendering.
+- **scaling the edit evaluator** so a brick never evaluates 10k edits when only a dozen can affect it; and
+- **making clipmap recentering cheap**, so camera movement does not trigger a full rebake.
 
-**The other non-obvious requirement:** point samples can miss thin features. Mark bricks that *could* contain a surface from conservative primitive AABBs, and exact-evaluate the tape inside those bricks even if all stored samples are positive. Do not free a brick just because its samples are all positive.
+Everything else follows from the video’s architecture and the existing brickmap work in this repo.
 
 ---
 
@@ -28,1054 +35,916 @@ Build the system in three layers that share one geometry description:
 
 | Decision | Choice | Confidence | Revisit if |
 |---|---|---|---|
-| Language/GPU | Rust + `wgpu` on Apple Silicon/Metal (**confirmed**) | High | Product moves beyond Apple hardware |
-| Verification | Apple Silicon/Metal only; no NVIDIA/AMD or CPU-only/software-rasterizer tier | High | Cross-platform or non-Metal verification is required |
-| Scene scale | 10k primitives v1; 100k v2 | High | 10k proves too slow, or 100k becomes a hard v1 requirement |
-| Update rate | 30 Hz interactive drag; full-quality settle on mouse-up | High | Device/bake budget cannot sustain 30 Hz |
-| Repeat | Finite `Repeat` node plus a bounded-use `RepeatMod` (periodic, clipped by an intersection) | High | A concrete product case requires unbounded geometry without a clip |
-| Shading | Deferred to Phase 7; clay teacher until then | High | Shading parity moves earlier |
-| Web portability | Contract + wasm CI + feature whitelist; long-term guardrail, not a v1 verification target (see [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md)) | High | A blocker is accepted without a fallback |
-| Primary accelerator | Sparse brickmap (8³ bricks, AABB tree) | Medium–high | Bake-off shows dense wins at your real resolution |
-| v0 baseline | Dense 3D grid | High | — (it is the baseline by definition) |
-| Brick layout | 8³ values covering 7³ cells | High | Memory or sampling overhead says otherwise |
-| Teacher | GPU tape interpreter, exact sphere trace | High | It is too slow even at 480p for look-dev |
-| Quality strategy | Exact tape refine near hits | High | Refine dominates frame time (then prune/2-stage) |
-| Materials | Not baked; evaluated at hit | High | Material eval is too expensive at scale |
-| Thin features | Conservative candidates + exact eval | High | Over-marking makes bake too slow |
-| Updates | Dirty bricks + double-buffered indirection | Medium | Edit rate is low enough for full rebakes |
+| Product target | Real-time game-world SDF renderer | High | — |
+| Platform | Apple Silicon/Metal first; wasm/WebGPU stays a compile-only guardrail | High | Web becomes a product target |
+| Resolution/frame | 1080p, 60 fps target; p50 ≤16.7 ms, p95 ≤20 ms | High | Thermal/power data proves unreachable |
+| Draw distance | ~2.5 km | High | Atlas capacity or overdraw makes it infeasible |
+| Render quality | Lossy field-only; no exact refine | High | Faceting/edge wobble is unacceptable for the game’s art direction |
+| LOD | Multi-level clipmap stack centered on camera | High | A single cascade meets the 2.5 km target after profiling |
+| Level overlap | Ring/annulus ownership in production; full nested grids for the first prototype | Medium | Ring implementation blocks delivery for too long |
+| Brick layout | 8³ R8 values covering 7³ cells | High | R16F or smaller bricks win a measured bake-off |
+| Atlas | Shared 3D R8 atlas across all levels | High | Atlas capacity cannot hold 2.5 km with culling |
+| Atlas budget | ~512 MB preferred; up to ~1 GB for the 2.5 km target | Medium | Reference GPU cannot hold it at 60 fps |
+| Edit model | Ordered SDF edits + shared AABB tree | High | The authored CSG graph cannot be flattened to edits |
+| Bake evaluator | Per-brick active-edit lists | High | A different pruned-program scheme is measurably better |
+| Updates | Dirty bricks, budgeted rebake, retire list | High | Full rebake is fast enough at the target scale |
+| Shading | Simple clay/direct lighting first; game presentation later | High | Lighting becomes the critical path |
+| Physics | Deferred; separate milestone if the game needs it | High | Collision becomes a v1 requirement |
+| Verification | 60 fps + update consistency + visual review; exact parity is advisory only | High | Regressions cannot be caught without a stronger oracle |
 
 The rest of this document explains and qualifies these choices.
 
-### Portability guardrails
-
-Apple Silicon/Metal is confirmed for v1; a web port is a long-term guardrail. To keep that port cheap, the core stays **wasm/WebGPU-clean from day one**. The full contract, feature whitelist, review checklist, and running decision log are in [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md). The short version:
-
-- Core crates compile for `wasm32-unknown-unknown`; the wasm check runs in CI from Phase 0.
-- No native-only APIs in core (`std::thread`, `std::fs`, `std::time::Instant`, `std::process`); use platform traits.
-- WGSL only; no CUDA, HLSL, or Metal Shading Language in the primary path.
-- Baseline WebGPU features only: no push constants, bindless/descriptor indexing, subgroups, f16 arithmetic, 64-bit atomics, or hardware ray tracing in the primary path.
-- Budget to WebGPU defaults: 512³ R8/R16F atlas, ≤128 MiB per storage-buffer binding, ≤8 storage buffers/stage, workgroup ≤256, 3D texture ≤2048.
-- Any exception goes in the decision log with a fallback and a removal/port plan.
-
-| Plan area | Status | Guardrail |
-|---|---|---|
-| 8³ brickmap, 448³ effective, 512³ R8 atlas | `[WEB-SAFE]` | Fits WebGPU defaults |
-| 1024³ single atlas (future) | `[WEB-WATCH]` | Use cascades; never allocate a single 1 GB atlas |
-| 3D texture atlas | `[WEB-SAFE]` with fallback | 3D *sampled* textures are core; bake via storage buffer/2D-array if 3D storage is unavailable |
-| Tape interpreter | `[WEB-SAFE]` | WGSL; no native bytecode dependency |
-| Optional WGSL codegen | `[WEB-WATCH]` | Async pipeline creation; interpreter fallback; cache by tape hash |
-| Native JIT / SIMD oracle | `[WEB-BLOCKER]` in core | Keep optional and native-only; the portable oracle is the reference |
-| Threads / `rayon` | `[WEB-WATCH]` | `Parallel` trait; web worker pool or single-thread; no `std::thread` in core |
-| File I/O / native dialogs | `[WEB-WATCH]` | `SceneIo` trait; OPFS/File System Access/upload-download |
-| Hardware RT / SVS | `[WEB-BLOCKER]` in primary | Software brickmap is primary; Metal RT is an optional native backend |
-| Timestamp queries | `[WEB-WATCH]` | CPU timers are the baseline; timestamps are feature-gated |
-| Large tape / storage buffers | `[WEB-WATCH]` | Split at 128 MiB; pruned tapes; ≤8 storage buffers/stage |
-
-If you are about to add something not in this table, add it to the decision log first.
-
 ---
 
-## 1. Goals, constraints, assumptions
+## 1. Goals, non-goals, assumptions
 
 ### Goals
 
-- Render complex CSG scenes (many primitives, deep trees, smooth blends, repeats, shells) at interactive rates.
-- Support editing: move/scale/rotate a primitive, change parameters, add/remove a boolean, change blend radius, change material.
-- Use a simple reference renderer as the semantic and visual ground truth.
-- Scale the fast path to high effective resolution (≥512³-class, ideally 1024³-equivalent) without dense-grid memory costs.
-- Keep the code understandable enough that new CSG/lighting/material ideas can be expressed quickly in the teacher and then ported to the fast path.
+- Render large, editable SDF game worlds at **1080p60** on the reference Apple Silicon Mac.
+- Reach a **~2.5 km draw distance** with bounded memory and roughly constant screen-space brick size.
+- Use **field-only rendering** as the product path: trilinear reconstruction, field-gradient normals, no exact per-hit tape work.
+- Support **dynamic edits**: add/remove/move SDF edits and change their parameters while the camera moves.
+- Keep the world interactive: typical edits and camera motion should not drop rendering below 60 fps; heavy edits may be queued across frames.
+- Keep the rendering architecture portable enough to compile for wasm/WebGPU, without making web performance a v1 target.
+- Keep a small set of optional oracles (teacher, dense, exact brickmap) for debugging and low-resolution visual checks.
 
-### Non-goals (for the first version)
+### Non-goals for this direction
 
-- A production-grade mesh exporter / B-rep conversion.
-- A full path tracer or spectral renderer.
-- A complete node-based UI. A script + property panel is enough to drive the renderer work.
-- Animation of deforming geometry every frame. Rigid transforms are a later optimization; deformed/animated geometry is a “rebake” case.
-- Mobile/web performance parity in v1.
+- **Exact modeling experience.** No sub-voxel exact refinement, no modeling-grade silhouette guarantees, no teacher parity gate.
+- **B-rep or mesh export.** The renderer is the product; a collision mesh may be added later for physics.
+- **A full editor UI.** The existing viewer plus a thin edit API is enough to drive the renderer work.
+- **Path tracing, GI, or material authoring.** Direct lighting and a small material model are enough until rendering is fast and stable.
+- **Physics, gameplay, and collision.** The video uses Jolt plus a CPU marching-cubes mesh; that is a separate milestone, not part of this rendering plan.
+- **Cross-platform performance parity.** Metal is the verification target. Vulkan/DX12 can compile; they are not performance targets.
+- **Web performance parity.** Keep `sdf-core` wasm-clean as a guardrail; do not build a web verification tier.
 
-### Assumptions (flag these if wrong)
+### Assumptions
 
 | Assumption | Default | Why it matters |
 |---|---|---|
-| Platform | Apple Silicon Mac (MacBook today), native Metal; web/wasm is out of scope for v1 verification | One platform, one API, one set of baselines |
-| GPU | Apple Silicon (M-series), Metal only; no NVIDIA/AMD testing | One driver stack; no cross-vendor shader or perf variance |
-| Verification | Apple Silicon + Metal; no CPU-only or software-rasterizer pipeline | Golden images and perf numbers must be reproducible on the reference Mac |
-| Scene scale | 10k primitives v1; 100k v2; 1–100 m world | Drives per-brick culling and cascades |
-| Effective resolution | 512³-class v1 (≈448³ per cascade), 1024³ later | Brick count, memory, bake cost |
-| Update rate | 30 Hz while dragging; full-quality settle on mouse-up | Drives incremental update and LOD |
-| Materials | PBR-ish, direct lighting + AO; no path tracing | Shading parity scope |
-| Geometry features | Primitives, booleans, smooth ops, transforms, repeats, shells; displacement optional | Which ops must be bakeable |
-| Memory budget | ≤ 512 MB for acceleration structures | Atlas size, brick format |
+| Reference machine | Apple M4 Pro (current machine), Metal | All 60 fps and memory numbers are measured here |
+| Minimum machine | M1 Max-class, with reduced draw distance or resolution if needed | Prevents tuning exclusively to the newest GPU |
+| Target resolution | 1920×1080, 1 spp, native | Defines the ray and shading budget |
+| Frame budget | 16.7 ms p50, ≤20 ms p95 | 60 fps is the headline requirement |
+| Draw distance | ~2.5 km | Drives level count and atlas size |
+| World scale | 1–4 km, with a 2.5 km benchmark | Large enough to exercise clipmaps |
+| Edits | 10k active edits v1; 100k as a stretch target | Drives active lists and edit BVH |
+| Update model | Dynamic edits and camera recentering | Both invalidate bricks |
+| Brick size | 8³ R8 samples / 7³ cells | Keeps the existing bake/atlas work |
+| Pointer grid | 64³ cells per level = 448³ effective cells | 512³-class resolution at every level |
+| Level count | 6–8 for 2.5 km, depending on base extent | The video does not pin a count; the target does |
+| Atlas budget | 512 MB preferred; up to 1 GB for the 2.5 km target | A 512³ R8 atlas is 128 MB; 1024³ is 1 GB |
+| Total acceleration memory | ≤1.5 GB max, ≤1 GB preferred | Atlas + maps + trees + active lists |
+| Memory model | One shared atlas across levels | Separate 128 MB atlases per level would not fit |
+| Precision | Camera-relative or focus-relative world coordinates | Keeps f32 stable over kilometres |
+| Shading | Clay + sun/sky first; simple PBR later | Geometry/LOD must stabilize before materials |
+| Physics | Deferred | Collision is a separate CPU/GPU problem |
 
-Web/wasm portability remains a long-term guardrail, not a v1 verification target. If a web port later becomes the primary target, the architecture still works, but: WebGPU baseline limits (2048 max 3D texture dimension, 128 MiB default storage-buffer binding) constrain the atlas and build buffers. A 512³ R8 atlas (128 MB) and a 64³ brick grid fit; 1024³ needs cascades or a bigger native limit. Rust→wasm + WebGPU is proven by Halfspace, but Apple/Metal-first is the lower-risk path.
+**Note on “no exact SDF evaluation.”** We still evaluate the SDF when baking brick samples. What we remove is the per-hit, per-pixel exact tape pass. The model is: evaluate the SDF at 8³ brick samples, then render the interpolated field.
 
 ---
 
-## 2. Recommended target architecture
+## 2. Target architecture
 
 ### 2.1 Stack
 
 | Layer | Choice | Notes |
 |---|---|---|
-| Language | Rust (2024 edition) | Shared core; wasm-clean as a guardrail, not a v1 target |
-| GPU | `wgpu` (Metal backend) | Apple Silicon/Metal is the only verified backend in v1; Vulkan/DX12/WebGPU are not verification targets |
-| Window/UI | `winit` + `egui`/`egui-wgpu` | Same stack as Halfspace; fast iteration |
-| Math | `glam` | f32 vectors/matrices; f64 on CPU oracle |
-| Serialization | `serde` + `ron`/JSON | Scene files, golden manifests |
-| Scripting (optional) | `rhai` | Scene DSL for the teacher environment |
-| Shader codegen (optional) | `naga` validation | If we specialize WGSL per tape |
-| Testing | `criterion`, `image` | Metal image/perf harness, plus the CPU oracle for pointwise debugging |
-| Profiling | `wgpu` timestamp queries + `tracing` | Per-pass timings |
+| Language | Rust (2024 edition) | Shared core; wasm-clean as a guardrail |
+| GPU | `wgpu` (Metal backend) | Apple Silicon/Metal is the only verified backend |
+| Window/UI | `winit` + `egui`/`egui-wgpu` | Existing app shell |
+| Math | `glam` | f32 GPU; f64 CPU oracle |
+| Scene/edit authoring | Existing `sdf-core` builder + thin edit API | No node editor required |
+| Compute | WGSL compute shaders | Bake, traversal, updates |
+| Testing | Metal image/perf harness + CPU pointwise checks | Exact parity is advisory, not a gate |
+| Profiling | `wgpu` timestamps where available + CPU timers | Counters and per-pass timings |
 
-Do **not** start with Bevy. The app is a renderer with a small UI, not a game; `egui` + `wgpu` keeps the render graph explicit and the compile times low.
+The existing stack is the right one. The change is what the renderer optimizes for.
 
-`[WEB-SAFE]` The core stays wasm-compatible as a long-term guardrail, but web is not a verification target in v1. Keep `rayon` and timestamp queries out of the core render path: `rayon` is a CPU/test dependency, and timestamps are optional on WebGPU. Check every new crate against [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) §2 before adding it.
-
-### 2.2 Pipeline
+### 2.2 Frame pipeline
 
 ```
-Scene DSL / Rust builder / UI edits
-            │
-            ▼
-   CSG scene graph  ──►  AABBs, Lipschitz bounds, material IDs
-            │
-            ▼
-   Tape compiler (SSA, dedup, register allocation)
-            │
-            ├──────────────────────────────┐
-            ▼                              ▼
-   Teacher renderer                 Bake planner
-   (WGSL interpreter,               (dirty regions, candidate bricks,
-    exact sphere trace)              per-brick primitive culling)
-            │                              │
-            │                              ▼
-            │                       GPU bake (dense grid or brickmap)
-            │                              │
-            │                              ▼
-            │                       Brickmap + AABB tree
-            │                              │
-            ▼                              ▼
-   Reference buffers  ◄──── compare ────  Fast traversal + exact refine + shading
-   (depth/normal/albedo/ID)               (same shading code)
+Scene edits / camera input
+          │
+          ├── edit BVH update (CPU)
+          │        │
+          │        └── dirty brick query for every level
+          │
+          ├── camera pose ──► clipmap focus + level origins
+          │        │
+          │        └── recenter test / new edge bricks
+          │
+          ▼
+   dirty brick queue (edits first, then visible recenter bands)
+          │
+          ▼
+   GPU bake (active edit list per brick) ──► shared R8 atlas
+          │                                      │
+          ▼                                      ▼
+   map/meta/tree update ──► publish ─────► field-only clipmap traversal
+          │                                      │
+          └────────── retire old slots ◄─────────┘
+                                                 │
+                                                 ▼
+                                      shading + present
 ```
 
-The shared contract is the **tape** + **material table** + **camera/lighting uniforms**. Anything the teacher can express, the fast renderer should either bake, exact-evaluate at hit, or explicitly mark as “fallback to teacher.”
+Every frame has two independent jobs:
 
-### 2.3 Why this architecture
+1. **Keep the rendered world stable at 60 fps**, using the previously published maps/atlas while updates are in flight.
+2. **Spend a bounded budget on updates**, prioritizing edits and visible recenter bands.
 
-- **The teacher stays simple.** No acceleration structures, no caching, no cleverness. Its only job is to be obviously correct and easy to modify.
-- **The fast path has two accelerations, not one.** Build-time CSG culling makes baking tractable; the brickmap makes ray traversal tractable. Skipping either one collapses at scale.
-- **Materials are not baked.** Bricks store distance only. Material edits never trigger a rebake; shading evaluates the material tape at the hit. This is a major workflow win for a modeling app.
-- **Exact refinement is the quality escape hatch.** The brickmap only needs to get the ray *near* the surface. The tape supplies the final hit point and normal. This hides most interpolation error and preserves sharp CSG edges.
-- **Portable.** No hardware-RT/OptiX dependency. If Metal RT is available later, a per-voxel BVH (SVS-style) can be added as an alternative traversal backend.
+### 2.3 Frame budget
 
-### 2.4 Why not the alternatives
+| Work | Budget | Notes |
+|---|---:|---|
+| Clipmap ray traversal | 9–12 ms | Dominant at 1080p; field-only hits |
+| Shading | 2–3 ms | Clay/direct light first |
+| Update bake/upload | 2–4 ms | Dirty bricks only; budgeted |
+| CPU edit/BVH/recenter | 1–2 ms | Parallelized if needed |
+| Headroom | 1–2 ms | OS, presentation, spikes |
+
+The exact split will move. The constraint is hard: **p50 ≤16.7 ms at 1080p** on the reference machine for the 2.5 km benchmark. If the renderer cannot meet it at native 1080p, reduce internal resolution or draw distance before dropping the 60 fps target.
+
+### 2.4 What changes from the current code
+
+Keep:
+
+- `sdf-core` scene/CSG/tape evaluator and CPU oracle.
+- The 8³ brick layout, R8 quantization, shared atlas idea, bake workgroup shape.
+- The field-only hit path and trilinear-gradient normals.
+- The app viewer, harness, and Metal verification infrastructure.
+
+Refactor:
+
+- Single cascade → **multi-level clipmap stack** with shared atlas.
+- Scene AABB-derived domain → **explicit per-level domains** with camera focus.
+- Per-brick pruned tapes → **active edit lists** for the bake path (the tape remains for authoring/oracle).
+- Full rebuild → **dirty-brick updates** for edits and camera recentering.
+- 512³ single atlas → **shared atlas with a free list/retire list**, sized for the target world.
+- Exact/teacher parity gates → **optional oracle checks**; the primary gates are performance and update consistency.
+- The viewer already starts in lossy mode; the CLI/library still default to exact until the clipmap path lands, then align the default with the product path (Phase 5).
+
+Retire from the product path:
+
+- Exact tape refinement at the hit.
+- Teacher/dense bake-off as a phase gate.
+- “Full-quality settle on mouse-up” as the interaction target. The new target is continuous 60 fps, with edits queued if necessary.
+- Modeling-specific material/authoring promises.
+
+### 2.5 Why not the alternatives
 
 | Alternative | Why not as the primary path |
 |---|---|
-| **Dense 3D grid only** | Simple and fast per ray, but memory is O(N³); full rebake per edit; thin features at low res. Keep as v0 baseline and small-scene fallback. |
-| **BVH of primitives + exact sphere tracing (no bake)** | No memory, trivial updates, but per-step cost is O(log P + active tape); at 1080p and 100k primitives it is too slow. Good fallback for small scenes and as a “mid-tier” renderer. |
-| **SVO / VDB** | Memory-efficient and adaptive, but pointer chasing and update complexity are higher; GPU traversal is less cache-friendly than bricks. Bricks are the better default. |
-| **SVS + Metal hardware ray tracing (M3+)** | Fastest in the JCGT 2022 path-tracing study, but requires native RT and a BVH rebuild; not portable to WebGPU and only available on newer Apple GPUs. Future option. |
-| **Path tracing only** | Too slow for interactive modeling; noise/denoising complicates parity. Use direct lighting + AO for v1; add a reference path tracer later if needed. |
-| **Meshing + rasterization** | Loses the CSG/editing advantages, produces meshing artifacts, and adds a whole second problem. Not the point of this project. |
-
-`[WEB-BLOCKER]` SVS + Metal RT and CUDA/OptiX are native-only. They may exist as optional backends with a WGSL fallback, but they cannot become the primary path. The primary path stays software brickmap traversal in WGSL.
+| Single cascade | Cannot cover 2.5 km at near-camera detail with bounded memory; one domain either coarsens the whole world or wastes memory near the camera. |
+| Exact per-hit refinement | Costs a tape evaluation per hit, scales with edit complexity, and defeats the 60 fps target. |
+| Dense grid | O(N³) memory at 2.5 km; no local updates at the required scale. Keep as a small-scene oracle. |
+| Mesh + rasterization | Loses the editable SDF world and introduces meshing/regeneration latency. The video uses meshing only for physics. |
+| Hardware ray tracing/SVS | Fastest in some studies but not portable and not necessary for a primary-ray brickmap renderer. |
+| Path tracing | Far outside the 60 fps direct-lighting target. |
 
 ---
 
-## 3. Research synthesis
+## 3. Research synthesis: what the video is doing
 
-### 3.1 What production systems do
+### 3.1 The clipmap architecture in the video
 
-**AMD FidelityFX Brixelizer** is the closest production match to the intended fast path:
+From the transcript at [11:36–12:43](research/turitzin-dynamic-sdf-engine-video.md#L129-L137):
 
-- Cascades of **64³ voxels** around a center; each voxel that intersects geometry gets a **brick of 8³ distance values**.
-- Bricks live in a shared **3D atlas, R8_UNORM** (128 MB in the GDC 2024 configuration), with a **brick map** (voxel → brick ID) and a **3-level AABB tree** per cascade for ray traversal.
-- Ray marching goes cascade-by-cascade, finest to coarsest; inside a brick it marches the local distance field and reports a hit below a traversal epsilon.
-- Updates are job-based: **invalidation jobs** mark regions dirty, then only affected bricks are rebuilt. Static and dynamic cascades are supported. This is exactly the “semi-often edit” model.
-- The GDC 2024 slides report the Brixelizer **GI passes** at ~2 ms at 4K on an RX 7900 XTX (not the full frame), and ~128 MB for the SDF atlas.
+- A single grid of brick pointers is replaced with **a set of nested grids**, each successive grid **double the size** of the previous level.
+- All levels are **centered on and follow the player**.
+- Bricks **double in size at level transitions**, so their on-screen size stays roughly constant.
+- The author reports ~2×10⁷ brick-map cells for a 2.5 km draw distance, versus >2×10¹³ cells for a dense single-resolution grid — roughly a 10⁷× reduction.
+- The video does **not** state a fixed count of three levels. “Three” is a common implementation choice, but the count is a parameter of the base extent and draw distance. Our 2.5 km target likely needs 6–8 levels unless the base level is very large.
 
-**Media Molecule’s Dreams** (Alex Evans, “Learning from Failure”, 2015) is the strongest precedent for CSG→bricks:
+This is the same family as:
 
-- The SDF evaluator converts a functional SDF with **54,000 primitives** into voxel data in **0.227 s** using compute-shader octree culling and interval arithmetic.
-- Bricks are **8×8×8 voxels**, each voxel storing **RGB color and distance**.
-- Bricks form a **sparse octree / 3D sparse mipmap**, keeping only leaf bricks near the surface (the “crust”). Memory is measured in gigabytes.
-- The “brick engine” renders by **sphere tracing** the bricks; it was declared abandoned in 2015 but used in production for performance.
-- Soft blend breaks culling: the blend radius must expand the region in which primitives can influence the surface.
+- **Geometry clipmaps** (Losasso & Hoppe): nested grids centered on the viewer, rings to avoid storing the same region at multiple levels.
+- **UE5 global distance field**: camera-centered clipmaps with local updates.
+- **AMD Brixelizer cascades**: 64³ voxel cascades around a center, 8³ bricks, shared R8 atlas, cascade-by-cascade marching.
 
-**Unreal Engine 5** uses **mesh distance fields** (max 128³ per mesh, 8 MB) composited into a low-resolution **global distance field** made of camera-centered clipmaps. Only newly visible or modified areas are updated. This is the dense-grid/clipmap alternative, and it validates local updates and cascades.
+### 3.2 The rest of the video that matters here
 
-### 3.2 What the papers say
+- **One byte per distance**, clamped to about ±half a cell diagonal, because only the surface matters. Our R8 bricks already do this.
+- **8³ bricks** “inspired by Dreams, works well.”
+- **AABB tree over SDF edits** does three jobs: raycast narrowing, evaluation culling, and deciding which bricks to re-evaluate after an edit.
+- **Incremental brick regeneration** is not mathematically exact, but “works well enough” for the interaction set. We accept that trade and test update consistency instead of exactness.
+- **No mesh for rendering.** A mesh is cheap to draw but expensive to regenerate at fidelity. We keep field rendering.
+- **Marching cubes only for physics**, on CPU threads, deliberately coarse. Deferred here.
 
-**JCGT 2022, “Ray Tracing of Signed Distance Function Grids”** (Hansson-Söderlund, Evans, Akenine-Möller) evaluates traversal/intersection combinations for SDF grids:
+### 3.3 What the video does not solve for us
 
-- **GST** (dense grid + hierarchy + sphere tracing), **SVS** (sparse voxel set + BVH, hardware ray tracing), **SBS** (sparse brick set, 8³ bricks stored as 2D texture slices, DDA inside bricks), and **SVO** (sparse voxel octree).
-- On an RTX 3090 at 1080p path tracing (3 bounces), **SVS + hardware BVH is fastest on every test scene**. SBS is consistently slower but remains competitive; SVO can beat SBS on small scenes but falls behind on detailed ones.
-- **Analytic cubic intersection** of the trilinear surface inside a voxel is substantially faster than sphere tracing inside the voxel (e.g., SVS analytic 9.7 ms vs SVS sphere tracing 16.6 ms on one scene; SBS analytic 17.8 ms vs SBS sphere tracing 30.3 ms).
+- It does not give a traversal/frame-time budget or a 60 fps breakdown.
+- It does not quantify LOD transition artifacts or normal seams from trilinear gradients.
+- It does not describe per-brick active lists for 100k edits.
+- Its world is a game with a player-centered clipmap and a physics loop; our viewer has a free camera and no physics yet.
 
-| Scene (1080p path tracing, ms) | GST (sphere trace) | SVS (analytic) | SBS (analytic) | SVO (analytic) |
-|---|---:|---:|---:|---:|
-| Cheese | 15.4 | **9.7** | 17.8 | 16.7 |
-| Goblin | 16.6 | **9.7** | 17.3 | 16.3 |
-| Heads | 50.8 | **17.3** | 32.8 | 40.7 |
-| Ladies | 79.7 | **16.1** | 30.9 | 54.8 |
+The plan borrows the architecture, not the exact implementation.
 
-(Values from the paper’s Table 1; variants differ slightly, so treat this as a ranking, not a like-for-like benchmark. Path tracing includes secondary rays, which flatters SVS/hardware RT; a primary-ray modeling renderer will weight these differently.)
-- Bricks are **7³ voxels with 8³ values**; the extra layer lets a shader fetch all eight corners of a voxel with two gathers. This is the same layout Dreams uses.
-- Continuous normals across voxels need special handling if you shade from the grid; we avoid that by evaluating the exact tape gradient at the hit.
+### 3.4 Numbers to keep in mind
 
-**Eurographics 2023 short paper, “Tight Bounding Boxes for Voxels and Bricks in an SDF Ray Tracer”**:
+| Quantity | Value | Source |
+|---|---|---|
+| Video brick | 8³, one byte per distance, ±half cell diagonal | video 08:00–10:06 |
+| Video clipmap reduction at 2.5 km | ~2×10⁷ cells vs >2×10¹³ dense (~10⁷×) | video 12:43 |
+| Brixelizer cascade | 64³ voxels, 8³ bricks, shared R8 atlas | GDC 2024 |
+| Brixelizer atlas | 128 MB R8 | GDC 2024 |
+| Dream evaluator | 54k primitives in 0.227 s | Evans 2015 |
+| JCGT SBS brick | 7³ cells / 8³ values | JCGT 2022 |
+| Tight-box win | 20–31% frame time | EG 2023 |
+| UE5 global DF | camera-centered clipmaps, local updates | UE5 docs |
 
-- Computing a tight AABB around the trilinearly interpolated surface inside each voxel, and around each brick, reduces total frame time by **20–31%** in a real-time path tracer.
-- The construction uses edge sign changes and the trilinear surface extents; it is cheap enough to do at bake time.
-
-**Knoll et al., “Fast and Robust Ray Tracing of General Implicits on the GPU”**:
-
-- Interval arithmetic (IA) and affine arithmetic (AA) give robust, conservative bounds for arbitrary implicits, at the cost of extra evaluation work.
-- This is the right tool for **proving a brick empty** or handling “uncertain” bricks, not for the inner ray-march loop.
-
-**Fidget / Halfspace** (Matt Keeter):
-
-- Fidget compiles math graphs to an **SSA tape**, supports interval evaluation, tape simplification (pruning min/max branches), and a native JIT. It reports 1024³ rasterization in ~23.6 ms on an M1 Max for a specific model.
-- Halfspace is a full modeling IDE built on Fidget with **Rust + egui + wgpu + Rhai**, targeting native and web. It validates the stack.
-- Fidget’s experimental GPU bytecode interpreter was **not compelling** on an M1 Max (“incredibly inefficient”), which is a warning: do not assume a GPU tape interpreter will be fast. The brickmap reduces the number of full-tape evaluations, and a WGSL codegen path is the fallback if profiling demands it.
-
-### 3.3 Brickmap vs dense grid: the honest comparison
-
-| Criterion | Dense grid + mip hierarchy | Sparse brickmap + AABB tree | BVH of primitives (no bake) |
-|---|---|---|---|
-| Memory | O(N³); 512³ R16F = 256 MB, 1024³ = 2 GB | O(surface area); ~128 MB atlas for ≈448³ effective per cascade | O(P) |
-| Primary-ray speed | Excellent (one 3D texture sample, simple mip skip) | Very good (brick lookup + DDA/AABB tree; more overhead) | Poor at high P |
-| Build/rebuild | Full N³ bake every edit | Local dirty bricks; incremental | None |
-| Update latency | High for high res | Low for local edits | Zero |
-| Thin features | Limited by resolution | Better, but needs conservative candidates | Exact |
-| Large/empty worlds | Wasteful | Good; cascades/clipmaps | Good |
-| Implementation complexity | Low | Medium–high | Low–medium |
-| Portability | Excellent | Excellent | Excellent |
-| Evidence | JCGT GST, Claybook, UE5 global DF | Brixelizer, Dreams, JCGT SBS | Common baseline |
-
-**Conclusion:** dense grid wins on raw per-ray simplicity and is the right **v0**; sparse brickmap wins on high-resolution/large-world memory, update locality, and scaling to complex scenes, and is the right **v1/target**. The JCGT result that SVS/hardware RT is fastest is real but not portable to WebGPU; if Metal RT becomes central, revisit SVS later.
-
-**Memory nuance:** the 128 MB atlas is a fixed reservation; the brickmap wins because only surface bricks are populated and updates are local, not because it packs more samples per byte. A dense 448³ R8 grid is ~90 MB, so at that resolution dense can be competitive on memory. The decisive brickmap advantages are 1024³-class scaling, local updates, and empty-space skipping — not raw bytes at 448³. This is exactly why the plan keeps a dense v0 and a measured bake-off.
-
-### 3.4 Implications for this project
-
-1. **Bake only distance.** Do not bake color; shade with the exact material tape at the hit. This keeps material edits cheap and avoids Dreams’ RGB-in-brick memory cost.
-2. **Bricks are 8³ values covering 7³ cells.** Follow JCGT/Dreams: duplicate boundary values so a voxel’s eight corners are local to one brick.
-3. **Use a brick AABB tree + tight brick AABBs.** The tight boxes are a measured 20–31% win and are cheap at bake time.
-4. **Use exact refinement near the hit.** It hides interpolation error, fixes normals, and lets the brick resolution be lower than the visual detail requires.
-5. **Plan for per-brick CSG culling from day one.** It is the difference between “brickmap demo” and “complex scene renderer.”
-6. **Treat ≈450–520³ effective as v1, 1024³ as a cascade/LOD problem.** Do not try to solve 1024³ with a single 1 GB atlas.
+These are context, not promises.
 
 ---
 
-## 4. Core design
+## 4. Core world representation
 
-### 4.1 Scene graph and CSG semantics
+### 4.1 Ordered SDF edits
 
-A small, explicit node set is enough to start:
+The game path uses an **ordered edit list**, matching the video:
 
-**Primitives:** sphere, box (rounded), cylinder, cone, torus, half-space/plane, capsule, ellipsoid, custom SDF.
+```text
+world = edit[0] op edit[1] op ... op edit[N-1]
+```
 
-**Operators:** union, intersection, difference, smooth union, smooth intersection, smooth difference, offset/round, shell, onion, repeat (domain repetition), twist/bend (bounded), displacement (optional).
+Each edit has:
 
-**Transforms:** translate, rotate, uniform scale, non-uniform scale (with a Lipschitz penalty), mirror.
+- a primitive/CSG subtree,
+- a world transform,
+- a boolean op (`union`, `subtract`, `smooth_union`, `smooth_subtract`, maybe `intersect`),
+- a blend radius where applicable,
+- a material ID (later),
+- a stable ID and a version,
+- a conservative world AABB expanded by blend/shell/offset margins.
 
-**Materials:** per-primitive material index; CSG policy for material selection; smooth blends blend material weights.
+The existing CSG graph remains the authoring and oracle representation. A scene that can be flattened to an ordered edit list is the primary path; deeper graphs can be supported later or evaluated as a subtree edit.
 
-Each node stores:
+Why ordered edits:
 
-- `aabb_local` and `aabb_world` (conservative, expanded by blend/displacement/shell margins).
-- `lipschitz` bound `L` in world space (see §4.3).
-- `dirty_epoch` / version.
-- `bakeable` flag (false for ops the brick baker cannot represent, e.g., unbounded noise displacement).
+- The video’s incremental update logic is edit-centric.
+- The AABB tree over edits is easy to update.
+- A brick only needs the edits whose expanded AABBs overlap it.
+- Material assignment and gameplay edits map naturally to edits.
 
-**Material semantics must be defined explicitly** because the teacher and fast path must agree:
+### 4.2 Edit BVH
 
-- `union(a,b)`: material of the nearer surface; ties go to `a` (deterministic).
-- `intersection(a,b)`: material of the surface that owns the boundary; use the same tie rule.
-- `difference(a,b)`: material of `a` on the remaining surface; the cutter’s material never appears.
-- `smooth_union(a,b,k)`: blend material weights by the same weight used for the distance blend.
-- `shell/offset`: material of the parent.
+Maintain an AABB tree over edits, shared CPU↔GPU:
 
-If materials are evaluated by a separate material tape, it must mirror these rules. Simplest v1: the geometry tape outputs `(distance, material_id, blend_weight)`; the bake compiles a distance-only variant for speed.
+- **CPU:** update after edits; query “which edits can affect this brick?” and “which bricks does this edit dirty?”
+- **GPU:** optional for bake/ray queries; the first implementation can use CPU-built active lists uploaded per dirty brick.
+- Node data: AABB, first child/leaf range, edit count.
 
-#### Geometry ops: v1 scope
+The tree is rebuilt or refit on edits. A refit is preferred for small transforms; a rebuild is acceptable when the edit count changes. The update budget pays for it.
 
-The v1 question is not only which ops are useful, but which ops can supply a **conservative AABB and Lipschitz bound** so the baker can accelerate them. An op that cannot provide both is teacher-only (`exact_only`), not part of the fast path.
+### 4.3 Bake evaluator: active edit lists
 
-| Category | v1 | Later | Constraint / note |
+The current per-brick pruned-tape approach works for compact scenes, but its tape corpus does not scale to large edit counts (see [`PERF.md`](PERF.md)). The game path uses a different bake path:
+
+1. Query the edit BVH for a brick’s expanded AABB.
+2. Store a compact **active edit list** for that brick (edit IDs + op/order data).
+3. The bake shader evaluates only the active edits, in order, with the same CSG semantics as the CPU oracle.
+4. Inactive edits contribute identity (`+∞` for union, zero for subtraction, etc.).
+
+This trades a large per-brick tape corpus for a shared edit program plus per-brick lists. It also makes edits cheap: add/remove an edit changes lists only for bricks near that edit.
+
+The bake path must be checked against the teacher at the **brick coordinates**: for every edited/dirty brick, compare all 512 stored samples (decoded from R8) with the global teacher/CPU oracle at the same world positions. This catches a missing active edit, a wrong operation order, a bad bounding-box margin, or a stale brick after an update. See §9.5.
+
+The tape remains:
+
+- the authoring representation,
+- the CPU/f64 oracle,
+- the exact debug renderer if someone explicitly enables it.
+
+The bake path may eventually compile short active lists into a pruned program when that is faster. Measure first.
+
+### 4.4 Bounds and Lipschitz safety
+
+Every edit/subtree stores a conservative world AABB and a Lipschitz bound `L` so bake classification and traversal step scaling remain safe.
+
+- Rigid transforms preserve `L`.
+- Non-uniform/down-scale increases `L` by `1/min(|s|)`.
+- Smooth ops expand bounds by `k`.
+- Offset/shell expand by the offset/thickness.
+- Unbounded ops (unbounded noise, infinite repeat) are not allowed in the game path unless they declare finite bounds.
+
+For the field-only renderer, `L` is used for the bake/step safety and classification. It is not used for exact refinement.
+
+### 4.5 Thin features
+
+Field-only rendering has no exact fallback. A feature thinner than roughly two voxels can disappear, especially at far levels. Mitigations:
+
+- Keep conservative candidate bricks even when all 8³ samples have the same sign; mark them `UNCERTAIN`.
+- Near the camera, the fine level’s cell size should be small enough for the game’s thinnest visible features.
+- Use one-brick overlap between levels to avoid losing surfaces at boundaries.
+- Test thin shells/railings in the large-world benchmark and document the minimum feature size by level.
+- If a specific feature must never disappear, place it in the fine level’s range or increase the base resolution.
+
+This is an accepted lossy trade, not a correctness promise.
+
+### 4.6 Materials
+
+Materials are not the first problem. Start with a clay material and a per-edit material ID if needed. Do not bake RGB into bricks. A material lookup can come from the edit list at the hit once shading work starts. Volumetric material stamping is a later feature.
+
+---
+
+## 5. Brickmap and shared atlas
+
+### 5.1 Brick format
+
+- **8³ stored samples** covering **7³ cells**, boundary samples duplicated.
+- Per-brick R8 scale/bias; `0.5` represents zero; distances clamp to about ±half a cell diagonal.
+- One brick = 512 bytes in the atlas.
+- Brick map cell = one 7³-cell region at the level’s resolution.
+
+For a level with pointer grid `G=64`:
+
+- effective cells per axis: `7G = 448`;
+- bricks per full level: `64³ = 262,144`;
+- a fully populated level would occupy the whole `512³` R8 atlas (128 MB), which is why levels share the atlas and only surface bricks are allocated.
+
+### 5.2 Shared atlas
+
+All clipmap levels allocate bricks from one shared R8 3D atlas. This is essential: separate 128 MB atlases per level would immediately exceed the memory budget.
+
+| Resource | Format | Baseline | Purpose |
 |---|---|---|---|
-| Primitives | sphere, rounded box, cylinder, torus, plane, axis-aligned slab | cone, capsule, ellipsoid, custom SDF | `plane` and `slab` are unbounded; clip them to a finite domain before baking. Custom SDFs need declared bounds or `exact_only`. |
-| Hard CSG | union, intersection, difference | — | `min`/`max`; exact and 1-Lipschitz. |
-| Smooth CSG | smooth union/intersection/difference | — | `k > 0`; bounds expand by `k`. |
-| Transforms | translate, rotate, uniform/non-uniform scale, distance-preserving `ScaleExact` | mirror, twist/bend | Scaling down raises `L` by `1 / min(|s|)`; `ScaleExact` (uniform, `|s|·f(p/s)`) keeps `L` and is what composed scaled CSG needs; twist/bend need a declared bound. |
-| Offset / shell | offset, shell | onion | Bounds expand by offset/thickness. |
-| Repetition | finite `Repeat` (cell/count) and unbounded `RepeatMod` (periodic `mod`) | — | `RepeatMod` has an infinite AABB, so clip it with an intersection before baking. |
-| Displacement / noise | not in v1 | bounded displacement with a declared `L`; unbounded = `exact_only` | Displacement breaks the 1-Lipschitz assumption and can defeat conservative baking. |
+| `brick_atlas` | 3D R8 | 512³ = 128 MB | All levels’ 8³ bricks |
+| atlas staging | packed R8 | dirty-region batches | Bake and update upload |
+| `brick_meta` | 32 B/brick | 8 MB per 262k bricks | AABB, scale, flags |
+| pointer grids | `u32`/cell | 1 MB per level at 64³ | cell → global brick slot |
+| trees/level | ~32 B/node | few MB per level | Traversal |
+| active edit lists | compact | proportional to dirty/visible bricks | Bake evaluator |
 
-**Repeat decision.** Use a finite `Repeat` node with cell size/count and a clip region: one tape, finite bounds, needs `floor`/clamp instructions. Author-time unrolling is rejected because tape length grows with copy count and does not scale to 10k.
+**Atlas budget:** start at 512³ (128 MB) for a 1 km slice. For the 2.5 km target, plan for an atlas of **up to 1 GB** (1024³ R8 = 2,097,152 brick slots) if measurements show the surface-brick count requires it. The atlas size is a tunable: memory, capacity, and cache behavior all trade off.
 
-**Periodic repeat (`RepeatMod`).** A `mod`-based tiling is the authoring idiom for self-similar structure — the Menger sponge is 20 cubes per level as a literal union (16,306 tape instructions at level 2) but ~230 instructions as `repeat_mod(scale_exact(1/3, M), cross)`. It is safe for baking when it is clipped by an intersection (finite scene AABB), and the child must fit inside `±cell/2` so the nearest-copy lookup stays exact. Its cost profile is the mirror image of the literal form: much shorter tape, but the pruner cannot split a repeat, so a brick carries the whole tiled body. See "Two Menger sponges" in [`README.md`](README.md).
+Do not silently drop bricks when the atlas is full. Either:
 
-The finite `Repeat` node is implemented in `sdf-core`; `repeat_lattice` exercises it, while `lattice_smooth` remains an unrolled comparison case.
+1. reduce draw distance / level count,
+2. evict far/offscreen bricks using an explicit policy,
+3. enlarge the atlas within budget, or
+4. fail the build with a clear diagnostic.
 
-**Displacement options.** (1) Defer until after the brickmap (recommended). (2) Bounded displacement with a declared maximum gradient: bakeable only at higher resolution and with exact refine. (3) Unbounded noise: teacher-only (`exact_only`), no brickmap acceleration.
+### 5.3 Authoritative data and updates
 
-**Recommendation:** freeze v1 to the implemented ops plus a finite `Repeat` node; defer displacement/noise and leave infinite repeat out. Add new closed-form primitives freely, but require every new op to state both its AABB and its Lipschitz bound.
+The atlas is a sampled R8 texture for rendering. Updates go through dirty-brick staging:
 
-### 4.2 Tape IR
+- bake dirty bricks into a small packed-R8 staging buffer,
+- copy their 8³ regions into the sampled atlas,
+- never copy the full atlas per frame.
 
-The tape is a straight-line SSA program:
+This keeps edit/update uploads proportional to the dirty set. A full packed mirror of the atlas is optional for debugging; it is not required for rendering.
 
+For pointer grids, prefer **storage-buffer arrays with per-level offsets** so update shaders can write them directly. A sampled `r32uint` texture mirror is optional if profiling shows it helps. Do not make the sampled texture the only copy if it blocks incremental writes.
+
+Per-brick metadata and tree nodes live in storage buffers. A global slot allocator assigns atlas slots across levels.
+
+### 5.4 Bake pipeline
+
+Full build:
+
+1. Mark candidate bricks for each level from edit AABBs and conservative interval tests.
+2. Allocate global atlas slots.
+3. Compute per-brick active edit lists.
+4. Bake 8³ samples into staging.
+5. Quantize to R8, compute per-brick scale, tight AABB, flags.
+6. Copy dirty regions into the atlas.
+7. Build/publish per-level pointer grids and trees.
+
+Incremental build:
+
+1. Map an edit’s old/new AABB into each level’s cell range.
+2. Mark dirty bricks in each level.
+3. Bake only those bricks, into newly allocated slots where necessary.
+4. Update pointer grids/meta/tree.
+5. Retire old slots after the renderer can no longer reference them.
+
+The bake shader evaluates only active edits for the brick. A brick with no active edits is empty and gets no slot.
+
+### 5.5 Traversal inside a brick
+
+The field-only path is the product path:
+
+```text
+t = brick entry
+while t < brick exit:
+    p = ray.origin + ray.dir * t
+    d = sample_brick_trilinear(p)
+    if d < epsilon:
+        hit_t = interpolate previous sample to epsilon
+        return field_hit(hit_t, analytic_trilinear_gradient)
+    step = max(abs(d) * safety, min_step)
+    t += step
 ```
-enum Op {
-    InputX, InputY, InputZ,
-    Const(u32),           // index into constant pool
-    Add, Sub, Mul, Div, Neg,
-    Abs, Sqrt, Square, Floor, Exp, Log,
-    Sin, Cos, Atan2,
-    Min, Max,
-    SmoothMin(u32),       // blend radius in constant pool
-    SmoothMax(u32),
-    Select,               // for material IDs / branches
-    Lt, Le, Eq,
-    // optional: texture lookup, noise, custom primitive
-}
-struct Instr { op: u16, dst: u16, a: u16, b: u16 } // 8 bytes
+
+- Use a safety factor (0.8–0.9) for trilinear overshoot.
+- Clamp to the brick exit; do not interpolate across brick boundaries.
+- A bounded field-only scan closes grazing/boundary silhouettes.
+- Normals are the analytic gradient of the same trilinear interpolant. Faceting at voxel boundaries is accepted; filtering/dual-voxel normals are a later quality lever.
+- No exact tape evaluation, no exact bisection, no tape normal.
+
+### 5.6 Empty-space traversal
+
+Two options remain:
+
+- **AABB tree per level:** better for sparse worlds and tight brick boxes.
+- **DDA over the pointer grid:** simpler and cache-friendly for dense surface coverage.
+
+The current renderer uses DDA. For clipmaps with many levels, start with the existing DDA to reduce risk, then measure a tree/hybrid. Tight per-brick AABBs remain a cheap win and should be kept.
+
+---
+
+## 6. Multi-level clipmap LOD
+
+### 6.1 Level geometry
+
+For level `L`:
+
+```text
+extent_0 = base_extent
+extent_L = base_extent * 2^L
+cells_L  = 7 * G                    // 448 with G = 64
+cell_L   = extent_L / cells_L
+brick_L  = 7 * cell_L
+origin_L = snap(focus - extent_L/2, brick_L)
 ```
 
-Pipeline: scene graph → math DAG → dedup → topological sort → SSA tape → register allocation (reuse registers) → GPU buffer. Keep a **global tape** for the teacher and a **per-brick pruned tape** for the baker later.
+Example for a 2.5 km target (settings to tune):
 
-Why a tape rather than a per-point tree interpreter:
+| Level | Extent | Cell size (448 cells) | Brick size (7 cells) |
+|---:|---:|---:|---:|
+| 0 | 32 m | 7.1 cm | 50 cm |
+| 1 | 64 m | 14.3 cm | 1.0 m |
+| 2 | 128 m | 28.6 cm | 2.0 m |
+| 3 | 256 m | 57 cm | 4.0 m |
+| 4 | 512 m | 1.14 m | 8.0 m |
+| 5 | 1024 m | 2.29 m | 16 m |
+| 6 | 2048 m | 4.57 m | 32 m |
+| 7 | 4096 m | 9.14 m | 64 m |
 
-- Straight-line code is cache-friendly and branch-light.
-- It is easy to generate WGSL from it (optional specialization).
-- It is easy to evaluate in f64 on the CPU for the oracle.
-- It matches the proven Fidget/MPR design.
+The table is illustrative. The base extent should be chosen so the near field has the detail the game needs; the level count should cover the draw distance with one extra level. The video’s “three levels” is not a requirement; it is a parameter choice.
 
-**Important:** the tape is not the editable scene. The scene graph is. Recompile the tape after edits; for 10k nodes this is milliseconds.
+### 6.2 Focus and camera direction
 
-`[WEB-WATCH]` Keep the WGSL interpreter as the semantic baseline. A native JIT/SIMD evaluator is an optional optimization only; it must live behind a platform feature, must not become required for correctness, and the portable oracle must remain the reference. See [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) #8.
+**Position drives the level centers. Direction drives visibility and update priority.**
 
-### 4.3 Bounds, Lipschitz constants, and safety
+- The primary focus is the camera eye (or a small forward-biased focus point, see below).
+- Levels are recentered when the focus moves by more than a brick-sized threshold, not every frame.
+- Snap each level’s origin to a multiple of its own brick size so movement shifts whole bricks and existing bricks remain valid.
+- Use hysteresis (e.g., recenter after ½–1 brick of movement) to avoid oscillation when the camera jitters.
 
-Sphere tracing is only safe if the function is a lower bound on the true distance. CSG min/max of 1-Lipschitz fields is 1-Lipschitz (a conservative lower bound), but transforms and displacements can change the constant.
+**Direction-aware behavior:**
 
-Track a conservative `L` per node:
+- Frustum-cull bricks during rendering (rays only touch visible regions naturally, but per-level culling avoids traversing offscreen levels).
+- Prioritize update/bake work by frustum visibility, then distance.
+- Optional: bias the focus forward by a fraction of the fine extent (`focus = eye + forward * bias`) when the camera is moving, so detail is spent where the player looks. Keep the bias small and quantized; rotating the camera should not churn the whole clipmap.
+- Do not rotate the clipmap with view direction. Rotating a cubic grid would invalidate everything; direction should affect culling/priority, not grid orientation.
 
-| Node | Lipschitz bound |
+### 6.3 Level coverage: rings vs full nested grids
+
+Two implementations:
+
+**Full nested grids (prototype):**
+
+- Every level covers its full cube, including the center.
+- Fine levels are traversed first; coarse levels duplicate the center but are only used if finer levels miss.
+- Simplest to implement and debug. Memory duplication is measurable.
+
+**Ring/annulus ownership (production):**
+
+- Level 0 owns the center cube.
+- Level L owns the shell between `extent_{L-1}` and `extent_L`.
+- Coarse levels do not store bricks in the center region; the fine level is authoritative there.
+- Traversal clips each level to its shell, fine→coarse.
+- One-brick overlap at boundaries prevents cracks.
+- This is the geometry-clipmap form and is the memory-efficient target for 2.5 km.
+
+Plan: implement full nested grids first for visual validation, then switch to ring ownership if memory measurements show duplication matters. Keep a debug flag to switch modes for comparison.
+
+### 6.4 Traversal across levels
+
+For a primary ray:
+
+1. Start at the finest level whose outer AABB the ray intersects.
+2. Clip the ray to that level’s owned region.
+3. March bricks fine→coarse.
+4. If a level yields a hit, shade it and stop.
+5. If the ray exits the fine level with no hit, continue in the next level’s shell.
+6. Stop at the draw distance.
+
+For a camera inside level 0, this is a simple outward march through shells. For a free camera outside the fine cube, determine the level whose shell contains the entry point and start there; the focus-following design keeps the camera near the center in normal play.
+
+Boundary rules:
+
+- One-brick overlap at shell boundaries.
+- Never interpolate across a level boundary; each level uses its own field.
+- A ray should not hit the same surface twice at two levels. The fine level is tested first and owns its region.
+- Test grazing rays at level corners and transitions explicitly.
+
+### 6.5 Memory pressure and LOD policy
+
+The atlas is the scarce resource. Track:
+
+- allocated bricks per level,
+- atlas occupancy,
+- bricks rejected due to capacity,
+- surface bricks per square metre at each level.
+
+If capacity is short:
+
+1. Reduce the draw distance or level count.
+2. Evict far/offscreen bricks (with a stable policy and a visible diagnostic).
+3. Increase the atlas size if the memory budget allows.
+4. Increase `base_extent` (coarser near field) or reduce the near-field resolution.
+
+Do not silently produce holes by dropping bricks.
+
+### 6.6 LOD quality levers
+
+- Base extent and cell size.
+- Level count and draw distance.
+- Brick size (8³ is the default; smaller bricks improve thin features at a metadata cost).
+- Normal filtering/dual-voxel gradients.
+- Anti-aliasing/temporal accumulation.
+- Dynamic resolution scale as a last resort.
+
+The 60 fps target has priority over native resolution; prefer reducing internal resolution or draw distance before breaking the frame budget, and make the trade explicit in the HUD.
+
+### 6.7 Debug views
+
+Add clipmap-specific debug views:
+
+- color by level,
+- level boundaries/rings,
+- atlas occupancy and free slots,
+- bricks baked this frame,
+- focus point and recenter threshold,
+- per-level brick counts and memory,
+- LOD transition heatmap,
+- field SDF at hit and normal source.
+
+These views are as important as the renderer for tuning LOD.
+
+---
+
+## 7. Updates
+
+### 7.1 Camera-following recenter
+
+When the focus moves:
+
+1. Compute new snapped origins for each level.
+2. Shift the pointer-grid windows by whole bricks (reuse existing brick data).
+3. Mark newly entering edge bricks dirty; retire bricks that left the grid.
+4. Bake the new edge bricks on a budget.
+5. Keep rendering with the old published map until the new bricks are ready.
+
+Clipmap recenter is mostly a **remap**, not a rebake. Only the boundary bands need new samples. If the camera flies quickly, the boundary bands can be large; cap the per-frame edge work and temporarily use the coarser level until the fine edge is ready.
+
+### 7.2 Dynamic edits
+
+For each edit:
+
+1. Compute the old and new world AABB, expanded by blend/shell/offset margins.
+2. Query the edit BVH and each level’s grid to find dirty bricks.
+3. Bake dirty bricks with their new active edit lists.
+4. Update pointer grids, metadata, and trees.
+5. Publish atomically; retire old slots after two frames.
+
+The dirty region must include **both old and new AABBs**. Moving an edit out of its old region without invalidating the old bricks leaves ghost geometry.
+
+### 7.3 Update scheduling and budget
+
+Priority order:
+
+1. Edits that affect visible bricks.
+2. New edge bricks in the fine level (to avoid visible holes when moving).
+3. New edge bricks in coarse levels.
+4. Offscreen/prefetch work.
+
+Per-frame budget: start with 3–4 ms GPU and 1–2 ms CPU. If the queue exceeds it, keep rendering with the previous published data and show a small “updating” indicator. Do not block the render thread on a readback or a full atlas copy.
+
+Use a **retire list**: an old atlas slot is not reused until the renderer can no longer reference it. A two-frame retire window is sufficient for a single in-flight frame; validate with explicit tests.
+
+### 7.4 Update consistency tests
+
+- **Incremental vs full rebuild** after a sequence of edits and camera moves: same camera, same frame, compare images/maps within quantization tolerance.
+- **Move-out-of-old-AABB**: old region must be cleared.
+- **Edit-then-revert**: original state restored within quantization.
+- **Bake values after edits**: every dirty brick’s 512 samples match the teacher at the same coordinates within R8 quantization (§9.5).
+- **Recenter equivalence**: after moving the focus and recentering, the render matches a fresh build at the same pose (within LOD transition tolerance).
+- **Brick reuse**: no retired slot is referenced by the published map.
+- **Budget overrun**: the renderer keeps the last published state and does not render holes.
+
+These replace the old exact-render correctness gate. Exact field values are not the goal; bake values within quantization, visual consistency, and structural consistency are.
+
+---
+
+## 8. Rendering and shading
+
+### 8.1 Field-only hit path
+
+This is the product path described in [§5.5](#55-traversal-inside-a-brick). There is no exact refinement. The quality bar is:
+
+- no holes or ghost geometry,
+- no obvious crack artefacts at brick or level boundaries,
+- acceptable voxel-scale wobble/faceting for the art direction,
+- stable normals within a level, with documented level-transition behavior.
+
+### 8.2 Normals
+
+- Start with the analytic trilinear gradient.
+- Add optional filtering/dual-voxel normal reconstruction if faceting is too visible.
+- Do not reintroduce exact tape gradients in the product path.
+
+### 8.3 Shading
+
+Start simple:
+
+- clay albedo + sun/sky direct lighting,
+- optional SDF AO/shadow rays using the brick field (no exact tape),
+- tone mapping.
+
+Later game presentation can add materials, shadows, and post-processing. Do not block clipmap/60 fps work on material parity.
+
+### 8.4 Anti-aliasing and resolution
+
+- 1 spp at native 1080p first.
+- Add TAA or a cheap post AA after the frame budget is stable.
+- Dynamic resolution is a fallback, not the baseline.
+
+---
+
+## 9. Performance plan and acceptance
+
+### 9.1 Targets
+
+| Metric | Target | Notes |
+|---|---|---|
+| Frame time, 1080p | p50 ≤16.7 ms, p95 ≤20 ms | 2.5 km benchmark, 1 spp |
+| Frame time, M1 Max-class | 60 fps at reduced draw distance/resolution | Document the reduction |
+| Typical edit update | ≤4 ms GPU, ≤2 ms CPU per frame | Edits queued if over budget |
+| Camera recenter | No frame >20 ms p95 during flythrough | Edge bakes budgeted |
+| Memory | ≤1.5 GB acceleration, ≤1 GB preferred | Atlas + maps + trees + lists |
+| Atlas capacity | No holes; explicit pressure counters | Fail visibly if full |
+| Atlas bake values | Max error ≤ R8 quantization; no unexplained sign flips | Teacher sampled at the same brick coordinates |
+| LOD transitions | No cracks; visual review + image diff | Not an exact parity gate |
+| Update consistency | Incremental vs full within tolerance | Automated |
+| Shader compile | No frame hitch on first use | Warm/cache pipelines |
+
+### 9.2 What to measure
+
+- GPU pass times: traversal, shading, bake, update, copy.
+- CPU: edit BVH, dirty query, recenter, upload.
+- Counters: bricks visited/ray, levels visited/ray, empty-space skip, steps/ray, atlas occupancy, dirty bricks/frame, retire list size.
+- Bake-values: max/mean absolute error, sign flips, saturation count, and boundary-sample mismatches against the teacher at the same coordinates.
+- Memory: atlas, maps, trees, active lists, transient staging.
+- Quality: LOD transition screenshots, near/far detail, thin-feature visibility, update ghosts.
+
+### 9.3 Benchmark scenes
+
+| Scene | Stresses |
 |---|---|
-| Primitive (exact SDF) | 1 |
-| Rigid transform | child `L` |
-| Uniform scale `s` (plain transform) | `child L / |s|` |
-| Distance-preserving uniform scale (`ScaleExact`) | `child L` |
-| Non-uniform scale `(sx,sy,sz)` | `child L / min(|sx|,|sy|,|sz|)` |
-| Union / intersection / difference | `max(L_a, L_b)` |
-| Smooth min/max with radius `k` | `max(L_a, L_b)` (the standard soft-min is 1-Lipschitz; verify per implementation) |
-| Finite repeat (translations) | child `L` (a translation is an isometry) |
-| Periodic repeat (`RepeatMod`) | child `L` (wrapping is an isometry inside a cell; the child must fit the cell) |
-| Twist/bend | `1 + max_angle × radius` bound |
-| Displacement `d + a·noise` | `1 + a × max(abs(∇noise))` (or mark unbakeable) |
+| `large_world_2_5km` | 2.5 km terrain/structures, level count, atlas capacity, memory |
+| `clipmap_flythrough` | Camera motion, recenter band size, hysteresis, p95 frame time |
+| `edit_stress` | 10k edits, moving/digging edits, active lists, dirty rebuild |
+| `lod_boundary` | Camera crossing level boundaries, cracks/seams |
+| `thin_features` | Railings/shells at near and far levels |
+| `compact_oracle` | Existing golden scenes, low-res field-only sanity vs teacher/dense |
+| `edit_sequence` | Incremental vs full rebuild consistency |
 
-The scale rule follows from the transform convention: the evaluator maps a
-world point into local space with `p_local = (p - t) / s`, so the world-space
-gradient is `grad f = diag(1/s) · Rᵀ · grad f_local`. The bound is therefore
-`L_local / min(|s|)` — scaling *down* is what makes the field steeper. A
-uniform `0.5` scale has `L = 2`, not `0.5`.
+### 9.4 Acceptance
 
-Step size in exact tracing: `t += d / L`. For baked bricks, distances are conservative samples; use a safety factor (0.8–0.9) and exact refinement near hits.
+- 1080p60 p50/p95 on the reference machine for the 2.5 km benchmark.
+- Memory within budget; atlas pressure reported.
+- No visible holes, ghost geometry, or level-boundary cracks in the review captures.
+- Dynamic edits and camera flythrough do not produce frame spikes above the p95 budget for the benchmark edit set.
+- Incremental/full-rebuild image comparisons pass the agreed tolerance.
+- Bake-value oracle tests pass at every edited/updated brick and on a deterministic sample of the full build.
+- A documented list of known lossy limitations (thin features, normals, LOD popping).
 
-If `L` is unknown or very large, mark the subtree `exact_only`; the fast renderer falls back to the teacher path for rays that enter its AABB. This is a robust escape hatch, not a failure.
+### 9.5 Bake-value oracle tests
 
-AABBs must be conservative:
+Full-image teacher parity is no longer a gate, but **the teacher remains the right oracle for the atlas values themselves**. A ray can be wrong because of traversal, LOD, or shading; a bake-value test isolates the bake. This is cheap, precise, and directly validates the active-list evaluator, pruning, quantization, and update invalidation.
 
-- Primitives: exact bounds.
-- Union: union of child AABBs.
-- Intersection: intersection of child AABBs.
-- Difference: AABB of the left child (the cutter can only remove material).
-- Smooth ops: expand by the blend radius (and a small epsilon).
-- Shell/offset: expand by the shell thickness/offset distance.
-- Repeat: the finite repeated domain (explicit cell/count); `RepeatMod` is unbounded, so clip it with an intersection (or mark the scene teacher-only).
-- Displacement: expand by amplitude.
+At a brick lattice point with world position `p`:
 
-**The surface is contained in the union of all primitive AABBs expanded by blend/displacement/shell margins.** This is the basis for conservative candidate bricks (§5.6).
-
-**Smooth-max caveat.** Smooth min subtracts a positive blend term, so it stays a lower bound on the union distance. Smooth max/difference *adds* a term and can exceed the true distance near the blend. Use a conservative step scale (or a lower-bound smooth-max variant) for smooth intersection/difference, and add an explicit test that steps never overshoot the true distance. This is the one operation where “1-Lipschitz” alone is not enough for safe sphere tracing.
-
-### 4.4 Teacher renderer
-
-**Purpose:** semantic and visual ground truth; a place to prototype CSG/lighting/material ideas in simple code.
-
-**Phase 1 status:** the committed teacher uses a single clay material. The material tape, PBR shading, AO, and shadows described below are deferred to Phase 7; geometry parity does not depend on them.
-
-**Implementation:**
-
-- Fullscreen triangle or compute shader.
-- Per pixel: generate a ray; sphere-trace the **global tape** with `L`-scaled steps; no spatial acceleration.
-- On hit: exact normal via 4-tap tetrahedron (or forward-mode AD if the tape supports it); evaluate the **material tape** at the hit; shade with the shared shading module.
-- Shading: simple PBR-ish direct lighting (1–3 lights), ambient/environment, optional SDF AO and hard shadows. No stochastic sampling in the parity path (or fixed seeds).
-- Resolution scale control (0.25×–1×) and progressive accumulation for stills.
-- Debug views: step count, hit/miss, depth, normal, material ID, SDF value, `L`, “would the brickmap have found this?” overlay.
-
-**Performance expectation:** interactive at 480p–720p for scenes with hundreds to ~1k primitives; seconds per frame (or worse) for 100k primitives at 1080p. That is acceptable: the teacher is a reference, not the product. For look-dev on heavy scenes, use the fast renderer’s preview mode and reserve the teacher for validation.
-
-**If you want to validate semantics before writing WGSL:** implement the teacher as a CPU renderer first (same tape, scalar f32, 320×180, `rayon`). It will be slow, but it removes the GPU from the correctness loop for a week. Port to WGSL once the scene set and shading are stable.
-
-**CPU oracle (separate, not the teacher):** a scalar f64 evaluator over the same tape used by unit tests and pointwise queries. It is slow and not a renderer. This gives an independent implementation to catch f32/shader bugs.
-
-### 4.5 Correctness harness
-
-This is a first-class deliverable, not an afterthought. Build it immediately after the teacher.
-
-**UI-free rule.** Every verification capture is raw renderer output: RGB and G-buffers rendered by `sdf-core` or the GPU teacher/fast path, with no egui, no window chrome, and no UI overlays. The app’s `Save UI snapshot` is documentation only and must never feed the harness. Phase 0 uses `sdf-cli`; Phase 1 uses offscreen texture readback with the UI disabled.
-
-**Pointwise geometry tests**
-
-- Sample 1M points: uniform in the scene AABB, near surfaces (offset along normals), and along camera rays.
-- Compare tape f32 vs f64 oracle: max/mean absolute error, sign flips, NaN/Inf.
-- Verify AABB containment: for random surface points (found by bisection along rays), the point is inside the claimed AABB.
-- Verify Lipschitz: finite-difference gradient norm ≤ `L + eps` at random points.
-- Verify bake reconstruction: trilinear brick sample vs exact, distribution of error and overshoot (does `sample > true distance`? by how much?).
-- Verify the safe-step property: for random rays/steps, `step ≤ true distance × safety` (no tunneling).
-
-**Image tests**
-
-- Fixed camera, fixed lighting, 1 spp, deterministic.
-- Compare G-buffers, not just RGB: hit mask, depth, normal, material ID, albedo.
-- Metrics: PSNR, SSIM, silhouette IoU, bad-pixel %, 95th-percentile depth error (in voxels), 95th-percentile normal angle error.
-- Difference visualization: red = fast hit / teacher miss, blue = teacher hit / fast miss, green = depth error.
-
-**Update tests**
-
-- Apply a random sequence of edits (translate, scale, change radius, add/remove boolean, change blend, change material).
-- After each edit, compare **incremental update** vs **full rebuild**: brick data hash/diff, image diff, pointwise SDF diff.
-- Test undo/redo, overlapping edits, edit-then-revert, and edits that move a primitive completely out of its old AABB.
-
-**Performance tests**
-
-- Fixed scenes and camera paths; warm-up 30 frames; measure 300; report p50/p95.
-- Counters: ms/frame, ms/bake, rays/s, steps/ray, bricks visited/ray, empty-brick skip rate, avg step length, memory.
-- Store results in a JSON baseline; fail the Metal verification job on >10% regression for key scenes.
-
-**Verification strategy (Metal-only)**
-
-- The reference and verification machine is an Apple Silicon Mac with Metal. V1 has **no CPU-only or software-rasterizer image-verification pipeline**; a machine without a Metal adapter is a configuration error, not a supported fallback.
-- Metal image tests run on the reference Mac; golden images and perf JSON are tagged with macOS/Metal/driver version and scene/tape hash.
-- Tape/AABB/Lipschitz/fuzz tests run in the same Metal job as correctness checks; they are not a separate CPU CI tier.
-- The f64 CPU oracle stays available for debugging and pointwise checks, but it is not a standalone verification pipeline.
-- Fuzz random CSG trees (depth 5–8, 50–500 primitives) for crashes/NaNs and for hit-mask disagreement.
-- The `wasm32`/`naga` compile check remains a long-term portability guardrail, not a rendering verification tier.
-- `ci/gate.sh` is the CPU smoke gate: fmt, clippy, tests with GPU parity skipped, wasm32/naga checks, native-API scan, and a reference render. It is not verification.
-- `ci/metal_verify.sh` is the Metal verification job: full workspace tests including CPU/GPU parity, plus a headless Metal render. It hard-fails without a Metal adapter.
-
-### 4.6 Authoring layer (the “teacher environment”)
-
-The teacher is only useful if expressing a new idea is fast. Provide a thin authoring layer, not a full node editor:
-
-- **Rust builder API** for tests and internal scenes.
-- **Optional Rhai DSL** for interactive experiments, with primitives, transforms, CSG ops, and material assignment:
-
-```rhai
-let body = sphere(1.0).mat(0);
-let bump = box(vec3(1.2, 0.8, 0.6)).mat(1).translate(vec3(0.8, 0.2, 0.0));
-let cut  = cylinder(0.35, 2.0).mat(2).rotate_x(90.0);
-
-draw(body.union(bump).smooth(0.15).sub(cut));
+```text
+q       = atlas_byte(p) / 255
+d_atlas = (q - 0.5) * brick_scale
+d_teacher = teacher_sdf(p)          // global tape or CPU f64 oracle
+step    = brick_scale / 255
 ```
 
-- **Materials** are a small struct (albedo, roughness, metallic, emission) plus optional expression fields (e.g., albedo as a function of position) compiled to a material tape.
-- **Lighting** is a fixed, parameterized shading function initially (1–3 lights + environment), not a node graph. Add new lobes/BRDFs as code in the shared shading module.
-- **Scene files** are RON/JSON with stable node IDs for golden tests; the Rhai script is a front-end that builds the same graph.
-- **Determinism:** fixed camera, lights, and sample sequences; no time-dependent noise in parity tests.
+Acceptance:
 
-This keeps the “simple code to express ideas” promise while leaving the fast path free to bake only what it needs.
+- If `|d_teacher|` is inside the stored range, `|d_atlas - d_teacher| ≤ 0.5 * step + f32_epsilon`.
+- If the true distance is outside the stored range, the byte must be saturated and the decoded value must be at the clamp; compare against the clamp, not the true distance.
+- If `|d_teacher| > 2 * step`, the signs must match. Near zero, a sign flip within quantization is allowed.
+- Adjacent bricks must agree at duplicated boundary samples after decoding to world distance (within one quantization step; scales may differ).
+- An active-list/pruning bug shows up as an error much larger than quantization, often concentrated in one brick or one edit boundary.
+
+Test strategy:
+
+- **Fast CI:** deterministic stratified sample of bricks and all 512 samples within each selected brick; CPU f64 oracle for compact scenes. Include surface and `UNCERTAIN` bricks, all levels, and every brick touched by a test edit.
+- **Update path:** after every edit, compare all 512 samples of every dirty brick against the teacher. This is the strongest check that dirty-region invalidation and active-list rebuild are correct.
+- **Large-world smoke:** GPU teacher samples a deterministic subset of bricks per level, including level boundaries and recenter bands.
+- **Boundary test:** explicitly compare the shared face samples of adjacent bricks across level and cell boundaries.
+- **Regression:** store max/mean error and sign-flip counts in the performance JSON; fail on an unexpected increase, not on absolute lossy-rendering quality.
+
+This is not a return to exact rendering. The teacher is evaluating sparse bake coordinates, not per-pixel hits, and the result is measured against the R8 representation rather than demanding bit-exact field values.
 
 ---
 
-## 5. Fast renderer
+## 10. Milestones
 
-### 5.1 v0: dense 3D grid (baseline, ~2 weeks)
+The current repo already has Phases 0–4 (teacher, dense, single-cascade brickmap, exact + lossy modes). The new plan starts from that baseline. Estimates are for one experienced graphics engineer; ranges include debugging.
 
-**Why build it:** it is the simplest possible bake/traversal, it validates the tape→grid→march pipeline, and it gives a performance floor. If dense at 256³–512³ already meets the target for your scenes, you may not need the brickmap for v1.
+### Phase 5 — World-scale foundation (3–4 weeks)
 
-**Design:**
+- Explicit `BrickmapDomain` (origin, extent, cells) for planner/renderer.
+- Shared atlas allocation/free list/retire list.
+- Ordered edit list + edit BVH; per-brick active lists.
+- Field-only bake path using active lists; tape remains oracle.
+- Bake-value oracle tests: decoded atlas samples vs teacher SDF at the same coordinates, including all 512 samples of edited/dirty bricks (§9.5).
+- `large_world_2_5km` scene generator and baseline counters.
+- **Done:** one high-res level can cover a large world domain, active lists keep bake time bounded, the atlas allocator works under churn, and bake-value oracle tests pass within R8 quantization.
 
-- Scene AABB (or a user-defined bake bounds) → `N³` grid, `N = 256` or `512`.
-- Format: `R16F` (2 bytes) or `R8_UNORM` with a bias and a global scale. Start with R16F for precision; optimize later.
-- Bake: one thread per voxel (or 4×4×4 blocks per workgroup), evaluate the tape, write.
-- Optional min-mip hierarchy: level `l+1` stores a conservative lower bound, e.g. `min(children) - parent_cell_diagonal`, for empty-space skipping. (A plain average is not conservative; don't use it for stepping. The bound is loose; tighten it only if profiling shows it matters.)
-- Traversal: ray-AABB; sphere trace with trilinear samples from the finest level; use the mip to take larger steps in empty regions; clamp to the scene bounds.
-- Near hit: optional exact tape refine (same as §5.5).
-- Memory: 256³×2B = 32 MB; 512³×2B = 256 MB; 1024³×2B = 2 GB (too much).
+### Phase 6 — Clipmap core (3 weeks)
 
-**Acceptance:** parity with teacher on the golden scenes at 256³/512³; measure the resolution at which thin features fail; measure bake time. This gives the data for the brickmap vs dense decision.
+- 3–8 level stack with per-level pointer grids, metadata, trees.
+- Full nested grids first; ring/annulus mode behind a flag.
+- Fine→coarse field traversal and composite hit selection.
+- Camera focus and snapped origins; debug views for levels/occupancy.
+- Lossy rendering at 1080p for the large-world scene.
+- **Done:** multi-level clipmap renders the 2.5 km scene, near/far detail is correct, and level transitions are visually acceptable.
 
-### 5.2 v1: sparse brickmap
+### Phase 7 — Camera-following streaming (2–3 weeks)
 
-**Geometry of a brick:**
+- Recenter in brick-sized steps with hysteresis.
+- Edge-band dirty detection and budgeted bake.
+- Reuse/remap existing bricks; retire old slots.
+- Frustum-aware update priority; optional forward focus bias.
+- **Done:** a scripted 60 fps camera flythrough shows no holes or frame spikes above p95 budget.
 
-- Brick = **8³ stored samples**, covering **7³ cells** (cell size `h`), following JCGT/Dreams. Boundary values are duplicated between neighboring bricks.
-- World size of a brick = `7h`. The top-level brick grid has `G³` cells (e.g., `G = 64`), giving an effective resolution of `7G` cells (64 → 448³). Call 448³ “512³-class”; `G = 74` gives 518³ but needs more than the 64³ brick slots in a 512³ atlas, so use cascades or a larger atlas for that.
-- A brick is allocated only if it is a **surface candidate** (see §5.6) or if needed for conservative coverage.
+### Phase 8 — Dynamic edits at 60 fps (3 weeks)
 
-**Data structures (single cascade, v1):**
+- Integrate edit BVH invalidation across all levels.
+- Dirty old+new AABBs, active-list rebuild, slot retirement.
+- Frame-budgeted edit queue; edits queued across frames if necessary.
+- Edit stress benchmark; incremental vs full consistency tests.
+- **Done:** moving/digging/adding edits at gameplay rate keeps p50 60 fps and converges visually within the budget.
 
-| Resource | Format | Size (example) | Purpose |
-|---|---|---|---|
-| `brick_map` | `Texture3D<u32>` `G³` | 64³×4B = 1 MB | cell → brick ID or `0xFFFFFFFF` |
-| `brick_atlas` | `Texture3D<r8unorm>` `512³` | 128 MB | 64³ bricks × 8³ samples |
-| `brick_meta` | storage buffer, 32 B/brick | 262k × 32B = 8 MB | tight AABB, scale, flags |
-| `brick_tree` | storage buffer, ~32 B/node | ~3–12 MB depending on occupancy | AABB tree over allocated bricks (surface + uncertain) |
-| `tape` | storage buffer | KB–MB | global tape (bake + exact refine) |
-| `scene` | storage buffer | KB–MB | constants, materials, lights |
+### Phase 9 — Performance and 2.5 km acceptance (2–3 weeks)
 
-Total ≈ 140 MB for a full 64³-brick (448³-effective) cascade, well within budget. Use `R8_UNORM` with a per-brick scale and a 0.5 bias (0.5 = zero), Brixelizer-style; quantization step is ~`scale/127`, and exact refine absorbs it. Keep an `R16F` option for debugging/precision.
+- Profile traversal vs bake vs shading; tune DDA/tree, step safety, cache behavior.
+- Atlas capacity/culling/eviction tuning; memory report.
+- LOD count/base extent tuning; normal filtering if needed.
+- Final 1080p60 p50/p95, memory, and visual review captures.
+- **Done:** targets in §9.1 met or explicitly documented with a reduced-scope fallback.
 
-**Capacity limit:** a 512³ atlas holds exactly 64³ = 262,144 bricks. If candidate marking exceeds that (large primitives, over-marked AABBs, a dense scene), **do not silently drop bricks** — that produces holes. Track allocation failures and fall back in this order: (1) reduce resolution or free proven-empty bricks, (2) add a second cascade, (3) use the dense grid/teacher for the overflow region, (4) grow the atlas if the GPU allows. Add a debug counter for allocation failures and fail the build if it is non-zero.
+### Phase 10 — Game presentation (2–3 weeks, later)
 
-**Why a 3D atlas and not a 2D slice array:** simpler addressing and hardware cache behavior; Brixelizer uses it. If WebGPU 3D limits or atlas waste become a problem, switch to the JCGT 2D-slice layout (8 slices per brick + a lookup buffer, two gathers per voxel).
+- Simple materials/shading, shadows/AO from the field, tone mapping, AA.
+- Optional physics/collision mesh as a separate track (Jolt + CPU marching cubes), explicitly not part of the renderer milestone.
+- **Done:** the renderer looks presentable for the game prototype without regressing the 60 fps target.
 
-`[WEB-SAFE]` The 512³ R8 atlas fits WebGPU defaults (3D sampled texture limit 2048; 128 MB texture). `[WEB-WATCH]` A 1024³ single atlas does not fit the memory budget — use cascades. 3D **sampled** textures are core; if 3D **storage** textures are unavailable or awkward, bake via a storage buffer/2D-array atlas and sample through the 3D texture. See [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) #2–#4.
+**First visible slice:** end of Phase 6 (~6–7 weeks from the Phase 5 start): a 2.5 km, multi-level, field-only render with a free camera. **Playable-feeling slice:** end of Phase 8: camera movement + edits at 60 fps, even if presentation is still clay.
 
-**Top-level addressing:**
-
-- `brick_map` is a 3D texture for fast lookup; a storage-buffer alternative is fine.
-- A brick ID encodes its atlas slot; `0xFFFFFFFF` is empty.
-- Per-brick metadata includes the tight AABB used by the tree and traversal.
-
-### 5.3 Build pipeline
-
-**Full build (v1):**
-
-1. **Candidate marking.** For each primitive/subtree AABB (expanded by blend/displacement/shell margin), mark overlapping brick cells as candidates. This is conservative for union/intersection/difference because the surface is contained in the union of operand AABBs. Large primitives (e.g., a ground plane) can over-mark; use tighter per-node bounds or interval evaluation when that happens.
-2. **Allocation.** Allocate a brick ID for each candidate cell (atomic counter or a two-pass scan). Free cells get `0xFFFFFFFF`.
-3. **Sampling.** One workgroup per brick; evaluate the tape at the 8³ corner positions; write to the atlas. Use vectorized/f32 math; avoid dynamic register arrays if possible.
-4. **Metadata.** Compute min/max, per-brick scale, tight AABB from sign changes/non-empty voxels, flags (`EMPTY`, `SURFACE`, `UNCERTAIN`, `EXACT_ONLY`).
-5. **Tree build.** Bottom-up AABB tree over allocated bricks (surface + uncertain). Fixed branching (e.g., 4³ or 8³) for a simple 2–4 level tree; a BVH is an alternative if the scene is very sparse.
-6. **Publish.** Swap the indirection/tree buffers; keep the old atlas slots until the new tree is live.
-
-**Complex CSG scaling (v2):**
-
-- Build a BVH over primitive AABBs (CPU or GPU) whenever the scene changes.
-- For each brick, query the BVH and build a compact **active primitive list**. The bake shader evaluates only active primitives; inactive subtrees contribute their identity (`+∞` for union, `−∞` for intersection).
-- Better: generate a **per-brick pruned tape** by walking the CSG DAG and pruning subtrees whose AABB is disjoint from the brick, plus simplifying min/max when one side is provably inactive. Store per-brick tape offsets/active-list offsets in an **auxiliary buffer indexed by brick ID** (not in the 32-byte metadata). This is Dreams’ octree culling + Fidget’s tape simplification, and it is the key to 10k–100k primitives.
-- Use interval arithmetic on a brick’s AABB to prove emptiness or full occupancy before sampling. If `f`’s interval is strictly positive, the brick is empty; if strictly negative, the brick is full (no surface). This avoids wasted samples and helps thin-feature classification.
-
-**Bake cost model:**
-
-```
-T_bake ≈ N_bricks × 512 × T_eval(brick) / throughput
-```
-
-For 100k bricks and a 200-op pruned tape, 100k×512×200 ≈ 10 G ops; at ~1–5 Tops/s effective, that is tens of milliseconds. For a 10k-op full tape, it is seconds. This is why per-brick culling is not optional at scale.
-
-`[WEB-WATCH]` Bake kernels must stay within baseline WebGPU: `u32` atomics, ≤256 threads per workgroup, ≤8 storage buffers per stage, ≤128 MiB per binding. Avoid 64-bit atomics and push constants (not baseline). If the tape or active-list buffers exceed the binding budget, split them into multiple buffers/bindings.
-
-### 5.4 Traversal
-
-```
-ray → cascade local space
-t = t_min
-while t < t_max:
-    node = next AABB-tree node along ray (front-to-back)
-    if none: break
-    if node is leaf brick:
-        if ray misses tight brick AABB: continue
-        march inside brick:
-            d = sample_brick_trilinear(p)
-            if |d| < eps: return refine_exact(p, t)
-            step = max(|d| * safety, eps_step)
-            t += step
-            if t > brick exit: break
-```
-
-Details:
-
-- **AABB tree vs top-level DDA.** A tree handles sparse scenes better; a DDA over `brick_map` is simpler and cache-friendly for dense scenes. Start with the tree (Brixelizer-style); keep a DDA fallback.
-- **Inside a brick:** sphere trace on the trilinear field, clamped to the brick exit. For v1, this is enough. For v2, use **analytic cubic intersection per voxel** with a DDA over the 7³ cells (JCGT shows this is ~1.7× faster than sphere tracing inside voxels).
-- **Step safety:** trilinear interpolation is not guaranteed 1-Lipschitz. Use `safety = 0.8–0.9`; validate overshoot with fuzzing. If artifacts persist, use a conservative reconstruction (min of the 8 corners) for the step, or analytic cubic intersection (no stepping).
-- **Cracks:** clamp to brick/voxel boundaries and avoid stepping past the current cell without a hit test. The exact refine also masks small cracks, but silhouette cracks are visible; test them explicitly.
-- **Empty-space skipping:** the AABB tree gives large skips; the tight brick AABBs make the leaves small. This is where the 20–31% win comes from.
-
-`[WEB-SAFE]` This is software traversal in WGSL; it does not need hardware ray tracing. `[WEB-BLOCKER]` Any hardware-RT/OptiX path is an optional native backend only, never the primary path.
-
-### 5.5 Exact refinement
-
-After the brickmap reports a near-hit:
-
-1. Back up along the ray by ~2 voxels (or to the brick entry).
-2. Sphere-trace the **exact tape** (or the per-brick pruned tape) with `L`-scaled steps for 8–16 iterations.
-3. If it converges, use the exact hit point and the exact gradient normal.
-4. If it misses (thin feature / brick false positive), continue brick traversal instead of shading a false hit.
-5. If the start point is inside (`d < 0`), march with `|d|` until the sign changes (or bisect) before resuming normal sphere tracing.
-
-This provides:
-
-- Sub-voxel hit precision.
-- Sharp CSG edges (the brick grid can round them).
-- Stable normals (no dual-voxel normal machinery).
-- A way to tolerate lower brick resolution without visible quality loss.
-
-Cost: a handful of tape evaluations per hit pixel; acceptable, especially if the per-brick pruned tape is short. Budget it: cap iterations, use the pruned tape, and consider a two-stage refine (brick gradient for the first hit, exact only near silhouettes/edges) if profiling shows it dominates.
-
-### 5.6 Thin features and conservative candidates
-
-This is the most important robustness design decision.
-
-A point-sampled SDF can miss a surface that lies entirely between samples (a thin shell, a narrow cut, a small feature). No sampling resolution guarantees otherwise. Mitigations:
-
-1. **Conservative candidate marking.** A brick is a candidate if any primitive AABB (expanded by blend/displacement/shell margin) overlaps it. The surface is contained in the union of these AABBs, so no surface can exist in a non-candidate brick.
-2. **Do not free candidate bricks just because all samples are positive.** Mark them `UNCERTAIN` and keep them in the tree.
-3. **In an `UNCERTAIN` brick, exact-evaluate.** When a ray enters an uncertain brick, run a short exact sphere trace (or a few exact samples) instead of trusting the stored field. This is slower per brick but rare and bounded.
-4. **Use interval arithmetic to prove emptiness.** If the tape’s interval over the brick AABB is strictly positive, the brick is truly empty and can be freed. If the interval straddles zero, keep it uncertain.
-5. **Resolution policy.** Target at least 2 voxels across the thinnest feature the user cares about. Document the limit; expose a “thin feature” warning in the UI.
-
-This gives a correctness guarantee that pure brick sampling lacks, at the cost of extra exact work only in ambiguous regions. It is a major advantage of having the tape available; Brixelizer (mesh input) cannot do this.
-
-### 5.7 Scaling to complex CSG
-
-Three independent scaling axes:
-
-1. **Primitive count** → per-brick active lists / pruned tapes / interval simplification / CSG BVH.
-2. **Spatial extent** → cascades/clipmaps (fine near focus, coarse far away), like Brixelizer and UE5.
-3. **Detail** → higher effective resolution, smaller bricks, or more cascades; not a bigger single atlas.
-
-Recommended order:
-
-- v1: single cascade, full tape, ≤5k primitives.
-- v2: per-brick culling, 10k–100k primitives.
-- v3: 2–3 cascades for large worlds; LOD for editing.
-- v4: adaptive brick size / octree refinement if needed (only if measurements justify it).
+**Not in this plan:** exact refinement as a product path, teacher parity gates, modeling UI/exports, path tracing, physics as a renderer dependency.
 
 ---
 
-## 6. Incremental updates
-
-### 6.1 Dirty tracking
-
-Each scene node has a version and a world AABB. On edit:
-
-```
-old_aabb = node.aabb_world(previous_version)
-new_aabb = node.aabb_world(current_version)
-dirty_region = expand(old_aabb ∪ new_aabb, blend_radius + displacement_margin + shell_thickness)
-dirty_bricks = all bricks intersecting dirty_region
-```
-
-For a boolean edit, dirty the affected subtree’s AABB, not the whole scene. For a material edit, dirty nothing (materials are not baked).
-
-### 6.2 Rebuild strategy
-
-The interaction target is **~30 Hz while dragging (≤33 ms per frame)**, with a full-quality settle on mouse-up. v1's full-cascade rebuild is only a correctness baseline; the 30 Hz path uses budgeted incremental rebuilds and a coarse preview.
-
-- **v1 (simple):** rebuild the whole cascade on any edit. Measure it; for a 448³ cascade and moderate scenes it may be fast enough (<100 ms), but it is not the 30 Hz path. This is the baseline for correctness tests.
-- **v2 (incremental):**
-  - Invalidate dirty bricks (mark free, clear `brick_map` entries).
-  - Allocate/rebuild only dirty bricks.
-  - Rebuild the AABB tree (full rebuild is cheap at 262k bricks; optimize later).
-  - Publish the new tree/indirection atomically.
-- **Brick pool lifetime:** do not reuse a freed brick slot until the indirection table no longer references it. Use a two-frame retire list or double-buffer the indirection/tree. Double-buffering the *entire atlas* costs 2× memory; prefer one atlas + a retire list.
-- **Frame budget:** if a rebuild exceeds ~5 ms, split it across frames (budgeted brick batches) and keep rendering with the previous structure. Show a subtle “rebuilding” indicator; never block the UI.
-- **Drag mode:** while dragging, rebuild only the fine cascade around the edited object at reduced resolution (or use the teacher/BVH preview); on mouse-up, do the full-quality rebuild.
-
-`[WEB-WATCH]` Do not call `std::thread` from the editor/core. Route tape compilation and brick planning through a `Parallel` trait: native uses rayon, web uses a worker pool or single-thread fallback. Bake/publish must be async on both platforms; the web path cannot block the event loop.
-
-### 6.3 Edit-type-specific optimizations
-
-| Edit | Cost | Optimization |
-|---|---|---|
-| Material change | 0 | No rebake; material tape only |
-| Rigid transform of a subtree | Region rebake | If per-object brickmaps are added, transform the ray instead of rebaking |
-| Uniform scale | Region rebake | Same; scale `h` if the object is isolated |
-| Primitive parameter | Region rebake | Local; dirty AABB only |
-| Add/remove boolean | Region rebake | Dirty the subtree AABB + blend margin |
-| Blend radius change | Region rebake | Dirty both operands’ overlap region |
-| Displacement/noise amplitude | Large region | Mark `exact_only` or rebake at lower LOD; do not pretend it is local |
-
-### 6.4 Update correctness tests
-
-- **Incremental vs full rebuild** after every edit: compare brick hashes and rendered G-buffers. This is the single most important test for the update path.
-- **Edit-then-revert**: the result must match the original bit-for-bit (or within quantization).
-- **Overlapping edits**: two nodes edited in the same frame; dirty region is the union.
-- **Move-out-of-old-AABB**: the old region must be invalidated, not just the new one. This is a classic bug.
-- **Undo/redo**: same as edit-then-revert, with history.
-
----
-
-## 7. Lighting and materials parity
-
-### 7.1 Shading model
-
-**Status: deferred to Phase 7.** Phase 1 keeps the single clay material; geometry verification does not depend on the final BRDF. The default when Phase 7 starts is direct lighting + AO, with a path-traced reference only if needed.
-
-Start simple and shared:
-
-- Albedo, roughness, metallic, emission.
-- 1–3 directional/point lights; ambient/environment term.
-- Direct lighting: Lambert diffuse + GGX specular (or a simpler Blinn-Phong for v1).
-- Shadows: hard SDF shadow rays initially; soft shadows via cone tracing or a few samples later.
-- AO: SDF-based AO (5–8 hemisphere samples) at the hit; optional screen-space AO later.
-- Tone mapping: ACES/AgX; same in both renderers.
-- Anti-aliasing: 1 spp for parity; 2–4 spp or TAA for display.
-
-`[WEB-WATCH]` Keep the primary shader f32-only: no f16 arithmetic, subgroups, bindless material textures, or dual-source blending. Use fixed bind groups and workgroup shared memory for reductions. These are baseline WebGPU constraints; see [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) §2.
-
-### 7.2 Sharing code
-
-- Put the shading function in a WGSL module included by both the teacher and fast shaders.
-- Put the material evaluation in the tape; both renderers evaluate the same material tape at the hit.
-- Share camera, light, and tone-mapping uniforms.
-- Provide debug modes that isolate geometry (clay override) and lighting (flat/albedo override) so parity failures are attributable.
-
-### 7.3 Material semantics
-
-Because materials are evaluated at the hit (not baked), the fast renderer can match the teacher exactly if the material tape is the same. The only source of difference is the hit point/normal. That is exactly what the geometry harness measures.
-
-For smooth blends, define the material blend weight identically to the distance blend weight. For CSG difference, the cutter’s material is never visible on the remaining surface. Document the tie rules; test them with adjacent materials.
-
-### 7.4 What not to do
-
-- Do not bake RGB into bricks in v1. It doubles memory and makes material edits expensive.
-- Do not implement a stochastic path tracer before the geometry parity is solid. Noise makes it hard to tell whether a difference is geometry or sampling.
-- Do not let the teacher and fast path diverge in shading “just for now.” Shared code from day one.
-
----
-
-## 8. Performance plan and targets
-
-### 8.1 What to measure
-
-| Metric | How | Why |
-|---|---|---|
-| Frame time (p50/p95) | GPU timestamps + CPU frame timer | The headline number |
-| Bake time (full/incremental) | GPU timestamps | Edit responsiveness |
-| Rays/s | Derived | Compare traversal variants |
-| Steps/ray, bricks/ray | Counters in shader | Diagnose traversal inefficiency |
-| Empty-brick skip rate | Counter | Quality of AABBs/candidates |
-| Avg step length | Counter | Quality of distance field/Lipschitz |
-| Memory | Atlas + buffers + scene | Scaling limit |
-| Compile time (tape, shader) | CPU timer | Edit latency |
-
-`[WEB-WATCH]` GPU timestamp queries are an optional WebGPU feature. Keep CPU frame timers and shader counters as the baseline; use timestamps only behind a capability check.
-
-### 8.2 Targets (to validate, not promises)
-
-- **1080p, 60 fps** on the reference Apple Silicon Mac (M1 Max-class baseline) for 10k primitives at ≈448³ effective (512³-class), 1 spp, direct lighting + AO.
-- **4K, 30 fps** for the same scene on a current high-end Apple GPU (M3/M4 Max-class).
-- **Incremental edit** (move one primitive): ≤33 ms per interactive frame at 30 Hz, ideally <16 ms; settle to full quality on mouse-up.
-- **Full rebake** of a 448³ cascade: <200 ms for 10k primitives, <1 s for 100k with culling.
-- **Memory**: <512 MB for the acceleration structure at 512³ effective.
-- **Parity**: ≥99.5% hit-mask agreement, 95th-percentile depth error ≤1 voxel, 95th-percentile normal error ≤5°, PSNR ≥35 dB, SSIM ≥0.98 vs teacher.
-
-### 8.3 Benchmarks
-
-Scenes (also used as golden tests):
-
-| Scene | What it stresses |
-|---|---|
-| `csg_basic` | Sphere ∪ box − cylinder; hard edges, material IDs |
-| `smooth_blob` | Smooth union of 3–5 spheres; blend weights, AABB expansion |
-| `menger3` | Recursive sponge; many primitives, high surface area |
-| `lattice` | Domain repetition; unbounded/periodic handling |
-| `drilled` | Box with 100–1000 holes; difference, thin walls |
-| `thin_shell` | Hollow sphere with a 0.5–1 voxel wall; thin-feature robustness |
-| `scale` | Non-uniform scaled torus; Lipschitz and AABB correctness |
-| `large_world` | 10 m scene with 2 mm detail; cascades/clipmaps |
-| `fuzz` | Random CSG trees; crashes, NaNs, parity |
-
-### 8.4 Decision matrix: which backend to ship
-
-Run the same scenes through:
-
-1. Dense grid (256³, 512³).
-2. Brickmap (≈448³ effective, 512³-class).
-3. BVH-of-primitives exact tracing (small scenes only).
-
-Pick per scene class:
-
-- Small scene / low res: dense grid or BVH may win; use it.
-- Large scene / high res: brickmap.
-- Very sparse / huge world: brickmap + cascades.
-- Metal hardware ray tracing (M3+): optional native backend; keep it out of the primary path.
-
-Do not ship four backends. Ship **one primary** (brickmap) and keep dense/BVH as test/reference modes. The benchmark decides whether the primary changes.
-
-### 8.5 Bake-off protocol (deciding brickmap vs dense)
-
-The first-order model:
-
-```
-T_dense ≈ T_bake(N³) + R · (S · T_sample + T_shade)
-T_brick ≈ T_bake(N_bricks) + R · (T_tree + S · T_brick_sample + T_shade)
-```
-
-- `R` = rays, `S` = steps/ray, `N` = dense resolution, `N_bricks` = allocated bricks.
-- Dense wins when `N³` is small enough that bake/memory are cheap and `T_tree` is pure overhead.
-- Brick wins when `N³` bake/memory dominate, or when local updates avoid a full rebake.
-
-Protocol:
-
-1. Fix the scene, camera, shading, and output resolution; vary only the acceleration structure.
-2. Sweep dense at 256³/384³/512³, brickmap at 448³/640³-equivalent (or 2 cascades).
-3. Measure p50/p95 frame time, full/incremental bake time, peak memory, and the quality metrics from §4.5.
-4. Find the crossover resolution for your actual scenes; record it.
-5. Choose the primary backend at the resolution you intend to ship, not at a toy resolution.
-
-Expect the crossover to depend on scene sparsity: a compact, high-detail object favors brick; a small, mostly-solid object favors dense; a huge mostly-empty world favors brick + cascades.
-
-### 8.6 Phase 3 measurement protocol (dense grid)
-
-Phase 3 is a measurement phase. It should answer "where does dense break?" with numbers, not impressions. The Metal teacher is the quality oracle; dense is the student.
-
-**Inputs**
-
-- Golden scenes that isolate failure modes: `csg` (hard edges), `smooth_blob` (smooth blends), `thin_shell` (sub-voxel features), `smooth_maze` (many holes), `menger2` (high surface area, 400 primitives), `lattice_smooth` and `repeat_lattice` (repeated structure), `scaled_rings` (non-uniform Lipschitz).
-- A 1k-primitive scaling scene (e.g., a compact lattice or cluster) to expose O(P) bake cost. Dense v0 has no per-brick culling, so 10k/100k belong in Phase 6; measuring them here would only measure tape cost, not the grid.
-- Fixed camera, lighting, and shading from the Metal harness. No UI and no thumbnails in the metric path.
-
-**Sweep**
-
-| Axis | Values | Notes |
-|---|---|---|
-| Dense resolution | 128³, 256³, 384³, 512³ | R32F, trilinear; 512³ is 512 MiB of raw samples (R16F is not a storage format) |
-| Exact refine | off / on | Separates grid quality from hit refinement |
-| Output | 1280×720, 1920×1080 (dense); 640×360 teacher reference for larger scenes | 160×120 is parity-only |
-| Scenes | the list above + the 1k scene | 10k/100k are Phase 6 |
-
-**Measure per run**
-
-- **Bake:** wall time split into allocation, upload, bake kernel; GPU timestamps plus CPU timer.
-- **Memory:** grid, staging, temporary buffers; peak host and GPU.
-- **Frame:** p50/p95 at 720p/1080p, steps/ray, grid samples/ray, hit rate.
-- **Quality vs Metal teacher:** PSNR, SSIM, hit-mask IoU, depth p95 (voxels), normal p95 (degrees), silhouette error, difference images.
-- **Determinism:** repeat the run and compare the image hash.
-- **Failures:** NaNs, cracks, missed thin features, visible stepping.
-
-**Decision outputs**
-
-- Does 256³ meet parity, and at what quality thresholds?
-- At what resolution does dense exceed 512 MiB or miss a 16.7/33 ms frame budget (60/30 fps) at 720p/1080p?
-- Does exact refine recover quality at 512³, and what does it cost?
-- Does the 1k scene already show bake-time saturation? If so, 10k requires Phase 6 culling, not a larger grid.
-- What is the measured crossover versus the teacher/exact path (and the projected brickmap point from §8.5)?
-- Recommended Phase 4 target resolution (≈448³/512³) and memory budget.
-
-**Acceptance**
-
-- 256³ vs teacher: PSNR ≥35 dB, SSIM ≥0.98, hit IoU ≥99.5%, depth p95 ≤1 voxel, normal p95 ≤5°.
-- 512³: record, do not gate; it is the first point where dense is expected to strain memory or frame time.
-- Store JSON results and plots; run twice to confirm determinism.
-
----
-
-## 9. Milestones
-
-Estimates assume one experienced graphics engineer; ranges account for debugging.
-
-### 9.1 Recommended first slice (10 working days)
-
-If you want the shortest path to something you can look at and compare:
-
-| Days | Task | Output |
-|---|---|---|
-| 1–2 | Cargo workspace, `wgpu` surface, camera, `egui` panel, math types | A shaded triangle and an orbit camera |
-| 3–4 | Primitives, CSG nodes, tape compiler, f64 CPU evaluator | `sphere ∪ box − cylinder` evaluated correctly on the CPU |
-| 5–6 | GPU tape interpreter + sphere tracer + normals | 640×360 interactive raymarch of the same scene |
-| 7–8 | Material tape, simple lighting, debug views | Clay render, normals, hit/miss, step-count heatmap |
-| 9–10 | Golden scenes + Metal baseline captures (CPU oracle for spot checks) | A repeatable teacher baseline and the first parity report |
-
-Do **not** start the brickmap until this slice is green. The brickmap is only worth building once the teacher and the comparison harness are trustworthy.
-
-### Phase 0 — Skeleton and oracle (1 week)
-
-**Status: complete (2026-10-17).** The workspace contains `sdf-core` (scene graph, tape compiler, f64 evaluator, CPU reference renderer), `sdf-cli`, and the `wgpu`/`egui` app shell (including offscreen snapshot readback). Tests, the wasm32 check, the naga WGSL gate, and the forbidden-native-API scan are in `ci/gate.sh`. See [`README.md`](README.md) for commands and results.
-
-- Cargo workspace, `wgpu` surface, camera, `egui` panel.
-- `sdf-core`: primitives, CSG nodes, tape compiler, f64 CPU evaluator.
-- Unit tests for primitives/CSG/tape; render a few shapes to PPM on CPU.
-- **Portability gate:** `cargo check --target wasm32-unknown-unknown` for `sdf-core`; wire it into CI. Add `naga` WGSL validation and the limits test from [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) §5.
-- **Done:** `cargo test` green; wasm check green; a sphere/box/difference renders correctly on CPU.
-
-### Phase 1 — Teacher renderer (2–3 weeks)
-
-**Status: complete (2026-10-18; golden set expanded to 24 scenes on 2026-11-14), except material IDs/material tape (deferred to Phase 7).** Implemented in `sdf-gpu` and wired into the app: WGSL tape interpreter, compute-shader sphere tracing, tetrahedral normals, clay lighting, CPU/GPU parity, twenty-four committed golden scenes, debug views, and a 1280×720 benchmark.
-
-- WGSL tape interpreter; sphere tracing; normals; clay lighting. *(Material tape deferred to Phase 7.)*
-- Debug views (steps, depth, normal, hit/miss, SDF). *(Material ID deferred to Phase 7.)*
-- Rust builder + 24 golden scenes (nested smooth unions, smooth intersections, smooth subtraction, sculpted/drilled/lattice/ring cases, a finite `Repeat` lattice, 96-sphere clusters, a 400-cube Menger level 2, a single-cube Menger with cut holes, deep CSG, and non-uniform scale).
-- **Done:** 720p ~49 fps on M1 Max for the CSG preset; GPU vs CPU mean absolute difference 0.00/255 on all 24 golden scenes; 24 golden scenes committed.
-
-### Phase 2 — Harness (1 week)
-
-**Status: complete (2026-11-14).** The one-pass G-buffer (hit/depth/normal), CPU G-buffer reference, PSNR/SSIM/IoU/depth/normal metrics, difference visualization, deterministic 160×120 Metal baseline, 1280×720 performance baseline, and the app performance HUD are implemented. Both baselines are checked by `ci/metal_verify.sh`.
-
-- Image diff (PSNR/SSIM/IoU), G-buffer comparison, difference visualization.
-- Pointwise SDF/AABB/Lipschitz tests; fuzz scenes.
-- Performance HUD and JSON baselines.
-- **Resolution policy:** fast Metal parity at 160×120; default verification at 1280×720; release/visual verification at 1920×1080 (scene-specific camera framing). Contact-sheet thumbnails are never metric inputs.
-- **Done:** Metal goldens and performance baselines are reproducible; metric failures or >10% performance regressions fail the Metal verification job.
-
-### Phase 3 — Dense grid v0 (2 weeks)
-
-**Status: complete (2026-11-14).** Dense v0 is implemented in `sdf-gpu`: bake into a 3D R32F storage texture, trilinear traversal, optional exact tape refine, and CPU readback. A 1k-primitive scene (`sdf_core::thousand_spheres`) and the full quality/performance sweep are in place. The sweep data is in `harness/perf/dense_v0.json`.
-
-- Bake 128³/256³/384³/512³; R32F (R16F is not a storage-texture format).
-- Traversal + optional exact refine.
-- 1k-primitive scaling scene; 10k/100k wait for Phase 6 culling. Compare quality to the teacher at 160×120 and measure dense at 1280×720.
-- **Measurements:** bake time, memory, frame p50/p95, and quality metrics across the resolution sweep (see §8.6).
-
-**Findings:** at 256³, compact scenes reach PSNR 32–49 dB and IoU 0.95–1.00, with depth p95≤0.001 and normal p95≤0.2°. Dense is usable at 256³–384³ for compact scenes (bake 25–223 ms, render 13–118 ms at 1280×720). It breaks at 512³ on memory (R32F is 537 MB, over the 512 MB budget; R16F is not a storage format), and on complex CSG: `menger2` at 128³ is 3.97 s/frame with normal p95 0.17°, and `1k_spheres` at 64³ is 12.3 s/frame with normal p95 92°. Culling and a hierarchy are required, which is the Phase 4 brickmap. Bounds expand once by the maximum blend radius (no per-level `k` accumulation), and dense steps use `1 / Lipschitz` with validated bisection refinement; both are required for stable CSG seams and thin features.
-
-- **Done:** parity at 256³ on compact scenes; a measured crossover and a clear answer on where dense breaks (memory at 512³, complex CSG at 64³–128³).
-
-### Phase 4 — Brickmap core (3–4 weeks)
-
-**Status: complete (2026-11-15).** Design contract: [`docs/brickmap-design.md`](docs/brickmap-design.md). The investigation that unblocked it is in [`docs/brickmap-phase4-research.md`](docs/brickmap-phase4-research.md); the earlier record of failed approaches is [`docs/brickmap-phase4-findings.md`](docs/brickmap-phase4-findings.md).
-
-- 8³ bricks / 7³ cells; 512³ R8 atlas; compact brick map; hierarchical interval-descent planner; fixed 4³ tree builder.
-- GPU bake via a 128 MiB staging buffer; exact tape refinement; DDA traversal fallback (the 64-way tree measured slower).
-- CLI `--backend brickmap --bricks 64`; teacher-vs-brickmap review pairs; 24-scene parity and determinism tests.
-- **Pruning contract:** every brick stores a deduplicated **value-exact** pruned tape over `brick ± 5 voxels` (`PRUNE_MARGIN_H = TRACE_SCAN_H + 1`), shared by the bake and the trace. The scan window is a uniform, not a shader literal, and `crates/sdf-core/tests/brickmap_contract.rs` pins the whole contract.
-- **Planner:** only cells whose interval encloses zero become bricks. No empty bricks, no global-tape fallback, no per-cell `scene.eval` sweep. `menger2` allocates 70,424 bricks (was 114,866).
-- **Measured parity (720p, vs teacher):** PSNR 49.8–81.9 dB, hit IoU ≥ 0.9990, depth p95 ≤ 0.0004, normal p95 ≤ 0.17°. The GPU gate enforces PSNR > 45 / IoU > 0.995.
-- **Measured build/render (1280×720, `harness/perf/brickmap_v0.json`):** `menger2` build 258 ms (plan 131 + bake 124) / render 74 ms; `menger_cut` build 276 ms / render 69 ms; `orb_cluster` 364 / 340 ms; `trefoil_knot` 125 / 255 ms; `helix_tower` 33 / 79 ms; `csg` 35 / 35 ms; `smooth_maze` 47 / 44 ms.
-- **Measured memory:** 151–210 MiB persistent, 285–344 MiB peak. The per-brick tape corpus is bounded by `MAX_TAPE_INSTRUCTIONS` (6M instructions ≈ 120 MiB) with a global-tape fallback; no golden scene hits it.
-- **Trace counters:** per-pixel bricks/scans recorded into a storage texture and summed by `BrickmapRenderer::read_counters`; cost < 3%. Current split for `menger2`: ~14 scan samples per ray vs ~13 exact-tape evaluations per hit.
-- **Hard-difference scenes** (`csg`, `drilled`, `menger_cut`) now take the same pruned path as everything else; `menger_cut`'s build fell from 13.3 s to 276 ms and its render from 8.6 s to 69 ms.
-- **Deferred — union-seam normals:** sparse bright/dark pixels at union seams remain, and the harness normal p95/RGB PSNR hide them. Revisit with a normal-tail metric and per-scene normal-map review.
-- **Open performance gap:** compact scenes (`csg`, `smooth_blob`) are still ~2.5× slower to render than dense-256 (35 vs 13 ms), and value-exact tapes cost `menger2`/`smooth_maze` about 40% more render time than the old sign-culled tapes. Next levers, in order: gate or cheapen the surface-brick coverage scan, then consider a dual tape (sign-pruned for the trace, value-exact for the bake).
-- **Done criteria met:** faster than dense on high-res/large scenes (`menger2` render 74 ms vs dense-64 2.4 s; `orb_cluster`, `trefoil_knot`, `helix_tower` all beat the exact teacher), memory < 512 MB, no visible cracks.
-
-### Phase 5 — Incremental updates (2 weeks)
-
-- Dirty-region tracking; invalidation; budgeted rebuild; retire list/double-buffered indirection.
-- Full-rebuild comparison tests; edit sequences.
-- **Done:** incremental == full rebuild; local edit ≤33 ms at 30 Hz preview with a full-quality settle on mouse-up; no artifacts when moving out of the old AABB.
-
-### Phase 6 — Complex CSG scaling (3 weeks)
-
-- Primitive BVH; per-brick active lists; per-brick pruned tapes; interval-based emptiness.
-- Add 10k-primitive mixed scenes (and a 100k variant) for culling/pruned-tape validation.
-- Thin-feature candidate/exact-eval path.
-- **Done:** 10k v1 (100k v2) primitives bake within budget; thin_shell/drilled pass; bake time scales sub-linearly with primitive count in local regions.
-
-### Phase 7 — Lighting/materials/shadows/AO parity (2–3 weeks)
-
-- Shared PBR shading; hard/soft shadows; AO; material blend semantics.
-- Parity tests per feature; performance tuning.
-- **Done:** image parity within thresholds; 1080p/60 fps target met on the reference Apple Silicon Mac.
-
-### Phase 8 — Optimization and platform (2–3 weeks)
-
-- Analytic cubic voxel intersection; tight-box tuning; codegen/WGSL specialization if profiling demands.
-- Optional cascades/LOD.
-- **Platform audit (optional):** keep the wasm32/naga guardrail and decision-log review green, but do not build a web verification pipeline. A web **viewer** spike is out of scope unless the web port becomes a goal.
-- **Done:** performance targets met or documented deviations; Metal verification green; optional wasm checks still pass.
-
-**Total:** ~16–19 weeks for the full prototype; a useful vertical slice (teacher + dense + basic brickmap) in ~8 weeks.
-
----
-
-## 10. Risks and mitigations
+## 11. Risks and mitigations
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| GPU tape interpreter is too slow | Medium | High | Brickmap reduces full-tape evals; per-brick pruned tapes; optional WGSL codegen; exact refine only near hits |
-| Thin features missed by bricks | High | High | Conservative candidate bricks + exact eval; interval emptiness; thin-feature test; resolution warning |
-| Trilinear overshoot causes tunneling | Medium | High | Safety factor; fuzz test the safe-step property; analytic cubic intersection; exact refine |
-| Brick memory blow-up | Medium | Medium | R8 + per-brick scale; 512³ v1; cascades; free bricks proven empty; no RGB in bricks |
-| Incremental update bugs/artifacts | High | High | Incremental-vs-full tests; retire lists; edit sequences; feature flag to fall back to full rebuild |
-| Complex CSG bake too slow | High | High | Per-brick culling/pruned tapes; interval simplification; LOD; budgeted updates |
-| Shader compile stalls (codegen) | Medium | Medium | Async compilation; cache by tape hash; interpreter fallback |
-| Non-1-Lipschitz ops break tracing | Medium | Medium | Track `L`; mark `exact_only`; clamp step; test with non-uniform scale/twist |
-| WebGPU limits (3D texture/buffers) | Medium | Medium | Apple/Metal v1; 512³ R8 fits; 2D-slice atlas fallback; feature detection |
-| Web port drift (native-only decisions creep in) | Medium | High | [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) contract; wasm check in CI; decision log; explicit `[WEB-BLOCKER]` tags |
-| f32 precision at large coordinates | Low–Medium | Medium | Scene rebasing; local brick coordinates; f64 oracle |
-| Scope creep (UI, meshing, path tracing) | High | High | Freeze non-goals; build the harness early; ship the vertical slice |
+| Atlas capacity cannot cover 2.5 km | Medium | High | Ring ownership, active culling, 1 GB atlas budget, reduce draw distance as documented fallback |
+| Clipmap recenter causes too many bakes | High | High | Snap to brick size, hysteresis, edge-only rebake, budget queue, reuse remap |
+| Dynamic edit rebuild too slow | High | High | Edit BVH, active lists, dirty old+new AABBs, queue across frames |
+| LOD transition cracks/popping | High | Medium | One-brick overlap, boundary tests, debug views, optional dither/fade |
+| Thin features disappear in the field | High | Medium | Fine-level resolution policy, conservative bricks, content constraints, documented limits |
+| Field normals too faceted | Medium | Medium | Analytic gradient first; filtering/dual-voxel normals if needed |
+| Active-list bake cost per brick | Medium | High | Compact lists, interval prefilter, early-out; benchmark against pruned programs |
+| Atlas update stalls | Medium | High | Dirty staging, batched copies, retire list, no per-frame readback |
+| f32 precision over kilometres | Medium | Medium | Focus/camera-relative coordinates; per-level local origins; f64 CPU checks |
+| Camera-following feedback/churn | Medium | Medium | Position-centering with hysteresis; direction only for culling/priority |
+| 60 fps target not met on M1 Max | Medium | Medium | Reduced draw distance/resolution tier; document the delta |
+| Scope creep into modeling/physics | High | High | Non-goals list; defer physics/materials until renderer targets are met |
 
 ---
 
-## 11. Decisions and deferred items
+## 12. Decisions and open questions
 
-**Decided:**
+### Decided
 
-- **Platform / verification:** Apple Silicon/Metal only (Rust + `wgpu`). Verification runs on a Metal-capable Mac; there is no CPU-only or software-rasterizer pipeline, and **no NVIDIA/AMD testing is required**. Cross-platform GPU testing and web verification are out of scope for v1. A web port remains a long-term guardrail, guarded by [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md).
-- **Scene scale:** **10k primitives for v1**, with **100k as the v2 target**. Per-brick culling and pruned tapes stay on the roadmap. Phase 3 measures up to 1k; Phase 6 validates 10k.
-- **Update rate:** **~30 Hz interactive editing while dragging**, with a full-quality settle on mouse-up. Budgeted incremental rebuilds plus a coarse preview are the mechanism; 30 Hz is the target, not a promise for every scene.
-- **Geometry ops:** v1 uses the implemented ops plus a **finite `Repeat` node** (cell/count/clip). Author-time unrolling is rejected; infinite repetition is out of scope. See the geometry-ops scope in §4.1.
-- **Shading:** **deferred to Phase 7**. The teacher keeps its single clay material for now; the default when Phase 7 starts is direct lighting + AO, with a path-traced reference only if needed.
+- Field-only rendering is the product path.
+- Dynamic SDF edits and camera recentering are both in scope.
+- Multi-level clipmaps centered on the camera are the LOD mechanism.
+- 1080p60 and ~2.5 km draw distance are the primary targets.
+- Exact/teacher/dense remain optional debugging oracles, not gates.
+- Metal first; wasm/WebGPU remains a compile-only guardrail.
 
-**Deferred / out of scope for v1:**
+### Open, to settle by measurement
 
-- Infinite domain repetition and cascades-based tiling.
-- Displacement/noise; if added later, it must declare `L` and may be `exact_only`.
-- Path-traced shading reference.
-- Cross-platform GPU and web verification.
+1. **Base extent and level count** for 2.5 km (starting point: 32 m, 8 levels).
+2. **Ring vs full nested grids** for V1 (prototype full, measure memory, then ring).
+3. **Atlas size/format** (512³ R8 vs 1024³ R8; 1 GB cap).
+4. **Brick size** (8³ vs smaller near-field bricks).
+5. **Active-list evaluator vs pruned-program evaluator** after Phase 5 measurements.
+6. **Normal filtering** (raw analytic gradient vs dual-voxel/filtered).
+7. **Physics timing** and whether collision is needed for the first game slice.
+8. **Shading scope** for the first playable slice (clay vs simple materials).
 
-No open decisions block Phase 4.
+No open question blocks Phase 5; the baseline assumes the recommended defaults.
 
 ---
 
-## 12. References
+## 13. References
 
-**Project documents:** [PLAN.md](PLAN.md) · [WEB_PORTABILITY.md](WEB_PORTABILITY.md) · [research notes](research/notes.md)
+**Project documents:** [PLAN.md](PLAN.md) · [research notes](research/notes.md) · [Turitzin transcript](research/turitzin-dynamic-sdf-engine-video.md) · [brickmap design](docs/brickmap-design.md) · [portability contract](WEB_PORTABILITY.md) · [performance log](PERF.md)
 
-**Production / engineering**
+**Video and production systems**
 
-- AMD FidelityFX Brixelizer documentation — sparse SDF bricks, cascades, AABB tree, invalidation jobs: <https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v1.1.0/docs/techniques/brixelizer.md>
-- AMD GDC 2024, “Global Illumination with AMD FidelityFX Brixelizer” — 64³ cascades, 8³ bricks, 3-level AABB tree, R8 atlas 128 MB, ~2 ms GI at 4K on RX 7900 XTX: <https://gpuopen.com/gdc-presentations/2024/GDC2024_GI_with_AMD_FidelityFX_Brixelizer.pdf>
-- AMD GPUOpen, “Getting the most out of FidelityFX Brixelizer”: <https://gpuopen.com/learn/getting-the-most-out-of-fidelityfx-brixelizer/>
-- Alex Evans, “Learning from Failure” (Dreams), 2015 — 54k primitives in 0.227 s, 8³ bricks, sparse octree, brick engine: <https://www.realtimerendering.com/advances/s2015/AlexEvans_SIGGRAPH-2015-sml.pdf> (notes: <https://raw.githubusercontent.com/curv3d/curv/37724c1a768579cf59d393fc6d3c5c43a33a7ab7/ideas/v-rep/Dreams>)
-- Unreal Engine 5, Mesh Distance Fields — 128³ max per mesh, global distance field clipmaps, local updates, non-uniform scale limitation: <https://dev.epicgames.com/documentation/en-us/unreal-engine/mesh-distance-fields-in-unreal-engine>
-- Matt Keeter, Fidget — tape IR, interval arithmetic, tape simplification, JIT, benchmarks: <https://mattkeeter.com/projects/fidget> · <https://github.com/mkeeter/fidget>
-- Matt Keeter, Halfspace — Rust + egui + wgpu + Rhai + wasm modeling IDE: <https://mattkeeter.com/projects/halfspace>
-- Matt Keeter, “Massively Parallel Rendering of Complex Closed-Form Implicit Surfaces” (MPR): <https://www.mattkeeter.com/research/mpr/>
-- Inigo Quilez, distance functions: <https://iquilezles.org/articles/distfunctions/>
+- Mike Turitzin, “I’m making a game engine based on dynamic signed distance fields (SDFs)”, 2026: <https://www.youtube.com/watch?v=il-TXbn5iMA>
+- AMD FidelityFX Brixelizer — sparse SDF bricks, cascades, AABB trees, invalidation: <https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v1.1.0/docs/techniques/brixelizer.md>
+- AMD GDC 2024, Brixelizer GI — 64³ cascades, 8³ bricks, R8 atlas: <https://gpuopen.com/gdc-presentations/2024/GDC2024_GI_with_AMD_FidelityFX_Brixelizer.pdf>
+- Alex Evans, “Learning from Failure” (Dreams), 2015 — 54k primitives in 0.227 s, 8³ bricks, sparse octree: <https://www.realtimerendering.com/advances/s2015/AlexEvans_SIGGRAPH-2015-sml.pdf>
+- Unreal Engine 5, Mesh Distance Fields — camera-centered clipmaps, local updates: <https://dev.epicgames.com/documentation/en-us/unreal-engine/mesh-distance-fields-in-unreal-engine>
+- Losasso & Hoppe, “Geometry Clipmaps”, 2004 — nested terrain grids centered on the viewer.
 
-**Papers**
+**Papers and techniques**
 
-- H. Hansson-Söderlund, A. Evans, T. Akenine-Möller, “Ray Tracing of Signed Distance Function Grids”, JCGT 11(3), 2022 — GST/SVS/SBS/SVO comparison, analytic cubic intersection, 8³ bricks, performance table: <https://jcgt.org/published/0011/03/06/>
-- H. Hansson-Söderlund, T. Akenine-Möller, “Tight Bounding Boxes for Voxels and Bricks in a Signed Distance Field Ray Tracer”, Eurographics 2023 short paper — 20–31% frame-time reduction: <https://diglib.eg.org/server/api/core/bitstreams/8c12f464-edb1-426c-bb60-f740aca7d876/content>
-- A. Knoll et al., “Fast and Robust Ray Tracing of General Implicits on the GPU” — interval/affine arithmetic, robust traversal: <http://www.sci.utah.edu/~knolla/cgrtia-tr.pdf>
-- J. C. Hart, “Sphere Tracing: A Geometric Method for the Antialiased Ray Tracing of Implicit Surfaces”, 1996.
-- B. Keinert et al., “Enhanced Sphere Tracing”, 2014 — over-relaxation; useful if exact tracing is step-bound.
-- E. Galin et al., “Segment Tracing: A GPU-Based Approach for Fast Rendering of Implicit Surfaces”, 2020 — faster convergence than sphere tracing; an alternative for the teacher/exact refine.
-- A. Aaltonen, “GPU-Based Clay Simulation and Ray-Tracing Tech in Claybook”, GDC 2018 — dense SDF grid + hierarchy, 8-bit snorm.
-- K. Museth, OpenVDB — sparse voxel tree with 8³ leaf bricks; useful background for brick layouts.
+- H. Hansson-Söderlund, A. Evans, T. Akenine-Möller, “Ray Tracing of Signed Distance Function Grids”, JCGT 11(3), 2022 — GST/SVS/SBS/SVO, analytic cubic intersection, 8³ bricks: <https://jcgt.org/published/0011/03/06/>
+- H. Hansson-Söderlund, T. Akenine-Möller, “Tight Bounding Boxes for Voxels and Bricks in a Signed Distance Field Ray Tracer”, Eurographics 2023 — 20–31% frame-time reduction: <https://diglib.eg.org/server/api/core/bitstreams/8c12f464-edb1-426c-bb60-f740aca7d876/content>
+- A. Knoll et al., “Fast and Robust Ray Tracing of General Implicits on the GPU” — interval/affine arithmetic: <http://www.sci.utah.edu/~knolla/cgrtia-tr.pdf>
+- J. C. Hart, “Sphere Tracing”, 1996.
+- B. Keinert et al., “Enhanced Sphere Tracing”, 2014.
+- E. Galin et al., “Segment Tracing”, 2020.
+- A. Aaltonen, “GPU-Based Clay Simulation and Ray-Tracing Tech in Claybook”, GDC 2018.
+- K. Museth, OpenVDB — sparse voxel tree with 8³ leaf bricks.
 
 **Terminology note**
 
-“Brick map” also refers to RenderMan’s point-based 3D texture cache (Christensen & Batali, 2004), which is unrelated to SDF brick grids. In this document, “brickmap” means a sparse grid of 8³ signed-distance bricks, following Dreams/Brixelizer.
+“Brick map” also refers to RenderMan’s point-based 3D texture cache (Christensen & Batali, 2004), unrelated to SDF brick grids. In this document, “brickmap” means a sparse grid of 8³ signed-distance bricks.
 
 ---
 
 ## Appendix A — Data layouts
 
-### Brick metadata (32 B)
+### A.1 Level descriptor
+
+```rust
+struct LevelDesc {
+    level: u32,
+    extent: f32,        // world-space cube size
+    cell_size: f32,     // extent / (7 * grid)
+    brick_size: f32,    // 7 * cell_size
+    origin: [f32; 3],   // snapped to brick_size
+    grid: u32,          // 64
+    map_offset: u32,    // into the packed pointer-grid buffer
+    tree_offset: u32,
+}
+```
+
+### A.2 Brick metadata
 
 ```rust
 struct BrickMeta {
     aabb_min: [f32; 3],
     aabb_max: [f32; 3],
-    scale: f32,       // distance normalization for R8
-    flags: u32,       // EMPTY | SURFACE | UNCERTAIN | EXACT_ONLY
+    scale: f32,       // R8 normalization
+    flags: u32,       // EMPTY | SURFACE | UNCERTAIN
 }
 ```
 
-### Brick sample addressing
+32 bytes. The slot is the array index; the level is implied by the pointer grid that references the slot. Keep per-level debug/statistics in a separate buffer rather than growing the hot metadata.
+
+### A.3 Edit node
+
+```rust
+struct Edit {
+    id: u32,
+    op: u8,              // union, subtract, smooth_union, ...
+    blend: f32,
+    aabb_min: [f32; 3],
+    aabb_max: [f32; 3],
+    version: u32,
+}
+```
+
+### A.4 Brick sample addressing
 
 ```
-brick_id -> atlas brick origin (bx, by, bz)
-local sample (i,j,k) in [0,8)^3
+slot -> atlas brick origin (bx, by, bz)
+brick cell (cx, cy, cz) -> world origin = level.origin + (cx, cy, cz) * 7 * cell_size
+local sample (i,j,k) in [0,8)^3 -> world = brick_origin + (i,j,k) * cell_size
 atlas texel = (bx*8 + i, by*8 + j, bz*8 + k)
-world position = brick_origin + (i,j,k) * h
 ```
 
-A brick covers `7³` cells, so the valid interpolation domain is `[0,7]³` in cell units; the 8th sample is the boundary/duplicate.
+A brick covers `7³` cells; the 8th sample is the duplicated boundary.
 
-### Tape instruction
+### A.5 Tape instruction
 
 ```rust
 #[repr(C)]
@@ -1087,179 +956,125 @@ struct Instr {
 }
 ```
 
-For WGSL, pack into a `u32` array or a `vec4<u32>` per instruction; keep a separate `f32` constant pool.
+Keep the packed two-`u32` form for GPU uploads (see `sdf-gpu::pack_instr`).
 
 ---
 
 ## Appendix B — Pseudocode
 
-### B.1 Tape evaluation (WGSL interpreter, simplified)
+### B.1 Bake one brick with active edits
 
 ```wgsl
-fn eval_tape(tape: ptr<storage, array<u32>, read>, p: vec3<f32>) -> f32 {
-    var regs: array<f32, 128>;
-    for (var pc: u32 = 0u; pc < tape_len; pc++) {
-        let ins = tape[pc];
-        let op = ins & 0xFFu;
-        let dst = (ins >> 8u) & 0xFFu;
-        let a = (ins >> 16u) & 0xFFu;
-        let b = (ins >> 24u) & 0xFFu;
-        switch op {
-            case OP_ADD: { regs[dst] = regs[a] + regs[b]; }
-            case OP_MIN: { regs[dst] = min(regs[a], regs[b]); }
-            // ...
-            default: { }
-        }
-    }
-    return regs[0];
-}
-```
-
-This is intentionally simple. Optimize only after profiling; the brickmap means it runs at bake time and near hits, not at every empty-space step.
-
-### B.2 Brick bake
-
-```wgsl
-@compute @workgroup_size(4,4,4)
+@compute @workgroup_size(4, 4, 4)
 fn bake_brick(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let brick = gid.z; // or flatten
-    if (brick >= brick_count) { return; }
-    let meta = brick_meta[brick];
-    let base = brick_origin(brick); // sample at corners: 0..7 along each axis
+    let brick = gid.z;
+    if (brick >= dirty_count) { return; }
+
+    let meta = dirty_meta[brick];
+    let active = active_edits[meta.active_offset .. meta.active_offset + meta.active_count];
+    let base = brick_origin(meta);
+
     var d: array<f32, 512>;
     for (var i: u32 = 0u; i < 512u; i++) {
-        let c = corner_offset(i); // (i%8, (i/8)%8, i/64)
-        let p = base + vec3<f32>(c) * h;
-        d[i] = eval_tape(tape, p);
+        let c = corner_offset(i);
+        let p = base + vec3<f32>(c) * meta.cell_size;
+        d[i] = eval_active_edits(active, p);
     }
-    // write to atlas, compute min/max, tight AABB, flags
+
+    // reduce min/max -> R8 scale; quantize; write dirty staging; write meta
 }
 ```
 
-In practice, one workgroup per brick with 512 threads (or 4³ threads each handling 8 samples) is better than one thread per brick.
-
-### B.3 Traversal
+### B.2 Clipmap traversal
 
 ```wgsl
 fn trace(ray: Ray) -> Hit {
     var t = ray.tmin;
-    loop {
-        let leaf = tree_next_leaf(ray, t);
-        if (leaf == NONE) { return MISS; }
-        let hit_t = march_brick(ray, t, leaf);
-        if (hit_t >= 0.0) {
-            let refined = refine_exact(ray, hit_t);
-            if (refined.valid) { return refined; }
-            // false positive: continue after the brick
-            t = brick_exit(ray, leaf) + eps;
-        } else {
-            t = brick_exit(ray, leaf) + eps;
+    for (var level = finest; level <= coarsest; level++) {
+        let interval = clip_to_owned_shell(ray, level, t);
+        if (interval.empty) { continue; }
+        let hit = march_level(ray, level, interval);
+        if (hit.valid) { return shade_field_hit(hit); }
+        t = interval.exit;
+    }
+    return MISS;
+}
+```
+
+`march_level` walks the level’s pointer grid (DDA or tree), then sphere-traces the trilinear field inside each brick. No exact tape eval.
+
+### B.3 Recenter
+
+```rust
+fn recenter(camera: Camera) {
+    let focus = camera.eye; // or eye + forward * bias
+    for level in levels {
+        let new_origin = snap(focus - level.extent / 2.0, level.brick_size);
+        if (new_origin != level.origin) {
+            level.shift_map_window(new_origin); // remap, do not rebake inside
+            mark_entering_edge_bricks_dirty(level);
+            retire_leaving_edge_bricks(level);
         }
     }
 }
 ```
 
-### B.4 Incremental update
+### B.4 Edit update
 
 ```rust
-fn on_edit(node: NodeId, old: Aabb, new: Aabb) {
-    let region = old.union(new).expand(blend_margin(node));
-    let bricks = brick_grid.query(region);
-    invalidate(bricks);
-    enqueue_bake(bricks);
-    rebuild_tree_affected(region);
-    // publish after bake completes; old slots retired after 2 frames
+fn on_edit(edit: EditId, old_aabb: Aabb, new_aabb: Aabb) {
+    let dirty_region = old_aabb.union(new_aabb).expand(edit.margin());
+    for level in levels {
+        let bricks = level.query(dirty_region);
+        for brick in bricks {
+            rebuild_active_list(brick);
+            enqueue_bake(brick);
+        }
+    }
+    // publish after bake; old slots retire after 2 frames
 }
 ```
 
 ---
 
-## Appendix C — Test scenes
+## Appendix C — Benchmarks and test scenes
 
-| Name | Contents | Pass criteria |
+| Scene | Contents | Pass criteria |
 |---|---|---|
-| `csg_basic` | sphere ∪ box − cylinder; 4 materials | Hit mask ≥99.5%; depth p95 ≤1 voxel; no cracks |
-| `smooth_blob` | 5 spheres, smooth union k=0.1–0.3 | Blend silhouette matches teacher; material weights match |
-| `menger3` | 3-level Menger sponge | 10k+ primitives; bake <1 s; frame ≥30 fps at 1080p |
-| `lattice` | 10×10×10 repeated shell | No seams; correct clipping at domain bounds |
-| `drilled` | box with 100–1000 cylindrical holes | Thin walls survive; no missed holes |
-| `thin_shell` | hollow sphere, wall 0.5–1 voxel | Survives via conservative candidates/exact eval |
-| `scale` | torus with non-uniform scale (1, 3, 0.5) | No tunneling on the downscaled axis; normals correct; Lipschitz test passes |
-| `large_world` | 10 m scene, 2 mm detail | Cascades/LOD keep memory and frame time bounded |
-| `materials` | 10 adjacent materials, union/difference/blend | Material ID parity; no bleeding across hard edges |
-| `fuzz` | Random CSG trees, random cameras | No NaNs/crashes; hit-mask agreement ≥99% |
+| `large_world_2_5km` | Procedural terrain, caves, scattered structures, 2.5 km draw | 1080p60; no holes; memory within budget |
+| `clipmap_flythrough` | Scripted camera path through all levels | p95 ≤20 ms; no recenter holes |
+| `edit_stress` | 10k edits, moving/digging/adding | 60 fps p50; edits converge |
+| `lod_boundary` | Camera crossing level transitions | No cracks; visual review |
+| `thin_features` | Railings/shells near and far | Feature visible within documented resolution |
+| `compact_oracle` | Existing golden scenes at low res | Field-only render visually sane vs teacher/dense |
+| `edit_sequence` | Random edits + reverts | Incremental == full within tolerance |
 
 ---
 
-## Appendix D — Web-native assessment
+## Appendix D — Migration notes from the current renderer
 
-Short answer: if the core stays Rust + `wgpu`, web-native is a **platform port, not an algorithm rewrite**. The tape, brickmap, AABB tree, traversal, and exact refine are identical. Budget **+4–8 weeks** on top of the 16–19-week plan for a web *modeler* (edit + bake in the browser), or **+1–3 weeks** for a web *viewer* that loads pre-baked brickmaps. Porting after the fact without keeping the core wasm-clean can cost **+6–12 weeks**.
+The current code is a good single-cascade prototype. The migration order that minimizes rework:
 
-### D.1 Where the extra effort goes
+1. Add explicit domains to `sdf-core::brickmap` so a cascade can be built at an arbitrary origin/extent. Keep the scene-AABB path for the existing tests.
+2. Move pointer grids from per-renderer textures to a packed buffer with per-level offsets; make atlas allocation global.
+3. Add the edit BVH and active lists; benchmark the bake path before adding clipmaps.
+4. Implement two levels first, full nested, with a simple composite pass. Validate near/far surfaces and level transitions.
+5. Add ring ownership once the two-level version is visually correct.
+6. Add camera recenter before dynamic edits; they are independent dirty-region paths.
+7. Add edit updates, then tune the frame budget.
+8. Only then work on normals, shading, and AA.
 
-| Area | Rough extra effort | Why |
-|---|---|---|
-| wasm build, canvas, event loop | 1–2 weeks | `wgpu` already targets wasm; `wasm-bindgen`/Trunk/bundler glue |
-| Worker pool, async bake | 1–2 weeks | No native threads; Web Workers + message passing; `SharedArrayBuffer` needs COOP/COEP |
-| File I/O, autosave, import/export | ~1 week | File System Access API/OPFS, drag-and-drop, download/upload fallbacks |
-| Browser hardening | 2–4 weeks | Device/context loss, tab backgrounding, memory pressure, feature/limit detection |
-| Cross-browser testing/CI | 1–2 weeks | Headless Chrome/Playwright; Safari/Firefox manual checks; golden images per browser |
-| Packaging/startup | ~1 week | Bundle size, wasm compile time, caching, versioning |
-| **Total** | **+4–8 weeks** | Some overlap with native UI/file work; +6–12 weeks if porting later |
-
-Halfspace proves the stack works, but its author describes the web-editor integration as “a terrible nightmare” because of bundler/`wasm-bindgen-rayon` issues ([writeup](https://mattkeeter.com/projects/halfspace)). Tooling has improved since, but budget for this class of friction.
-
-### D.2 Fundamental differences
-
-| Difference | What it rules out / changes | Fatal for this plan? |
-|---|---|---|
-| **No standardized hardware ray tracing** | No SVS/hardware-RT path; Metal RT is native-only. Software brickmap traversal is unaffected. Path-traced GI at native speed is harder. | No, for the brickmap plan; yes if HW-RT GI becomes a core feature |
-| **Memory ceiling** | wasm32 has a 4 GB address space (practically less); browsers/OS also cap GPU memory. Multi-GB Dreams-style brickmaps are not viable. | No at 448³/≤512 MB; yes at 1024³+ with multi-GB bricks |
-| **No native threads** | CPU-side tape compilation/brick planning must use a worker pool; `SharedArrayBuffer` needs cross-origin isolation. GPU compute is unaffected. | No, but it changes the architecture and adds latency |
-| **WebGPU-only audience** | Users on older browsers/GPUs are excluded. A WebGL2 fallback cannot do compute-based brick baking; it would be a separate reduced renderer. | Product risk, not a technical blocker |
-| **Browser lifecycle** | Device/context loss, tab backgrounding, memory eviction; you need recovery and persistence. | No, but it is real engineering |
-| **Weaker GPU debugging/profiling** | No native RenderDoc/Xcode/Nsight workflow parity; timestamp queries are an optional feature. | No, but iteration is slower |
-| **File system / offline / streaming** | No memory-mapped files; large scene assets must be fetched and kept in memory; local file access is constrained. | No for ≤1 GB scenes; yes for huge asset libraries |
-| **Distribution / collaboration (positive)** | URL, no install, easy sharing, potential multi-user editing. | — |
-| **Performance** | GPU-bound compute is often close to native; CPU-side wasm is typically slower (~1.5–2×); browser/driver overhead varies. | No, but measure per browser/GPU |
-
-### D.3 What fits WebGPU baseline
-
-The core plan is compatible with baseline WebGPU:
-
-- Compute shaders, storage buffers, `u32` atomics, indirect dispatch.
-- 3D sampled textures (512³ R8/R16F atlas), `textureLoad`/manual trilinear.
-- R8_UNORM/R16F/R32_UINT formats; multiple storage-buffer bindings.
-- The tape interpreter, brick bake, AABB tree traversal, exact refine, and shading.
-- 512³ R8 atlas (128 MB) and a 64³ brick grid fit the default 3D texture limit (2048) and storage-buffer budget (128 MiB per binding); split large buffers if needed.
-
-Caveat: if 3D **storage** textures are unavailable or awkward, bake into a storage buffer or a 2D-array atlas and copy/sample from there. Both are portable; the plan does not depend on 3D storage textures.
-
-### D.4 What does not fit (or is painful)
-
-- Multi-GB brickmaps / Dreams-scale memory.
-- Hardware ray tracing, mesh shaders, work graphs, sparse resources.
-- Native-thread CPU parallelism without COOP/COEP.
-- Memory-mapped multi-GB asset streaming.
-- Vendor-specific shader optimizations and native GPU profilers.
-
-### D.5 If web-first, change these plan details
-
-1. **Worker pool from day one.** Tape compilation, scene import, and brick planning on workers; GPU bake on the main device or an `OffscreenCanvas` worker. Avoid `std::thread` in the core.
-2. **Async bake and incremental publish.** Do not block the main thread; budget brick batches across frames; use `createComputePipelineAsync` for optional codegen.
-3. **Atlas fallback.** Keep the 3D-texture path, but implement a storage-buffer/2D-array atlas behind the same interface.
-4. **Limits and feature detection at startup.** Query `adapter.limits`/`features`; choose 448³ vs 512³, R8 vs R16F, and fall back gracefully.
-5. **Context/device-loss recovery.** Recreate resources from the scene graph/tape; persist the scene to OPFS/IndexedDB.
-6. **Memory budget.** Cap brick count/atlas size; expose a quality setting; avoid readbacks.
-7. **Drop SVS/hardware RT.** Keep the software brickmap as the primary; revisit only if Metal RT becomes central or WebGPU gains portable ray tracing.
-8. **Browser test matrix.** Chrome/Edge first, Safari/Firefox second; golden images per browser.
-
-### D.6 Decision
-
-**Confirmed: Apple Silicon/Metal for v1.** Keep the core wasm/WebGPU-clean per [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md) as a guardrail. Ship the native modeler first; add a **web viewer** later if distribution/sharing demands it (+1–3 weeks), and only build a full web modeler if web becomes the primary product (+4–8 weeks). The hybrid — native editor for heavy scenes, web viewer/light editor for sharing — is the default path.
-
-Do not rewrite the core in TypeScript. The Rust tape/oracle/teacher reuse is a large part of the plan’s leverage, and a second implementation would double the parity burden.
+The exact brickmap mode and teacher remain available behind debug flags, but their tests should not block the new path. Keep the CPU oracle for pointwise checks and the low-res teacher for visual sanity.
 
 ---
 
-*End of plan.*
+## Appendix E — Portability guardrail
+
+Apple Silicon/Metal is the verification target. The core stays wasm/WebGPU-clean per [`WEB_PORTABILITY.md`](WEB_PORTABILITY.md):
+
+- No native-only APIs in `sdf-core`.
+- WGSL only; no hardware ray tracing in the primary path.
+- Baseline WebGPU limits: no bindless, push constants, subgroups, f16, or 64-bit atomics.
+- The atlas and buffer paths must split at 128 MiB bindings.
+
+This is a guardrail, not a v1 verification tier. Do not let web portability slow down the Metal renderer.

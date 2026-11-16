@@ -62,6 +62,52 @@ the PSNR > 45 / IoU > 0.995 gates.
   so descent and tape compilation can be timed separately.
 - `harness/perf/brickmap_v1.json` — the baseline after this pass.
 
+### 4. Field-only lossy brickmap mode
+
+`BrickmapRenderMode::Lossy` follows the Turitzin video: the trilinear R8 field is
+the surface, with no exact-tape bracket, bisection, coverage scan or tape normal.
+Hit placement is a linear epsilon crossing between field samples; normals are the
+analytic gradient of the same trilinear interpolant; a bounded field-only scan
+closes grazing/brick-boundary silhouettes.
+
+Measured 1280×720 on the reference M4 Pro, same-session A/B with the mode order
+reversed in a second round (p50 of three renders per round; the table is the first
+round, which is also the committed raw capture):
+
+| scene | exact ms | lossy ms | speedup |
+|---|---:|---:|---:|
+| csg | 34.9 | 1.4 | ~25× |
+| smooth_blob | 26.6 | 1.3 | ~20× |
+| smooth_maze | 41.3 | 2.6 | ~16× |
+| menger2 | 73.0 | 1.5 | ~49× |
+| trefoil_knot | 240.4 | 2.4 | ~100× |
+| orb_cluster | 307.4 | 2.6 | ~118× |
+| helix_tower | 72.9 | 2.6 | ~28× |
+| scaled_rings | 22.8 | 3.9 | ~6× |
+
+Build time is unchanged: the same plan, bake, atlas, tree and tapes are used. The
+win is entirely the removed per-hit tape work, so it scales with how expensive the
+pruned tapes are. On compact scenes the fixed brick traversal dominates lossy and
+the ratio is single-digit. Raw captures:
+[`harness/perf/brickmap_modes_exact_v0.json`](harness/perf/brickmap_modes_exact_v0.json)
+and [`harness/perf/brickmap_modes_lossy_v0.json`](harness/perf/brickmap_modes_lossy_v0.json).
+
+The counters make the mechanism checkable: lossy reports **0 bracket scans/ray and
+0 near-hit scans/ray**, while exact mode runs ~0.03–0.09 brackets/ray and
+~0.02–0.05 near-hit scans/ray on this set; the fourth counter becomes the
+field-only coverage scan. The quality cost at 160×120 vs exact is PSNR 47–56 dB,
+IoU 0.9989–1.0000 and normal p95 2.2–4.7° on `thin_shell`, `smooth_maze` and
+`scaled_rings` (see `gpu_brickmap_lossy_mode_tracks_exact_geometry`).
+
+Reproduce:
+
+```bash
+SDF_BRICKMAP_MODE=exact cargo run -p sdf-gpu --example brickmap_measure --release -- \
+  /tmp/exact.json csg smooth_blob smooth_maze menger2 trefoil_knot orb_cluster helix_tower scaled_rings
+SDF_BRICKMAP_MODE=lossy cargo run -p sdf-gpu --example brickmap_measure --release -- \
+  /tmp/lossy.json csg smooth_blob smooth_maze menger2 trefoil_knot orb_cluster helix_tower scaled_rings
+```
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |

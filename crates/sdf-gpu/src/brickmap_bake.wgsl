@@ -13,7 +13,6 @@ struct BrickMeta {
     scale: f32,
     aabb_max: vec3<f32>,
     flags: u32,
-    tape_index: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: BakeParams;
@@ -77,7 +76,7 @@ fn main(
         let flags = select(2u, 1u, dmin <= 0.0 && dmax >= 0.0);
         let bmin = brick_min;
         let bmax = brick_min + vec3<f32>(cell_size);
-        brick_meta[slot] = BrickMeta(vec3<f32>(bmin), scale, vec3<f32>(bmax), flags, 0u);
+        brick_meta[slot] = BrickMeta(vec3<f32>(bmin), scale, vec3<f32>(bmax), flags);
         brick_scale = scale;
     }
     workgroupBarrier();

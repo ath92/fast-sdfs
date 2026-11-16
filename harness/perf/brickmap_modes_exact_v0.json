@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "adapter": "Apple M4 Pro",
+  "backend": "Metal",
+  "width": 1280,
+  "height": 720,
+  "brick_grid": 64,
+  "render_mode": "exact",
+  "notes": "M4 Pro, interleaved exact/lossy mode comparison, same session",
+  "cases": [
+    {"scene": "csg", "slots": 12280, "plan_ms": 6.465, "build_ms": 42.526, "bake_ms": 42.526, "render_ms": 34.887, "render_p95_ms": 46.763, "tape_count": 9, "tape_bytes": 249196, "tape_fallback": false, "bricks_per_ray": 0.269, "brackets_per_ray": 0.061, "near_scans_per_ray": 0.032, "coverage_scans_per_ray": 0.086, "persistent_bytes": 151099388, "peak_bytes": 285317116},
+    {"scene": "smooth_blob", "slots": 8040, "plan_ms": 5.625, "build_ms": 20.502, "bake_ms": 20.502, "render_ms": 26.624, "render_p95_ms": 29.976, "tape_count": 13, "tape_bytes": 165288, "tape_fallback": false, "bricks_per_ray": 0.202, "brackets_per_ray": 0.032, "near_scans_per_ray": 0.023, "coverage_scans_per_ray": 0.060, "persistent_bytes": 150795000, "peak_bytes": 285012728},
+    {"scene": "smooth_maze", "slots": 7384, "plan_ms": 20.039, "build_ms": 30.584, "bake_ms": 30.584, "render_ms": 41.305, "render_p95_ms": 43.736, "tape_count": 956, "tape_bytes": 2487356, "tape_fallback": false, "bricks_per_ray": 0.345, "brackets_per_ray": 0.088, "near_scans_per_ray": 0.028, "coverage_scans_per_ray": 0.090, "persistent_bytes": 153082956, "peak_bytes": 287300684},
+    {"scene": "menger2", "slots": 70424, "plan_ms": 128.842, "build_ms": 130.582, "bake_ms": 130.582, "render_ms": 73.032, "render_p95_ms": 73.272, "tape_count": 2856, "tape_bytes": 3887896, "tape_fallback": false, "bricks_per_ray": 0.287, "brackets_per_ray": 0.088, "near_scans_per_ray": 0.030, "coverage_scans_per_ray": 0.103, "persistent_bytes": 157761576, "peak_bytes": 291979304},
+    {"scene": "trefoil_knot", "slots": 10278, "plan_ms": 81.611, "build_ms": 45.574, "bake_ms": 45.573, "render_ms": 240.428, "render_p95_ms": 253.725, "tape_count": 2224, "tape_bytes": 7151440, "tape_fallback": false, "bricks_per_ray": 0.227, "brackets_per_ray": 0.028, "near_scans_per_ray": 0.033, "coverage_scans_per_ray": 0.063, "persistent_bytes": 157897528, "peak_bytes": 292115256},
+    {"scene": "orb_cluster", "slots": 25904, "plan_ms": 244.780, "build_ms": 117.201, "bake_ms": 117.201, "render_ms": 307.447, "render_p95_ms": 321.165, "tape_count": 5142, "tape_bytes": 24892472, "tape_fallback": false, "bricks_per_ray": 0.407, "brackets_per_ray": 0.057, "near_scans_per_ray": 0.052, "coverage_scans_per_ray": 0.118, "persistent_bytes": 176451112, "peak_bytes": 310668840},
+    {"scene": "helix_tower", "slots": 6381, "plan_ms": 11.262, "build_ms": 26.439, "bake_ms": 26.439, "render_ms": 72.873, "render_p95_ms": 79.264, "tape_count": 331, "tape_bytes": 729256, "tape_fallback": false, "bricks_per_ray": 0.225, "brackets_per_ray": 0.043, "near_scans_per_ray": 0.032, "coverage_scans_per_ray": 0.069, "persistent_bytes": 151272700, "peak_bytes": 285490428},
+    {"scene": "scaled_rings", "slots": 2364, "plan_ms": 1.519, "build_ms": 14.104, "bake_ms": 14.104, "render_ms": 22.793, "render_p95_ms": 23.924, "tape_count": 6, "tape_bytes": 49312, "tape_fallback": false, "bricks_per_ray": 0.217, "brackets_per_ray": 0.049, "near_scans_per_ray": 0.030, "coverage_scans_per_ray": 0.052, "persistent_bytes": 150383872, "peak_bytes": 284601600}
+  ]
+}

@@ -1,5 +1,5 @@
-use sdf_core::{Camera, RenderSettings, golden_scenes};
-use sdf_gpu::{BrickmapConfig, DebugView, GpuContext};
+use sdf_core::{Camera, RenderSettings, Vec3, golden_scenes};
+use sdf_gpu::{BrickmapConfig, BrickmapRenderMode, DebugView, GpuContext};
 use sdf_harness::{compare_gbuffers, compare_images};
 
 fn settings() -> RenderSettings {
@@ -22,7 +22,7 @@ fn gpu_brickmap_renders_sphere() {
         brick_grid: 64,
         width: settings.width as u32,
         height: settings.height as u32,
-        exact_refine: true,
+        render_mode: BrickmapRenderMode::Exact,
     };
 
     let mut brickmap = ctx
@@ -69,7 +69,7 @@ fn gpu_brickmap_renders_golden_scenes() {
             brick_grid: 64,
             width: settings.width as u32,
             height: settings.height as u32,
-            exact_refine: true,
+            render_mode: BrickmapRenderMode::Exact,
         };
         let mut brickmap = ctx
             .brickmap_renderer(&scene, config)
@@ -110,7 +110,7 @@ fn gpu_brickmap_is_deterministic_and_within_budget() {
         brick_grid: 64,
         width: settings.width as u32,
         height: settings.height as u32,
-        exact_refine: true,
+        render_mode: BrickmapRenderMode::Exact,
     };
 
     let mut first = ctx.brickmap_renderer(&scene, config).unwrap();
@@ -160,7 +160,7 @@ fn gpu_trace_counters_describe_the_frame() {
         brick_grid: 64,
         width: settings.width as u32,
         height: settings.height as u32,
-        exact_refine: true,
+        render_mode: BrickmapRenderMode::Exact,
     };
     let mut brickmap = ctx
         .brickmap_renderer(&scene, config)
@@ -206,7 +206,7 @@ fn gpu_exact_refine_rejects_false_positive_hits() {
             brick_grid: 64,
             width: settings.width as u32,
             height: settings.height as u32,
-            exact_refine: true,
+            render_mode: BrickmapRenderMode::Exact,
         };
         let mut brickmap = ctx
             .brickmap_renderer(scene, config)
@@ -271,6 +271,251 @@ fn gpu_exact_refine_rejects_false_positive_hits() {
         assert!(
             worst_global < 1e-3,
             "{name}: a hit sits {worst_global:.3e} from the global surface"
+        );
+    }
+}
+
+#[test]
+fn gpu_brickmap_lossy_mode_is_field_only() {
+    // The lossy mode exists to remove exact-tape work from the hit path. These
+    // counters are the contract: no bracket scans and no near-hit scans may run.
+    let ctx = GpuContext::new_metal().expect("Metal adapter required");
+    let settings = settings();
+    let camera = Camera::default();
+    let scene = golden_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == "thin_shell")
+        .unwrap()
+        .1;
+    let config = BrickmapConfig {
+        brick_grid: 64,
+        width: settings.width as u32,
+        height: settings.height as u32,
+        render_mode: BrickmapRenderMode::Lossy,
+    };
+    let mut brickmap = ctx
+        .brickmap_renderer(&scene, config)
+        .expect("lossy brickmap renderer");
+    brickmap.build().expect("build");
+    brickmap
+        .render(&camera, &settings, DebugView::Shaded)
+        .expect("render");
+    let frame = brickmap.read_frame().expect("readback");
+    let counters = brickmap.read_counters().expect("counters");
+    let hits = frame.gbuffer.hit.iter().filter(|hit| **hit != 0).count();
+    let worst = frame
+        .gbuffer
+        .hit
+        .iter()
+        .zip(frame.gbuffer.sdf.iter())
+        .filter(|(hit, _)| **hit != 0)
+        .map(|(_, sdf)| f64::from(sdf.abs()))
+        .fold(0.0, f64::max);
+
+    eprintln!(
+        "lossy thin_shell: {hits} hits, brackets={}, near={}, coverage={}, worst |sdf|={worst:.2e}",
+        counters.brackets, counters.near_scans, counters.coverage_scans
+    );
+
+    assert!(hits > 0, "lossy mode produced no hits");
+    assert_eq!(counters.brackets, 0, "exact bracket scan ran in lossy mode");
+    assert_eq!(
+        counters.near_scans, 0,
+        "exact near-hit scan ran in lossy mode"
+    );
+    // The shader records the interpolated stored distance at the hit. It should
+    // be the hit epsilon, not an exact-tape zero.
+    assert!(
+        worst < 1e-3,
+        "lossy hit is more than a voxel from the stored surface: {worst:.3e}"
+    );
+}
+
+#[test]
+fn gpu_brickmap_lossy_mode_tracks_exact_geometry() {
+    // Lossy mode is allowed to look different, but it must still be the same
+    // object: silhouettes and depth should track the exact path closely.
+    let ctx = GpuContext::new_metal().expect("Metal adapter required");
+    let settings = settings();
+    let camera = Camera::default();
+    let scenes = golden_scenes();
+    for name in ["thin_shell", "smooth_maze", "scaled_rings"] {
+        let scene = scenes
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, scene)| scene)
+            .unwrap_or_else(|| panic!("missing scene {name}"));
+        let make = |render_mode| BrickmapConfig {
+            brick_grid: 64,
+            width: settings.width as u32,
+            height: settings.height as u32,
+            render_mode,
+        };
+
+        let mut exact = ctx
+            .brickmap_renderer(scene, make(BrickmapRenderMode::Exact))
+            .unwrap_or_else(|e| panic!("{name}: exact init: {e}"));
+        exact.build().unwrap();
+        exact.render(&camera, &settings, DebugView::Shaded).unwrap();
+        let reference = exact.read_frame().unwrap();
+
+        let mut lossy = ctx
+            .brickmap_renderer(scene, make(BrickmapRenderMode::Lossy))
+            .unwrap_or_else(|e| panic!("{name}: lossy init: {e}"));
+        lossy.build().unwrap();
+        lossy.render(&camera, &settings, DebugView::Shaded).unwrap();
+        let frame = lossy.read_frame().unwrap();
+
+        let image = compare_images(&frame.image, &reference.image, 24);
+        let geo = compare_gbuffers(&frame.gbuffer, &reference.gbuffer);
+        eprintln!(
+            "{name:16} lossy vs exact: psnr={:6.2} iou={:.4} depth95={:.5} normal95={:6.2}°",
+            image.psnr, geo.hit_iou, geo.depth_p95, geo.normal_p95_degrees
+        );
+        assert!(
+            geo.hit_iou > 0.99,
+            "{name}: lossy/exact IoU {:.4}",
+            geo.hit_iou
+        );
+        assert!(
+            image.psnr > 20.0,
+            "{name}: lossy/exact PSNR {:.2}",
+            image.psnr
+        );
+    }
+}
+
+/// The atlas is the bake's contract: decoded R8 samples must match the teacher
+/// SDF at the same world coordinates within the quantization step.
+///
+/// This is deliberately not a full-image parity test. It isolates the bake and
+/// the pruned/active edit evaluation from traversal, LOD, and shading: a ray can
+/// be wrong for traversal reasons while every stored distance is correct, and
+/// vice versa. It is the test class the clipmap plan keeps even after dropping
+/// exact per-hit refinement.
+#[test]
+fn gpu_brickmap_atlas_values_match_teacher() {
+    let ctx = GpuContext::new_metal().expect("Metal adapter required");
+    let settings = settings();
+    let scenes = golden_scenes();
+    for name in ["csg", "thin_shell"] {
+        let scene = scenes
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, scene)| scene)
+            .unwrap_or_else(|| panic!("missing scene {name}"));
+        let global = sdf_core::compile(scene).expect("compile global tape");
+        let config = BrickmapConfig {
+            brick_grid: 64,
+            width: settings.width as u32,
+            height: settings.height as u32,
+            render_mode: BrickmapRenderMode::Exact,
+        };
+        let mut brickmap = ctx
+            .brickmap_renderer(scene, config)
+            .unwrap_or_else(|e| panic!("{name}: init: {e}"));
+        brickmap
+            .build()
+            .unwrap_or_else(|e| panic!("{name}: build: {e}"));
+
+        let slots = brickmap.stats().slots as u32;
+        assert!(slots > 0, "{name}: no bricks");
+        let (grid_min, side) = brickmap.debug_domain();
+        let grid = brickmap.grid();
+        let cell_size = side / f64::from(grid);
+        let h = cell_size / 7.0;
+        // Deterministic spread across the slot range. Each selected brick is
+        // checked exhaustively (all 512 samples).
+        let stride = (slots / 48).max(1);
+        let mut checked_bricks = 0usize;
+        let mut samples = 0usize;
+        let mut saturated = 0usize;
+        let mut max_error = 0.0f64;
+        let mut max_error_ratio = 0.0f64;
+        let mut sign_flips = 0usize;
+
+        for slot in (0..slots).step_by(stride as usize) {
+            let cell = brickmap.debug_slot_cell(slot);
+            let (_, scale, _) = brickmap
+                .debug_meta(slot)
+                .unwrap_or_else(|e| panic!("{name}: meta: {e}"));
+            let scale = f64::from(scale);
+            let half = scale * 0.5;
+            let quant_step = scale / 255.0;
+            let tolerance = quant_step * 0.5 + 1e-5;
+
+            let cell = (
+                (cell % grid) as f64,
+                ((cell / grid) % grid) as f64,
+                (cell / (grid * grid)) as f64,
+            );
+            let brick_min = grid_min + Vec3::new(cell.0, cell.1, cell.2) * cell_size;
+            let bytes = brickmap
+                .debug_atlas_brick(slot)
+                .unwrap_or_else(|e| panic!("{name}: atlas: {e}"));
+            if checked_bricks == 0 {
+                let single = brickmap
+                    .debug_atlas_texel(slot, 0, 0, 0)
+                    .unwrap_or_else(|e| panic!("{name}: texel: {e}"));
+                assert_eq!(
+                    single, bytes[0],
+                    "{name}: bulk atlas read does not match single-texel read"
+                );
+            }
+
+            for z in 0..8usize {
+                for y in 0..8usize {
+                    for x in 0..8usize {
+                        let q = f64::from(bytes[x + 8 * (y + 8 * z)]) / 255.0;
+                        let decoded = (q - 0.5) * scale;
+                        let p = brick_min + Vec3::new(x as f64, y as f64, z as f64) * h;
+                        let truth = global.eval(p);
+
+                        if truth.abs() > half + tolerance {
+                            // The R8 value saturates at the per-brick clamp.
+                            saturated += 1;
+                            let clamp = truth.signum() * half;
+                            let error = (decoded - clamp).abs();
+                            max_error = max_error.max(error);
+                            assert!(
+                                error <= tolerance,
+                                "{name}: slot {slot} sample ({x},{y},{z}) \
+                                 saturated decoded {decoded:.6e}, clamp {clamp:.6e}, \
+                                 teacher {truth:.6e}, tolerance {tolerance:.3e}"
+                            );
+                        } else {
+                            let error = (decoded - truth).abs();
+                            max_error = max_error.max(error);
+                            max_error_ratio = max_error_ratio.max(error / tolerance);
+                            assert!(
+                                error <= tolerance,
+                                "{name}: slot {slot} sample ({x},{y},{z}) \
+                                 decoded {decoded:.6e}, teacher {truth:.6e}, \
+                                 error {error:.3e} > tolerance {tolerance:.3e}"
+                            );
+                        }
+
+                        if truth.abs() > 2.0 * quant_step && decoded.signum() != truth.signum() {
+                            sign_flips += 1;
+                        }
+                        samples += 1;
+                    }
+                }
+            }
+            checked_bricks += 1;
+        }
+
+        eprintln!(
+            "{name:16} atlas oracle: {checked_bricks} bricks, {samples} samples, \
+             {saturated} saturated, max |err| {max_error:.3e}, \
+             max err/tol {max_error_ratio:.3}, sign flips {sign_flips}"
+        );
+        assert!(checked_bricks >= 24, "{name}: sampled too few bricks");
+        assert!(samples >= 12_000, "{name}: sampled too few values");
+        assert_eq!(sign_flips, 0, "{name}: unexplained sign flips");
+        assert!(
+            max_error_ratio <= 1.0 + 1e-3,
+            "{name}: atlas error exceeds R8 quantization"
         );
     }
 }
