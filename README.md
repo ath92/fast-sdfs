@@ -1,12 +1,12 @@
 # Fast dynamic-SDF game renderer — field-only brickmaps + clipmap LOD
 
-A portable CSG signed-distance-field core, a field-only brickmap renderer, and a **GPU teacher** retained as an optional oracle. The project is moving to a game-world renderer: **1080p60**, **~2 km draw distance over a 2 × 2 km world**, **dynamic SDF edits**, **lossy field-based rendering**, and **multi-level clipmap LOD**. The current repository is the single-cascade baseline for that work.
+A portable CSG signed-distance-field core, a field-only brickmap renderer, and a **GPU teacher** retained as an optional oracle. The project is moving to a game-world renderer: **1080p60**, **~2 km draw distance over a 2 × 2 km world**, **dynamic SDF edits**, **lossy field-based rendering**, and **multi-level clipmap LOD**. Phase 6 lands the clipmap core: nine nested levels over the generated 2 km world, one shared atlas, and a fine-to-coarse field-only render.
 
 > **Direction change (2026-11-16):** [`PLAN.md`](PLAN.md) has been rewritten around the Turitzin-video architecture. Exact refinement, full-image teacher parity, and modeling-grade precision are no longer product goals. The teacher, dense grid, and exact brickmap mode stay available as optional debug/oracle paths; the product path is field-only. The teacher is still used for **bake-value oracle tests** — decoded atlas distances versus the teacher SDF at the same brick coordinates — because that isolates bake/active-list/update bugs from traversal quality. The viewer already starts in lossy mode.
 
-![GPU teacher app](artifacts/app_gpu_snapshot.png)
+![Viewer on the 2 km clipmap](artifacts/clipmap_viewer.png)
 
-*Documentation-only UI snapshot of the interactive viewer from the teacher-era baseline. The viewer now starts on the lossy brickmap; the plan's target is a 2 km clipmap world at 60 fps.*
+*The viewer on the clipmap backend: nine levels at a 16 m base, 98,519 bricks, 37.6 % atlas occupancy, ~85 fps at 1280×720 in this capture. The 1080p60 target is Phase 9.*
 
 ## What works
 
@@ -18,14 +18,16 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 - **Active-list bake** (`sdf-core::bake`): CPU reference for the product bake path — folds a brick's active edits, quantizes to R8, and is checked per sample against the f64 oracle. Edits are culled by interval dominance ([`bounds.rs`](crates/sdf-core/src/bounds.rs)), which is exact for smooth blends where a box test is off by 182 quantization steps; 13–70 active edits of 1,503 in the world.
 - **Edit index** (`sdf-core::edit_index`): AABB tree over the ordered edit list; answers "which edits can touch this brick" in ascending order, which is what active-list baking needs. Measured 1–7 active edits per brick against 1,503 in the world.
 - **Atlas slot pool** (`sdf-core::atlas`): capacity gate, free list, retire list with an epoch delay, and occupancy counters — the mechanism shared levels and dirty rebakes will draw from.
+- **Multi-level clipmap** (`sdf-core::clipmap` + `sdf-gpu::ClipmapRenderer`): nine nested `64³` grids (16 m base, ±2048 m draw) on one 512³ R8 atlas. Level origins snap to whole bricks around a focus (compact scenes get a fitted, scene-centred stack); ring ownership drops bricks owned by the finer level (69,368 bricks at `hero_air`, 26.5 % of the atlas, versus 88,133 full-nested). One compiled edit corpus feeds per-brick active lists across all levels; traversal marches fine-to-coarse and always clips each level to its shell, so full-nested planning and ring planning render the same image. Torus holes are interval-bounded correctly, which keeps edits hidden inside a ring active (the `scaled_rings` gap fix). 1080p lossy renders are 6–33 ms on the M4 Pro (Phase 9 owns 60 fps). See [`docs/clipmap.md`](docs/clipmap.md).
 - **Brickmap** (`sdf-gpu`): exact tape refinement (library/CLI default) or a **field-only lossy mode** that renders straight from the interpolated R8 brick distances, following the Turitzin video. The viewer starts in lossy mode; press **M** to compare with exact.
 - **New product path:** field-only brickmap rendering with multi-level clipmap LOD, shared atlas, dynamic edits, and a 1080p60 / ~2 km target. The teacher, dense grid, and exact brickmap are optional debug/oracle paths, not correctness gates. See [`PLAN.md`](PLAN.md).
 - **G-buffer + metrics harness**: one-pass hit/depth/normal capture plus PSNR, SSIM, hit IoU, depth/normal percentiles, deterministic baselines, and a performance HUD.
 - **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
-- **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit.
+- **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit, and clipmap level colouring.
 - **Twenty-four golden scenes** used by CPU/GPU parity tests.
-- **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/brickmap/dense backends, A/B exact vs lossy brickmap (starts lossy), read live frame times, and **edit the world in place**: click a surface to add or cut a sphere, with undo and clear.
+- **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/clipmap/brickmap/dense backends, A/B exact vs lossy brickmap, read live frame times, and **edit the world in place**: click a surface to add or cut a sphere, with undo and clear. The large world opens on the clipmap; `B` rebuilds the stack around the camera (Phase 7 makes that incremental).
+- **Clipmap verification**: a per-pose no-holes gate against the GPU teacher (160×90, block coverage), shell-face/corner/grazing tests, an occupancy panel in the viewer, and clipmap captures in `scripts/review.sh`.
 - **Portability guardrails**: wasm32 check for the core, naga WGSL validation, native-API scan; not a verification tier.
 
 ## Try it
@@ -59,11 +61,22 @@ cargo run -p sdf-cli --release -- \
   --scene golden:menger --backend gpu --width 640 --height 480 \
   --out artifacts/menger.ppm
 
-# Large world preview: single-cascade crop you can fly (Phase 5)
+# Large world: nine-level clipmap (Phase 6). B rebuilds around the camera.
 SDF_SCENE=large_world cargo run --release -p sdf-app
-#   Crop menu picks 384/512/1024/2048 m; B rebakes around the camera.
-#   The crop rebakes automatically at 32% from its centre. SDF_WORLD_POSE=0..5
-#   selects a committed camera pose; SDF_WORLD_CROP sets the crop headlessly.
+#   SDF_WORLD_POSE=0..5 selects a committed camera pose; SDF_DEBUG=level colours
+#   the hit by owning level. The single-cascade crop is still available from the
+#   backend menu (Phase 5): Crop 384/512/1024/2048 m, auto-rebake at 32 %.
+#   SDF_WORLD_CROP sets that crop headlessly.
+
+# Headless clipmap measurement: per-pose plan/bake/render, 1080p by default
+cargo run --release -p sdf-gpu --example clipmap_measure -- \
+  harness/perf/clipmap_seed0.json
+
+# Clipmap no-holes gate (six poses, 160x90, ~1 min)
+cargo run --release -p sdf-gpu --example clipmap_no_holes -- 160 90
+
+# Clipmap GPU oracle + ring/full parity tests
+cargo test -p sdf-gpu --test clipmap
 
 # Interactive viewer (scene/backend/resolution pickers, orbit + WASD camera)
 #   Edit menu: Add sphere / Cut sphere. Click a surface to place a sphere

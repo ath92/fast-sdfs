@@ -1,0 +1,730 @@
+//! GPU clipmap: bake values against the teacher, and multi-level compositing.
+//!
+//! These tests run the real WGSL bake and traversal. They are the Phase 6
+//! acceptance in miniature: the atlas samples are checked against the CPU f64
+//! oracle at the same brick coordinates (PLAN §9.5), and the render is checked
+//! for far-field hits that only the coarse levels can provide.
+
+use sdf_core::bake::fold_active;
+use sdf_core::brickmap::BRICK_GRID;
+use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
+use sdf_core::{Camera, EditIndex, EditList, Node, Preset, RenderSettings, Vec3};
+use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext};
+
+fn context() -> GpuContext {
+    GpuContext::new().expect("GPU context")
+}
+
+fn settings(width: u32, height: u32) -> RenderSettings {
+    RenderSettings {
+        width: width as usize,
+        height: height as usize,
+        max_steps: 256,
+        epsilon: 0.002,
+        max_distance: 400.0,
+    }
+}
+
+/// A compact CSG scene: smooth union of a sphere and a box, minus a sphere.
+fn compact_scene() -> Node {
+    let blob = Node::smooth_union(
+        Node::sphere(0.9),
+        Node::translate(Vec3::new(0.6, 0.1, -0.2), Node::cuboid(Vec3::splat(0.4))),
+        0.15,
+    );
+    Node::difference(
+        blob,
+        Node::translate(Vec3::new(0.0, -0.8, 0.0), Node::sphere(0.3)),
+    )
+}
+
+fn clipmap_config(levels: u32, coverage: Coverage, base_extent: f64) -> ClipmapConfig {
+    ClipmapConfig {
+        base_extent,
+        levels,
+        coverage,
+        ..ClipmapConfig::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_renderer(
+    ctx: &GpuContext,
+    list: &EditList,
+    index: &EditIndex,
+    scene: &Node,
+    coverage: Coverage,
+    levels: u32,
+    base_extent: f64,
+    focus: Vec3,
+    width: u32,
+    height: u32,
+) -> ClipmapRenderer {
+    let clipmap =
+        Clipmap::around(clipmap_config(levels, coverage, base_extent), focus).expect("clipmap");
+    let plan = ClipmapPlan::plan(scene, clipmap, atlas_capacity(512)).expect("clipmap plan");
+    let config = ClipmapRenderConfig {
+        width,
+        height,
+        atlas_side: 512,
+        step_scale: 1.0 / scene.lipschitz().max(1.0) as f32,
+    };
+    let mut renderer = ClipmapRenderer::new(ctx.device(), ctx.queue(), list, index, plan, config)
+        .expect("clipmap renderer");
+    renderer.build().expect("clipmap bake");
+    renderer
+}
+
+#[test]
+fn gpu_baked_atlas_matches_the_teacher_at_brick_samples() {
+    let ctx = context();
+    let scene = compact_scene();
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let all_edits: Vec<u32> = (0..list.edits().len() as u32).collect();
+    let renderer = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::FullNested,
+        2,
+        4.0,
+        Vec3::ZERO,
+        64,
+        48,
+    );
+
+    let mut checked = 0usize;
+    let mut surface_bricks = 0usize;
+
+    // Walk every planned brick of level 0 and level 1 by cell.
+    for level in 0..2u32 {
+        assert_eq!(renderer.stats().levels, 2);
+        assert!(renderer.level_slots()[level as usize] > 0);
+        let grid = BRICK_GRID;
+        let mut level_checked = 0usize;
+        for z in 0..grid {
+            for y in 0..grid {
+                for x in 0..grid {
+                    let Some(slot) = renderer.slot_of(level, (x, y, z)) else {
+                        continue;
+                    };
+                    // Deterministic subset: one brick in four.
+                    if (x + y + z) % 4 != 0 {
+                        continue;
+                    }
+                    let (samples, scale) = renderer.read_brick(slot).expect("brick readback");
+                    let meta = renderer.read_meta(slot).expect("meta readback");
+                    if meta.2 & 1 != 0 {
+                        surface_bricks += 1;
+                    }
+                    let step = f64::from(scale) / 255.0;
+                    for k in 0..8u32 {
+                        for j in 0..8u32 {
+                            for i in 0..8u32 {
+                                let p = renderer
+                                    .sample_position(level, (x, y, z), (i, j, k))
+                                    .expect("sample position");
+                                let teacher = fold_active(&list, &all_edits, p);
+                                let q = samples[(k * 64 + j * 8 + i) as usize];
+                                let decoded = (f64::from(q) / 255.0 - 0.5) * f64::from(scale);
+                                if teacher.abs() <= f64::from(scale) * 0.5 {
+                                    assert!(
+                                        (decoded - teacher).abs() <= 0.5 * step + 1e-4,
+                                        "level {level} brick {x},{y},{z} sample {i},{j},{k}: \
+                                         decoded {decoded} vs teacher {teacher}, step {step}",
+                                    );
+                                } else if teacher < 0.0 {
+                                    assert_eq!(q, 0, "negative saturation at {p:?}");
+                                } else {
+                                    assert_eq!(q, 255, "positive saturation at {p:?}");
+                                }
+                                checked += 1;
+                            }
+                        }
+                    }
+                    level_checked += 1;
+                }
+            }
+        }
+        assert!(level_checked > 0, "level {level} has no sampled brick");
+    }
+    assert!(checked > 5_000, "only {checked} samples checked");
+    assert!(surface_bricks > 0, "no surface brick was sampled");
+}
+
+#[test]
+fn gpu_ring_and_full_nested_render_the_same_surface() {
+    let ctx = context();
+    let scene = compact_scene();
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    // The eye starts outside level 0 and inside level 1, which is exactly the
+    // case ring clipping has to get right.
+    let camera = Camera {
+        eye: Vec3::new(1.6, 1.2, 2.2),
+        target: Vec3::new(0.0, 0.0, 0.0),
+        ..Camera::default()
+    };
+    let settings = settings(160, 120);
+
+    let full = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::FullNested,
+        2,
+        4.0,
+        Vec3::ZERO,
+        160,
+        120,
+    );
+    full.render(&camera, &settings, DebugView::Shaded)
+        .expect("full render");
+    let full_frame = full.read_frame().expect("full readback");
+
+    let ring = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::Ring,
+        2,
+        4.0,
+        Vec3::ZERO,
+        160,
+        120,
+    );
+    ring.render(&camera, &settings, DebugView::Shaded)
+        .expect("ring render");
+    let ring_frame = ring.read_frame().expect("ring readback");
+
+    let mut either = 0usize;
+    let mut agree = 0usize;
+    let mut depth_mismatch = 0usize;
+    for index in 0..full_frame.gbuffer.pixel_count() {
+        let a = full_frame.gbuffer.hit[index] == 1;
+        let b = ring_frame.gbuffer.hit[index] == 1;
+        if a || b {
+            either += 1;
+        }
+        if a == b {
+            agree += 1;
+            if a {
+                let da = full_frame.gbuffer.depth[index];
+                let db = ring_frame.gbuffer.depth[index];
+                if (da - db).abs() > 0.05 {
+                    depth_mismatch += 1;
+                }
+            }
+        }
+    }
+    assert!(either > 1000, "scene should cover a meaningful area");
+    let iou = agree as f64 / either as f64;
+    assert!(iou > 0.99, "ring/full hit masks disagree at IoU {iou}");
+    assert_eq!(
+        depth_mismatch, 0,
+        "ring and full nested render different depths on the same surface"
+    );
+}
+
+#[test]
+fn gpu_coarse_levels_render_geometry_beyond_the_fine_cube() {
+    let ctx = context();
+    let ground = Node::translate(
+        Vec3::new(0.0, -1.0, 0.0),
+        Node::cuboid(Vec3::new(200.0, 1.0, 200.0)),
+    );
+    let scene = Node::union([
+        ground,
+        Node::translate(Vec3::new(0.0, 1.0, -6.0), Node::sphere(1.0)),
+    ]);
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let eye = Vec3::new(0.0, 3.0, 0.0);
+    // Look down gently so the ground crossing lands around 100 m, deep in the
+    // coarse levels rather than in the fine level under the camera.
+    let camera = Camera {
+        eye,
+        target: Vec3::new(0.0, 0.0, -100.0),
+        ..Camera::default()
+    };
+    let settings = settings(160, 120);
+
+    let single = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::Ring,
+        1,
+        32.0,
+        eye,
+        160,
+        120,
+    );
+    single
+        .render(&camera, &settings, DebugView::Shaded)
+        .expect("single-level render");
+    let single_frame = single.read_frame().expect("single readback");
+    let single_hits: usize = single_frame
+        .gbuffer
+        .hit
+        .iter()
+        .map(|&h| usize::from(h))
+        .sum();
+
+    let stack = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::Ring,
+        4,
+        32.0,
+        eye,
+        160,
+        120,
+    );
+    stack
+        .render(&camera, &settings, DebugView::Shaded)
+        .expect("clipmap render");
+    let frame = stack.read_frame().expect("clipmap readback");
+    let hits: usize = frame.gbuffer.hit.iter().map(|&h| usize::from(h)).sum();
+    // The single level can only reach ~22 m (its cube's far corners); the stack
+    // must put real geometry past that.
+    let far_hits = frame
+        .gbuffer
+        .depth
+        .iter()
+        .filter(|depth| **depth > 32.0)
+        .count();
+    let single_far = single_frame
+        .gbuffer
+        .depth
+        .iter()
+        .filter(|depth| **depth > 32.0)
+        .count();
+    assert!(
+        far_hits > 500 && single_far == 0,
+        "stack far hits {far_hits} (single {single_far}); total {hits} vs {single_hits}"
+    );
+
+    // The level debug view must show more than one level doing work.
+    stack
+        .render(&camera, &settings, DebugView::Level)
+        .expect("level view");
+    let level_frame = stack.read_frame().expect("level readback");
+    let mut colors = std::collections::HashSet::new();
+    for (index, &hit) in level_frame.gbuffer.hit.iter().enumerate() {
+        if hit == 0 {
+            continue;
+        }
+        let i = index * 3;
+        colors.insert((
+            level_frame.image.pixels[i],
+            level_frame.image.pixels[i + 1],
+            level_frame.image.pixels[i + 2],
+        ));
+    }
+    assert!(
+        colors.len() >= 2,
+        "level view shows only {} level colours",
+        colors.len()
+    );
+
+    let counters = stack.counters().expect("counters");
+    assert!(counters.bricks_per_ray() > 0.0);
+    assert!(counters.segments_per_ray() > 1.0);
+}
+
+/// Renders `clipmap` for `scene` and compares it with the teacher at the same
+/// camera. Returns `(hit IoU, fraction of teacher hits the clipmap missed,
+/// fraction of shared hits at least 5 cm deeper)`.
+#[allow(clippy::too_many_arguments)]
+fn compare_with_teacher(
+    ctx: &GpuContext,
+    scene: &Node,
+    list: &EditList,
+    index: &EditIndex,
+    clipmap: Clipmap,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    settings: &RenderSettings,
+) -> (f64, f64, f64) {
+    let plan = ClipmapPlan::plan(scene, clipmap, atlas_capacity(512)).expect("clipmap plan");
+    let config = ClipmapRenderConfig {
+        width,
+        height,
+        atlas_side: 512,
+        step_scale: 1.0 / scene.lipschitz().max(1.0) as f32,
+    };
+    let mut renderer = ClipmapRenderer::new(ctx.device(), ctx.queue(), list, index, plan, config)
+        .expect("clipmap renderer");
+    renderer.build().expect("clipmap bake");
+    let camera = *camera;
+    renderer
+        .render(&camera, settings, DebugView::Shaded)
+        .expect("clipmap render");
+    let frame = renderer.read_frame().expect("clipmap readback");
+
+    let teacher_frame = ctx
+        .render_scene_gbuffer(scene, &camera, settings, DebugView::Shaded)
+        .expect("teacher render");
+
+    let mut either = 0usize;
+    let mut either_hits = 0usize;
+    let mut missed = 0usize;
+    let mut shared = 0usize;
+    let mut deeper = 0usize;
+    for i in 0..teacher_frame.gbuffer.pixel_count() {
+        let teacher_hit = teacher_frame.gbuffer.hit[i] == 1;
+        let clip_hit = frame.gbuffer.hit[i] == 1;
+        if teacher_hit {
+            either_hits += 1;
+        }
+        if teacher_hit || clip_hit {
+            either += 1;
+        }
+        if teacher_hit && clip_hit {
+            shared += 1;
+            if frame.gbuffer.depth[i] - teacher_frame.gbuffer.depth[i] > 0.05 {
+                deeper += 1;
+            }
+        } else if teacher_hit {
+            missed += 1;
+        }
+    }
+    assert!(either > 0);
+    let iou = shared as f64 / either as f64;
+    (
+        iou,
+        missed as f64 / either_hits.max(1) as f64,
+        deeper as f64 / shared.max(1) as f64,
+    )
+}
+
+#[test]
+fn gpu_fitted_clipmap_tracks_the_teacher_on_compact_scenes() {
+    let ctx = context();
+    let scene: Node = Preset::Csg.build();
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let camera = Camera {
+        eye: Vec3::new(3.0, 2.2, 4.0),
+        target: Vec3::ZERO,
+        ..Camera::default()
+    };
+    let (config, focus) = sdf_core::fitted(&scene.aabb(), camera.eye, 9, Coverage::Ring);
+    // Fitted mode must not regress to the world-scale stack.
+    assert!(
+        config.base_extent < 4.0,
+        "fitted base {}",
+        config.base_extent
+    );
+    assert!(focus.is_finite());
+    let clipmap = Clipmap::around(config, focus).expect("clipmap");
+    let (iou, missed, deeper) = compare_with_teacher(
+        &ctx,
+        &scene,
+        &list,
+        &index,
+        clipmap,
+        160,
+        120,
+        &camera,
+        &settings(160, 120),
+    );
+    assert!(iou > 0.99, "hit IoU {iou}");
+    assert!(
+        missed < 0.01,
+        "missed {:.2}% of teacher hits",
+        missed * 100.0
+    );
+    assert!(
+        deeper < 0.01,
+        "deeper on {:.2}% of shared hits",
+        deeper * 100.0
+    );
+}
+
+#[test]
+fn gpu_surface_exactly_on_a_brick_face_is_not_dropped() {
+    // Base 16 centred on the csg bounds puts the rounded box's front face
+    // exactly on a brick face. The planner's interval test used to round that
+    // face just below zero, drop the solid-side brick, and leave a one-brick
+    // hole that the tracer fell through.
+    let ctx = context();
+    let scene: Node = Preset::Csg.build();
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let camera = Camera {
+        eye: Vec3::new(3.0, 2.2, 4.0),
+        target: Vec3::ZERO,
+        ..Camera::default()
+    };
+    let clipmap = Clipmap::around(
+        ClipmapConfig {
+            base_extent: 16.0,
+            levels: 1,
+            coverage: Coverage::Ring,
+            ..ClipmapConfig::default()
+        },
+        scene.aabb().center(),
+    )
+    .expect("clipmap");
+    // A 2 mm hit tolerance would accept the all-positive air-side brick at the
+    // face and hide the dropped inner brick; use a tight one.
+    let settings = RenderSettings {
+        width: 320,
+        height: 240,
+        max_steps: 256,
+        epsilon: 1e-4,
+        max_distance: 400.0,
+    };
+    let (iou, missed, deeper) = compare_with_teacher(
+        &ctx, &scene, &list, &index, clipmap, 320, 240, &camera, &settings,
+    );
+    assert!(iou > 0.99, "hit IoU {iou}");
+    assert!(
+        missed < 0.02,
+        "missed {:.2}% of teacher hits",
+        missed * 100.0
+    );
+    assert!(
+        deeper < 0.02,
+        "deeper on {:.2}% of shared hits",
+        deeper * 100.0
+    );
+}
+
+#[test]
+fn gpu_pointer_grids_match_the_plan() {
+    let ctx = context();
+    let scene = compact_scene();
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let renderer = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::Ring,
+        3,
+        4.0,
+        Vec3::ZERO,
+        64,
+        48,
+    );
+    let maps = renderer.read_maps().expect("maps readback");
+    let grid = 64usize;
+    let cells = grid * grid * grid;
+    let levels = renderer.stats().levels;
+    let mut checked = 0usize;
+    for level in 0..levels {
+        for cell in 0..cells {
+            let coords = (
+                (cell % grid) as u32,
+                ((cell / grid) % grid) as u32,
+                (cell / (grid * grid)) as u32,
+            );
+            let expected = renderer
+                .slot_of(level as u32, coords)
+                .unwrap_or(sdf_core::brickmap::EMPTY_SLOT);
+            assert_eq!(
+                maps[level * cells + cell],
+                expected,
+                "level {level} cell {cell} pointer grid disagrees with the plan"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
+#[test]
+fn gpu_scaled_rings_keeps_the_geometry_inside_the_torus_hole() {
+    // The torus-hole interval bug culled the upright ring and sphere from the
+    // active list, leaving see-through gaps that the teacher does not have.
+    let ctx = context();
+    let scene: Node = sdf_core::golden_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == "scaled_rings")
+        .map(|(_, scene)| scene)
+        .expect("scaled_rings");
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let camera = Camera::new(
+        Vec3::new(3.0, 2.2, 4.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        45.0_f64.to_radians(),
+    );
+    let (config, focus) = sdf_core::fitted(&scene.aabb(), camera.eye, 9, Coverage::Ring);
+    let clipmap = Clipmap::around(config, focus).expect("clipmap");
+    let (iou, missed, deeper) = compare_with_teacher(
+        &ctx,
+        &scene,
+        &list,
+        &index,
+        clipmap,
+        160,
+        120,
+        &camera,
+        &settings(160, 120),
+    );
+    assert!(iou > 0.99, "hit IoU {iou}");
+    assert!(
+        missed < 0.02,
+        "missed {:.2}% of teacher hits",
+        missed * 100.0
+    );
+    assert!(
+        deeper < 0.02,
+        "deeper on {:.2}% of shared hits",
+        deeper * 100.0
+    );
+}
+
+#[test]
+fn gpu_full_nested_world_renders_the_same_surface_as_ring() {
+    // Full nested *plans* the centre twice; traversal must still own each point
+    // through its finest level. Before this, a level-7 brick over the city
+    // became a wall in the sky in full mode and the two modes differed on 18 %
+    // of pixels.
+    use sdf_core::large_world::{LargeWorld, LargeWorldParams};
+    let ctx = context();
+    let world = LargeWorld::generate(LargeWorldParams::default());
+    let scene = world.edits.to_node();
+    let index = EditIndex::build(&world.edits);
+    let pose = &world.poses[0];
+    let camera = Camera::new(pose.eye, pose.target, Vec3::Y, 45.0_f64.to_radians());
+    let settings = settings(160, 120);
+
+    let mut frames = Vec::new();
+    for coverage in [Coverage::Ring, Coverage::FullNested] {
+        let clipmap = Clipmap::around(
+            ClipmapConfig {
+                coverage,
+                ..ClipmapConfig::default()
+            },
+            pose.eye,
+        )
+        .expect("clipmap");
+        let plan = ClipmapPlan::plan(&scene, clipmap, atlas_capacity(512)).expect("plan");
+        let mut renderer = ClipmapRenderer::new(
+            ctx.device(),
+            ctx.queue(),
+            &world.edits,
+            &index,
+            plan,
+            ClipmapRenderConfig {
+                width: 160,
+                height: 120,
+                atlas_side: 512,
+                step_scale: 1.0 / scene.lipschitz().max(1.0) as f32,
+            },
+        )
+        .expect("renderer");
+        renderer.build().expect("bake");
+        renderer
+            .render(&camera, &settings, DebugView::Shaded)
+            .expect("render");
+        frames.push(renderer.read_frame().expect("readback"));
+    }
+
+    let (ring, full) = (&frames[0], &frames[1]);
+    let mut mismatched = 0usize;
+    let mut deeper = 0usize;
+    for i in 0..ring.gbuffer.pixel_count() {
+        let a = ring.gbuffer.hit[i] == 1;
+        let b = full.gbuffer.hit[i] == 1;
+        if a != b {
+            mismatched += 1;
+        } else if a && (ring.gbuffer.depth[i] - full.gbuffer.depth[i]).abs() > 0.1 {
+            deeper += 1;
+        }
+    }
+    assert!(
+        mismatched <= 2,
+        "{mismatched} hit/miss differences between ring and full nested"
+    );
+    assert!(
+        deeper <= 2,
+        "{deeper} depth differences between ring and full nested"
+    );
+}
+
+#[test]
+fn gpu_camera_on_a_shell_boundary_tracks_the_teacher() {
+    // Camera exactly on a level face and exactly on a level corner. These are
+    // the shell-entry cases where a t_enter/t_exit tie could skip a level.
+    let ctx = context();
+    let scene: Node = Node::union([
+        Node::sphere(1.0),
+        Node::translate(
+            Vec3::new(0.0, -1.0, 0.0),
+            Node::cuboid(Vec3::new(3.0, 0.2, 3.0)),
+        ),
+    ]);
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let clipmap = Clipmap::around(
+        ClipmapConfig {
+            base_extent: 4.0,
+            levels: 4,
+            coverage: Coverage::Ring,
+            ..ClipmapConfig::default()
+        },
+        Vec3::ZERO,
+    )
+    .expect("clipmap");
+    let tight = RenderSettings {
+        width: 160,
+        height: 120,
+        max_steps: 512,
+        epsilon: 1e-4,
+        max_distance: 100.0,
+    };
+
+    for (label, eye, target) in [
+        ("face", Vec3::new(2.0, 0.0, 0.0), Vec3::new(-2.0, 0.0, 0.0)),
+        ("corner", Vec3::new(2.0, 2.0, 2.0), Vec3::ZERO),
+        (
+            "grazing",
+            Vec3::new(2.0, 0.1, 0.0),
+            Vec3::new(-2.0, 0.1, 0.0),
+        ),
+    ] {
+        let camera = Camera {
+            eye,
+            target,
+            ..Camera::default()
+        };
+        let (iou, missed, deeper) = compare_with_teacher(
+            &ctx,
+            &scene,
+            &list,
+            &index,
+            clipmap.clone(),
+            160,
+            120,
+            &camera,
+            &tight,
+        );
+        assert!(iou > 0.99, "{label}: hit IoU {iou}");
+        assert!(
+            missed < 0.02,
+            "{label}: missed {:.2}% of teacher hits",
+            missed * 100.0
+        );
+        assert!(
+            deeper < 0.02,
+            "{label}: deeper on {:.2}% of shared hits",
+            deeper * 100.0
+        );
+    }
+}

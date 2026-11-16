@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "adapter": "Apple M4 Pro",
+  "backend": "Metal",
+  "width": 1920,
+  "height": 1080,
+  "coverage": "ring",
+  "base_extent": 16.0,
+  "levels": 9,
+  "atlas_side": 512,
+  "notes": "M4 Pro; Phase 6 clipmap, 16 m base / 9 levels, lossy field, ring ownership, static focus",
+  "cases": [
+    {"pose": "hero_eye", "slots": 98519, "level_slots": [8582, 7513, 7330, 16419, 16570, 12443, 14497, 14967, 198], "plan_ms": 1046.933, "build_ms": 1689.147, "bake_ms": 1689.147, "render_ms": 31.224, "render_p95_ms": 32.314, "atlas_capacity": 262144, "atlas_occupancy": 0.3758, "bricks_per_ray": 7.015, "segments_per_ray": 4.496, "coverage_scans_per_ray": 2.089, "edits": 1503, "referenced_edits": 1503, "atlas_bytes": 134217728, "staging_bytes": 134217728, "persistent_bytes": 295406684},
+    {"pose": "hero_air", "slots": 69368, "level_slots": [0, 0, 575, 9563, 17756, 12075, 14374, 14827, 198], "plan_ms": 863.472, "build_ms": 1529.030, "bake_ms": 1529.030, "render_ms": 27.595, "render_p95_ms": 32.702, "atlas_capacity": 262144, "atlas_occupancy": 0.2646, "bricks_per_ray": 4.281, "segments_per_ray": 4.465, "coverage_scans_per_ray": 1.580, "edits": 1503, "referenced_edits": 1503, "atlas_bytes": 134217728, "staging_bytes": 134217728, "persistent_bytes": 292663520},
+    {"pose": "mid_air", "slots": 29282, "level_slots": [0, 0, 0, 0, 0, 0, 14655, 14024, 603], "plan_ms": 616.427, "build_ms": 721.333, "bake_ms": 721.333, "render_ms": 32.947, "render_p95_ms": 37.996, "atlas_capacity": 262144, "atlas_occupancy": 0.1117, "bricks_per_ray": 3.672, "segments_per_ray": 7.189, "coverage_scans_per_ray": 1.507, "edits": 1503, "referenced_edits": 1503, "atlas_bytes": 134217728, "staging_bytes": 134217728, "persistent_bytes": 286525184},
+    {"pose": "far_eye", "slots": 66759, "level_slots": [8192, 7579, 7253, 12597, 10446, 7180, 6774, 3738, 3000], "plan_ms": 575.822, "build_ms": 765.829, "bake_ms": 765.829, "render_ms": 32.985, "render_p95_ms": 39.306, "atlas_capacity": 262144, "atlas_occupancy": 0.2547, "bricks_per_ray": 6.784, "segments_per_ray": 6.136, "coverage_scans_per_ray": 1.995, "edits": 1503, "referenced_edits": 1503, "atlas_bytes": 134217728, "staging_bytes": 134217728, "persistent_bytes": 289878836},
+    {"pose": "edge_out", "slots": 59532, "level_slots": [6638, 9684, 6614, 10836, 8076, 4252, 6787, 3618, 3027], "plan_ms": 554.226, "build_ms": 805.989, "bake_ms": 805.989, "render_ms": 26.622, "render_p95_ms": 28.991, "atlas_capacity": 262144, "atlas_occupancy": 0.2271, "bricks_per_ray": 2.543, "segments_per_ray": 7.176, "coverage_scans_per_ray": 0.844, "edits": 1503, "referenced_edits": 1503, "atlas_bytes": 134217728, "staging_bytes": 134217728, "persistent_bytes": 289647624},
+    {"pose": "cave", "slots": 99144, "level_slots": [4, 16572, 9767, 17064, 14566, 12507, 14348, 13837, 479], "plan_ms": 1005.518, "build_ms": 1768.007, "bake_ms": 1768.007, "render_ms": 6.413, "render_p95_ms": 11.543, "atlas_capacity": 262144, "atlas_occupancy": 0.3782, "bricks_per_ray": 1.607, "segments_per_ray": 2.000, "coverage_scans_per_ray": 0.357, "edits": 1503, "referenced_edits": 1503, "atlas_bytes": 134217728, "staging_bytes": 134217728, "persistent_bytes": 296124552}
+  ]
+}

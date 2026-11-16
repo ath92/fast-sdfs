@@ -61,14 +61,47 @@ fn primitive_interval(primitive: &Primitive, domain: &Aabb, centre: Vec3) -> Int
             let low = box_distance(domain, &Aabb::from_center_half(centre, Vec3::ZERO)) - radius;
             Interval::new(low, farthest_corner(domain, centre) - radius)
         }
+        Primitive::Torus { major, minor } => {
+            // A torus is not convex: its hole has a positive field while the
+            // generic box bound below would call it negative. That unsound
+            // interval let the active-list fold drop edits inside the hole and
+            // produced holes in `scaled_rings`.
+            //
+            // In the torus's own (axis-aligned) frame the field is
+            // `sqrt((rho - major)^2 + y^2) - minor`, where `rho` is the distance
+            // from the y axis and the two terms are independent over a box.
+            let dx = (domain.min.x.max(0.0)).max((-domain.max.x).max(0.0));
+            let dz = (domain.min.z.max(0.0)).max((-domain.max.z).max(0.0));
+            let rho_min = (dx * dx + dz * dz).sqrt();
+            let mut rho_max = 0.0f64;
+            for x in [domain.min.x, domain.max.x] {
+                for z in [domain.min.z, domain.max.z] {
+                    rho_max = rho_max.max((x * x + z * z).sqrt());
+                }
+            }
+            let y_min = if domain.min.y <= 0.0 && domain.max.y >= 0.0 {
+                0.0
+            } else {
+                domain.min.y.abs().min(domain.max.y.abs())
+            };
+            let y_max = domain.min.y.abs().max(domain.max.y.abs());
+            let rho_closest = major.clamp(rho_min, rho_max);
+            let low = ((rho_closest - major).powi(2) + y_min * y_min).sqrt() - minor;
+            let rho_far = (rho_min - major).abs().max((rho_max - major).abs());
+            let high = (rho_far * rho_far + y_max * y_max).sqrt() - minor;
+            Interval::new(low, high.max(low))
+        }
         _ => {
-            // Conservative both ways: the shape sits inside its own box, so the
-            // field is at least the distance to that box (minus how deep the
-            // shape reaches inside it), and at most the distance to the centre
-            // minus the shape's inradius.
+            // The shape sits inside its own box, so the field is at least the
+            // distance to that box minus how deep the shape reaches inside it.
+            // That is sound for the convex primitives handled here.
             let box_to_shape = box_distance(domain, &primitive.aabb());
             let low = box_to_shape - inradius(primitive);
-            let high = farthest_corner(domain, centre) - inradius(primitive);
+            // Upper bound by 1-Lipschitzness from the primitive's own value at
+            // its centre. For convex primitives this is the old
+            // `farthest - inradius`; it stays correct for any shape.
+            let centre_value = primitive.eval(centre);
+            let high = centre_value + farthest_corner(domain, centre);
             Interval::new(low, high.max(low))
         }
     }
@@ -174,6 +207,27 @@ mod tests {
                 "interval {interval:?} missed {value} at {p:?}"
             );
         }
+    }
+
+    #[test]
+    fn torus_hole_interval_is_positive() {
+        // A box around the hole centre of a torus. The generic box bound used
+        // to return a negative interval here, which is what let the active list
+        // drop the sphere and upright ring in `scaled_rings`.
+        let torus = Node::torus(0.8, 0.14);
+        let hole = Aabb::from_center_half(Vec3::ZERO, Vec3::splat(0.15));
+        let interval = torus.interval(&hole);
+        assert!(
+            interval.lo > 0.0,
+            "hole interval {interval:?} should be strictly positive"
+        );
+        assert_contains(&torus, &hole);
+
+        // The same torus over a box that crosses the tube still straddles zero.
+        let tube = Aabb::from_center_half(Vec3::new(0.8, 0.0, 0.0), Vec3::splat(0.15));
+        let interval = torus.interval(&tube);
+        assert!(interval.lo <= 0.0 && interval.hi >= 0.0, "{interval:?}");
+        assert_contains(&torus, &tube);
     }
 
     #[test]

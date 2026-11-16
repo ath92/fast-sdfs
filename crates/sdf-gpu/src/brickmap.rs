@@ -26,12 +26,12 @@ const BRICK_MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct BakeParams {
-    grid_min: [f32; 4],
-    grid_extent: [f32; 4],
-    grid_info: [u32; 4],
-    /// `[source, 0, 0, 0]`; see [`BakeSource`].
-    bake_info: [u32; 4],
+pub(crate) struct BakeParams {
+    pub(crate) grid_min: [f32; 4],
+    pub(crate) grid_extent: [f32; 4],
+    pub(crate) grid_info: [u32; 4],
+    /// `[source, first slot, end slot, 0]`; see [`BakeSource`].
+    pub(crate) bake_info: [u32; 4],
 }
 
 #[repr(C)]
@@ -1243,7 +1243,7 @@ impl BrickmapRenderer {
                 self.output_reg,
                 self.atlas_width,
             ],
-            bake_info: [self.bake_source, base, 0, 0],
+            bake_info: [self.bake_source, base, base + count, 0],
         };
         self.queue
             .write_buffer(&self.bake_params, 0, bytemuck::bytes_of(&params));

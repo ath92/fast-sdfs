@@ -64,6 +64,16 @@ pub const TRACE_SCAN_H: f64 = 4.0;
 /// f32 shader evaluation cannot leave the proven domain.
 pub const PRUNE_MARGIN_H: f64 = TRACE_SCAN_H + 1.0;
 
+/// Slack on the planner's zero test, in voxels.
+///
+/// A surface that lies exactly on a brick face must keep the brick on the solid
+/// side. Interval arithmetic can put that brick's upper bound a few ULPs below
+/// zero, which drops it; the brick on the air side then stores an all-positive
+/// R8 field and the tracer sees a one-brick hole. A thousandth of a voxel is
+/// far larger than the rounding error and only ever adds bricks that touch a
+/// surface within that slack.
+const ZERO_MARGIN_H: f64 = 1e-3;
+
 /// Cap on the deduplicated pruned-tape corpus, in instructions.
 ///
 /// Each instruction is 20 bytes on the GPU, so this is a ~120 MiB ceiling on the
@@ -738,7 +748,8 @@ impl<'a> BrickProgram<'a> {
                 for dx in 0..2 {
                     let child = [min[0] + dx * half, min[1] + dy * half, min[2] + dz * half];
                     let block = self.planner.block_aabb(child, half);
-                    if !self.planner.interval(index, &block)?.contains_zero() {
+                    let interval = self.planner.interval(index, &block)?;
+                    if !interval_touches_zero(&interval, self.planner.grid_domain.h()) {
                         continue;
                     }
                     let domain = block.expand(margin);
@@ -857,6 +868,12 @@ pub fn prune_value_exact(scene: &Node, domain: Aabb) -> Result<Node, CompileErro
 }
 
 /// Grow `domain` by a safety margin and return its interval bounds.
+/// Whether an interval reaches zero within [`ZERO_MARGIN_H`] of a block.
+fn interval_touches_zero(interval: &Interval, h: f64) -> bool {
+    let margin = h * ZERO_MARGIN_H;
+    interval.lo <= margin && interval.hi >= -margin
+}
+
 fn interval_bounds(domain: &Aabb) -> [Interval; 3] {
     [
         Interval::new(domain.min.x, domain.max.x),
@@ -1336,8 +1353,11 @@ impl Planner {
                     let block = self.block_aabb(child_min, half);
                     // A cell can only need a brick if the field reaches zero
                     // somewhere inside it; a positive or negative interval
-                    // proves there is no surface there.
-                    if !self.interval(index, &block)?.contains_zero() {
+                    // proves there is no surface there. The zero test carries a
+                    // small slack so a surface exactly on a brick face keeps the
+                    // solid-side brick (see `ZERO_MARGIN_H`).
+                    let interval = self.interval(index, &block)?;
+                    if !interval_touches_zero(&interval, self.grid_domain.h()) {
                         continue;
                     }
                     let domain = block.expand(margin);

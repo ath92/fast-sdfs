@@ -108,6 +108,54 @@ SDF_BRICKMAP_MODE=lossy cargo run -p sdf-gpu --example brickmap_measure --releas
   /tmp/lossy.json csg smooth_blob smooth_maze menger2 trefoil_knot orb_cluster helix_tower scaled_rings
 ```
 
+### 5. Multi-level clipmap (Phase 6)
+
+The clipmap is a new renderer, not a mode of the single-cascade brickmap, so its
+numbers are a separate baseline: [`harness/perf/clipmap_seed0.json`](harness/perf/clipmap_seed0.json).
+Nine levels, 16 m base extent, ring ownership, one 512³ R8 atlas, active-edit
+bake, full rebuild per pose, 1920×1080 lossy on the reference M4 Pro:
+
+| pose | bricks | plan | bake | render p50 | atlas | bricks/ray |
+|---|---:|---:|---:|---:|---:|---:|
+| `hero_eye` | 98,519 | 1.05 s | 1.69 s | 31.2 ms | 37.6 % | 7.01 |
+| `hero_air` | 69,368 | 0.86 s | 1.53 s | 27.6 ms | 26.5 % | 4.28 |
+| `mid_air` | 29,282 | 0.62 s | 0.72 s | 32.9 ms | 11.2 % | 3.67 |
+| `far_eye` | 66,759 | 0.58 s | 0.77 s | 33.0 ms | 25.5 % | 6.78 |
+| `edge_out` | 59,532 | 0.55 s | 0.81 s | 26.6 ms | 22.7 % | 2.54 |
+| `cave` | 99,144 | 1.01 s | 1.77 s | 6.4 ms | 37.8 % | 1.61 |
+
+What the numbers say:
+
+- **Ring ownership is worth taking.** Full nested plans 88,133 bricks at
+  `hero_air` (33.6 % of the atlas); ring plans 69,368 (26.5 %) and renders the
+  same surface at IoU > 0.99. Ring is the default; full nested is kept for A/B.
+- **The atlas is not the wall.** The worst measured pose uses 38 % of a 512³
+  atlas with no eviction, which confirms the `docs/large-world-scene.md` §6
+  estimate. Capacity failures are a loud `AtlasCapacity`, never a dropped brick.
+- **The boundary fix costs 0.1 % more bricks.** Requiring a brick within 1e-3
+  voxels of a surface keeps the solid-side brick when a face lands on a brick
+  boundary (`docs/clipmap.md` §5). The 16 m base adds one near level: `hero_eye`
+  is 98,519 bricks (37.6 %) instead of 92,149 at 32 m/eight levels, for a 2×
+  finer near field.
+- **The 16 m base halves the near-field cell size.** Level 0 is 3.6 cm cells /
+  25 cm bricks; the renderer still fits the frame (1080p p50 6–33 ms) and the
+  viewer's 720p average improved from ~17 ms to ~11 ms in the capture because
+  the finer level is cheaper per brick than the level-1 shell it replaced.
+- **The 1080p target is Phase 9's.** 6–33 ms p50 is the Phase 6 result; 60 fps is
+  not claimed here. p95 is three samples per pose and noisier than the p50.
+- **Bake is the larger half of the build** at the hero pose (1.7 s versus 1.0 s
+  of planning), which is the expected consequence of rebuilding all nine levels
+  from a full edit corpus. Phase 7 removes the full rebuild; Phase 9 profiles the
+  bake.
+
+Reproduce:
+
+```bash
+cargo run --release -p sdf-gpu --example clipmap_measure -- \
+  harness/perf/clipmap_seed0.json
+cargo test -p sdf-gpu --test clipmap
+```
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |

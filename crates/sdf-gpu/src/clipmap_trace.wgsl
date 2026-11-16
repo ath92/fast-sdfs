@@ -1,0 +1,523 @@
+// Clipmap traversal: march the stack fine-to-coarse, field-only (lossy) hits.
+//
+// The offline single-cascade renderer (`brickmap_trace.wgsl`) carries exact
+// tape refinement and per-brick pruned tapes. The clipmap path does not: the
+// product field-only renderer takes the trilinearly interpolated R8 values as
+// the surface (PLAN §5.5), and the bake is active-edit lists rather than
+// per-brick tapes. That keeps this shader to sampled textures and storage
+// buffers, and keeps a ray's work proportional to the levels it actually
+// crosses.
+
+struct TraceParams {
+    eye: vec4<f32>,
+    forward: vec4<f32>,
+    right: vec4<f32>,
+    up: vec4<f32>,
+    light: vec4<f32>,
+    // width, height, debug mode, max steps
+    resolution: vec4<u32>,
+    // tan(fov/2), aspect, epsilon, max distance
+    misc: vec4<f32>,
+    // atlas side in texels, atlas bricks per axis, level count, ring flag
+    atlas_info: vec4<u32>,
+    // 1 / Lipschitz scale factor, 0, 0, 0
+    step_scale: vec4<f32>,
+};
+
+struct LevelDesc {
+    // origin xyz, extent
+    origin_extent: vec4<f32>,
+    // cell size, voxel h, brick size, 0
+    cell: vec4<f32>,
+    // map z offset, level, grid, 0
+    info: vec4<u32>,
+};
+
+struct BrickMeta {
+    aabb_min: vec3<f32>,
+    scale: f32,
+    aabb_max: vec3<f32>,
+    flags: u32,
+};
+
+struct Hit {
+    hit: bool,
+    t: f32,
+    p: vec3<f32>,
+    normal: vec3<f32>,
+    steps: u32,
+    d: f32,
+    level: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: TraceParams;
+@group(0) @binding(1) var<storage, read> levels: array<LevelDesc>;
+@group(0) @binding(2) var brick_maps: texture_3d<u32>;
+@group(0) @binding(3) var atlas: texture_3d<f32>;
+@group(0) @binding(4) var<storage, read> brick_meta: array<BrickMeta>;
+@group(0) @binding(5) var output: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(6) var depth_hit: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(7) var normal_out: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(8) var counters_out: texture_storage_2d<rgba32uint, write>;
+
+const EMPTY: u32 = 0xffffffffu;
+
+fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {
+    let inv = vec3<f32>(1.0) / rd;
+    let t0 = (bmin - ro) * inv;
+    let t1 = (bmax - ro) * inv;
+    let tmin = min(t0, t1);
+    let tmax = max(t0, t1);
+    return vec2<f32>(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
+}
+
+fn load_atlas(c: vec3<i32>) -> f32 {
+    let limit = i32(params.atlas_info.x) - 1;
+    return textureLoad(atlas, clamp(c, vec3<i32>(0), vec3<i32>(limit)), 0).r;
+}
+
+/// World-space brick minimum for a level-local cell.
+fn brick_min(desc: LevelDesc, cell: vec3<u32>) -> vec3<f32> {
+    return desc.origin_extent.xyz + vec3<f32>(cell) * desc.cell.x;
+}
+
+/// Atlas position of a global slot: slots are level-major and dense.
+fn slot_origin(slot: u32) -> vec3<i32> {
+    let per_axis = i32(params.atlas_info.y);
+    let s = i32(slot);
+    return vec3<i32>(s % per_axis, (s / per_axis) % per_axis, s / (per_axis * per_axis)) * 8;
+}
+
+fn sample_brick(p: vec3<f32>, desc: LevelDesc, cell: vec3<u32>, slot: u32, scale: f32) -> f32 {
+    let h = desc.cell.y;
+    let local = clamp((p - brick_min(desc, cell)) / h, vec3<f32>(0.0), vec3<f32>(7.0));
+    let base = clamp(vec3<i32>(floor(local)), vec3<i32>(0), vec3<i32>(7));
+    let f = clamp(fract(local), vec3<f32>(0.0), vec3<f32>(1.0));
+    let base_atlas = slot_origin(slot);
+    let x0 = base.x;
+    let y0 = base.y;
+    let z0 = base.z;
+    let x1 = min(x0 + 1, 7);
+    let y1 = min(y0 + 1, 7);
+    let z1 = min(z0 + 1, 7);
+    let c000 = load_atlas(base_atlas + vec3<i32>(x0, y0, z0));
+    let c100 = load_atlas(base_atlas + vec3<i32>(x1, y0, z0));
+    let c010 = load_atlas(base_atlas + vec3<i32>(x0, y1, z0));
+    let c110 = load_atlas(base_atlas + vec3<i32>(x1, y1, z0));
+    let c001 = load_atlas(base_atlas + vec3<i32>(x0, y0, z1));
+    let c101 = load_atlas(base_atlas + vec3<i32>(x1, y0, z1));
+    let c011 = load_atlas(base_atlas + vec3<i32>(x0, y1, z1));
+    let c111 = load_atlas(base_atlas + vec3<i32>(x1, y1, z1));
+    let c00 = mix(c000, c100, f.x);
+    let c10 = mix(c010, c110, f.x);
+    let c01 = mix(c001, c101, f.x);
+    let c11 = mix(c011, c111, f.x);
+    let q = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+    return (q - 0.5) * scale;
+}
+
+/// Analytic gradient of the trilinear brick field (the lossy normal).
+fn normal_brick(p: vec3<f32>, desc: LevelDesc, cell: vec3<u32>, slot: u32) -> vec3<f32> {
+    let h = desc.cell.y;
+    let local = clamp((p - brick_min(desc, cell)) / h, vec3<f32>(0.0), vec3<f32>(7.0));
+    // Base 6 with f = 1 is the same sample as base 7 with f = 0, and keeps a
+    // full cell for the derivative at the upper brick face.
+    let base = clamp(vec3<i32>(floor(local)), vec3<i32>(0), vec3<i32>(6));
+    let f = clamp(local - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
+    let base_atlas = slot_origin(slot);
+    let x0 = base.x;
+    let y0 = base.y;
+    let z0 = base.z;
+    let c000 = load_atlas(base_atlas + vec3<i32>(x0, y0, z0));
+    let c100 = load_atlas(base_atlas + vec3<i32>(x0 + 1, y0, z0));
+    let c010 = load_atlas(base_atlas + vec3<i32>(x0, y0 + 1, z0));
+    let c110 = load_atlas(base_atlas + vec3<i32>(x0 + 1, y0 + 1, z0));
+    let c001 = load_atlas(base_atlas + vec3<i32>(x0, y0, z0 + 1));
+    let c101 = load_atlas(base_atlas + vec3<i32>(x0 + 1, y0, z0 + 1));
+    let c011 = load_atlas(base_atlas + vec3<i32>(x0, y0 + 1, z0 + 1));
+    let c111 = load_atlas(base_atlas + vec3<i32>(x0 + 1, y0 + 1, z0 + 1));
+    let dx = mix(
+        mix(c100 - c000, c110 - c010, f.y),
+        mix(c101 - c001, c111 - c011, f.y),
+        f.z,
+    ) / h;
+    let dy = mix(
+        mix(c010 - c000, c110 - c100, f.x),
+        mix(c011 - c001, c111 - c101, f.x),
+        f.z,
+    ) / h;
+    let dz = mix(
+        mix(c001 - c000, c101 - c100, f.x),
+        mix(c011 - c010, c111 - c110, f.x),
+        f.y,
+    ) / h;
+    let n = vec3<f32>(dx, dy, dz);
+    let len = length(n);
+    if (len > 1e-12) {
+        return n / len;
+    }
+    return vec3<f32>(0.0, 1.0, 0.0);
+}
+
+fn field_crossing(prev_t: f32, prev_d: f32, t: f32, d: f32, epsilon: f32) -> f32 {
+    if (prev_d > epsilon && d < epsilon && t > prev_t) {
+        let span = max(prev_d - d, 1e-12);
+        let f = clamp((prev_d - epsilon) / span, 0.0, 1.0);
+        return prev_t + (t - prev_t) * f;
+    }
+    return t;
+}
+
+/// Bounded field-only coverage scan for a grazing ray that never sees a sign
+/// change. This is the lossy mode's crack safety net (PLAN §5.5).
+fn scan_field_hit(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    lo: f32,
+    hi: f32,
+    step: f32,
+    desc: LevelDesc,
+    cell: vec3<u32>,
+    slot: u32,
+    scale: f32,
+    epsilon: f32,
+) -> f32 {
+    let span = max(hi - lo, 0.0);
+    let count = min(u32(max(ceil(span / max(step, 1e-6)), 1.0)), 64u);
+    var prev_t = lo;
+    var prev_d = sample_brick(ro + rd * lo, desc, cell, slot, scale);
+    if (prev_d < epsilon) {
+        return lo;
+    }
+    for (var i: u32 = 1u; i <= count; i = i + 1u) {
+        let t = lo + span * (f32(i) / f32(count));
+        let d = sample_brick(ro + rd * t, desc, cell, slot, scale);
+        if (d < epsilon) {
+            return field_crossing(prev_t, prev_d, t, d, epsilon);
+        }
+        prev_t = t;
+        prev_d = d;
+    }
+    return -1.0;
+}
+
+fn lossy_hit(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    t: f32,
+    steps: u32,
+    desc: LevelDesc,
+    cell: vec3<u32>,
+    slot: u32,
+    m: BrickMeta,
+) -> Hit {
+    let p = ro + rd * t;
+    return Hit(
+        true,
+        t,
+        p,
+        normal_brick(p, desc, cell, slot),
+        steps,
+        sample_brick(p, desc, cell, slot, m.scale),
+        desc.info.y,
+    );
+}
+
+fn miss(steps: u32) -> Hit {
+    return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), steps, 0.0, 0u);
+}
+
+fn march_brick(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    desc: LevelDesc,
+    cell: vec3<u32>,
+    slot: u32,
+    m: BrickMeta,
+    t_entry: f32,
+    t_exit: f32,
+    steps: ptr<function, u32>,
+    counters: ptr<function, vec4<u32>>,
+) -> Hit {
+    let h = desc.cell.y;
+    let epsilon = params.misc.z;
+    var t = max(t_entry, 0.0);
+    var prev_t = t;
+    var prev_d = sample_brick(ro + rd * t, desc, cell, slot, m.scale);
+    var min_grid_d = abs(prev_d);
+    for (var i: u32 = 0u; i < params.resolution.w; i = i + 1u) {
+        *steps = *steps + 1u;
+        if (t > t_exit) {
+            break;
+        }
+        let d = sample_brick(ro + rd * t, desc, cell, slot, m.scale);
+        min_grid_d = min(min_grid_d, abs(d));
+        if (d < epsilon) {
+            let ht = field_crossing(prev_t, prev_d, t, d, epsilon);
+            return lossy_hit(ro, rd, ht, *steps, desc, cell, slot, m);
+        }
+        prev_t = t;
+        prev_d = d;
+        let step = max(abs(d) * params.step_scale.x * 0.9, h * 0.25);
+        let next_t = min(t + step, t_exit);
+        if (next_t <= t) {
+            break;
+        }
+        t = next_t;
+    }
+
+    // A surface brick can have all-positive or all-negative grid samples when
+    // the R8 field under-resolves a grazing intersection. Scan the field over
+    // the same bounded interval before giving up on the brick.
+    if ((m.flags & 1u) != 0u && min_grid_d < h * 2.0) {
+        (*counters).w = (*counters).w + 1u;
+        let ht = scan_field_hit(
+            ro,
+            rd,
+            max(t_entry, 0.0),
+            min(t_exit, params.misc.w),
+            h * 0.5,
+            desc,
+            cell,
+            slot,
+            m.scale,
+            epsilon,
+        );
+        if (ht >= 0.0) {
+            return lossy_hit(ro, rd, ht, *steps, desc, cell, slot, m);
+        }
+    }
+    return miss(*steps);
+}
+
+/// March one level over the interval `[t_enter, t_exit]` with a DDA over its
+/// pointer grid (PLAN §5.6: start with the existing DDA, then measure a tree).
+fn trace_level(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    level_index: u32,
+    t_enter: f32,
+    t_exit: f32,
+    steps: ptr<function, u32>,
+    counters: ptr<function, vec4<u32>>,
+) -> Hit {
+    let desc = levels[level_index];
+    let grid = i32(desc.info.z);
+    let cell_size = desc.cell.x;
+    let bmin = desc.origin_extent.xyz;
+    let start = ro + rd * t_enter;
+    var cell = clamp(
+        vec3<i32>(floor((start - bmin) / cell_size)),
+        vec3<i32>(0),
+        vec3<i32>(grid - 1),
+    );
+    let step = select(vec3<i32>(1), vec3<i32>(-1), rd < vec3<f32>(0.0));
+    let safe = abs(rd) < vec3<f32>(1e-8);
+    let next_boundary = bmin + vec3<f32>(cell + max(step, vec3<i32>(0))) * cell_size;
+    var tmax = select((next_boundary - ro) / rd, vec3<f32>(1e30), safe);
+    let tdelta = select(abs(vec3<f32>(cell_size) / rd), vec3<f32>(1e30), safe);
+    var t = t_enter;
+
+    for (var i: u32 = 0u; i < 256u; i = i + 1u) {
+        if (t > t_exit) {
+            break;
+        }
+        if (cell.x < 0 || cell.y < 0 || cell.z < 0 ||
+            cell.x >= grid || cell.y >= grid || cell.z >= grid) {
+            break;
+        }
+        let map_z = i32(desc.info.x + u32(cell.z));
+        let slot = textureLoad(brick_maps, vec3<i32>(cell.x, cell.y, map_z), 0).r;
+        if (slot != EMPTY) {
+            let m = brick_meta[slot];
+            // The level grid is focus-relative but the baked metadata is in
+            // world coordinates. The brick AABB is exactly the cell box, so
+            // derive it from the level descriptor instead of mixing frames.
+            let cell_min = brick_min(desc, vec3<u32>(cell));
+            let bb = intersect_aabb(ro, rd, cell_min, cell_min + vec3<f32>(desc.cell.z));
+            if (bb.x <= bb.y && bb.y >= 0.0) {
+                let bt = max(bb.x, 0.0);
+                let be = min(bb.y, t_exit);
+                if (bt <= be) {
+                    (*counters).x = (*counters).x + 1u;
+                    let hit = march_brick(
+                        ro,
+                        rd,
+                        desc,
+                        vec3<u32>(cell),
+                        slot,
+                        m,
+                        bt,
+                        be,
+                        steps,
+                        counters,
+                    );
+                    if (hit.hit) {
+                        return hit;
+                    }
+                }
+            }
+        }
+
+        if (tmax.x < tmax.y && tmax.x < tmax.z) {
+            cell.x = cell.x + step.x;
+            t = tmax.x;
+            tmax.x = tmax.x + tdelta.x;
+        } else if (tmax.y < tmax.z) {
+            cell.y = cell.y + step.y;
+            t = tmax.y;
+            tmax.y = tmax.y + tdelta.y;
+        } else {
+            cell.z = cell.z + step.z;
+            t = tmax.z;
+            tmax.z = tmax.z + tdelta.z;
+        }
+    }
+    return miss(*steps);
+}
+
+fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hit {
+    let max_distance = params.misc.w;
+    let level_count = params.atlas_info.z;
+    var steps: u32 = 0u;
+    for (var level: u32 = 0u; level < level_count; level = level + 1u) {
+        let desc = levels[level];
+        let bmin = desc.origin_extent.xyz;
+        let bmax = bmin + vec3<f32>(desc.origin_extent.w);
+        let ab = intersect_aabb(ro, rd, bmin, bmax);
+        let t_enter = max(ab.x, 0.0);
+        let t_exit = min(ab.y, max_distance);
+        if (t_enter > t_exit) {
+            continue;
+        }
+
+        // Always clip to the owned shell, even when every level was planned
+        // as a full nested grid. A coarse duplicate reached only where the
+        // fine level misses is exactly where a coarse false surface shows up
+        // (a 64 m brick over a 60 m tower becomes a wall in the sky), so the
+        // centre belongs to the fine levels in every mode. Full nested stays a
+        // planning/memory experiment, not a different image.
+        var inner_enter = t_enter;
+        var inner_exit = t_exit;
+        var split = false;
+        if (level > 0u) {
+            let finer = levels[level - 1u];
+            let fmin = finer.origin_extent.xyz;
+            let fmax = fmin + vec3<f32>(finer.origin_extent.w);
+            let ib = intersect_aabb(ro, rd, fmin, fmax);
+            if (ib.x <= ib.y && ib.y >= 0.0) {
+                inner_enter = max(ib.x, 0.0);
+                inner_exit = min(ib.y, max_distance);
+                split = inner_exit > t_enter && inner_enter < t_exit;
+            }
+        }
+
+        (*counters).z = (*counters).z + 1u;
+        if (!split) {
+            let hit = trace_level(ro, rd, level, t_enter, t_exit, &steps, counters);
+            if (hit.hit) {
+                return hit;
+            }
+            continue;
+        }
+
+        // The ray crosses the fine cube: the shell before it, then the shell
+        // after it.
+        if (t_enter < inner_enter) {
+            let hit = trace_level(ro, rd, level, t_enter, min(inner_enter, t_exit), &steps, counters);
+            if (hit.hit) {
+                return hit;
+            }
+        }
+        if (inner_exit < t_exit) {
+            let hit = trace_level(ro, rd, level, max(inner_exit, t_enter), t_exit, &steps, counters);
+            if (hit.hit) {
+                return hit;
+            }
+        }
+    }
+    return miss(steps);
+}
+
+fn shade(normal: vec3<f32>) -> vec3<f32> {
+    let ndl = max(dot(normal, params.light.xyz), 0.0);
+    let base = vec3<f32>(0.78, 0.73, 0.64);
+    let ambient = vec3<f32>(0.10, 0.12, 0.16);
+    let sky = vec3<f32>(0.16, 0.20, 0.28) * (0.5 + 0.5 * normal.y);
+    return base * (0.18 + 0.82 * ndl) + ambient + sky * 0.35;
+}
+
+fn background(dir: vec3<f32>) -> vec3<f32> {
+    let t = clamp(0.5 * (dir.y + 1.0), 0.0, 1.0);
+    return mix(vec3<f32>(0.03, 0.04, 0.07), vec3<f32>(0.30, 0.40, 0.55), t);
+}
+
+fn gamma(c: vec3<f32>) -> vec3<f32> {
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+}
+
+/// Debug colour by level: bit-pattern primaries so neighbouring levels are
+/// unmistakable rather than a subtle gradient.
+fn level_color(level: u32) -> vec3<f32> {
+    // Eight levels fit the RGB bit pattern; the ninth (4096 m) gets orange so
+    // it cannot alias level 0's dark grey.
+    if (level == 8u) {
+        return vec3<f32>(1.0, 0.5, 0.0);
+    }
+    let bits = vec3<f32>(
+        f32(level & 1u),
+        f32((level >> 1u) & 1u),
+        f32((level >> 2u) & 1u),
+    );
+    return 0.15 + 0.85 * bits;
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let res = params.resolution.xy;
+    if (gid.x >= res.x || gid.y >= res.y) {
+        return;
+    }
+    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(res);
+    let tan_half = params.misc.x;
+    let aspect = params.misc.y;
+    let dir = normalize(
+        params.forward.xyz
+            + params.right.xyz * ((uv.x * 2.0 - 1.0) * tan_half * aspect)
+            + params.up.xyz * ((1.0 - uv.y * 2.0) * tan_half),
+    );
+    var counters = vec4<u32>(0u, 0u, 0u, 0u);
+    let hit = trace(params.eye.xyz, dir, &counters);
+    let debug = params.resolution.z;
+    var color = background(dir);
+    if (hit.hit) {
+        if (debug == 0u) {
+            color = shade(hit.normal);
+        } else if (debug == 1u) {
+            let x = clamp(hit.t / params.misc.w, 0.0, 1.0);
+            color = vec3<f32>(x, x, x);
+        } else if (debug == 2u) {
+            color = hit.normal * 0.5 + vec3<f32>(0.5);
+        } else if (debug == 3u) {
+            let x = f32(hit.steps) / max(f32(params.resolution.w), 1.0);
+            color = vec3<f32>(x, 1.0 - x, 0.2);
+        } else if (debug == 4u) {
+            color = vec3<f32>(1.0);
+        } else if (debug == 5u) {
+            color = vec3<f32>(abs(hit.d) / max(params.misc.z, 1e-8));
+        } else {
+            color = level_color(hit.level) * (0.35 + 0.65 * max(hit.normal.y, 0.0));
+        }
+    } else if (debug == 4u || debug == 6u) {
+        color = vec3<f32>(0.0);
+    }
+    let hit_flag = select(0.0, 1.0, hit.hit);
+    textureStore(
+        depth_hit,
+        vec2<i32>(gid.xy),
+        vec4<f32>(select(-1.0, hit.t, hit.hit), hit_flag, f32(hit.steps), hit.d),
+    );
+    textureStore(normal_out, vec2<i32>(gid.xy), vec4<f32>(hit.normal * hit_flag, 0.0));
+    textureStore(counters_out, vec2<i32>(gid.xy), counters);
+    textureStore(output, vec2<i32>(gid.xy), vec4<f32>(gamma(color), 1.0));
+}

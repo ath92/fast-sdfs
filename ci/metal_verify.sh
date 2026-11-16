@@ -16,6 +16,9 @@ cargo test --workspace -- --nocapture
 echo "== Metal golden baseline =="
 cargo run -p sdf-gpu --example golden_baseline -- check
 
+echo "== clipmap no-holes gate (2 km, six poses, 160x90) =="
+cargo run -p sdf-gpu --release --example clipmap_no_holes -- 160 90
+
 echo "== Metal performance baseline =="
 cargo run -p sdf-gpu --example golden_perf -- check
 

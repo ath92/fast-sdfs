@@ -6,9 +6,10 @@ struct BakeParams {
     grid_extent: vec4<f32>,
     // grid, slot count, output register, atlas width
     grid_info: vec4<u32>,
-    // bake source: 0 = pruned tapes, 1 = active edit lists, 2 = global tape, 0, 0
     // bake source: 0 = pruned tapes, 1 = active edit lists, 2 = global tape;
-    // then the first slot to bake, for dirty-region updates.
+    // then [first slot, end slot) for the dispatch. The end is separate from
+    // grid_info.y because a clipmap bakes one level at a time while the active
+    // edit ranges stay global.
     bake_info: vec4<u32>,
 };
 
@@ -47,13 +48,15 @@ fn main(
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let slot = params.bake_info.y + wid.x + wid.y * 65535u;
-    if (slot >= params.grid_info.y) {
+    if (slot >= params.bake_info.z) {
         return;
     }
 
     let grid = params.grid_info.x;
     let atlas_width = params.grid_info.w;
-    let cell = brick_cells[slot];
+    // A clipmap binds only this level's cells and bakes a global slot range, so
+    // the local cell index is relative to the dispatch's first slot.
+    let cell = brick_cells[slot - params.bake_info.y];
     let cc = cell_coords(cell, grid);
     let cell_size = params.grid_extent.x / f32(grid);
     let h = cell_size / 7.0;

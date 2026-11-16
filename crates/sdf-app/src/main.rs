@@ -461,7 +461,12 @@ impl State {
         let backend = std::env::var("SDF_BACKEND")
             .ok()
             .and_then(|name| backend_from_env(&name))
-            .unwrap_or(Backend::Brickmap);
+            .unwrap_or(if scene_id == SceneId::LargeWorld {
+                // The product path for the 2 km world is the multi-level clipmap.
+                Backend::Clipmap
+            } else {
+                Backend::Brickmap
+            });
         let brickmap_mode = std::env::var("SDF_BRICKMAP_MODE")
             .ok()
             .and_then(|name| BrickmapRenderMode::from_name(&name))
@@ -744,6 +749,7 @@ impl State {
                 dense_grid: self.dense_grid,
                 brickmap_mode: self.brickmap_mode,
                 brickmap_domain: domain,
+                clipmap_focus: self.camera.eye(),
             },
         ) {
             Ok(renderer) => {
@@ -755,8 +761,25 @@ impl State {
                     renderer.texture_view(),
                     wgpu::FilterMode::Linear,
                 ));
-                self.status = match domain {
-                    Some(domain) => format!(
+                let clipmap = if self.backend == Backend::Clipmap {
+                    Some((
+                        renderer.details(),
+                        renderer.clipmap_focus().unwrap_or(self.camera.eye()),
+                    ))
+                } else {
+                    None
+                };
+                self.status = match (domain, clipmap) {
+                    (_, Some((details, focus))) => format!(
+                        "{} · {} · focus ({:.0}, {:.0}, {:.0}) · built in {:.0} ms",
+                        details,
+                        self.output.label(),
+                        focus.x,
+                        focus.y,
+                        focus.z,
+                        renderer.build_ms(),
+                    ),
+                    (Some(domain), None) => format!(
                         "{} · {} built in {:.0} ms · {:.0} m crop at ({:.0}, {:.0}, {:.0})",
                         renderer.backend().label(),
                         self.output.label(),
@@ -766,7 +789,7 @@ impl State {
                         domain.origin().y,
                         domain.origin().z,
                     ),
-                    None => format!(
+                    (None, None) => format!(
                         "{} · {} built in {:.0} ms",
                         renderer.backend().label(),
                         self.output.label(),
@@ -793,12 +816,19 @@ impl State {
             return;
         };
         let (width, height) = self.output.dims();
+        // The clipmap covers ±2048 m and its lossy crossings only need a
+        // millimetre; the compact scenes keep the tighter exact-path epsilon.
+        let (epsilon, max_distance) = if self.backend == Backend::Clipmap {
+            (1e-3, 2100.0)
+        } else {
+            (1e-4, 1000.0)
+        };
         let settings = RenderSettings {
             width: width as usize,
             height: height as usize,
             max_steps: 256,
-            epsilon: 1e-4,
-            max_distance: 1000.0,
+            epsilon,
+            max_distance,
         };
         let started = Instant::now();
         let result = renderer.render(&self.camera.to_camera(), &settings, self.debug);
@@ -856,7 +886,7 @@ impl State {
                         }
                     });
 
-                if self.scene_id == SceneId::LargeWorld {
+                if self.scene_id == SceneId::LargeWorld && self.backend == Backend::Brickmap {
                     ui.separator();
                     ui.label("Crop");
                     let mut extent = self.world_crop;
@@ -875,6 +905,19 @@ impl State {
                     if ui
                         .button("Rebake")
                         .on_hover_text("Rebake the crop around the camera (B)")
+                        .clicked()
+                    {
+                        self.needs_rebuild = true;
+                    }
+                }
+
+                if self.backend == Backend::Clipmap {
+                    ui.separator();
+                    if ui
+                        .button("Recenter")
+                        .on_hover_text(
+                            "Rebuild the clipmap around the camera (B); Phase 7 makes this incremental",
+                        )
                         .clicked()
                     {
                         self.needs_rebuild = true;
@@ -1161,6 +1204,35 @@ impl State {
                     self.tape.register_count()
                 ));
                 ui.monospace(details);
+                if let Some(stats) = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|renderer| renderer.clipmap_stats())
+                {
+                    ui.separator();
+                    ui.monospace(format!(
+                        "clipmap occupancy {:.1}% · {} / {} slots · {} levels",
+                        stats.occupancy() * 100.0,
+                        stats.total_slots,
+                        stats.atlas_capacity,
+                        stats.levels
+                    ));
+                    ui.add(
+                        egui::ProgressBar::new(stats.occupancy() as f32)
+                            .desired_width(260.0)
+                            .text(format!("atlas {:.1}%", stats.occupancy() * 100.0)),
+                    );
+                    let mut row = String::new();
+                    for (level, slots) in stats.level_slots.iter().enumerate() {
+                        row.push_str(&format!("L{level} {slots:>6}  "));
+                        if level % 3 == 2 {
+                            ui.monospace(std::mem::take(&mut row));
+                        }
+                    }
+                    if !row.is_empty() {
+                        ui.monospace(row);
+                    }
+                }
                 ui.monospace(format!(
                     "eye  {:.2} {:.2} {:.2} · d {:.2}",
                     eye.x, eye.y, eye.z, self.camera.distance
@@ -1495,6 +1567,7 @@ fn backend_from_env(name: &str) -> Option<Backend> {
     match name {
         "teacher" | "gpu" => Some(Backend::Teacher),
         "brickmap" | "brick" => Some(Backend::Brickmap),
+        "clipmap" | "clip" => Some(Backend::Clipmap),
         "dense" => Some(Backend::Dense),
         _ => None,
     }
