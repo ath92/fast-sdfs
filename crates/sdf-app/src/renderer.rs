@@ -232,6 +232,26 @@ impl Renderer {
     }
 
     /// One-line acceleration-structure summary for the HUD.
+    /// Ray distance at an output pixel, for picking an edit position.
+    ///
+    /// Reads the G-buffer the last render produced; `None` means the pixel
+    /// missed or the backend has no readback.
+    pub fn depth_at(&self, x: usize, y: usize) -> Option<f32> {
+        let gbuffer = match &self.kind {
+            Kind::Brickmap(renderer) => renderer.read_frame().ok()?.gbuffer,
+            Kind::Dense(renderer) => renderer.read_frame().ok()?.gbuffer,
+            Kind::Teacher(teacher) => teacher.read_gbuffer().ok()?,
+        };
+        if x >= gbuffer.width || y >= gbuffer.height {
+            return None;
+        }
+        let index = y * gbuffer.width + x;
+        if gbuffer.hit.get(index).copied().unwrap_or(0) == 0 {
+            return None;
+        }
+        gbuffer.depth.get(index).copied().filter(|d| *d > 0.0)
+    }
+
     pub fn details(&self) -> String {
         match &self.kind {
             Kind::Teacher(_) => "no acceleration · exact tape".to_string(),

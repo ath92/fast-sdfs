@@ -25,7 +25,7 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
 - **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit.
 - **Twenty-four golden scenes** used by CPU/GPU parity tests.
-- **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/brickmap/dense backends, A/B exact vs lossy brickmap (starts lossy), and read live frame times.
+- **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/brickmap/dense backends, A/B exact vs lossy brickmap (starts lossy), read live frame times, and **edit the world in place**: click a surface to add or cut a sphere, with undo and clear.
 - **Portability guardrails**: wasm32 check for the core, naga WGSL validation, native-API scan; not a verification tier.
 
 ## Try it
@@ -66,6 +66,9 @@ SDF_SCENE=large_world cargo run --release -p sdf-app
 #   selects a committed camera pose; SDF_WORLD_CROP sets the crop headlessly.
 
 # Interactive viewer (scene/backend/resolution pickers, orbit + WASD camera)
+#   Edit menu: Add sphere / Cut sphere. Click a surface to place a sphere
+#   (radius in the "r" field), Z or "Undo edit" to remove the last one.
+#   SDF_EDITS="add:x,y,z,r;cut:x,y,z,r" scripts edits for captures.
 cargo run -p sdf-app --release
 
 # Dense-grid v0 render (teacher comparison remains the default)
