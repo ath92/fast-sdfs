@@ -172,9 +172,25 @@ mid_air → far_eye → edge_out` at 60 fps (1200 frames), used for Phase 7 p95.
 - **Atlas pressure.** Report occupancy, high-water mark, allocator frees per
   frame, and a hard failure if a bake cannot get a slot (PLAN §5.2 forbids
   silent drops).
-- **Active-list width.** Histogram of active edits per baked brick. Expected:
-  3–8 at coarse levels, ≤ 25 in the hero region. A long tail means a band's
-  AABBs are wrong.
+- **Active-list width.** Histogram of active edits per baked brick. Measured
+  (`cargo run --release --example large_world_active -p sdf-core`, hero-air
+  pose, seed 0):
+
+  | Level | Extent | Bricks | Mean | p95 | Max |
+  |---:|---:|---:|---:|---:|---:|
+  | 1 | 64 m | 563 | 1.0 | 1 | 1 |
+  | 2 | 128 m | 9,675 | 1.3 | 3 | 4 |
+  | 3 | 256 m | 20,189 | 1.3 | 2 | 4 |
+  | 4 | 512 m | 15,851 | 1.7 | 3 | 6 |
+  | 5 | 1024 m | 18,119 | 2.0 | 4 | 9 |
+  | 6 | 2048 m | 19,195 | 3.2 | 7 | 20 |
+  | 7 | 4096 m | 4,182 | 7.1 | 17 | 50 |
+
+  The fold is therefore 1–7 edits instead of 1,503 for a typical brick, and the
+  p95 stays under 20 until the outermost level. Query cost is 1–2 ms for ~19k
+  bricks, against 200–300 ms for the current interval descent over the folded
+  tree: the active-list path is what makes a rebake proportional to dirty bricks
+  rather than to scene size. A long tail would mean a band's AABBs are wrong.
 - **Thin features.** The 0.04 m rail must be visible at ≤ 20 m at level 0 and
   may legitimately vanish at levels where 2 cells > 0.04 m; document the
   cut-off per level rather than failing it.

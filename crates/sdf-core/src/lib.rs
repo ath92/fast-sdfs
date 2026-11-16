@@ -15,6 +15,7 @@ pub mod atlas;
 pub mod bench;
 pub mod brickmap;
 pub mod edit;
+pub mod edit_index;
 pub mod error;
 pub mod examples;
 pub mod gbuffer;
@@ -39,6 +40,7 @@ pub use brickmap::{
     plan_bricks_in_domain, plan_bricks_only, prune_value_exact,
 };
 pub use edit::{Edit, EditError, EditId, EditList, EditOp};
+pub use edit_index::{EditIndex, EditIndexStats, EditNode};
 pub use error::{CompileError, SceneError, TapeError};
 pub use examples::{example_scenes, menger_mod};
 pub use gbuffer::GBuffer;
