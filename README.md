@@ -6,7 +6,7 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 
 ![Viewer on the 2 km clipmap](artifacts/clipmap_viewer.png)
 
-*The viewer on the clipmap backend: eight levels, 92,080 bricks, 35 % atlas occupancy, 66 fps at 1280×720 in this capture. The 1080p60 target is Phase 9.*
+*The viewer on the clipmap backend: eight levels, 92,149 bricks, 35.2 % atlas occupancy, 56.6 fps at 1280×720 in this capture. The 1080p60 target is Phase 9.*
 
 ## What works
 
