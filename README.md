@@ -1,10 +1,12 @@
-# Fast SDF / CSG renderer — Phase 0 + 1
+# Fast dynamic-SDF game renderer — field-only brickmaps + clipmap LOD
 
-A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU teacher** built on a WGSL tape interpreter. The fast brickmap renderer is Phase 3+; this slice exists so it has something trustworthy to compare against.
+A portable CSG signed-distance-field core, a field-only brickmap renderer, and a **GPU teacher** retained as an optional oracle. The project is moving to a game-world renderer: **1080p60**, **~2.5 km draw distance**, **dynamic SDF edits**, **lossy field-based rendering**, and **multi-level clipmap LOD**. The current repository is the single-cascade baseline for that work.
+
+> **Direction change (2026-11-16):** [`PLAN.md`](PLAN.md) has been rewritten around the Turitzin-video architecture. Exact refinement, teacher parity, and modeling-grade precision are no longer product goals. The teacher, dense grid, and exact brickmap mode stay available as optional debug/oracle paths; the product path is field-only. The viewer already starts in lossy mode.
 
 ![GPU teacher app](artifacts/app_gpu_snapshot.png)
 
-*Documentation-only UI snapshot of the interactive viewer. The renderer is the GPU teacher at 1280×720 on the `smooth_blob` golden scene; the UI is captured through an offscreen wgpu readback, not OS screen recording.*
+*Documentation-only UI snapshot of the interactive viewer from the teacher-era baseline. The viewer now starts on the lossy brickmap; the plan's target is a 2.5 km clipmap world at 60 fps.*
 
 ## What works
 
@@ -12,6 +14,7 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 - **SSA tape compiler** with register reuse and a validating f64 evaluator.
 - **Dense-grid v0** (`sdf-gpu`): 3D R32F bake, trilinear traversal, and optional exact tape refine.
 - **Brickmap** (`sdf-gpu`): exact tape refinement (library/CLI default) or a **field-only lossy mode** that renders straight from the interpolated R8 brick distances, following the Turitzin video. The viewer starts in lossy mode; press **M** to compare with exact.
+- **New product path:** field-only brickmap rendering with multi-level clipmap LOD, shared atlas, dynamic edits, and a 1080p60 / ~2.5 km target. The teacher, dense grid, and exact brickmap are optional debug/oracle paths, not correctness gates. See [`PLAN.md`](PLAN.md).
 - **G-buffer + metrics harness**: one-pass hit/depth/normal capture plus PSNR, SSIM, hit IoU, depth/normal percentiles, deterministic baselines, and a performance HUD.
 - **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
@@ -148,6 +151,8 @@ Top-left: depth. Top-right: normals. Bottom-left: step count. Bottom-right: hit/
 
 ## Parity and performance
 
+> **Legacy oracle measurements.** The numbers below are the single-cascade/teacher baseline. Under the new plan they are advisory oracle checks, not product gates. The product gates are 1080p60, update consistency, memory, and visual review; see [`PLAN.md`](PLAN.md) §9.
+
 Verification runs on the reference Apple Silicon/Metal Mac. There is no CPU-only or software-rasterizer verification pipeline; the f64 CPU renderer is an oracle for pointwise checks, not a separate tier.
 
 - Metal GPU vs CPU oracle at 160×120: **mean absolute difference 0.00/255** on all twenty-four golden scenes (same algorithm, f32 GPU vs f64 CPU, gamma-encoded RGBA8 output).
@@ -204,13 +209,15 @@ The scene list is discovered from `sdf-cli --list-scenes`; new golden scenes are
 
 ### Verification resolution policy
 
+> **New-plan policy:** the acceptance path is the 1080p60 / 2.5 km benchmark, update-consistency tests, and visual review. Exact/teacher comparisons below are legacy oracle checks.
+
 - **Fast Metal parity:** 160×120. This is only a cheap teacher-equivalence check on Metal.
 - **Default verification:** 1280×720.
 - **Release/visual verification:** 1920×1080, with scene-specific camera framing where it matters.
 - **CPU oracle:** pointwise samples for debugging; the Metal GPU teacher is the high-res reference.
 - The student will be compared against the GPU teacher at the same resolution and camera; no UI and no thumbnails in the metric path.
 
-Material IDs / a material tape are **not** implemented in Phase 1; they are deferred to Phase 7, where lighting and material parity are the focus. The current teacher uses a single clay material.
+Material IDs / a material tape are **not** implemented in the baseline; they are deferred to the game-presentation phase (Phase 10). The current teacher uses a single clay material.
 
 ## Interactive viewer
 
@@ -399,17 +406,21 @@ Twenty-four scenes in `sdf-core/src/golden.rs`; all validate, compile, and rende
 
 ## Phase status
 
+The plan reset is in [`PLAN.md`](PLAN.md) v2. Phases 0–4 are the existing baseline; Phases 5–10 are the new direction.
+
 | Phase | Status |
 |---|---|
 | 0 — core, CPU reference, app shell | ✅ |
-| 1 — GPU teacher, debug views, 24 golden scenes, parity | ✅ (material IDs deferred to Phase 7) |
+| 1 — GPU teacher, debug views, 24 golden scenes, oracle parity | ✅ (now optional oracle) |
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
-| 3 — dense grid v0 | ✅ |
-| 4 — brickmap core | ✅ pruned-tape bake+trace, interval planner, contract tests, parity 49.8–81.9 dB; union-seam normal polish deferred |
-| 5 — incremental updates | pending |
-| 6 — complex CSG scaling | pending |
-| 7 — lighting/materials/shadows/AO parity | pending |
-| 8 — optimization/platform | pending |
+| 3 — dense grid v0 | ✅ (now optional small-scene oracle) |
+| 4 — single-cascade brickmap + field-only lossy mode | ✅ baseline |
+| 5 — world-scale foundation: explicit domains, shared atlas, edit BVH, active lists | pending |
+| 6 — multi-level clipmap LOD core | pending |
+| 7 — camera-following streaming/recenter | pending |
+| 8 — dynamic edits at 60 fps | pending |
+| 9 — 1080p60 / 2.5 km acceptance and tuning | pending |
+| 10 — game presentation (materials/shadows/AA; physics separate) | later |
 
 ## Sandbox note
 
@@ -425,7 +436,7 @@ For this sandbox:
 CARGO_HOME="$PWD/.cargo-home" CARGO_NET_OFFLINE=true cargo test --workspace
 ```
 
-## Phase 3 — dense grid v0: complete
+## Phase 3 — dense grid v0: complete (oracle baseline)
 
 Core: 3D R32F bake, trilinear traversal, optional exact tape refine, CPU readback, a 1k-primitive benchmark scene, and a `--backend dense --grid <n>` CLI path.
 
@@ -460,7 +471,9 @@ Full sweep data: [`harness/perf/dense_v0.json`](harness/perf/dense_v0.json). Qua
 
 **Menger seam experiment:** `menger_cut` is the same level-2 pattern built as one large cube minus overshooting removed cells, instead of a union of 400 surviving cubes. It renders cleanly in both the teacher and brickmap; the union `menger2` scene still shows a faint 9×9 crease. This isolates the residual crease to the union-of-cubes SDF seam rather than the brickmap traversal.
 
-## Phase 4 — brickmap core (complete)
+## Phase 4 — single-cascade brickmap (baseline, complete)
+
+> This section documents the single-cascade implementation that the new clipmap plan builds on. Exact refinement and teacher parity are retained as optional oracles; the product path is field-only. See [`PLAN.md`](PLAN.md).
 
 Implemented: 8³ bricks / 7³ cells, a 512³ R8 atlas staged through a 128 MiB buffer, compact brick slots, a hierarchical interval-descent planner, per-brick **value-exact pruned tapes** (deduplicated, used by both the bake and the exact refinement), exact tape refinement, the `--backend brickmap` CLI path, golden-scene parity tests, trace counters, and teacher-vs-brickmap review pairs.
 

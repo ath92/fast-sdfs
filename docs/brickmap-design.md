@@ -1,10 +1,14 @@
 # Brickmap design — Phase 4
 
-**Status:** proposed, 2026-11-14  
-**Scope:** single-cascade sparse brickmap for the Phase 4 renderer  
+**Status:** proposed, 2026-11-14
+
+**Scope:** single-cascade sparse brickmap for the Phase 4 renderer
+
 **Baseline:** dense v0 in [`crates/sdf-gpu/src/dense.rs`](../crates/sdf-gpu/src/dense.rs)
 
-This document turns the Phase 4 outline in [`PLAN.md`](../PLAN.md#L929-L934) into an implementation-ready design. It covers the chosen data layout, memory budget, build path, traversal, exact refinement, failure behaviour, and acceptance tests.
+**Plan note:** this is the single-cascade baseline. The new game-world direction adds multi-level clipmaps, a shared atlas, active edit lists, and incremental updates; see [`PLAN.md`](../PLAN.md).
+
+This document turns the Phase 4 outline in [`PLAN.md`](../PLAN.md) into an implementation-ready design. It covers the chosen data layout, memory budget, build path, traversal, exact refinement, failure behaviour, and acceptance tests.
 
 ## 0. Decision summary
 
@@ -768,10 +772,11 @@ These are intentionally left open until profiling or a spike answers them:
 
 ## 15. References in this repo
 
-- Phase 4 plan: [`PLAN.md`](../PLAN.md#L929-L934)
-- Brickmap details: [`PLAN.md`](../PLAN.md#L511-L570)
-- Traversal/refine: [`PLAN.md`](../PLAN.md#L572-L620)
-- Thin features: [`PLAN.md`](../PLAN.md#L623-L655)
+- Plan v2 (game-world/clipmap direction): [`PLAN.md`](../PLAN.md)
+- Brickmap and shared atlas: [`PLAN.md`](../PLAN.md#5-brickmap-and-shared-atlas)
+- Field-only traversal: [`PLAN.md`](../PLAN.md#55-traversal-inside-a-brick)
+- Thin features: [`PLAN.md`](../PLAN.md#45-thin-features)
+- Clipmap LOD: [`PLAN.md`](../PLAN.md#6-multi-level-clipmap-lod)
 - Dense baseline implementation: [`crates/sdf-gpu/src/dense.rs`](../crates/sdf-gpu/src/dense.rs)
 - Dense shaders: [`dense_bake.wgsl`](../crates/sdf-gpu/src/dense_bake.wgsl), [`dense_trace.wgsl`](../crates/sdf-gpu/src/dense_trace.wgsl)
 - Shared tape interpreter: [`tape_eval.wgsl`](../crates/sdf-gpu/src/tape_eval.wgsl)
