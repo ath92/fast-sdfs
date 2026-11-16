@@ -827,7 +827,7 @@ reused cell/instruction buffers and copies one 8³ region per brick, and the
 viewer streams by default (`B` is still a full rebuild). A 60k-brick entering
 cap is the fast-flight fallback: the published stack stays up instead of
 starting an update that cannot publish. The 1200-frame 1080p flythrough measures
-p50 11.4 ms / p95 15.2 ms / p99 27.7 ms; a slowed 4800-frame run does 141
+p50 11.4 ms / p95 16.5 ms / p99 38.3 ms; a slowed 4800-frame run does 167
 recenters. The absolute 60 fps target remains Phase 9. Exit tests: core
 recenter-equivalence against a fresh plan, GPU streamed-vs-fresh IoU/depth, and
 far-camera no-holes against the teacher. Design, limits, and reproduce commands:

@@ -275,6 +275,13 @@ impl Renderer {
         }
     }
 
+    /// Change the live stream's entering-band cap.
+    pub fn set_stream_max_edge(&mut self, max_edge: usize) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_stream_max_edge(max_edge);
+        }
+    }
+
     /// Radius the clipmap can still cover from its published focus.
     pub fn clipmap_draw_distance(&self) -> Option<f64> {
         match &self.kind {

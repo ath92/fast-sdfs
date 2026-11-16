@@ -248,6 +248,16 @@ impl ApplicationHandler for App {
                     },
                     state.last_ms,
                 );
+                if let Some((stream, pending)) = state
+                    .renderer
+                    .as_ref()
+                    .and_then(|renderer| renderer.clipmap_stream_stats())
+                {
+                    println!(
+                        "stream: {} recenters · {} baked · {} retired · {pending} pending · {} skipped",
+                        stream.updates, stream.baked, stream.retired, stream.skipped
+                    );
+                }
                 event_loop.exit();
                 return;
             }
@@ -321,6 +331,14 @@ struct State {
     clipmap_streaming: bool,
     /// Edge bricks a streaming frame may plan and bake.
     stream_budget: usize,
+    /// Metres per second for WASD flight; `None` scales with orbit distance.
+    fly_speed: Option<f64>,
+    /// Entering-band cap for the streaming update.
+    stream_max_edge: usize,
+    /// Last skipped-recenter count seen, for the "fast flight" status.
+    last_stream_skipped: u64,
+    /// Headless validation autopilot: metres per second along the view.
+    autopilot: Option<f64>,
     renderer: Option<Renderer>,
     texture_id: Option<egui::TextureId>,
     /// Texture ids freed after the current frame's egui pass is submitted.
@@ -485,7 +503,27 @@ impl State {
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|budget| *budget > 0)
-            .unwrap_or(2048);
+            .unwrap_or(8192);
+        // The world is 2 km across; the old distance-scaled fly speed crossed
+        // it at ~63 m/s, far faster than the edge bake can follow.
+        let fly_speed = std::env::var("SDF_FLY_SPEED")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|speed| *speed > 0.0)
+            .or(if scene_id == SceneId::LargeWorld {
+                Some(8.0)
+            } else {
+                None
+            });
+        let autopilot = std::env::var("SDF_AUTOPILOT")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|speed| *speed > 0.0);
+        let stream_max_edge = std::env::var("SDF_STREAM_MAX_EDGE")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|edge| *edge > 0)
+            .unwrap_or(60_000);
 
         let mut state = Self {
             window,
@@ -518,6 +556,10 @@ impl State {
             world_domain: None,
             clipmap_streaming,
             stream_budget,
+            fly_speed,
+            stream_max_edge,
+            last_stream_skipped: 0,
+            autopilot,
             renderer: None,
             texture_id: None,
             retired_textures: Vec::new(),
@@ -770,7 +812,9 @@ impl State {
                 clipmap_streaming: self.clipmap_streaming,
             },
         ) {
-            Ok(renderer) => {
+            Ok(mut renderer) => {
+                renderer.set_stream_max_edge(self.stream_max_edge);
+                self.last_stream_skipped = 0;
                 if let Some(old) = self.texture_id.take() {
                     self.retired_textures.push(old);
                 }
@@ -1121,7 +1165,7 @@ impl State {
                 );
 
                 let dt = ctx.input(|i| i.stable_dt as f64).clamp(1.0 / 240.0, 0.1);
-                if camera::apply_input(&mut self.camera, ctx, &response, dt) {
+                if camera::apply_input(&mut self.camera, ctx, &response, dt, self.fly_speed) {
                     self.camera_dirty = true;
                     self.maybe_recenter_world();
                 }
@@ -1256,8 +1300,8 @@ impl State {
                         .and_then(|renderer| renderer.clipmap_stream_stats())
                     {
                         ui.monospace(format!(
-                            "stream  {} recenters · {} baked · {} retired · {pending} pending",
-                            stream.updates, stream.baked, stream.retired
+                            "stream  {} recenters · {} baked · {} retired · {pending} pending · {} skipped",
+                            stream.updates, stream.baked, stream.retired, stream.skipped
                         ));
                     }
                 }
@@ -1428,6 +1472,10 @@ impl State {
         let egui_ctx = self.egui_ctx.clone();
         let full_output = egui_ctx.run(raw_input, |ctx| self.ui(ctx));
 
+        if let Some(speed) = self.autopilot {
+            self.camera.translate(speed / 60.0, 0.0, 0.0);
+            self.camera_dirty = true;
+        }
         if self.backend == Backend::Clipmap {
             // Safety net: if the camera outruns the published stack, rebuild
             // around it rather than rendering past the stack's draw distance.
@@ -1462,6 +1510,13 @@ impl State {
                         if step.planned > 0 || step.published.is_some() {
                             self.render_needed = true;
                         }
+                        if step.stream.skipped > self.last_stream_skipped {
+                            self.status = format!(
+                                "fast flight: edge band over the {}k cap · slow down or press B to rebuild",
+                                self.stream_max_edge / 1000
+                            );
+                        }
+                        self.last_stream_skipped = step.stream.skipped;
                         if let Some(published) = &step.published {
                             let stream = step.stream;
                             self.status = format!(

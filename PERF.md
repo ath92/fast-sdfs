@@ -159,16 +159,16 @@ cargo test -p sdf-gpu --test clipmap
 ### 6. Camera-following streaming (Phase 7)
 
 The 1200-frame committed flythrough (`clipmap_flythrough`, 20 s path,
-1920×1080, edge budget 4096) measures **render p50 11.4 ms / p95 15.2 ms** and
-**frame p50 11.4 ms / p95 15.2 ms / p99 27.7 ms**. That is the Phase 6 render
-cost plus 3 recenters and 1,264 edge bricks; streaming does not make the common
+1920×1080, edge budget 4096) measures **render p50 11.4 ms / p95 16.5 ms** and
+**frame p50 11.4 ms / p95 16.5 ms / p99 38.3 ms**. That is the Phase 6 render
+cost plus 7 recenters and 6,776 edge bricks; streaming does not make the common
 frame more expensive. The p99 is planning, not rendering.
 
 The path averages ~1 m/frame. The entering band for a 1 m shift is far above
 the 60k cap, so most frames intentionally keep the published stack and four
 updates fit where the path slows. A slowed 4800-frame run (320×180) exercises
-the update path continuously: **141 recenters, 56,122 edge bricks baked, 75,547
-retired**, frame p50 1.5 ms / p95 13.3 ms. The streaming CPU (recenter + batch
+the update path continuously: **167 recenters, 58,393 edge bricks baked, 78,182
+retired**, frame p50 1.5 ms / p95 20.0 ms. The streaming CPU (recenter + batch
 plan + bake submission) is 7.2 s over 4800 frames in that run, i.e. 1.5 ms per
 frame amortized; the p95 is the cold `CellPlanner` descent on a new window.
 

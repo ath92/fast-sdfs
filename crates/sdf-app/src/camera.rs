@@ -130,6 +130,7 @@ pub fn apply_input(
     ctx: &egui::Context,
     response: &egui::Response,
     dt: f64,
+    fly_speed: Option<f64>,
 ) -> bool {
     let mut moved = false;
     let drag = response.drag_delta();
@@ -175,7 +176,10 @@ pub fn apply_input(
         )
     });
     if w || s || a || d || q || e {
-        let mut speed = camera.distance * 1.5;
+        // Compact scenes scale flight with the orbit distance; the 2 km world
+        // uses an explicit metres-per-second speed so the streaming update can
+        // keep up (SDF_FLY_SPEED overrides it).
+        let mut speed = fly_speed.unwrap_or(camera.distance * 1.5);
         if fast {
             speed *= 4.0;
         } else if slow {
@@ -287,7 +291,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-                changed = apply_input(camera, ctx, &response, 1.0 / 60.0);
+                changed = apply_input(camera, ctx, &response, 1.0 / 60.0, None);
             });
         });
         changed

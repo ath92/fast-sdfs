@@ -732,6 +732,13 @@ impl ClipmapRenderer {
         self.stream.is_some()
     }
 
+    /// Raise or lower the entering-band cap for the live stream.
+    pub fn set_stream_max_edge(&mut self, max_edge: usize) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_max_edge(max_edge);
+        }
+    }
+
     /// Radius the published stack can still cover.
     pub fn draw_distance(&self) -> f64 {
         self.stream
@@ -763,7 +770,7 @@ impl ClipmapRenderer {
             .maybe_recenter(focus);
         let recenter_ms = recenter_started.elapsed().as_secs_f64() * 1000.0;
         let plan_started = Instant::now();
-        let deadline = plan_started + std::time::Duration::from_millis(8);
+        let deadline = plan_started + std::time::Duration::from_millis(20);
         let mut jobs = Vec::new();
         let (list, index) = self
             .stream_edits

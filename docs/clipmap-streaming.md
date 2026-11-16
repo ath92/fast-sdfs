@@ -46,6 +46,24 @@ two unowned boxes, which is a thin shell, not the whole level.
 Hysteresis is one level-0 brick (`recenter_threshold`): a jittering camera
 cannot restart the same whole-brick shift.
 
+### What triggers a recenter
+
+Three conditions, checked every frame in `maybe_recenter`:
+
+1. no recenter is in flight;
+2. the camera focus has moved at least one level-0 brick (25 cm) from the
+   **published** focus;
+3. the entering band is at most `max_edge` bricks (60,000).
+
+The third condition is why a fast flight can show a stuck recenter counter. At
+the viewer's old distance-scaled fly speed (~63 m/s for the large world) the
+band is far over the cap, so the stack is deliberately held on the coarse
+levels. The world now defaults to **8 m/s** (`SDF_FLY_SPEED` overrides it) and
+the per-frame brick budget to **8192** (`SDF_STREAM_BUDGET`), and the renderer
+spends up to 20 ms per frame planning edge cells before submitting the bake.
+Shift multiplies speed by 4, which is expected to exceed the cap. The HUD
+reports skipped recenters, and `B` does a full rebuild at the current camera.
+
 ## 3. Planning and budget
 
 `CellPlanner` lowers the scene once per level and keeps the interned arena.
@@ -95,8 +113,19 @@ retired bricks, and pending edge work.
 
 ```bash
 SDF_SCENE=large_world cargo run --release -p sdf-app
-#   camera movement now starts budgeted edge updates automatically
-#   B = full rebuild; SDF_STREAM_BUDGET=4096 sets the per-frame brick budget
+#   camera movement starts budgeted edge updates automatically
+#   SDF_FLY_SPEED=8 sets metres per second (Shift = 4x)
+#   SDF_STREAM_BUDGET=8192 sets the per-frame brick budget
+#   SDF_STREAM_MAX_EDGE=60000 sets the entering-band cap
+#   B = full rebuild at the current camera
+```
+
+A headless autopilot drives the same update path:
+
+```bash
+SDF_SCENE=large_world SDF_AUTOPILOT=8 SDF_EXIT_AFTER_FRAMES=600 \
+  cargo run --release -p sdf-app
+# stream: ... recenters ... skipped
 ```
 
 If the camera gets more than 75 % of the draw distance from the published focus,
@@ -110,12 +139,12 @@ Reference Apple M4 Pro (Metal). Raw flythrough data:
 
 | Run | Frames | Resolution | Budget | Render p50 / p95 | Frame p50 / p95 / p99 | Recenters | Edge baked |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| committed path (20 s) | 1200 | 1920×1080 | 4096 | 11.4 / 15.2 ms | 11.4 / 15.2 / 27.7 ms | 3 | 1,264 |
-| committed path (20 s) | 1200 | 320×180 | 4096 | 1.5 / 2.8 ms | 1.5 / 2.9 / 13.1 ms | 3 | 1,658 |
-| slowed path (80 s) | 4800 | 320×180 | 4096 | 1.5 / 3.8 ms | 1.5 / 13.3 / 18.4 ms | 141 | 56,122 |
+| committed path (20 s) | 1200 | 1920×1080 | 4096 | 11.4 / 16.5 ms | 11.4 / 16.5 / 38.3 ms | 7 | 6,776 |
+| committed path (20 s) | 1200 | 320×180 | 4096 | 1.5 / 3.0 ms | 1.5 / 3.3 / 23.1 ms | 7 | 6,776 |
+| slowed path (80 s) | 4800 | 320×180 | 4096 | 1.5 / 3.8 ms | 1.5 / 20.0 / 25.2 ms | 167 | 58,393 |
 
 The 20 s path moves up to ~1 m/frame. The entering band is then far over the
-cap, so most frames intentionally keep the published stack; three updates fit
+cap, so most frames intentionally keep the published stack; seven updates fit
 where the path slows. The 80 s run exercises the incremental path continuously.
 Edge work is ordered fine-to-coarse, in-frustum before offscreen, then by
 distance; `StreamView` carries the camera basis and half-angle tangents.

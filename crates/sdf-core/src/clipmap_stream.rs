@@ -133,6 +133,8 @@ pub struct StreamStats {
     pub baked: u64,
     /// Bricks retired because they left the window or lost ring ownership.
     pub retired: u64,
+    /// Recenters refused because the entering band was over `max_edge`.
+    pub skipped: u64,
 }
 
 /// What a started recenter changed.
@@ -335,6 +337,15 @@ impl ClipmapStream {
         self
     }
 
+    /// Change the entering-band cap while a renderer is live.
+    pub fn set_max_edge(&mut self, max_edge: usize) {
+        self.max_edge = max_edge.max(1);
+    }
+
+    pub fn max_edge(&self) -> usize {
+        self.max_edge
+    }
+
     pub fn recenter_threshold(&self) -> f64 {
         self.published
             .level(0)
@@ -381,6 +392,7 @@ impl ClipmapStream {
             estimate += cells_per_level - overlap;
         }
         if estimate > self.max_edge {
+            self.stats.skipped += 1;
             return None;
         }
 
