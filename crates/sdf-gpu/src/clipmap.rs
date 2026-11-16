@@ -20,7 +20,7 @@ use bytemuck::{Pod, Zeroable};
 use sdf_core::brickmap::EMPTY_SLOT;
 use sdf_core::clipmap::{ClipmapPlan, Coverage};
 use sdf_core::clipmap_stream::{
-    ClipmapStream, PublishStats, RecenterStats, StreamJob, StreamStats,
+    ClipmapStream, PublishStats, RecenterStats, StreamJob, StreamStats, StreamView,
 };
 use sdf_core::{Aabb, Camera, EditIndex, EditList, GBuffer, Image, Node, RenderSettings, Vec3};
 
@@ -749,6 +749,7 @@ impl ClipmapRenderer {
         scene: &Node,
         focus: Vec3,
         forward: Vec3,
+        fov_y: f64,
         max_bricks: usize,
     ) -> Result<StreamStep, String> {
         if self.stream.is_none() {
@@ -780,7 +781,18 @@ impl ClipmapRenderer {
                 .stream
                 .as_mut()
                 .expect("checked above")
-                .plan_pending(scene, list, index, focus, forward, chunk)
+                .plan_pending(
+                    scene,
+                    list,
+                    index,
+                    StreamView::new(
+                        focus,
+                        forward,
+                        fov_y,
+                        self.width as f64 / self.height as f64,
+                    ),
+                    chunk,
+                )
                 .map_err(|error| format!("clipmap edge plan: {error}"))?;
             let after = self
                 .stream

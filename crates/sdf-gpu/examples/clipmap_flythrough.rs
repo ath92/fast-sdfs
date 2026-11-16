@@ -170,7 +170,7 @@ fn main() -> Result<(), String> {
         let camera = Camera::new(eye, target, Vec3::Y, 45.0_f64.to_radians());
         let before = Instant::now();
         let step = renderer
-            .stream_step(&scene, eye, forward, budget)
+            .stream_step(&scene, eye, forward, camera.fov_y, budget)
             .map_err(|error| format!("frame {frame}: stream: {error}"))?;
         let stream_ms = before.elapsed().as_secs_f64() * 1000.0;
         recenter_ms += step.recenter_ms;

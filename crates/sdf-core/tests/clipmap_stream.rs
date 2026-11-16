@@ -5,7 +5,7 @@
 
 use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT};
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
-use sdf_core::clipmap_stream::ClipmapStream;
+use sdf_core::clipmap_stream::{ClipmapStream, StreamView};
 use sdf_core::{EditIndex, EditList, Node, Vec3};
 
 fn config(levels: u32) -> ClipmapConfig {
@@ -44,6 +44,15 @@ fn fresh_at(focus: Vec3, levels: u32) -> Vec<Vec<bool>> {
         .collect()
 }
 
+fn view() -> StreamView {
+    StreamView::new(
+        Vec3::ZERO,
+        Vec3::new(0.0, 0.0, -1.0),
+        45.0_f64.to_radians(),
+        1.0,
+    )
+}
+
 fn drain(
     stream: &mut ClipmapStream,
     scene: &Node,
@@ -58,14 +67,7 @@ fn drain(
             return jobs;
         }
         let batch = stream
-            .plan_pending(
-                scene,
-                list,
-                index,
-                Vec3::ZERO,
-                Vec3::new(0.0, 0.0, -1.0),
-                budget,
-            )
+            .plan_pending(scene, list, index, view(), budget)
             .expect("plan pending");
         jobs.extend(batch);
         assert!(
@@ -212,7 +214,7 @@ fn hysteresis_and_budget_bound_the_edge_work() {
     let index = EditIndex::build(&list);
     let before = stream.pending_bricks();
     let first = stream
-        .plan_pending(&scene, &list, &index, Vec3::ZERO, Vec3::ZERO, 16)
+        .plan_pending(&scene, &list, &index, view(), 16)
         .expect("plan");
     assert!(first.len() <= 16);
     assert!(stream.pending_bricks() < before);

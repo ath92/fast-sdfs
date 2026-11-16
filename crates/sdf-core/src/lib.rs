@@ -53,7 +53,7 @@ pub use clipmap::{
     Coverage, LevelSegment, MAX_LEVELS, atlas_capacity, fitted, focus_point,
 };
 pub use clipmap_stream::{
-    BrickLattice, ClipmapStream, PublishStats, RecenterStats, StreamJob, StreamStats,
+    BrickLattice, ClipmapStream, PublishStats, RecenterStats, StreamJob, StreamStats, StreamView,
 };
 pub use edit::{Edit, EditError, EditId, EditList, EditOp};
 pub use edit_index::{EditIndex, EditIndexStats, EditNode};

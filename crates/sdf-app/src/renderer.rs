@@ -246,11 +246,12 @@ impl Renderer {
         scene: &Node,
         eye: Vec3,
         forward: Vec3,
+        fov_y: f64,
         budget: usize,
     ) -> Option<Result<sdf_gpu::StreamStep, String>> {
         match &mut self.kind {
             Kind::Clipmap(renderer) if renderer.is_streaming() => {
-                Some(renderer.stream_step(scene, eye, forward, budget))
+                Some(renderer.stream_step(scene, eye, forward, fov_y, budget))
             }
             _ => None,
         }

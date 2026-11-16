@@ -1451,7 +1451,13 @@ impl State {
             let forward = (self.camera.target - eye).normalize_or_zero();
             let budget = self.stream_budget;
             if let Some(renderer) = self.renderer.as_mut() {
-                match renderer.clipmap_stream_step(&self.scene, eye, forward, budget) {
+                match renderer.clipmap_stream_step(
+                    &self.scene,
+                    eye,
+                    forward,
+                    self.camera.fov_y,
+                    budget,
+                ) {
                     Some(Ok(step)) => {
                         if step.planned > 0 || step.published.is_some() {
                             self.render_needed = true;

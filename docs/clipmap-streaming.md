@@ -110,13 +110,15 @@ Reference Apple M4 Pro (Metal). Raw flythrough data:
 
 | Run | Frames | Resolution | Budget | Render p50 / p95 | Frame p50 / p95 / p99 | Recenters | Edge baked |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| committed path (20 s) | 1200 | 1920×1080 | 4096 | 12.1 / 16.4 ms | 12.1 / 16.7 / 28.3 ms | 4 | 3,205 |
-| committed path (20 s) | 1200 | 320×180 | 4096 | 1.7 / 3.3 ms | 1.7 / 3.3 / 13.2 ms | 4 | 2,779 |
-| slowed path (80 s) | 4800 | 320×180 | 4096 | 1.7 / 3.4 ms | 1.7 / 15.9 / 26.5 ms | 147 | 56,521 |
+| committed path (20 s) | 1200 | 1920×1080 | 4096 | 11.4 / 15.2 ms | 11.4 / 15.2 / 27.7 ms | 3 | 1,264 |
+| committed path (20 s) | 1200 | 320×180 | 4096 | 1.5 / 2.8 ms | 1.5 / 2.9 / 13.1 ms | 3 | 1,658 |
+| slowed path (80 s) | 4800 | 320×180 | 4096 | 1.5 / 3.8 ms | 1.5 / 13.3 / 18.4 ms | 141 | 56,122 |
 
 The 20 s path moves up to ~1 m/frame. The entering band is then far over the
-cap, so most frames intentionally keep the published stack; four updates fit
+cap, so most frames intentionally keep the published stack; three updates fit
 where the path slows. The 80 s run exercises the incremental path continuously.
+Edge work is ordered fine-to-coarse, in-frustum before offscreen, then by
+distance; `StreamView` carries the camera basis and half-angle tangents.
 The absolute 60 fps target remains Phase 9.
 
 Correctness is pinned by three tests:

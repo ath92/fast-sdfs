@@ -86,7 +86,7 @@ fn gpu_streaming_recenter_matches_a_fresh_stack_and_reuses_slots() {
     let mut total_baked = 0usize;
     for step in 0..500 {
         let update = renderer
-            .stream_step(&scene, eye1, forward, 512)
+            .stream_step(&scene, eye1, forward, cam1.fov_y, 512)
             .expect("stream step");
         if let Some(before) = previous {
             assert!(

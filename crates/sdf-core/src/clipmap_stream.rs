@@ -32,6 +32,72 @@ use crate::scene::Node;
 /// meaningful well outside the ±2 km world.
 pub type BrickLattice = [i64; 3];
 
+/// The camera used to order edge work. Priority is coarse-to-fine by level,
+/// then in-frustum before offscreen, then nearest first.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamView {
+    pub eye: Vec3,
+    pub forward: Vec3,
+    pub fov_y: f64,
+    pub aspect: f64,
+}
+
+impl StreamView {
+    pub fn new(eye: Vec3, forward: Vec3, fov_y: f64, aspect: f64) -> Self {
+        Self {
+            eye,
+            forward: forward.normalize_or_zero(),
+            fov_y,
+            aspect: aspect.max(0.01),
+        }
+    }
+}
+
+/// Orthonormal basis and half-angle tangents for the frustum test.
+#[derive(Clone, Copy, Debug)]
+struct Frustum {
+    eye: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    tan_x: f64,
+    tan_y: f64,
+}
+
+impl Frustum {
+    fn new(view: StreamView) -> Self {
+        let forward = view.forward.normalize_or_zero();
+        let right = forward.cross(Vec3::Y);
+        let right = if right.length() < 1e-9 {
+            Vec3::X
+        } else {
+            right.normalize()
+        };
+        let up = right.cross(forward).normalize_or_zero();
+        let tan_y = (view.fov_y * 0.5).tan().max(0.01);
+        Self {
+            eye: view.eye,
+            forward,
+            right,
+            up,
+            tan_x: tan_y * view.aspect,
+            tan_y,
+        }
+    }
+
+    /// Conservative sphere/frustum test; `radius` covers the brick's corners.
+    fn contains(&self, centre: Vec3, radius: f64) -> bool {
+        let to = centre - self.eye;
+        let depth = to.dot(self.forward);
+        if depth + radius <= 0.0 {
+            return false;
+        }
+        let x = to.dot(self.right).abs();
+        let y = to.dot(self.up).abs();
+        x <= depth * self.tan_x + radius && y <= depth * self.tan_y + radius
+    }
+}
+
 /// One brick that still needs planning or baking for the in-flight recenter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamJob {
@@ -431,8 +497,7 @@ impl ClipmapStream {
         scene: &Node,
         list: &EditList,
         index: &EditIndex,
-        eye: Vec3,
-        forward: Vec3,
+        view: StreamView,
         budget: usize,
     ) -> Result<Vec<StreamJob>, ClipmapError> {
         if budget == 0 {
@@ -446,6 +511,7 @@ impl ClipmapStream {
         // that sample. A fast flight can leave >100k edge bricks queued; sorting
         // all of them every frame is the difference between a frame budget and
         // a stall. Unchosen bricks stay queued for the next call.
+        let frustum = Frustum::new(view);
         let mut candidates: Vec<(u32, BrickLattice)> = Vec::with_capacity(budget);
         for (level_index, level) in update.levels.iter().enumerate() {
             let remaining = budget.saturating_sub(candidates.len());
@@ -458,9 +524,9 @@ impl ClipmapStream {
                 .iter()
                 .take(sample)
                 .map(|&lattice| {
-                    let (_, behind, distance) =
-                        priority_key(&update.clipmap, level_index as u32, lattice, eye, forward);
-                    (behind, distance, lattice)
+                    let (_, offscreen, distance) =
+                        priority_key(&update.clipmap, level_index as u32, lattice, frustum);
+                    (offscreen, distance, lattice)
                 })
                 .collect();
             scored.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
@@ -700,8 +766,7 @@ fn priority_key(
     clipmap: &Clipmap,
     level: u32,
     lattice: BrickLattice,
-    eye: Vec3,
-    forward: Vec3,
+    frustum: Frustum,
 ) -> (u32, bool, f64) {
     let Some(level_desc) = clipmap.level(level) else {
         return (level, false, f64::INFINITY);
@@ -712,14 +777,10 @@ fn priority_key(
         (lattice[1] as f64 + 0.5) * size,
         (lattice[2] as f64 + 0.5) * size,
     );
-    let to = centre - eye;
+    let to = centre - frustum.eye;
     let distance = to.length();
-    let front = if distance > 0.0 {
-        to.dot(forward) >= 0.0
-    } else {
-        true
-    };
-    (level, !front, distance)
+    let radius = size * 0.866_025_403_784_438_6; // half the brick diagonal
+    (level, !frustum.contains(centre, radius), distance)
 }
 
 fn origin_lattice(level: &ClipmapLevel) -> BrickLattice {
