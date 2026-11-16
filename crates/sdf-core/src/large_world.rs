@@ -145,6 +145,10 @@ impl LargeWorld {
 
     fn add_hills(&mut self) {
         let mut rng = Rng::new(self.params.seed, BAND_HILLS);
+        // A dome that covers a committed camera pose buries it: the eye would
+        // start inside rock and every ray would hit at t = 0. Keep hills clear
+        // of the hero region and of every pose.
+        let keep_clear = keep_clear_points();
         for index in 0..HILLS {
             let radius = rng.range(60.0, 250.0);
             let amplitude = rng.range(5.0, self.params.hill_amplitude.max(6.0));
@@ -156,6 +160,13 @@ impl LargeWorld {
                 -(radius - amplitude),
                 rng.range(-self.params.half_extent, self.params.half_extent),
             );
+            if keep_clear.iter().any(|(point, clear)| {
+                let dx = centre.x - point.x;
+                let dz = centre.z - point.z;
+                (dx * dx + dz * dz).sqrt() < radius + clear
+            }) {
+                continue;
+            }
             let hill = Node::translate(centre, Node::sphere(radius));
             let blend = 8.0 + rng.unit() * 12.0;
             let _ = index;
@@ -194,8 +205,14 @@ impl LargeWorld {
             let capsule = Node::rounded_box(Vec3::new(radius, length * 0.5, radius), radius);
             let tunnel = Node::translate(centre, Node::rotate_y(-yaw, capsule));
             cave_bounds.push(tunnel.aabb());
-            let blend = if rng.unit() < 0.1 { 2.0 } else { 0.0 };
-            self.edits.push(EditOp::SmoothSubtract { k: blend }, tunnel);
+            // A zero-radius smooth op is just the hard op; the tape compiler
+            // rejects a zero blend radius, so pick the operator explicitly.
+            let op = if rng.unit() < 0.1 {
+                EditOp::SmoothSubtract { k: 2.0 }
+            } else {
+                EditOp::Subtract
+            };
+            self.edits.push(op, tunnel);
             self.counts.caves += 1;
         }
         cave_bounds
@@ -218,7 +235,9 @@ impl LargeWorld {
                 let z = -half + (gz as f64 + 0.5) * spacing + rng.range(-jitter, jitter);
                 let footprint = rng.range(3.0, 7.0);
                 let height = rng.range(5.0, 35.0);
-                let seat = Vec3::new(x, height, z);
+                // Buildings are built centred on their own origin, so seat them
+                // at half height to stand on the ground.
+                let seat = Vec3::new(x, height * 0.5, z);
                 let building = building(&mut rng, footprint, height);
                 let bounds = Node::translate(seat, building.clone()).aabb();
                 // Keep buildings out of caves and off the pinned anchors.
@@ -239,7 +258,7 @@ impl LargeWorld {
             let tower = hero_tower(&mut rng, 6.0 + index as f64 * 0.4, height);
             self.edits.push(
                 EditOp::Union,
-                Node::translate(*centre + Vec3::new(0.0, height, 0.0), tower),
+                Node::translate(*centre + Vec3::new(0.0, height * 0.5, 0.0), tower),
             );
             self.counts.structures += 1;
         }
@@ -313,6 +332,10 @@ impl LargeWorld {
 }
 
 const HILLS: usize = 32;
+/// Flat plaza around the origin, so the hero structures sit in the open.
+const HERO_CLEARANCE: f64 = 150.0;
+/// Air a committed camera pose needs around it.
+const POSE_CLEARANCE: f64 = 40.0;
 const TUNNELS: usize = 30;
 const STRUCTURES: usize = 400;
 const RAILINGS: usize = 120;
@@ -415,12 +438,14 @@ fn poses(anchors: &Anchors) -> Vec<CameraPose> {
 /// A building: a rounded box with door and window cutouts, kept as one subtree
 /// so the ordered list stays a sequence of unions and subtracts.
 fn building(rng: &mut Rng, footprint: f64, height: f64) -> Node {
-    let body = Node::rounded_box(Vec3::new(footprint, height, footprint), 0.18);
+    // `height` is the full height; the box is centred on the edit's origin.
+    let half = height * 0.5;
+    let body = Node::rounded_box(Vec3::new(footprint, half, footprint), 0.18);
     let mut node = body;
     let door = Node::cuboid(Vec3::new(1.1, 2.1, 0.6));
     node = Node::difference(
         node,
-        Node::translate(Vec3::new(0.0, 2.1 - height, footprint), door),
+        Node::translate(Vec3::new(0.0, 2.1 - half, footprint), door),
     );
     for _ in 0..(1 + (rng.unit() * 2.0) as usize) {
         let width = rng.range(0.5, 1.4);
@@ -429,7 +454,7 @@ fn building(rng: &mut Rng, footprint: f64, height: f64) -> Node {
         let window = Node::cuboid(Vec3::new(width, width * 0.8, 0.4));
         node = Node::difference(
             node,
-            Node::translate(Vec3::new(face, sill - height, footprint), window),
+            Node::translate(Vec3::new(face, sill - half, footprint), window),
         );
     }
     node
@@ -437,22 +462,20 @@ fn building(rng: &mut Rng, footprint: f64, height: f64) -> Node {
 
 /// A hollow tower with an arched opening: the hero-scale building.
 fn hero_tower(rng: &mut Rng, footprint: f64, height: f64) -> Node {
-    let outer = Node::rounded_box(Vec3::new(footprint, height, footprint), 0.25);
-    let inner = Node::rounded_box(
-        Vec3::new(footprint * 0.6, height * 0.8, footprint * 0.6),
-        0.2,
-    );
+    let half = height * 0.5;
+    let outer = Node::rounded_box(Vec3::new(footprint, half, footprint), 0.25);
+    let inner = Node::rounded_box(Vec3::new(footprint * 0.6, half * 0.8, footprint * 0.6), 0.2);
     let arch = Node::cuboid(Vec3::new(footprint * 0.45, height * 0.35, 0.8));
     let mut node = Node::difference(outer, inner);
     node = Node::difference(
         node,
-        Node::translate(Vec3::new(0.0, -height * 0.65, footprint), arch),
+        Node::translate(Vec3::new(0.0, 2.6 - half, footprint), arch),
     );
-    let buttress = Node::cuboid(Vec3::new(footprint * 0.25, height * 0.5, footprint * 0.25));
+    let buttress = Node::cuboid(Vec3::new(footprint * 0.25, half * 0.5, footprint * 0.25));
     node = Node::union(vec![
         node,
         Node::translate(
-            Vec3::new(footprint * 0.9 * rng.range(0.5, 1.0), -height * 0.5, 0.0),
+            Vec3::new(footprint * 0.9 * rng.range(0.5, 1.0), -half * 0.5, 0.0),
             buttress,
         ),
     ]);
@@ -499,6 +522,18 @@ fn bridge(rng: &mut Rng, span: (Vec3, f64)) -> Node {
         )]));
     }
     Node::union(parts)
+}
+
+/// World positions hills must leave open, with the clearance radius each needs.
+///
+/// The hero region has to stay buildable (towers, bridges, cavern entrances),
+/// and a committed camera pose inside a dome would start every ray inside rock.
+fn keep_clear_points() -> Vec<(Vec3, f64)> {
+    let mut points = vec![(Vec3::ZERO, HERO_CLEARANCE)];
+    for pose in poses(&anchors(1000.0)) {
+        points.push((pose.eye, POSE_CLEARANCE));
+    }
+    points
 }
 
 /// Conservative overlap test with a margin.

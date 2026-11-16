@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use sdf_core::{Camera, Node, RenderSettings, Tape, compile};
+use sdf_core::{BrickmapDomain, Camera, Node, RenderSettings, Tape, compile};
 use sdf_gpu::{
     BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, DebugView, DenseRenderer, GpuTeacher,
 };
@@ -82,6 +82,10 @@ pub struct BuildRequest<'a> {
     pub height: u32,
     pub dense_grid: u32,
     pub brickmap_mode: BrickmapRenderMode,
+    /// Plan the brick grid at this origin and extent instead of fitting it to
+    /// the scene AABB. Required for the large world: one 64³ grid fitted to a
+    /// 2 km scene would be 32 m bricks.
+    pub brickmap_domain: Option<BrickmapDomain>,
 }
 
 pub struct Renderer {
@@ -115,6 +119,7 @@ impl Renderer {
             height,
             dense_grid,
             brickmap_mode,
+            brickmap_domain,
         } = request;
         let started = Instant::now();
         let step_scale = 1.0 / scene.lipschitz().max(1.0) as f32;
@@ -125,8 +130,11 @@ impl Renderer {
             )),
             Backend::Brickmap => {
                 let plan_started = Instant::now();
-                let build = sdf_core::build_brickmap(scene, sdf_core::BRICK_GRID)
-                    .map_err(|e| format!("brickmap plan: {e}"))?;
+                let build = match brickmap_domain {
+                    Some(domain) => sdf_core::build_brickmap_in_domain(scene, domain),
+                    None => sdf_core::build_brickmap(scene, sdf_core::BRICK_GRID),
+                }
+                .map_err(|e| format!("brickmap plan: {e}"))?;
                 let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
                 let config = BrickmapConfig {
                     brick_grid: sdf_core::BRICK_GRID,

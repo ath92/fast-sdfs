@@ -54,6 +54,12 @@ cargo run -p sdf-cli --release -- \
   --scene golden:menger --backend gpu --width 640 --height 480 \
   --out artifacts/menger.ppm
 
+# Large world preview: single-cascade crop you can fly (Phase 5)
+SDF_SCENE=large_world cargo run --release -p sdf-app
+#   Crop menu picks 384/512/1024/2048 m; B rebakes around the camera.
+#   The crop rebakes automatically at 32% from its centre. SDF_WORLD_POSE=0..5
+#   selects a committed camera pose; SDF_WORLD_CROP sets the crop headlessly.
+
 # Interactive viewer (scene/backend/resolution pickers, orbit + WASD camera)
 cargo run -p sdf-app --release
 
@@ -415,7 +421,7 @@ The plan reset is in [`PLAN.md`](PLAN.md) v2. Phases 0–4 are the existing base
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
 | 3 — dense grid v0 | ✅ (now optional small-scene oracle) |
 | 4 — single-cascade brickmap + field-only lossy mode | ✅ baseline |
-| 5 — world-scale foundation: explicit domains, shared atlas, edit BVH, active lists | 🚧 domains, edit list, world generator done; atlas/edit BVH/active lists next |
+| 5 — world-scale foundation: explicit domains, shared atlas, edit BVH, active lists | 🚧 domains, edit list, world generator, flyable crop done; atlas/edit BVH/active lists next |
 | 6 — multi-level clipmap LOD core | pending |
 | 7 — camera-following streaming/recenter | pending |
 | 8 — dynamic edits at 60 fps | pending |

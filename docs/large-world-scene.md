@@ -110,22 +110,22 @@ oracle failure (§8), which is exactly the split we want.
 
 `cargo run --release --example large_world_counts -p sdf-core -- 1.0` plans every
 level around a camera pose and counts candidate bricks. Measured 2026-11-16 on
-`seed = 0`, `density = 1.0` (1504 edits, fingerprint `0x010e0ec3745daa87`):
+`seed = 0`, `density = 1.0` (1503 edits, fingerprint `0x0f60c913c5c626af`):
 
 | Level | Extent | Brick | `hero_air` | `far_eye` |
 |---:|---:|---:|---:|---:|
-| 0 | 32 m | 0.5 m | 0 | 6,643 |
-| 1 | 64 m | 1 m | 1,436 | 7,356 |
-| 2 | 128 m | 2 m | 7,667 | 9,038 |
-| 3 | 256 m | 4 m | 14,808 | 12,845 |
-| 4 | 512 m | 8 m | 16,047 | 10,671 |
-| 5 | 1024 m | 16 m | 22,148 | 9,354 |
-| 6 | 2048 m | 32 m | 19,640 | 6,428 |
-| 7 | 4096 m | 64 m | 4,186 | 4,186 |
-| **Total** | | | **85,932 (32.8 %)** | **66,521 (25.4 %)** |
+| 0 | 32 m | 0.5 m | 0 | 9,535 |
+| 1 | 64 m | 1 m | 563 | 9,529 |
+| 2 | 128 m | 2 m | 9,675 | 14,871 |
+| 3 | 256 m | 4 m | 20,189 | 13,720 |
+| 4 | 512 m | 8 m | 15,851 | 9,892 |
+| 5 | 1024 m | 16 m | 18,119 | 9,015 |
+| 6 | 2048 m | 32 m | 19,195 | 5,920 |
+| 7 | 4096 m | 64 m | 4,182 | 4,173 |
+| **Total** | | | **87,774 (33.5 %)** | **76,655 (29.2 %)** |
 
 **Conclusion: a 512³ atlas is enough; the 1 GB atlas in PLAN §5.2 is not
-needed.** The worst measured pose uses a third of the slots (43 MB of brick
+needed.** The worst measured pose uses a third of the slots (45 MB of brick
 payload) with no ring ownership and no eviction. Ring ownership cuts it further,
 so there is ~3× headroom before the atlas — rather than the level table — becomes
 the thing to change.
@@ -136,13 +136,13 @@ Three things the measurement settled that the estimate had wrong:
   the fine level had zero candidates. Level occupancy is a property of the
   camera, not of the world; capacity planning must use the worst pose, not a
   nominal one.
-- **Terrain is not the whole story.** Levels 3–6 land at 15–22k bricks, not the
+- **Terrain is not the whole story.** Levels 2–6 land at 10–20k bricks, not the
   ~10k a bare heightfield predicts, because structures and their cutouts fill in
   above the ground. The outermost level (4096 m) is the cheap one at 4.2k: it
   outgrows the 2 km world, so the world's own footprint bounds it.
-- **Planning is the slow part, not baking.** Level 6 took 318 ms and level 7
-  275 ms to classify, against 7 ms for level 1, with tape compilation disabled.
-  The folding tree has ~1500 edits and interval evaluation is O(tree) per block,
+- **Planning is the slow part, not baking.** Level 6 took 257 ms and level 7
+  204 ms to classify, against 13 ms for level 1, with tape compilation disabled.
+  The folded tree has ~1500 edits and interval evaluation is O(tree) per block,
   so a full 8-level plan costs ~1 s. That is the cost active lists are meant to
   remove, and it is the first number to watch in step 4.
 
@@ -224,7 +224,36 @@ Plus two tests that need no new scene:
 Any knob change regenerates the §5 hash and the §6 counts; both are reported in
 the perf JSON so a scene change never masquerades as a renderer regression.
 
-## 12. Code seams
+## 12. Viewer preview
+
+The clipmap does not exist yet, so the viewer renders a **single-cascade crop**:
+one 64³ brick grid planned at an explicit domain around the camera. That is
+enough to inspect the world's content by hand, and it exercises the domain API.
+
+```bash
+SDF_SCENE=large_world cargo run --release -p sdf-app            # 512 m crop
+SDF_SCENE=large_world SDF_WORLD_CROP=2048 cargo run --release -p sdf-app
+SDF_SCENE=large_world SDF_WORLD_POSE=3 cargo run --release -p sdf-app
+```
+
+Controls: `Crop` picks 384/512/1024/2048 m; `B` (or `Rebake`) rebakes around the
+camera; the crop rebakes automatically once the camera reaches 32 % of the crop
+from its centre. `SDF_WORLD_POSE=0..5` selects a committed pose (see §7) and
+`SDF_WORLD_CROP` sets the crop, which is what headless captures use.
+
+Known limitations of this preview, all of which the clipmap removes:
+
+- **No streaming.** A rebake is a full rebuild of one cascade (~150–600 ms
+  including tape compilation), so flying produces occasional stalls. There is no
+  level-of-detail: one crop has one resolution.
+- **The crop is a box, not a frustum.** Geometry outside it is missing, so the
+  world ends at a visible plane instead of fading to a far level. The crop is
+  centred on the world's surface band, not on the camera, so flying high still
+  keeps the ground in view.
+- **Shading is the clay prototype.** Up-facing surfaces already sit near white
+  after gamma, so terrain relief reads weakly. Presentation is Phase 10.
+
+## 13. Code seams
 
 | Path | Purpose |
 |---|---|

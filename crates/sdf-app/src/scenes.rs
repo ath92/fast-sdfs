@@ -1,13 +1,23 @@
 //! Scene catalog for the viewer: the five small presets plus all committed
 //! golden scenes used by the parity/perf harness.
 
+use sdf_core::large_world::{LargeWorld, LargeWorldParams};
 use sdf_core::{Node, Preset, example_scenes, golden_scenes};
+
+/// The generated benchmark world. It is not a fixed scene: it is rebuilt from a
+/// seed, and the viewer renders a *crop* of it because one 64³ brick grid cannot
+/// cover 2 km at useful detail.
+pub fn large_world() -> LargeWorld {
+    LargeWorld::generate(LargeWorldParams::default())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SceneId {
     Preset(Preset),
     Golden(&'static str),
     Example(&'static str),
+    /// `large_world_2km`, generated rather than stored.
+    LargeWorld,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -18,13 +28,16 @@ pub struct SceneEntry {
 
 /// Flat catalog in display order: presets first, then golden scenes.
 pub fn catalog() -> Vec<SceneEntry> {
-    let mut entries: Vec<SceneEntry> = Preset::ALL
-        .iter()
-        .map(|&preset| SceneEntry {
-            id: SceneId::Preset(preset),
-            label: preset.label(),
-        })
-        .collect();
+    // The benchmark world goes first: it is the scene the renderer is being
+    // built for, and everything else in the list is a small oracle case.
+    let mut entries: Vec<SceneEntry> = vec![SceneEntry {
+        id: SceneId::LargeWorld,
+        label: "large_world_2km",
+    }];
+    entries.extend(Preset::ALL.iter().map(|&preset| SceneEntry {
+        id: SceneId::Preset(preset),
+        label: preset.label(),
+    }));
     for name in golden_names() {
         entries.push(SceneEntry {
             id: SceneId::Golden(name),
@@ -56,6 +69,7 @@ impl SceneId {
             SceneId::Preset(preset) => preset.label(),
             SceneId::Golden(name) => name,
             SceneId::Example(name) => name,
+            SceneId::LargeWorld => "large_world_2km",
         }
     }
 }
@@ -73,6 +87,9 @@ pub fn build(id: SceneId) -> Result<Node, String> {
             .find(|(candidate, _)| *candidate == name)
             .map(|(_, scene)| scene)
             .ok_or_else(|| format!("unknown example scene '{name}'")),
+        // The product path evaluates the ordered edit list; the folded node is
+        // what the current single-cascade planner and tape compiler consume.
+        SceneId::LargeWorld => Ok(large_world().edits.to_node()),
     }
 }
 
@@ -86,7 +103,7 @@ mod tests {
         let entries = catalog();
         assert_eq!(
             entries.len(),
-            5 + GOLDEN_COUNT + super::example_names().len()
+            1 + 5 + GOLDEN_COUNT + super::example_names().len()
         );
         assert_eq!(golden_names().len(), GOLDEN_COUNT);
     }

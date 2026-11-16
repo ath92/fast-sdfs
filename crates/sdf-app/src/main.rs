@@ -28,7 +28,8 @@ use camera::OrbitCamera;
 use egui_wgpu::ScreenDescriptor;
 use renderer::{Backend, BuildRequest, OutputSize, Renderer};
 use scenes::{SceneEntry, SceneId};
-use sdf_core::{Node, Preset, RenderSettings, Tape};
+use sdf_core::brickmap::BRICK_GRID;
+use sdf_core::{BrickmapDomain, Node, Preset, RenderSettings, Tape, Vec3};
 use sdf_gpu::{BrickmapRenderMode, DebugView};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -38,6 +39,11 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 const DENSE_GRIDS: [u32; 4] = [64, 128, 256, 384];
+/// Height the world crop is centred on. All `large_world_2km` geometry lives in
+/// roughly y in [-60, 60] (ground slab, hills, towers), so centring the crop on
+/// the camera's height would drop the ground out of the box whenever the camera
+/// flies high.
+const WORLD_SURFACE_Y: f64 = 0.0;
 const HISTORY_LEN: usize = 120;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -126,6 +132,11 @@ impl ApplicationHandler for App {
                 }
                 KeyCode::KeyM => {
                     state.toggle_brickmap_mode();
+                    return;
+                }
+                KeyCode::KeyB => {
+                    state.needs_rebuild = true;
+                    state.window.request_redraw();
                     return;
                 }
                 _ => {}
@@ -243,6 +254,12 @@ struct State {
     dense_grid: u32,
     debug: DebugView,
 
+    /// Brick-grid crop of the large world: world-space side of the baked box.
+    /// One 64³ grid cannot cover 2 km at useful detail, so the viewer bakes a
+    /// crop around the camera and rebakes when the camera leaves it.
+    world_crop: f64,
+    /// Domain the current brickmap was planned in, if it is a world crop.
+    world_domain: Option<BrickmapDomain>,
     renderer: Option<Renderer>,
     texture_id: Option<egui::TextureId>,
     /// Texture ids freed after the current frame's egui pass is submitted.
@@ -363,7 +380,26 @@ impl State {
         let tape = renderer::compile_tape(&scene, scene_id)?;
 
         let mut camera = OrbitCamera::default();
-        camera.frame(scene.aabb());
+        if scene_id == SceneId::LargeWorld {
+            // Same rule as `load_scene`: the world is 2 km across, so its AABB
+            // is the wrong thing to frame. Start at the committed hero pose.
+            let pose = world_pose();
+            camera.look_from(pose.eye, pose.target);
+        } else {
+            camera.frame(scene.aabb());
+        }
+
+        // Debug view is selectable headlessly so captures can show depth,
+        // normals, or step counts without clicking.
+        let debug = std::env::var("SDF_DEBUG")
+            .ok()
+            .and_then(|name| {
+                DebugView::ALL
+                    .iter()
+                    .copied()
+                    .find(|view| view.label().eq_ignore_ascii_case(&name))
+            })
+            .unwrap_or(DebugView::Shaded);
 
         let backend = std::env::var("SDF_BACKEND")
             .ok()
@@ -392,7 +428,13 @@ impl State {
             brickmap_mode,
             output: OutputSize::W720p,
             dense_grid: 256,
-            debug: DebugView::Shaded,
+            debug,
+            world_crop: std::env::var("SDF_WORLD_CROP")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|extent| *extent >= 64.0)
+                .unwrap_or(512.0),
+            world_domain: None,
             renderer: None,
             texture_id: None,
             retired_textures: Vec::new(),
@@ -468,7 +510,15 @@ impl State {
                     self.scene_id = id;
                     self.scene = scene;
                     self.tape = tape;
-                    self.camera.frame(self.scene.aabb());
+                    self.world_domain = None;
+                    if id == SceneId::LargeWorld {
+                        // The world is 2 km across; framing its AABB would put
+                        // the camera 2 km out. Use the committed hero pose.
+                        let pose = world_pose();
+                        self.camera.look_from(pose.eye, pose.target);
+                    } else {
+                        self.camera.frame(self.scene.aabb());
+                    }
                     self.history.clear();
                     self.needs_rebuild = true;
                     self.render_needed = true;
@@ -483,14 +533,56 @@ impl State {
     }
 
     fn frame_scene(&mut self) {
-        self.camera.frame(self.scene.aabb());
+        let bounds = match self.world_domain {
+            Some(domain) => domain.aabb(),
+            None => self.scene.aabb(),
+        };
+        self.camera.frame(bounds);
         self.camera_dirty = true;
         self.render_needed = true;
         self.window.request_redraw();
     }
 
+    /// The brick crop to bake, or `None` when the scene is not a world crop.
+    ///
+    /// The crop is snapped to whole bricks around the camera so that a rebake
+    /// after moving reuses the same brick lattice.
+    fn world_crop_domain(&self) -> Option<BrickmapDomain> {
+        if self.scene_id != SceneId::LargeWorld || self.backend != Backend::Brickmap {
+            return None;
+        }
+        let brick = self.world_crop / f64::from(BRICK_GRID);
+        let lattice = BrickmapDomain::new(Vec3::ZERO, BRICK_GRID, brick).ok()?;
+        let eye = self.camera.eye();
+        let focus = Vec3::new(eye.x, WORLD_SURFACE_Y, eye.z);
+        let origin = lattice.snap_origin(focus);
+        BrickmapDomain::new(origin, BRICK_GRID, brick).ok()
+    }
+
+    /// Rebake when the camera leaves the middle of the baked crop.
+    ///
+    /// This is a full rebake of one cascade — the streaming clipmap is Phase 7.
+    /// The threshold is therefore generous: rebake when the eye reaches 18% of
+    /// the crop from its edge, not on every step.
+    fn maybe_recenter_world(&mut self) {
+        let Some(domain) = self.world_domain else {
+            return;
+        };
+        // Horizontal only: the crop is pinned to the world's surface band, so
+        // flying up must not trigger a rebake.
+        let centre = domain.aabb().center();
+        let eye = self.camera.eye();
+        let limit = domain.side() * 0.32;
+        if (eye.x - centre.x).abs() > limit || (eye.z - centre.z).abs() > limit {
+            self.needs_rebuild = true;
+            self.status = format!("rebaking {:.0} m crop around the camera…", self.world_crop);
+        }
+    }
+
     fn rebuild_renderer(&mut self) {
         let (width, height) = self.output.dims();
+        let domain = self.world_crop_domain();
+        self.world_domain = domain;
         match Renderer::create(
             &self.device,
             &self.queue,
@@ -502,6 +594,7 @@ impl State {
                 height,
                 dense_grid: self.dense_grid,
                 brickmap_mode: self.brickmap_mode,
+                brickmap_domain: domain,
             },
         ) {
             Ok(renderer) => {
@@ -513,12 +606,24 @@ impl State {
                     renderer.texture_view(),
                     wgpu::FilterMode::Linear,
                 ));
-                self.status = format!(
-                    "{} · {} built in {:.0} ms",
-                    renderer.backend().label(),
-                    self.output.label(),
-                    renderer.build_ms()
-                );
+                self.status = match domain {
+                    Some(domain) => format!(
+                        "{} · {} built in {:.0} ms · {:.0} m crop at ({:.0}, {:.0}, {:.0})",
+                        renderer.backend().label(),
+                        self.output.label(),
+                        renderer.build_ms(),
+                        domain.side(),
+                        domain.origin().x,
+                        domain.origin().y,
+                        domain.origin().z,
+                    ),
+                    None => format!(
+                        "{} · {} built in {:.0} ms",
+                        renderer.backend().label(),
+                        self.output.label(),
+                        renderer.build_ms()
+                    ),
+                };
                 self.renderer = Some(renderer);
                 self.history.clear();
             }
@@ -601,6 +706,35 @@ impl State {
                             }
                         }
                     });
+
+                if self.scene_id == SceneId::LargeWorld {
+                    ui.separator();
+                    ui.label("Crop");
+                    let mut extent = self.world_crop;
+                    egui::ComboBox::from_id_salt("world-crop")
+                        .width(88.0)
+                        .selected_text(format!("{extent:.0} m"))
+                        .show_ui(ui, |ui| {
+                            for option in [384.0, 512.0, 1024.0, 2048.0] {
+                                ui.selectable_value(
+                                    &mut extent,
+                                    option,
+                                    format!("{option:.0} m"),
+                                );
+                            }
+                        });
+                    if extent != self.world_crop {
+                        self.world_crop = extent;
+                        self.needs_rebuild = true;
+                    }
+                    if ui
+                        .button("Rebake")
+                        .on_hover_text("Rebake the crop around the camera (B)")
+                        .clicked()
+                    {
+                        self.needs_rebuild = true;
+                    }
+                }
 
                 ui.separator();
                 egui::ComboBox::from_id_salt("backend")
@@ -707,7 +841,8 @@ impl State {
                 ui.separator();
                 ui.small(
                     "Drag: orbit · right/shift-drag: pan · wheel: zoom · WASD: fly · QE: down/up · \
-                     shift: fast · F: frame · R: reset · space: pause · M: brickmap mode · P: snapshot · esc: quit",
+                     shift: fast · F: frame · R: reset · B: rebake crop · space: pause · M: brickmap mode · \
+                     P: snapshot · esc: quit",
                 );
             });
 
@@ -752,6 +887,7 @@ impl State {
                 let dt = ctx.input(|i| i.stable_dt as f64).clamp(1.0 / 240.0, 0.1);
                 if camera::apply_input(&mut self.camera, ctx, &response, dt) {
                     self.camera_dirty = true;
+                    self.maybe_recenter_world();
                 }
             });
     }
@@ -1102,6 +1238,9 @@ fn scene_id_from_env(name: &str) -> Option<SceneId> {
     if let Some(preset) = Preset::from_name(name) {
         return Some(SceneId::Preset(preset));
     }
+    if matches!(name, "large_world" | "large_world_2km" | "world") {
+        return Some(SceneId::LargeWorld);
+    }
     if let Some(example) = name.strip_prefix("example:") {
         return scenes::example_names()
             .into_iter()
@@ -1119,6 +1258,19 @@ fn scene_id_from_env(name: &str) -> Option<SceneId> {
                 .find(|candidate| *candidate == name)
                 .map(SceneId::Golden)
         })
+}
+
+/// Committed camera pose for the large world (`SDF_WORLD_POSE=0..5`).
+///
+/// The scene spec ships fixed poses so captures and perf runs are comparable;
+/// indexing them from the environment keeps headless captures scriptable.
+fn world_pose() -> sdf_core::large_world::CameraPose {
+    let index = std::env::var("SDF_WORLD_POSE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let poses = scenes::large_world().poses;
+    poses[index.min(poses.len() - 1)]
 }
 
 fn backend_from_env(name: &str) -> Option<Backend> {

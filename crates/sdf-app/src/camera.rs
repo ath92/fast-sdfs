@@ -103,6 +103,19 @@ impl OrbitCamera {
         self.distance = (radius / (self.fov_y * 0.5).sin() * 1.1).clamp(0.02, 2000.0);
     }
 
+    /// Place the eye at `eye`, looking at `target`.
+    ///
+    /// Used when a scene comes with its own camera (the large-world benchmark
+    /// ships committed poses so captures are comparable).
+    pub fn look_from(&mut self, eye: Vec3, target: Vec3) {
+        self.target = target;
+        let offset = eye - target;
+        self.distance = offset.length().max(0.02);
+        let direction = offset / self.distance;
+        self.pitch = direction.y.clamp(-1.0, 1.0).asin();
+        self.yaw = direction.x.atan2(direction.z);
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }

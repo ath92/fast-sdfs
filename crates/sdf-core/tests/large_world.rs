@@ -119,6 +119,23 @@ fn terrain_is_solid_and_sky_is_empty() {
 }
 
 #[test]
+fn committed_poses_are_in_open_air() {
+    // Regression: early versions scattered hill domes without keeping the hero
+    // region clear, and a dome buried the hero pose. Every ray then started
+    // inside rock and hit at t = 0, so the world rendered as a flat wall.
+    let world = world(0, 1.0);
+    for pose in &world.poses {
+        let distance = world.edits.eval(pose.eye);
+        assert!(
+            distance > 1.0,
+            "pose '{}' eye {:?} is inside geometry (distance {distance})",
+            pose.name,
+            pose.eye
+        );
+    }
+}
+
+#[test]
 fn caves_are_hollow() {
     let world = world(0, 1.0);
     // Cavern 0 is a 15 m sphere at its anchor: its centre must be empty.
@@ -164,6 +181,17 @@ fn ops_used_by_the_world_are_the_documented_ones() {
     }
     assert!(unions > 0 && subtracts > 0 && smooth > 0);
     assert_eq!(unions + subtracts + smooth, world.edits.len());
+
+    // A smooth op with a zero radius is a hard op that the tape compiler
+    // rejects; the generator must never emit one.
+    for edit in world.edits.edits() {
+        match edit.op {
+            EditOp::SmoothUnion { k } | EditOp::SmoothSubtract { k } => {
+                assert!(k > 0.0, "edit {} has a zero blend radius", edit.id)
+            }
+            _ => {}
+        }
+    }
 }
 
 #[test]
