@@ -643,7 +643,30 @@ impl State {
                     self.scene = scene;
                     self.tape = tape;
                     self.world_domain = None;
+                    // Streaming and fly speed were decided at startup from the
+                    // initial scene. Re-evaluate them when the scene changes,
+                    // or selecting large_world after launch silently keeps the
+                    // static clipmap and the 63 m/s distance-scaled fly speed.
+                    self.clipmap_streaming = std::env::var("SDF_CLIPMAP_STREAM")
+                        .ok()
+                        .map(|value| value != "0")
+                        .unwrap_or(id == SceneId::LargeWorld);
+                    self.fly_speed = std::env::var("SDF_FLY_SPEED")
+                        .ok()
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .filter(|speed| *speed > 0.0)
+                        .or(if id == SceneId::LargeWorld {
+                            Some(8.0)
+                        } else {
+                            None
+                        });
                     if id == SceneId::LargeWorld {
+                        // The world's product path is the clipmap; a viewer that
+                        // started on a compact preset should switch to it rather
+                        // than keeping the single-cascade brickmap.
+                        if self.backend == Backend::Brickmap {
+                            self.backend = Backend::Clipmap;
+                        }
                         // The world is 2 km across; framing its AABB would put
                         // the camera 2 km out. Use the committed hero pose.
                         let pose = world_pose();
@@ -1303,6 +1326,10 @@ impl State {
                             "stream  {} recenters · {} baked · {} retired · {pending} pending · {} skipped",
                             stream.updates, stream.baked, stream.retired, stream.skipped
                         ));
+                    } else {
+                        ui.monospace(
+                            "stream  off · rebuild with SDF_CLIPMAP_STREAM=1 to follow the camera",
+                        );
                     }
                 }
                 ui.monospace(format!(

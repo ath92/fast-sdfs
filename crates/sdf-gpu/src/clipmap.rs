@@ -763,12 +763,29 @@ impl ClipmapRenderer {
             return Err("clipmap renderer is not streaming".to_string());
         }
         let recenter_started = Instant::now();
+        let skipped_before = self.stream.as_ref().expect("checked above").stats().skipped;
         let started = self
             .stream
             .as_mut()
             .expect("checked above")
             .maybe_recenter(focus);
         let recenter_ms = recenter_started.elapsed().as_secs_f64() * 1000.0;
+        if std::env::var_os("SDF_STREAM_LOG").is_some() {
+            if let Some(started) = started {
+                eprintln!(
+                    "stream: recenter at ({:.2}, {:.2}, {:.2}) · {} levels · {} edge",
+                    focus.x, focus.y, focus.z, started.level_moves, started.edge
+                );
+            } else if self.stream.as_ref().expect("stream").stats().skipped > skipped_before {
+                eprintln!(
+                    "stream: skipped at ({:.2}, {:.2}, {:.2}) · {} skipped so far",
+                    focus.x,
+                    focus.y,
+                    focus.z,
+                    self.stream.as_ref().expect("stream").stats().skipped
+                );
+            }
+        }
         let plan_started = Instant::now();
         let deadline = plan_started + std::time::Duration::from_millis(20);
         let mut jobs = Vec::new();
