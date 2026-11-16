@@ -137,13 +137,14 @@ impl Renderer {
                 .map_err(|e| format!("brickmap plan: {e}"))?;
                 let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
                 let config = BrickmapConfig {
+                    bake_source: sdf_gpu::BakeSource::PrunedTapes,
                     brick_grid: sdf_core::BRICK_GRID,
                     width,
                     height,
                     render_mode: brickmap_mode,
                 };
                 let mut renderer =
-                    BrickmapRenderer::new(device, queue, tape, build, plan_ms, config)
+                    BrickmapRenderer::new(device, queue, tape, build, plan_ms, config, None)
                         .map_err(|e| format!("brickmap: {e}"))?
                         .with_step_scale(step_scale);
                 renderer

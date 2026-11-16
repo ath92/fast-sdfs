@@ -13,6 +13,7 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 - **Portable core** (`sdf-core`): primitives (incl. unbounded slabs), CSG, smooth ops, transforms, distance-preserving scale, finite and periodic (`RepeatMod`) repetition, offset/shell, conservative AABBs, Lipschitz bounds.
 - **SSA tape compiler** with register reuse and a validating f64 evaluator.
 - **Dense-grid v0** (`sdf-gpu`): 3D R32F bake, trilinear traversal, and optional exact tape refine.
+- **WGSL active-list bake** (`sdf-gpu`): the same fold in the bake shader, from per-brick edit lists and shared per-edit tapes; bit-identical atlas to the pruned-tape path. A/B on the world: 8x slower bake, 3x faster setup — see [`docs/brickmap-design.md`](docs/brickmap-design.md).
 - **Active-list bake** (`sdf-core::bake`): CPU reference for the product bake path — folds a brick's active edits, quantizes to R8, and is checked per sample against the f64 oracle. Edits are culled by interval dominance ([`bounds.rs`](crates/sdf-core/src/bounds.rs)), which is exact for smooth blends where a box test is off by 182 quantization steps; 13–70 active edits of 1,503 in the world.
 - **Edit index** (`sdf-core::edit_index`): AABB tree over the ordered edit list; answers "which edits can touch this brick" in ascending order, which is what active-list baking needs. Measured 1–7 active edits per brick against 1,503 in the world.
 - **Atlas slot pool** (`sdf-core::atlas`): capacity gate, free list, retire list with an epoch delay, and occupancy counters — the mechanism shared levels and dirty rebakes will draw from.
@@ -424,7 +425,7 @@ The plan reset is in [`PLAN.md`](PLAN.md) v2. Phases 0–4 are the existing base
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
 | 3 — dense grid v0 | ✅ (now optional small-scene oracle) |
 | 4 — single-cascade brickmap + field-only lossy mode | ✅ baseline |
-| 5 — world-scale foundation: explicit domains, shared atlas, edit BVH, active lists | 🚧 domains, edit list, world, crop view, atlas, edit BVH, CPU bake done; GPU active-list bake next |
+| 5 — world-scale foundation: explicit domains, shared atlas, edit BVH, active lists | 🚧 domains, edit list, world, crop view, atlas, edit BVH, CPU bake, WGSL active-list bake done; incremental updates next |
 | 6 — multi-level clipmap LOD core | pending |
 | 7 — camera-following streaming/recenter | pending |
 | 8 — dynamic edits at 60 fps | pending |

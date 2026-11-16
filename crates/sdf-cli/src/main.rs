@@ -293,6 +293,7 @@ fn run() -> Result<(), String> {
             .expect("validated brickmap mode");
         let ctx = GpuContext::new_metal().map_err(|e| format!("GPU init failed: {e}"))?;
         let config = sdf_gpu::BrickmapConfig {
+            bake_source: sdf_gpu::BakeSource::PrunedTapes,
             brick_grid: args.bricks,
             width: settings.width as u32,
             height: settings.height as u32,

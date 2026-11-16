@@ -12,8 +12,9 @@ pub const MAX_REGS: u32 = 128;
 
 mod brickmap;
 mod dense;
+pub(crate) mod edit_bake;
 pub use brickmap::{
-    BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, BrickmapStats, TraceCounters,
+    BakeSource, BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, BrickmapStats, TraceCounters,
 };
 pub use dense::DenseRenderer;
 
@@ -22,6 +23,8 @@ pub use dense::DenseRenderer;
 /// `word0 = op | dst << 8 | a << 16 | b << 24`, `word1 = imm`. The interpreter
 /// decodes with bit operations, so the tape traffic is 8 bytes per instruction
 /// instead of the 20 bytes of the host struct.
+pub(crate) use brickmap::GpuTapeInfo;
+
 pub(crate) fn pack_instr(instr: &sdf_core::Instr) -> [u32; 2] {
     [
         instr.op as u32

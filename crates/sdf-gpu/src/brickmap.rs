@@ -30,6 +30,8 @@ struct BakeParams {
     grid_min: [f32; 4],
     grid_extent: [f32; 4],
     grid_info: [u32; 4],
+    /// `[source, 0, 0, 0]`; see [`BakeSource`].
+    bake_info: [u32; 4],
 }
 
 #[repr(C)]
@@ -73,12 +75,12 @@ struct GpuBrickNode {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct GpuTapeInfo {
-    instr_offset: u32,
-    instr_count: u32,
-    const_offset: u32,
-    output_reg: u32,
-    registers: u32,
+pub(crate) struct GpuTapeInfo {
+    pub(crate) instr_offset: u32,
+    pub(crate) instr_count: u32,
+    pub(crate) const_offset: u32,
+    pub(crate) output_reg: u32,
+    pub(crate) registers: u32,
 }
 
 /// How a brickmap hit is resolved.
@@ -128,6 +130,19 @@ impl BrickmapRenderMode {
     }
 }
 
+/// What the bake evaluates per brick.
+///
+/// `PrunedTapes` is the Phase 4 path: one tape per brick, pruned on the CPU.
+/// `ActiveEdits` is the Phase 5 product path: a shared per-edit tape corpus plus
+/// a per-brick list of edit references, folded in the shader. Exact refinement
+/// needs the pruned tapes, so [`BakeSource::ActiveEdits`] renders field-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BakeSource {
+    #[default]
+    PrunedTapes,
+    ActiveEdits,
+}
+
 /// Configuration for one single-cascade brickmap.
 #[derive(Clone, Copy, Debug)]
 pub struct BrickmapConfig {
@@ -135,6 +150,7 @@ pub struct BrickmapConfig {
     pub width: u32,
     pub height: u32,
     pub render_mode: BrickmapRenderMode,
+    pub bake_source: BakeSource,
 }
 
 impl Default for BrickmapConfig {
@@ -144,6 +160,7 @@ impl Default for BrickmapConfig {
             width: 640,
             height: 480,
             render_mode: BrickmapRenderMode::Exact,
+            bake_source: BakeSource::PrunedTapes,
         }
     }
 }
@@ -251,6 +268,8 @@ pub struct BrickmapRenderer {
     output_reg: u32,
     render_mode: BrickmapRenderMode,
     step_scale: f32,
+    /// 0 = pruned tapes, 1 = active edit lists, 2 = one global tape.
+    bake_source: u32,
     stats: BrickmapStats,
 }
 
@@ -263,6 +282,7 @@ impl BrickmapRenderer {
         build: BrickmapBuild,
         plan_ms: f64,
         config: BrickmapConfig,
+        edits: Option<(&sdf_core::EditList, &sdf_core::EditIndex)>,
     ) -> Result<Self, String> {
         let BrickmapBuild {
             plan,
@@ -393,19 +413,29 @@ impl BrickmapRenderer {
         let unique_tapes = pruned
             .as_ref()
             .map_or(0, DeduplicatedPrunedTapes::unique_tapes);
-        let (mut gpu_tape_instrs, mut gpu_tape_consts, base_tape_info, brick_tape_indices) =
-            if let Some(pruned) = &pruned {
+        // Three buffers serve both bake sources: instructions, constants, and a
+        // per-slot info table. `ActiveEdits` appends per-edit tape records after
+        // the per-slot entries, so the buffer count stays at the WebGPU baseline.
+        let (mut gpu_tape_instrs, mut gpu_tape_consts, mut gpu_tape_info, source) = match &pruned {
+            None => (Vec::new(), Vec::new(), Vec::new(), 2u32),
+            Some(_) if config.bake_source == BakeSource::ActiveEdits => {
+                let (list, index) = edits
+                    .ok_or_else(|| "bake source ActiveEdits requires an edit list".to_string())?;
+                let data = crate::edit_bake::EditBake::build(list, index, &plan.domain, &plan)?;
+                (data.instrs, data.consts, data.info, 1u32)
+            }
+            Some(pruned) => {
                 let mut instrs: Vec<u32> = Vec::new();
                 let mut consts: Vec<f32> = Vec::new();
                 let mut infos = Vec::with_capacity(pruned.tapes.len());
                 for tape in &pruned.tapes {
                     let instr_offset = (instrs.len() / 2) as u32;
                     let const_offset = consts.len() as u32;
-                    for i in tape.instrs() {
-                        instrs.extend_from_slice(&pack_instr(i));
+                    for instruction in tape.instrs() {
+                        instrs.extend_from_slice(&pack_instr(instruction));
                     }
-                    for &c in tape.constants() {
-                        consts.push(c as f32);
+                    for &constant in tape.constants() {
+                        consts.push(constant as f32);
                     }
                     infos.push(GpuTapeInfo {
                         instr_offset,
@@ -415,21 +445,20 @@ impl BrickmapRenderer {
                         registers: tape.register_count() as u32,
                     });
                 }
-                (instrs, consts, infos, pruned.brick_tapes.clone())
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), vec![0u32; plan.slots()])
-            };
+                let mut slot_infos = Vec::with_capacity(plan.slots().max(1));
+                for &index in &pruned.brick_tapes {
+                    if let Some(info) = infos.get(index as usize) {
+                        slot_infos.push(*info);
+                    }
+                }
+                (instrs, consts, slot_infos, 0u32)
+            }
+        };
         if gpu_tape_instrs.is_empty() {
             gpu_tape_instrs.extend_from_slice(&[0, 0]);
         }
         if gpu_tape_consts.is_empty() {
             gpu_tape_consts.push(0.0);
-        }
-        let mut gpu_tape_info = Vec::with_capacity(plan.slots().max(1));
-        for &index in &brick_tape_indices {
-            if let Some(info) = base_tape_info.get(index as usize) {
-                gpu_tape_info.push(*info);
-            }
         }
         if gpu_tape_info.is_empty() {
             gpu_tape_info.push(GpuTapeInfo {
@@ -440,11 +469,9 @@ impl BrickmapRenderer {
                 registers: 1,
             });
         }
-        let tape_count = if pruned.is_some() {
-            plan.slots() as u32
-        } else {
-            0
-        };
+        // Exact refinement reads the pruned tapes, so it is off for edit lists:
+        // the baked field is the surface (lossy) rather than a bracket.
+        let tape_count = if source == 0 { plan.slots() as u32 } else { 0 };
         let tape_instrs = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-brickmap-pruned-instrs"),
             size: (gpu_tape_instrs.len() * size_of::<u32>()) as u64,
@@ -773,6 +800,7 @@ impl BrickmapRenderer {
             output_reg: tape.output() as u32,
             render_mode: config.render_mode,
             step_scale: 1.0,
+            bake_source: source,
             stats,
         })
     }
@@ -827,6 +855,15 @@ impl BrickmapRenderer {
     /// Debug helper: the baked domain `(grid_min, side)`.
     pub fn debug_domain(&self) -> (Vec3, f64) {
         (self.plan.grid_min(), self.plan.side())
+    }
+
+    /// Debug helper: the slot a cell was assigned, if it was allocated.
+    pub fn debug_slot_for_cell(&self, cell: u32) -> Option<u32> {
+        self.plan
+            .cells
+            .get(cell as usize)
+            .copied()
+            .filter(|slot| *slot != sdf_core::EMPTY_SLOT)
     }
 
     /// Debug helper: the cell assigned to an atlas slot.
@@ -1051,6 +1088,7 @@ impl BrickmapRenderer {
                 self.output_reg,
                 self.atlas_width,
             ],
+            bake_info: [self.bake_source, 0, 0, 0],
         };
         self.queue
             .write_buffer(&self.bake_params, 0, bytemuck::bytes_of(&params));
@@ -1432,8 +1470,16 @@ impl GpuContext {
         let plan_started = Instant::now();
         let build = build_brickmap(scene, config.brick_grid).map_err(|e| e.to_string())?;
         let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
-        BrickmapRenderer::new(&self.device, &self.queue, &tape, build, plan_ms, config)
-            .map(|renderer| renderer.with_step_scale(1.0 / scene.lipschitz().max(1.0) as f32))
+        BrickmapRenderer::new(
+            &self.device,
+            &self.queue,
+            &tape,
+            build,
+            plan_ms,
+            config,
+            None,
+        )
+        .map(|renderer| renderer.with_step_scale(1.0 / scene.lipschitz().max(1.0) as f32))
     }
 }
 

@@ -19,6 +19,7 @@ fn gpu_brickmap_renders_sphere() {
     let camera = Camera::default();
     let settings = settings();
     let config = BrickmapConfig {
+        bake_source: sdf_gpu::BakeSource::PrunedTapes,
         brick_grid: 64,
         width: settings.width as u32,
         height: settings.height as u32,
@@ -66,6 +67,7 @@ fn gpu_brickmap_renders_golden_scenes() {
     let scenes = golden_scenes();
     for (name, scene) in scenes {
         let config = BrickmapConfig {
+            bake_source: sdf_gpu::BakeSource::PrunedTapes,
             brick_grid: 64,
             width: settings.width as u32,
             height: settings.height as u32,
@@ -107,6 +109,7 @@ fn gpu_brickmap_is_deterministic_and_within_budget() {
     let camera = Camera::default();
     let settings = settings();
     let config = BrickmapConfig {
+        bake_source: sdf_gpu::BakeSource::PrunedTapes,
         brick_grid: 64,
         width: settings.width as u32,
         height: settings.height as u32,
@@ -157,6 +160,7 @@ fn gpu_trace_counters_describe_the_frame() {
         .1;
     let settings = settings();
     let config = BrickmapConfig {
+        bake_source: sdf_gpu::BakeSource::PrunedTapes,
         brick_grid: 64,
         width: settings.width as u32,
         height: settings.height as u32,
@@ -203,6 +207,7 @@ fn gpu_exact_refine_rejects_false_positive_hits() {
             .unwrap_or_else(|| panic!("missing scene {name}"));
         let global = sdf_core::compile(scene).expect("compile");
         let config = BrickmapConfig {
+            bake_source: sdf_gpu::BakeSource::PrunedTapes,
             brick_grid: 64,
             width: settings.width as u32,
             height: settings.height as u32,
@@ -288,6 +293,7 @@ fn gpu_brickmap_lossy_mode_is_field_only() {
         .unwrap()
         .1;
     let config = BrickmapConfig {
+        bake_source: sdf_gpu::BakeSource::PrunedTapes,
         brick_grid: 64,
         width: settings.width as u32,
         height: settings.height as u32,
@@ -346,6 +352,7 @@ fn gpu_brickmap_lossy_mode_tracks_exact_geometry() {
             .map(|(_, scene)| scene)
             .unwrap_or_else(|| panic!("missing scene {name}"));
         let make = |render_mode| BrickmapConfig {
+            bake_source: sdf_gpu::BakeSource::PrunedTapes,
             brick_grid: 64,
             width: settings.width as u32,
             height: settings.height as u32,
@@ -406,6 +413,7 @@ fn gpu_brickmap_atlas_values_match_teacher() {
             .unwrap_or_else(|| panic!("missing scene {name}"));
         let global = sdf_core::compile(scene).expect("compile global tape");
         let config = BrickmapConfig {
+            bake_source: sdf_gpu::BakeSource::PrunedTapes,
             brick_grid: 64,
             width: settings.width as u32,
             height: settings.height as u32,

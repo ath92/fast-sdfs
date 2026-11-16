@@ -391,6 +391,46 @@ that above 1 (`smooth_min`'s `h²k/4` term can add a unit of gradient). That
 tightening needs an `L`-aware fold bound and is the next optimisation, not a
 safe assumption.
 
+**Phase 5 update — the WGSL port, and what the A/B says.**
+The active-list fold is in the bake shader (`bake_tape_eval.wgsl: eval_active_fold`)
+and produces the same atlas as the pruned-tape path to the last R8 bit
+(`tests/bake_source.rs` compares 400 bricks sample by sample). Packing lives in
+`sdf-gpu::edit_bake`: instructions `[refs][per-edit tapes]`, constants
+`[tapes + blend radii]`, info `[per-slot list range][per-edit tape info]`, so the
+shader stays at the eight storage buffers the bake already used.
+
+Bake A/B, `cargo run --release --example brickmap_bake_ab -p sdf-gpu -- 3`,
+generated world, 256 m level, 20,189 bricks:
+
+| | pruned tapes | active edits |
+|---|---:|---:|
+| plan + pruned tapes (CPU) | 85 ms | 86 ms |
+| corpus | 1.14M instructions | 2,446 edit tapes |
+| renderer setup (upload) | 339 ms | **104 ms** |
+| GPU bake | **64 ms** | 492 ms |
+| bake per brick | 3.2 µs | 24.4 µs |
+
+**So the active-list bake is ~8× slower on the GPU, and the interpreter is the
+reason.** The fold itself is cheap (13.6 edits × ~9 instructions per sample); the
+cost is 13 separate interpreter invocations per sample, each with its own loop
+setup, register file, and pointer chasing through `info`/`consts`, versus one
+contiguous loop over a pruned tape. Shrinking the register file to 16 floats —
+edit tapes use at most 12 — changed nothing measurable, which rules out local
+memory as the cause.
+
+That does not make the port wasted, but it moves where the value is:
+
+- **Full builds**: the pruned tape wins on GPU time, and the tape corpus is
+  cached across rebuilds, so its 339 ms setup is a one-off.
+- **Incremental updates** (PLAN §7): a dirty brick needs an active list, not a
+  pruned tape. The CPU pruning pass that produces tapes is what makes per-brick
+  updates expensive; a list is O(1) to build once the edit index exists. This is
+  the case the active-list path should be measured on next, not full builds.
+- **If bake throughput matters**, the fix is not a faster interpreter: it is
+  replacing per-edit tapes with fixed-size edit records evaluated analytically
+  (a switch on primitive kind with no register file), which removes the
+  invocation overhead entirely.
+
 **Phase 5 update — the pool is a type (`sdf-core::atlas::SlotAllocator`).**
 Phase 4 could treat the atlas as `0..n` because one grid used the whole thing.
 The clipmap changes that: several levels, dirty rebakes and eviction all draw
