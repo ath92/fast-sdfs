@@ -2,7 +2,7 @@
 
 A portable CSG signed-distance-field core, a field-only brickmap renderer, and a **GPU teacher** retained as an optional oracle. The project is moving to a game-world renderer: **1080p60**, **~2.5 km draw distance**, **dynamic SDF edits**, **lossy field-based rendering**, and **multi-level clipmap LOD**. The current repository is the single-cascade baseline for that work.
 
-> **Direction change (2026-11-16):** [`PLAN.md`](PLAN.md) has been rewritten around the Turitzin-video architecture. Exact refinement, teacher parity, and modeling-grade precision are no longer product goals. The teacher, dense grid, and exact brickmap mode stay available as optional debug/oracle paths; the product path is field-only. The viewer already starts in lossy mode.
+> **Direction change (2026-11-16):** [`PLAN.md`](PLAN.md) has been rewritten around the Turitzin-video architecture. Exact refinement, full-image teacher parity, and modeling-grade precision are no longer product goals. The teacher, dense grid, and exact brickmap mode stay available as optional debug/oracle paths; the product path is field-only. The teacher is still used for **bake-value oracle tests** — decoded atlas distances versus the teacher SDF at the same brick coordinates — because that isolates bake/active-list/update bugs from traversal quality. The viewer already starts in lossy mode.
 
 ![GPU teacher app](artifacts/app_gpu_snapshot.png)
 
@@ -209,7 +209,7 @@ The scene list is discovered from `sdf-cli --list-scenes`; new golden scenes are
 
 ### Verification resolution policy
 
-> **New-plan policy:** the acceptance path is the 1080p60 / 2.5 km benchmark, update-consistency tests, and visual review. Exact/teacher comparisons below are legacy oracle checks.
+> **New-plan policy:** the acceptance path is the 1080p60 / 2.5 km benchmark, update-consistency tests, and visual review. Exact/teacher **full-image** comparisons below are legacy oracle checks. The teacher is still a required oracle for **bake values** (decoded atlas samples versus teacher SDF at the same coordinates), not for full-frame parity.
 
 - **Fast Metal parity:** 160×120. This is only a cheap teacher-equivalence check on Metal.
 - **Default verification:** 1280×720.

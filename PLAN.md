@@ -308,6 +308,8 @@ The current per-brick pruned-tape approach works for compact scenes, but its tap
 
 This trades a large per-brick tape corpus for a shared edit program plus per-brick lists. It also makes edits cheap: add/remove an edit changes lists only for bricks near that edit.
 
+The bake path must be checked against the teacher at the **brick coordinates**: for every edited/dirty brick, compare all 512 stored samples (decoded from R8) with the global teacher/CPU oracle at the same world positions. This catches a missing active edit, a wrong operation order, a bad bounding-box margin, or a stale brick after an update. See §9.5.
+
 The tape remains:
 
 - the authoring representation,
@@ -629,11 +631,12 @@ Use a **retire list**: an old atlas slot is not reused until the renderer can no
 - **Incremental vs full rebuild** after a sequence of edits and camera moves: same camera, same frame, compare images/maps within quantization tolerance.
 - **Move-out-of-old-AABB**: old region must be cleared.
 - **Edit-then-revert**: original state restored within quantization.
+- **Bake values after edits**: every dirty brick’s 512 samples match the teacher at the same coordinates within R8 quantization (§9.5).
 - **Recenter equivalence**: after moving the focus and recentering, the render matches a fresh build at the same pose (within LOD transition tolerance).
 - **Brick reuse**: no retired slot is referenced by the published map.
 - **Budget overrun**: the renderer keeps the last published state and does not render holes.
 
-These replace the old exact-update correctness gate. Exactness is not the goal; visual and structural consistency is.
+These replace the old exact-render correctness gate. Exact field values are not the goal; bake values within quantization, visual consistency, and structural consistency are.
 
 ---
 
@@ -684,6 +687,7 @@ Later game presentation can add materials, shadows, and post-processing. Do not 
 | Camera recenter | No frame >20 ms p95 during flythrough | Edge bakes budgeted |
 | Memory | ≤1.5 GB acceleration, ≤1 GB preferred | Atlas + maps + trees + lists |
 | Atlas capacity | No holes; explicit pressure counters | Fail visibly if full |
+| Atlas bake values | Max error ≤ R8 quantization; no unexplained sign flips | Teacher sampled at the same brick coordinates |
 | LOD transitions | No cracks; visual review + image diff | Not an exact parity gate |
 | Update consistency | Incremental vs full within tolerance | Automated |
 | Shader compile | No frame hitch on first use | Warm/cache pipelines |
@@ -693,6 +697,7 @@ Later game presentation can add materials, shadows, and post-processing. Do not 
 - GPU pass times: traversal, shading, bake, update, copy.
 - CPU: edit BVH, dirty query, recenter, upload.
 - Counters: bricks visited/ray, levels visited/ray, empty-space skip, steps/ray, atlas occupancy, dirty bricks/frame, retire list size.
+- Bake-values: max/mean absolute error, sign flips, saturation count, and boundary-sample mismatches against the teacher at the same coordinates.
 - Memory: atlas, maps, trees, active lists, transient staging.
 - Quality: LOD transition screenshots, near/far detail, thin-feature visibility, update ghosts.
 
@@ -715,7 +720,39 @@ Later game presentation can add materials, shadows, and post-processing. Do not 
 - No visible holes, ghost geometry, or level-boundary cracks in the review captures.
 - Dynamic edits and camera flythrough do not produce frame spikes above the p95 budget for the benchmark edit set.
 - Incremental/full-rebuild image comparisons pass the agreed tolerance.
+- Bake-value oracle tests pass at every edited/updated brick and on a deterministic sample of the full build.
 - A documented list of known lossy limitations (thin features, normals, LOD popping).
+
+### 9.5 Bake-value oracle tests
+
+Full-image teacher parity is no longer a gate, but **the teacher remains the right oracle for the atlas values themselves**. A ray can be wrong because of traversal, LOD, or shading; a bake-value test isolates the bake. This is cheap, precise, and directly validates the active-list evaluator, pruning, quantization, and update invalidation.
+
+At a brick lattice point with world position `p`:
+
+```text
+q       = atlas_byte(p) / 255
+d_atlas = (q - 0.5) * brick_scale
+d_teacher = teacher_sdf(p)          // global tape or CPU f64 oracle
+step    = brick_scale / 255
+```
+
+Acceptance:
+
+- If `|d_teacher|` is inside the stored range, `|d_atlas - d_teacher| ≤ 0.5 * step + f32_epsilon`.
+- If the true distance is outside the stored range, the byte must be saturated and the decoded value must be at the clamp; compare against the clamp, not the true distance.
+- If `|d_teacher| > 2 * step`, the signs must match. Near zero, a sign flip within quantization is allowed.
+- Adjacent bricks must agree at duplicated boundary samples after decoding to world distance (within one quantization step; scales may differ).
+- An active-list/pruning bug shows up as an error much larger than quantization, often concentrated in one brick or one edit boundary.
+
+Test strategy:
+
+- **Fast CI:** deterministic stratified sample of bricks and all 512 samples within each selected brick; CPU f64 oracle for compact scenes. Include surface and `UNCERTAIN` bricks, all levels, and every brick touched by a test edit.
+- **Update path:** after every edit, compare all 512 samples of every dirty brick against the teacher. This is the strongest check that dirty-region invalidation and active-list rebuild are correct.
+- **Large-world smoke:** GPU teacher samples a deterministic subset of bricks per level, including level boundaries and recenter bands.
+- **Boundary test:** explicitly compare the shared face samples of adjacent bricks across level and cell boundaries.
+- **Regression:** store max/mean error and sign-flip counts in the performance JSON; fail on an unexpected increase, not on absolute lossy-rendering quality.
+
+This is not a return to exact rendering. The teacher is evaluating sparse bake coordinates, not per-pixel hits, and the result is measured against the R8 representation rather than demanding bit-exact field values.
 
 ---
 
@@ -729,8 +766,9 @@ The current repo already has Phases 0–4 (teacher, dense, single-cascade brickm
 - Shared atlas allocation/free list/retire list.
 - Ordered edit list + edit BVH; per-brick active lists.
 - Field-only bake path using active lists; tape remains oracle.
+- Bake-value oracle tests: decoded atlas samples vs teacher SDF at the same coordinates, including all 512 samples of edited/dirty bricks (§9.5).
 - `large_world_2_5km` scene generator and baseline counters.
-- **Done:** one high-res level can cover a large world domain, active lists keep bake time bounded, and the atlas allocator works under churn.
+- **Done:** one high-res level can cover a large world domain, active lists keep bake time bounded, the atlas allocator works under churn, and bake-value oracle tests pass within R8 quantization.
 
 ### Phase 6 — Clipmap core (3 weeks)
 

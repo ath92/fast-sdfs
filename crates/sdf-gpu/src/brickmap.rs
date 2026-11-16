@@ -57,8 +57,6 @@ struct GpuBrickMeta {
     scale: f32,
     aabb_max: [f32; 3],
     flags: u32,
-    tape_index: u32,
-    _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -535,8 +533,6 @@ impl BrickmapRenderer {
                 scale: 0.0,
                 aabb_max: [0.0; 3],
                 flags: 0,
-                tape_index: 0,
-                _pad: [0; 3],
             };
             plan.slots().max(1)
         ];
@@ -799,6 +795,11 @@ impl BrickmapRenderer {
         self.stats
     }
 
+    /// Debug helper: the baked domain `(grid_min, side)`.
+    pub fn debug_domain(&self) -> (Vec3, f64) {
+        (self.plan.grid_min, self.plan.side)
+    }
+
     /// Debug helper: the cell assigned to an atlas slot.
     pub fn debug_slot_cell(&self, slot: u32) -> u32 {
         self.plan.brick_cells[slot as usize]
@@ -936,6 +937,68 @@ impl BrickmapRenderer {
         drop(data);
         buffer.unmap();
         Ok(value)
+    }
+
+    /// Debug helper: read all 8³ atlas bytes for one slot.
+    ///
+    /// The returned layout is `(z, y, x)` with x contiguous, matching the
+    /// sample order used by the bake and the tracing helpers.
+    pub fn debug_atlas_brick(&self, slot: u32) -> Result<Vec<u8>, String> {
+        let slice_x = slot % self.grid;
+        let slice_y = (slot / self.grid) % self.grid;
+        let slice_z = slot / (self.grid * self.grid);
+        let bytes_per_row = 256u32;
+        let rows_per_image = 8u32;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-brickmap-atlas-brick-readback"),
+            size: u64::from(bytes_per_row) * u64::from(rows_per_image) * 8,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-brickmap-atlas-brick-copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.brick_atlas,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: slice_x * 8,
+                    y: slice_y * 8,
+                    z: slice_z * 8,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(rows_per_image),
+                },
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 8,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let data = self.map_buffer(&buffer)?;
+        let mut out = Vec::with_capacity(512);
+        for z in 0..8u32 {
+            for y in 0..8u32 {
+                let row = ((z * rows_per_image + y) * bytes_per_row) as usize;
+                for x in 0..8usize {
+                    out.push(data[row + x]);
+                }
+            }
+        }
+        drop(data);
+        buffer.unmap();
+        Ok(out)
     }
 
     pub fn build(&mut self) -> Result<(), String> {
@@ -1420,6 +1483,11 @@ fn sampled_texture_entry_3d_uint(binding: u32) -> wgpu::BindGroupLayoutEntry {
 #[cfg(test)]
 mod tests {
     use super::BrickmapRenderMode;
+
+    #[test]
+    fn brick_meta_layout_matches_wgsl() {
+        assert_eq!(std::mem::size_of::<super::GpuBrickMeta>(), 32);
+    }
 
     #[test]
     fn render_mode_names_round_trip() {

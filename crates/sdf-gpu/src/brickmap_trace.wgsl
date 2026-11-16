@@ -28,7 +28,6 @@ struct BrickMeta {
     scale: f32,
     aabb_max: vec3<f32>,
     flags: u32,
-    tape_index: u32,
 };
 
 struct BrickNode {
