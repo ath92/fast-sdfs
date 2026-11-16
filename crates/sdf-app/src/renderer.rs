@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
+use sdf_core::clipmap::{Clipmap, ClipmapPlan, Coverage, atlas_capacity};
 use sdf_core::{
     BrickmapDomain, Camera, EditIndex, EditList, Node, RenderSettings, Tape, Vec3, compile,
 };
@@ -169,14 +169,10 @@ impl Renderer {
                 let list = EditList::from_node(scene)
                     .map_err(|error| format!("clipmap edit list: {error}"))?;
                 let index = EditIndex::build(&list);
-                let clipmap = Clipmap::around(
-                    ClipmapConfig {
-                        coverage: Coverage::Ring,
-                        ..ClipmapConfig::default()
-                    },
-                    clipmap_focus,
-                )
-                .map_err(|error| format!("clipmap: {error}"))?;
+                let (clipmap_config, focus) =
+                    sdf_core::fitted(&scene.aabb(), clipmap_focus, 8, Coverage::Ring);
+                let clipmap = Clipmap::around(clipmap_config, focus)
+                    .map_err(|error| format!("clipmap: {error}"))?;
                 let plan_started = Instant::now();
                 let plan = ClipmapPlan::plan(scene, clipmap, atlas_capacity(512))
                     .map_err(|error| format!("clipmap plan: {error}"))?;
@@ -234,6 +230,14 @@ impl Renderer {
 
     pub fn build_ms(&self) -> f64 {
         self.build_ms
+    }
+
+    /// Focus the clipmap was built around, or `None` for other backends.
+    pub fn clipmap_focus(&self) -> Option<Vec3> {
+        match &self.kind {
+            Kind::Clipmap(renderer) => Some(renderer.focus()),
+            _ => None,
+        }
     }
 
     /// Switch the brickmap hit mode in place; no rebuild or rebake.

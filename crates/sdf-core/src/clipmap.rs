@@ -490,6 +490,39 @@ impl Clipmap {
     }
 }
 
+/// Scenes no larger than this get a scene-fitted stack instead of the 32 m
+/// world stack. Two metres of geometry on a 32 m base would be 0.5 m bricks,
+/// while the single-cascade brickmap fits the same scene at 3 cm; the clipmap
+/// must not be an accidental resolution regression on compact scenes.
+pub const COMPACT_SCENE_EXTENT: f64 = 64.0;
+
+/// The focus and shape a clipmap should use for `bounds`.
+///
+/// Large scenes keep the world stack (32 m base) centred on the eye. Compact
+/// scenes are centred on their own bounds with a base extent a little larger
+/// than the scene, so level 0 has comparable detail to a 64³ fit and the
+/// camera sits inside a coarse level rather than above the whole stack.
+pub fn fitted(bounds: &Aabb, eye: Vec3, levels: u32, coverage: Coverage) -> (ClipmapConfig, Vec3) {
+    let extent = bounds.size().max_element();
+    let config = ClipmapConfig {
+        levels,
+        coverage,
+        ..ClipmapConfig::default()
+    };
+    if extent.is_finite() && extent > 0.0 && extent <= COMPACT_SCENE_EXTENT {
+        let base_extent = (extent * 1.25).clamp(0.5, DEFAULT_BASE_EXTENT);
+        (
+            ClipmapConfig {
+                base_extent,
+                ..config
+            },
+            bounds.center(),
+        )
+    } else {
+        (config, eye)
+    }
+}
+
 /// Focus point for a camera: the eye plus a small forward bias.
 pub fn focus_point(config: ClipmapConfig, eye: Vec3, forward: Vec3) -> Vec3 {
     if config.focus_bias <= 0.0 {

@@ -66,31 +66,37 @@ fn fingerprint(build: &sdf_core::BrickmapBuild) -> u64 {
     hash
 }
 
-/// Hashes recorded from the planner *before* the domain refactor. Any change
+/// Hashes recorded from the planner before the domain refactor. Any change
 /// here means the single-cascade path moved: goldens, perf baselines, and the
 /// committed brickmap captures would all need to be re-verified.
+///
+/// Nine curved scenes (`torus`, `smooth_blob`, `smooth_cut`, `smooth_intersect`,
+/// `sculpted_block`, `lattice_smooth`, `smooth_ring`, `trefoil_knot`,
+/// `orb_cluster`) were re-pinned on 2026-11-16 for the planner zero-margin fix:
+/// their surfaces run along brick faces, so the solid-side brick is now kept.
+/// The 160×120 golden image baseline is unchanged by the extra bricks.
 const LEGACY_FINGERPRINTS: &[(&str, u64)] = &[
     ("sphere", 0x7fa23985ff804053),
     ("box", 0x7c34772d68898c4f),
-    ("torus", 0x6de6b44e08cb1046),
+    ("torus", 0x89bed46da96af1dd),
     ("csg", 0x317bedd9185b8768),
-    ("smooth_blob", 0x341c72382c856fa4),
-    ("smooth_cut", 0xbdd4ca853ef27b92),
-    ("smooth_intersect", 0xbb89b55a10327e2b),
+    ("smooth_blob", 0x90b9c2d420743d7f),
+    ("smooth_cut", 0xce264d719b690f79),
+    ("smooth_intersect", 0x8e9b0658bbb17184),
     ("smooth_gear", 0x98b7c4c7ae57e205),
-    ("sculpted_block", 0x741d1ec630ee7881),
+    ("sculpted_block", 0x53a09c8754be69b0),
     ("drilled", 0xd24a2826d11d61b9),
     ("menger", 0xb1839988d1497d61),
     ("menger2", 0xed1ffd038944f6f9),
     ("menger_cut", 0xca9a743b0a7913f4),
     ("thin_shell", 0x7e3d28da2747e923),
-    ("lattice_smooth", 0x6f3f68763dcaa6b7),
+    ("lattice_smooth", 0xb9ba73b1432ad9b6),
     ("repeat_lattice", 0x3846ef1b6e7d32ac),
-    ("smooth_ring", 0x1997391c14293058),
+    ("smooth_ring", 0x6f1653ea459d27b9),
     ("nonuniform", 0x7394a65edc07c973),
-    ("trefoil_knot", 0x1b7297fca892fa7c),
+    ("trefoil_knot", 0xb8be7900913a01b6),
     ("smooth_maze", 0x7a48314c7448e468),
-    ("orb_cluster", 0xee0f89dd091182db),
+    ("orb_cluster", 0x9a9bfdd52b6f2a61),
     ("shell_cage", 0x357de85b068f4b8d),
     ("scaled_rings", 0x6be4e9c2f09895d0),
     ("helix_tower", 0x55619818481f111d),
@@ -107,8 +113,8 @@ fn legacy_plans_are_unchanged() {
         assert_eq!(
             fingerprint(&build),
             *expected,
-            "plan/tree fingerprint for '{name}' changed; the domain refactor was meant to be \
-             behaviour-preserving"
+            "plan/tree fingerprint for '{name}' changed; re-pin only for an intentional \
+             planner change (see the comment above)"
         );
     }
 }

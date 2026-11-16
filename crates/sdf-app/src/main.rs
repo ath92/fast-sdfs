@@ -762,7 +762,10 @@ impl State {
                     wgpu::FilterMode::Linear,
                 ));
                 let clipmap = if self.backend == Backend::Clipmap {
-                    Some((renderer.details(), self.camera.eye()))
+                    Some((
+                        renderer.details(),
+                        renderer.clipmap_focus().unwrap_or(self.camera.eye()),
+                    ))
                 } else {
                     None
                 };

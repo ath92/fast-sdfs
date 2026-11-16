@@ -6,8 +6,8 @@
 
 use sdf_core::brickmap::{BRICK_CELLS, BRICK_GRID, EMPTY_SLOT};
 use sdf_core::{
-    Clipmap, ClipmapConfig, ClipmapError, ClipmapPlan, Coverage, Node, Vec3, atlas_capacity,
-    focus_point,
+    Clipmap, ClipmapConfig, ClipmapError, ClipmapPlan, Coverage, Node, Preset, Vec3,
+    atlas_capacity, focus_point,
 };
 
 fn config(levels: u32, coverage: Coverage) -> ClipmapConfig {
@@ -15,6 +15,17 @@ fn config(levels: u32, coverage: Coverage) -> ClipmapConfig {
         levels,
         coverage,
         ..ClipmapConfig::default()
+    }
+}
+
+trait WithBaseExtent {
+    fn with_base_extent(self, extent: f64) -> Self;
+}
+
+impl WithBaseExtent for ClipmapConfig {
+    fn with_base_extent(mut self, extent: f64) -> Self {
+        self.base_extent = extent;
+        self
     }
 }
 
@@ -373,4 +384,56 @@ fn invalid_configs_are_rejected() {
         Clipmap::new(bad),
         Err(ClipmapError::InvalidConfig(_))
     ));
+}
+
+#[test]
+fn compact_scenes_get_a_fitted_stack_and_the_world_keeps_the_eye_stack() {
+    let compact = Node::sphere(1.3).aabb();
+    let eye = Vec3::new(3.0, 2.2, 4.0);
+    let (config, focus) = sdf_core::fitted(&compact, eye, 8, Coverage::Ring);
+    assert!(config.levels == 8 && config.coverage == Coverage::Ring);
+    assert!(
+        config.base_extent < sdf_core::COMPACT_SCENE_EXTENT,
+        "fitted base {}",
+        config.base_extent
+    );
+    assert!(approx(
+        config.base_extent,
+        compact.size().max_element() * 1.25
+    ));
+    assert_eq!(focus, compact.center());
+
+    let world = Node::cuboid(Vec3::new(1600.0, 30.0, 1600.0)).aabb();
+    let (config, focus) = sdf_core::fitted(&world, eye, 8, Coverage::Ring);
+    assert!(approx(
+        config.base_extent,
+        sdf_core::clipmap::DEFAULT_BASE_EXTENT
+    ));
+    assert_eq!(focus, eye);
+}
+
+#[test]
+fn surface_on_a_brick_face_keeps_the_solid_side_brick() {
+    // The `csg` preset's box front is at z = 0.5. A 16 m stack centred on the
+    // scene puts that face exactly on a brick face, and the solid-side brick's
+    // interval reaches zero only at its upper corner. The planner used to round
+    // that below zero and drop the brick, leaving a one-brick hole the tracer
+    // fell through. This is the CPU half of `gpu_surface_exactly_on_a_brick_face...`.
+    let scene = Preset::Csg.build();
+    let clipmap = Clipmap::around(
+        config(1, Coverage::Ring).with_base_extent(16.0),
+        scene.aabb().center(),
+    )
+    .expect("clipmap");
+    let plan = ClipmapPlan::plan(&scene, clipmap, atlas_capacity(512)).expect("plan");
+    let level = plan.clipmap.level(0).expect("level 0");
+
+    // A point just inside the front face: solid side of the shared brick face.
+    let inside = Vec3::new(1.1, -0.1, 0.49);
+    let coords = level.brick_coords(inside).expect("inside the level");
+    let cell = level.brick_index(coords) as usize;
+    assert_ne!(
+        plan.levels[0].cells[cell], EMPTY_SLOT,
+        "solid-side brick {coords:?} was dropped"
+    );
 }

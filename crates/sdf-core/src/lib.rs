@@ -47,8 +47,8 @@ pub use brickmap::{
     plan_bricks_in_atlas, plan_bricks_in_domain, plan_bricks_only, prune_value_exact,
 };
 pub use clipmap::{
-    Clipmap, ClipmapConfig, ClipmapError, ClipmapLevel, ClipmapPlan, Coverage, LevelSegment,
-    MAX_LEVELS, atlas_capacity, focus_point,
+    COMPACT_SCENE_EXTENT, Clipmap, ClipmapConfig, ClipmapError, ClipmapLevel, ClipmapPlan,
+    Coverage, LevelSegment, MAX_LEVELS, atlas_capacity, fitted, focus_point,
 };
 pub use edit::{Edit, EditError, EditId, EditList, EditOp};
 pub use edit_index::{EditIndex, EditIndexStats, EditNode};

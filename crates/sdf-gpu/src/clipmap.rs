@@ -896,6 +896,66 @@ impl ClipmapRenderer {
         Ok((samples, meta.1))
     }
 
+    /// Read the packed pointer grids back to the CPU. Test/diagnostic helper:
+    /// this is the cell-to-slot table the tracer actually walks.
+    pub fn read_maps(&self) -> Result<Vec<u32>, String> {
+        let grid = self.plan.clipmap.level(0).expect("level").grid();
+        let levels = self.plan.levels.len() as u32;
+        let bytes_per_row = 256u32;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-clipmap-maps-readback"),
+            size: u64::from(bytes_per_row) * u64::from(grid) * u64::from(grid * levels),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-clipmap-maps-copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self._maps,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(grid),
+                },
+            },
+            wgpu::Extent3d {
+                width: grid,
+                height: grid,
+                depth_or_array_layers: grid * levels,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let data = self.map_buffer(&buffer)?;
+        let mut words = Vec::with_capacity((grid * grid * grid * levels) as usize);
+        for z in 0..grid * levels {
+            for y in 0..grid {
+                let row = ((z * grid + y) * bytes_per_row) as usize;
+                for x in 0..grid {
+                    let i = row + x as usize * 4;
+                    words.push(u32::from_le_bytes([
+                        data[i],
+                        data[i + 1],
+                        data[i + 2],
+                        data[i + 3],
+                    ]));
+                }
+            }
+        }
+        drop(data);
+        buffer.unmap();
+        Ok(words)
+    }
+
     /// Metadata for one global slot: `(aabb, scale, flags)`.
     pub fn read_meta(&self, slot: u32) -> Result<(Aabb, f32, u32), String> {
         let size = size_of::<GpuBrickMeta>() as u64;
@@ -955,12 +1015,11 @@ impl ClipmapRenderer {
         let tan_half = (camera.fov_y * 0.5).tan();
         let aspect = self.width as f64 / self.height as f64;
         let light = Vec3::new(-0.35, 0.8, 0.45).normalize();
-        let max_distance = self
-            .plan
-            .clipmap
-            .draw_distance()
-            .min(settings.max_distance)
-            .max(1.0);
+        // The stack is a radius around the focus, but the eye may sit outside
+        // it (compact scenes focus on their own bounds). Let rays reach the far
+        // side of the stack from the eye, then cap by the caller's distance.
+        let reach = (camera.eye - focus).length() + self.plan.clipmap.draw_distance();
+        let max_distance = settings.max_distance.min(reach).max(1.0);
         let params = ClipTraceParams {
             eye: [eye.x as f32, eye.y as f32, eye.z as f32, 1.0],
             forward: [forward.x as f32, forward.y as f32, forward.z as f32, 0.0],

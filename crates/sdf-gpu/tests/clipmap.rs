@@ -8,7 +8,7 @@
 use sdf_core::bake::fold_active;
 use sdf_core::brickmap::BRICK_GRID;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
-use sdf_core::{Camera, EditIndex, EditList, Node, RenderSettings, Vec3};
+use sdf_core::{Camera, EditIndex, EditList, Node, Preset, RenderSettings, Vec3};
 use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext};
 
 fn context() -> GpuContext {
@@ -338,4 +338,209 @@ fn gpu_coarse_levels_render_geometry_beyond_the_fine_cube() {
     let counters = stack.counters().expect("counters");
     assert!(counters.bricks_per_ray() > 0.0);
     assert!(counters.segments_per_ray() > 1.0);
+}
+
+/// Renders `clipmap` for `scene` and compares it with the teacher at the same
+/// camera. Returns `(hit IoU, fraction of teacher hits the clipmap missed,
+/// fraction of shared hits at least 5 cm deeper)`.
+#[allow(clippy::too_many_arguments)]
+fn compare_with_teacher(
+    ctx: &GpuContext,
+    scene: &Node,
+    list: &EditList,
+    index: &EditIndex,
+    clipmap: Clipmap,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    settings: &RenderSettings,
+) -> (f64, f64, f64) {
+    let plan = ClipmapPlan::plan(scene, clipmap, atlas_capacity(512)).expect("clipmap plan");
+    let config = ClipmapRenderConfig {
+        width,
+        height,
+        atlas_side: 512,
+        step_scale: 1.0 / scene.lipschitz().max(1.0) as f32,
+    };
+    let mut renderer = ClipmapRenderer::new(ctx.device(), ctx.queue(), list, index, plan, config)
+        .expect("clipmap renderer");
+    renderer.build().expect("clipmap bake");
+    let camera = *camera;
+    renderer
+        .render(&camera, settings, DebugView::Shaded)
+        .expect("clipmap render");
+    let frame = renderer.read_frame().expect("clipmap readback");
+
+    let teacher_frame = ctx
+        .render_scene_gbuffer(scene, &camera, settings, DebugView::Shaded)
+        .expect("teacher render");
+
+    let mut either = 0usize;
+    let mut either_hits = 0usize;
+    let mut missed = 0usize;
+    let mut shared = 0usize;
+    let mut deeper = 0usize;
+    for i in 0..teacher_frame.gbuffer.pixel_count() {
+        let teacher_hit = teacher_frame.gbuffer.hit[i] == 1;
+        let clip_hit = frame.gbuffer.hit[i] == 1;
+        if teacher_hit {
+            either_hits += 1;
+        }
+        if teacher_hit || clip_hit {
+            either += 1;
+        }
+        if teacher_hit && clip_hit {
+            shared += 1;
+            if frame.gbuffer.depth[i] - teacher_frame.gbuffer.depth[i] > 0.05 {
+                deeper += 1;
+            }
+        } else if teacher_hit {
+            missed += 1;
+        }
+    }
+    assert!(either > 0);
+    let iou = shared as f64 / either as f64;
+    (
+        iou,
+        missed as f64 / either_hits.max(1) as f64,
+        deeper as f64 / shared.max(1) as f64,
+    )
+}
+
+#[test]
+fn gpu_fitted_clipmap_tracks_the_teacher_on_compact_scenes() {
+    let ctx = context();
+    let scene: Node = Preset::Csg.build();
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let camera = Camera {
+        eye: Vec3::new(3.0, 2.2, 4.0),
+        target: Vec3::ZERO,
+        ..Camera::default()
+    };
+    let (config, focus) = sdf_core::fitted(&scene.aabb(), camera.eye, 8, Coverage::Ring);
+    // Fitted mode must not regress to the world-scale stack.
+    assert!(
+        config.base_extent < 4.0,
+        "fitted base {}",
+        config.base_extent
+    );
+    assert!(focus.is_finite());
+    let clipmap = Clipmap::around(config, focus).expect("clipmap");
+    let (iou, missed, deeper) = compare_with_teacher(
+        &ctx,
+        &scene,
+        &list,
+        &index,
+        clipmap,
+        160,
+        120,
+        &camera,
+        &settings(160, 120),
+    );
+    assert!(iou > 0.99, "hit IoU {iou}");
+    assert!(
+        missed < 0.01,
+        "missed {:.2}% of teacher hits",
+        missed * 100.0
+    );
+    assert!(
+        deeper < 0.01,
+        "deeper on {:.2}% of shared hits",
+        deeper * 100.0
+    );
+}
+
+#[test]
+fn gpu_surface_exactly_on_a_brick_face_is_not_dropped() {
+    // Base 16 centred on the csg bounds puts the rounded box's front face
+    // exactly on a brick face. The planner's interval test used to round that
+    // face just below zero, drop the solid-side brick, and leave a one-brick
+    // hole that the tracer fell through.
+    let ctx = context();
+    let scene: Node = Preset::Csg.build();
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let camera = Camera {
+        eye: Vec3::new(3.0, 2.2, 4.0),
+        target: Vec3::ZERO,
+        ..Camera::default()
+    };
+    let clipmap = Clipmap::around(
+        ClipmapConfig {
+            base_extent: 16.0,
+            levels: 1,
+            coverage: Coverage::Ring,
+            ..ClipmapConfig::default()
+        },
+        scene.aabb().center(),
+    )
+    .expect("clipmap");
+    // A 2 mm hit tolerance would accept the all-positive air-side brick at the
+    // face and hide the dropped inner brick; use a tight one.
+    let settings = RenderSettings {
+        width: 320,
+        height: 240,
+        max_steps: 256,
+        epsilon: 1e-4,
+        max_distance: 400.0,
+    };
+    let (iou, missed, deeper) = compare_with_teacher(
+        &ctx, &scene, &list, &index, clipmap, 320, 240, &camera, &settings,
+    );
+    assert!(iou > 0.99, "hit IoU {iou}");
+    assert!(
+        missed < 0.02,
+        "missed {:.2}% of teacher hits",
+        missed * 100.0
+    );
+    assert!(
+        deeper < 0.02,
+        "deeper on {:.2}% of shared hits",
+        deeper * 100.0
+    );
+}
+
+#[test]
+fn gpu_pointer_grids_match_the_plan() {
+    let ctx = context();
+    let scene = compact_scene();
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let renderer = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::Ring,
+        3,
+        4.0,
+        Vec3::ZERO,
+        64,
+        48,
+    );
+    let maps = renderer.read_maps().expect("maps readback");
+    let grid = 64usize;
+    let cells = grid * grid * grid;
+    let levels = renderer.stats().levels;
+    let mut checked = 0usize;
+    for level in 0..levels {
+        for cell in 0..cells {
+            let coords = (
+                (cell % grid) as u32,
+                ((cell / grid) % grid) as u32,
+                (cell / (grid * grid)) as u32,
+            );
+            let expected = renderer
+                .slot_of(level as u32, coords)
+                .unwrap_or(sdf_core::brickmap::EMPTY_SLOT);
+            assert_eq!(
+                maps[level * cells + cell],
+                expected,
+                "level {level} cell {cell} pointer grid disagrees with the plan"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
 }
