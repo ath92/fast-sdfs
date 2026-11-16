@@ -11,12 +11,15 @@ use sdf_core::{Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile
 pub const MAX_REGS: u32 = 128;
 
 mod brickmap;
+mod clipmap;
+mod clipmap_bake;
 mod dense;
 pub(crate) mod edit_bake;
 pub use brickmap::{
     BakeSource, BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, BrickmapStats, RebakeStats,
     TraceCounters,
 };
+pub use clipmap::{ClipmapCounters, ClipmapRenderConfig, ClipmapRenderer, ClipmapStats};
 pub use dense::DenseRenderer;
 
 /// Pack one tape instruction into two `u32` words for the GPU.
@@ -71,16 +74,20 @@ pub enum DebugView {
     Steps = 3,
     HitMask = 4,
     Sdf = 5,
+    /// Clipmap-only: colour the hit by owning level. Other backends fall back
+    /// to the SDF view.
+    Level = 6,
 }
 
 impl DebugView {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Shaded,
         Self::Depth,
         Self::Normal,
         Self::Steps,
         Self::HitMask,
         Self::Sdf,
+        Self::Level,
     ];
 
     pub fn as_u32(self) -> u32 {
@@ -95,6 +102,7 @@ impl DebugView {
             "steps" => Some(Self::Steps),
             "hit" | "hitmask" => Some(Self::HitMask),
             "sdf" => Some(Self::Sdf),
+            "level" | "levels" => Some(Self::Level),
             _ => None,
         }
     }
@@ -107,6 +115,7 @@ impl DebugView {
             Self::Steps => "Steps",
             Self::HitMask => "Hit / miss",
             Self::Sdf => "SDF at hit",
+            Self::Level => "Clipmap level",
         }
     }
 }
