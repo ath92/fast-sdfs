@@ -1,5 +1,6 @@
 //! Interactive SDF viewer: load a scene, orbit/fly the camera, and feel the
 //! renderer's frame time on the three GPU backends (teacher, brickmap, dense).
+//! The viewer starts on the brickmap in lossy (field-only) mode.
 //!
 //! Controls
 //! --------
@@ -371,7 +372,7 @@ impl State {
         let brickmap_mode = std::env::var("SDF_BRICKMAP_MODE")
             .ok()
             .and_then(|name| BrickmapRenderMode::from_name(&name))
-            .unwrap_or(BrickmapRenderMode::Exact);
+            .unwrap_or(BrickmapRenderMode::Lossy);
 
         let state = Self {
             window,

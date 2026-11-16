@@ -478,7 +478,7 @@ If cracks remain, the fallback is a one-cell overlap/skirt between adjacent bric
 
 ### 7.5 Field-only lossy mode
 
-`BrickmapRenderMode::Lossy` is the deliberate quality escape hatch described in the Turitzin video: render the stored distances themselves and skip the exact tape. It is a *mode*, not a replacement for the Phase 4 path; `Exact` remains the default and the parity reference.
+`BrickmapRenderMode::Lossy` is the deliberate quality escape hatch described in the Turitzin video: render the stored distances themselves and skip the exact tape. It is a *mode*, not a replacement for the Phase 4 path; `Exact` remains the library/CLI default and the parity reference, while the interactive viewer starts in lossy.
 
 The same traversal and brick march are used. Only the hit resolution changes:
 

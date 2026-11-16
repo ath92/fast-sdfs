@@ -11,13 +11,13 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 - **Portable core** (`sdf-core`): primitives (incl. unbounded slabs), CSG, smooth ops, transforms, distance-preserving scale, finite and periodic (`RepeatMod`) repetition, offset/shell, conservative AABBs, Lipschitz bounds.
 - **SSA tape compiler** with register reuse and a validating f64 evaluator.
 - **Dense-grid v0** (`sdf-gpu`): 3D R32F bake, trilinear traversal, and optional exact tape refine.
-- **Brickmap** (`sdf-gpu`): exact tape refinement (default) or a **field-only lossy mode** that renders straight from the interpolated R8 brick distances, following the Turitzin video.
+- **Brickmap** (`sdf-gpu`): exact tape refinement (library/CLI default) or a **field-only lossy mode** that renders straight from the interpolated R8 brick distances, following the Turitzin video. The viewer starts in lossy mode; press **M** to compare with exact.
 - **G-buffer + metrics harness**: one-pass hit/depth/normal capture plus PSNR, SSIM, hit IoU, depth/normal percentiles, deterministic baselines, and a performance HUD.
 - **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
 - **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit.
 - **Twenty-four golden scenes** used by CPU/GPU parity tests.
-- **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/brickmap/dense backends, and read live frame times.
+- **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/brickmap/dense backends, A/B exact vs lossy brickmap (starts lossy), and read live frame times.
 - **Portability guardrails**: wasm32 check for the core, naga WGSL validation, native-API scan; not a verification tier.
 
 ## Try it
@@ -221,9 +221,10 @@ the harness verifies; only the camera controls and HUD are app-local.
 - **Scene:** the five presets plus all 24 golden scenes.
 - **Backend:** teacher (exact sphere trace, no acceleration), brickmap, or dense grid
   (64³–384³). Switching rebuilds and bakes; the build time is in the HUD.
-- **Brickmap mode:** exact (tape refinement) or lossy (brickmap field only). Toggling
-  the mode only changes a trace uniform, so it **does not rebake**; use it to A/B the
-  two hit paths on the same camera and camera path.
+- **Brickmap mode:** lossy (brickmap field only) or exact (tape refinement). The viewer
+  starts in **lossy**; the library and CLI default to exact. Toggling the mode only
+  changes a trace uniform, so it **does not rebake**; use it to A/B the two hit paths on
+  the same camera and camera path.
 - **Output:** 640×360 / 960×540 / 1280×720 / 1920×1080. The renderer is built for a fixed
   size and the image is scaled to the window, so timings stay comparable across window sizes.
 - **Live:** render every frame (sustained timing). Turn it off to re-render only when the
@@ -261,13 +262,15 @@ SDF_EXIT_AFTER_FRAMES=120 cargo run -p sdf-app --release
 
 The brickmap has two hit-resolution modes:
 
-- **Exact** (default) is the Phase 4 path. The stored field finds a candidate, then the
-  per-brick pruned tape bisects the hit and supplies the gradient normal.
-- **Lossy** is the approach from the Turitzin video: the trilinearly interpolated R8
-  brick distances *are* the surface. There is no exact-tape bracket, bisection, coverage
-  scan or tape normal on this path. Hit placement linearly interpolates the last outside
-  sample to the hit epsilon, and normals are the analytic gradient of the same trilinear
-  interpolant. A bounded field-only scan closes grazing/brick-boundary silhouettes.
+- **Exact** (library/CLI default, parity path) is the Phase 4 path. The stored field finds
+  a candidate, then the per-brick pruned tape bisects the hit and supplies the gradient
+  normal.
+- **Lossy** (viewer default) is the approach from the Turitzin video: the trilinearly
+  interpolated R8 brick distances *are* the surface. There is no exact-tape bracket,
+  bisection, coverage scan or tape normal on this path. Hit placement linearly interpolates
+  the last outside sample to the hit epsilon, and normals are the analytic gradient of the
+  same trilinear interpolant. A bounded field-only scan closes grazing/brick-boundary
+  silhouettes.
 
 The mode is exposed in the viewer as **Brickmap → Mode** (or **M**). Switching it only
 changes the trace uniform; the atlas, brick map, tree and tapes are shared, so toggling
@@ -475,7 +478,7 @@ Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md) §5.
 
 **Trace counters.** `read_counters()` reports bricks, bracket scans, near-hit scans and coverage scans per ray. For `menger2` that is ~14 exact-tape scan samples per ray against ~13 exact-tape evaluations per hit, so the remaining render cost is split between the correction nets and the hit refinement; the counters themselves cost < 3%. In lossy mode both exact scan counters are zero by construction; the fourth counter then counts bounded field-only coverage scans.
 
-**Lossy mode.** `BrickmapConfig::render_mode` selects `BrickmapRenderMode::{Exact, Lossy}`. Lossy skips the exact bracket/bisection/coverage scans and tape normals and shades the interpolated field instead, following the field-only rendering approach in the Turitzin video (see [research notes](research/notes.md#10-mike-turitzin--dynamic-sdf-game-engine-video-2026)). It is a preview/performance mode, not part of the parity gate. At 1280×720 it is ~6–118× faster than exact mode on the scenes measured in the section above; exact remains the default.
+**Lossy mode.** `BrickmapConfig::render_mode` selects `BrickmapRenderMode::{Exact, Lossy}`. Lossy skips the exact bracket/bisection/coverage scans and tape normals and shades the interpolated field instead, following the field-only rendering approach in the Turitzin video (see [research notes](research/notes.md#10-mike-turitzin--dynamic-sdf-game-engine-video-2026)). It is a preview/performance mode, not part of the parity gate. At 1280×720 it is ~6–118× faster than exact mode on the scenes measured in the section above; exact remains the library/CLI default and the parity gate, while the viewer starts in lossy.
 
 The camera-level exact fallback stays **removed**: the brickmap resolves hits through its own candidate/refinement path.
 
