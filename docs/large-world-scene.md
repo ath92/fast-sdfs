@@ -47,9 +47,10 @@ Rules:
 The camera roams anywhere inside the world; the draw target is measured from
 the camera, not from the origin.
 
-**Settled (2026-11-16):** eight levels at a 32 m base extent reach ±2048 m, and
-that ~2 km draw distance over a 2 × 2 km world is accepted. No 9th level, and no
-change to the base extent. The previous 2.5 km target is retired.
+**Settled (2026-11-16, revised):** nine levels at a 16 m base extent reach
+±2048 m, and that ~2 km draw distance over a 2 × 2 km world is accepted. The
+16 m base halves the near-field cell size (3.6 cm at level 0) against the
+original 32 m/eight-level choice; the 2.5 km target stays retired.
 
 ## 3. Content bands
 
@@ -108,43 +109,45 @@ oracle failure (§8), which is exactly the split we want.
 
 ## 6. Capacity: measured, not estimated
 
-`cargo run --release --example large_world_counts -p sdf-core -- 1.0` plans every
-level around a camera pose and counts candidate bricks. Measured 2026-11-16 on
-`seed = 0`, `density = 1.0` (1503 edits, fingerprint `0x230757f91b9fab7d`):
+`cargo run --release --example clipmap_counts -p sdf-core -- <pose> full` plans
+every level around a camera pose and counts candidate bricks. Measured
+2026-11-16 on `seed = 0`, `density = 1.0` (1503 edits, fingerprint
+`0x230757f91b9fab7d`), full nested grids:
 
 | Level | Extent | Brick | `hero_air` | `far_eye` |
 |---:|---:|---:|---:|---:|
-| 0 | 32 m | 0.5 m | 0 | 9,535 |
-| 1 | 64 m | 1 m | 563 | 9,529 |
-| 2 | 128 m | 2 m | 9,675 | 14,995 |
-| 3 | 256 m | 4 m | 20,189 | 14,014 |
-| 4 | 512 m | 8 m | 15,875 | 10,005 |
-| 5 | 1024 m | 16 m | 18,234 | 9,068 |
-| 6 | 2048 m | 32 m | 19,353 | 5,950 |
-| 7 | 4096 m | 64 m | 4,173 | 4,164 |
-| **Total** | | | **88,062 (33.6 %)** | **77,260 (29.5 %)** |
+| 0 | 16 m | 0.25 m | 0 | 8,192 |
+| 1 | 32 m | 0.5 m | 0 | 9,627 |
+| 2 | 64 m | 1 m | 575 | 9,661 |
+| 3 | 128 m | 2 m | 9,705 | 15,025 |
+| 4 | 256 m | 4 m | 20,200 | 14,045 |
+| 5 | 512 m | 8 m | 15,875 | 10,012 |
+| 6 | 1024 m | 16 m | 18,240 | 9,071 |
+| 7 | 2048 m | 32 m | 19,365 | 5,955 |
+| 8 | 4096 m | 64 m | 4,173 | 4,164 |
+| **Total** | | | **88,133 (33.6 %)** | **85,752 (32.7 %)** |
 
 **Conclusion: a 512³ atlas is enough; the 1 GB atlas in PLAN §5.2 is not
 needed.** The worst measured pose uses a third of the slots (45 MB of brick
-payload) with no ring ownership and no eviction. Ring ownership cuts it further,
-so there is ~3× headroom before the atlas — rather than the level table — becomes
-the thing to change.
+payload) with no ring ownership and no eviction. Ring ownership cuts `hero_eye`
+to 98,519 slots (37.6 %) and `hero_air` to 69,368 (26.5 %), so there is ~2.5×
+headroom before the atlas — rather than the level table — becomes the thing to
+change.
 
 Three things the measurement settled that the estimate had wrong:
 
-- **Level 0 can be empty.** An aerial eye 40 m up sees only sky in a 32 m box, so
-  the fine level had zero candidates. Level occupancy is a property of the
-  camera, not of the world; capacity planning must use the worst pose, not a
-  nominal one.
+- **Level 0 can be empty.** An aerial eye 40 m up sees only sky in a 16 m box, so
+  levels 0 and 1 had zero candidates at `hero_air`. Level occupancy is a
+  property of the camera, not of the world; capacity planning must use the worst
+  pose, not a nominal one.
 - **Terrain is not the whole story.** Levels 2–6 land at 10–20k bricks, not the
   ~10k a bare heightfield predicts, because structures and their cutouts fill in
   above the ground. The outermost level (4096 m) is the cheap one at 4.2k: it
   outgrows the 2 km world, so the world's own footprint bounds it.
-- **Planning is the slow part, not baking.** Level 6 took 257 ms and level 7
-  204 ms to classify, against 13 ms for level 1, with tape compilation disabled.
-  The folded tree has ~1500 edits and interval evaluation is O(tree) per block,
-  so a full 8-level plan costs ~1 s. That is the cost active lists are meant to
-  remove, and it is the first number to watch in step 4.
+- **Planning is the slow part, not baking.** The folded tree has ~1500 edits and
+  interval evaluation is O(tree) per block, so a full nine-level plan costs
+  ~0.5–0.9 s. That is the cost active lists are meant to remove, and it is the
+  first number to watch in step 4.
 
 ## 7. Camera poses
 

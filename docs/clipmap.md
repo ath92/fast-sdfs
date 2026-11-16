@@ -5,9 +5,9 @@ slice of [`PLAN.md`](../PLAN.md) §6: level geometry, a shared-atlas bake, and
 fine-to-coarse field-only traversal for the 2 km world. Streaming (recentring
 without a rebuild) is Phase 7 and is not here.
 
-**What it renders:** the real `large_world_2km` edit list (~1,503 edits), eight
+**What it renders:** the real `large_world_2km` edit list (~1,503 edits), nine
 nested `64³` brick grids around a focus point, one `512³` R8 atlas, lossy
-trilinear hits. At 1080p the committed poses render in 10–32 ms on the reference
+trilinear hits. At 1080p the committed poses render in 6–33 ms on the reference
 M4 Pro; the build is ~0.5–1.0 s of planning plus ~0.7–2.0 s of baking, because
 this phase deliberately rebuilds the whole stack instead of streaming.
 
@@ -20,7 +20,7 @@ this phase deliberately rebuilds the whole stack instead of streaming.
 For level `L`:
 
 ```text
-extent_L    = base_extent * 2^L             // 32 m base
+extent_L    = base_extent * 2^L             // 16 m base
 brick_L     = extent_L / 64                 // 8³ samples, 7³ cells
 cell_L      = brick_L / 7                   // one voxel
 origin_L    = round((focus - extent_L/2) / brick_L) * brick_L
@@ -33,30 +33,32 @@ against PLAN §6, the half-brick centring tolerance, and whole-brick movement.
 
 | Level | Extent | Cell | Brick |
 |---:|---:|---:|---:|
-| 0 | 32 m | 7.1 cm | 50 cm |
-| 1 | 64 m | 14.3 cm | 1 m |
-| 2 | 128 m | 28.6 cm | 2 m |
-| 3 | 256 m | 57 cm | 4 m |
-| 4 | 512 m | 1.14 m | 8 m |
-| 5 | 1024 m | 2.29 m | 16 m |
-| 6 | 2048 m | 4.57 m | 32 m |
-| 7 | 4096 m | 9.14 m | 64 m |
+| 0 | 16 m | 3.6 cm | 25 cm |
+| 1 | 32 m | 7.1 cm | 50 cm |
+| 2 | 64 m | 14.3 cm | 1 m |
+| 3 | 128 m | 28.6 cm | 2 m |
+| 4 | 256 m | 57 cm | 4 m |
+| 5 | 512 m | 1.14 m | 8 m |
+| 6 | 1024 m | 2.29 m | 16 m |
+| 7 | 2048 m | 4.57 m | 32 m |
+| 8 | 4096 m | 9.14 m | 64 m |
 
-The stack reaches ±2048 m, which is the settled 2 km draw distance; no ninth
+The stack reaches ±2048 m, which is the settled 2 km draw distance; no tenth
 level.
 
 `fitted()` applies one policy: a scene no larger than 64 m gets a base extent of
 1.25 × its largest dimension (at least 0.5 m) and is centred on its own bounds,
-while larger scenes keep the 32 m eye-centred world stack. Without this, the
-`csg` preset (2.65 m across) would get 0.5 m bricks where the single-cascade
+while larger scenes keep the 16 m eye-centred world stack. Without this, the
+`csg` preset (2.65 m across) would get 0.25 m bricks where the single-cascade
 brickmap fits 3 cm ones, which reads as a resolution regression. The viewer uses
 `fitted()` for every scene; the benchmark example builds the world stack
 explicitly.
 
 ## 2. Ownership: full nested first, ring behind a flag
 
-`Coverage::FullNested` lets every level cover its whole cube and relies on the
-renderer testing fine levels first. It is the debugging mode PLAN §6.3 asks for.
+`Coverage::FullNested` plans every level over its whole cube, including the
+centre. It is the debugging/measurement mode PLAN §6.3 asks for; traversal still
+sources each point from its finest level (see the shell rule below).
 
 `Coverage::Ring` gives level 0 the centre and level `L > 0` only its cube minus
 level `L − 1`'s *actual* snapped cube. The planner drops bricks that lie wholly
@@ -73,7 +75,7 @@ Measured at `hero_air`, `seed = 0`, `density = 1.0`:
 | Full nested | 88,133 | 33.6 % of 512³ |
 | Ring | 69,368 | 26.5 % |
 
-Ring removes 21 % of the payload, almost all of it in levels 3–7. Full nested is
+Ring removes 21 % of the payload, almost all of it in the outer levels. Full nested is
 kept as a selectable planning mode (`SDF_CLIPMAP_COVERAGE=full`) for A/B work.
 
 **Traversal always owns the centre through the fine levels**, even when the
@@ -175,14 +177,14 @@ scenes (`torus`, `smooth_blob`, `smooth_cut`, `smooth_intersect`,
 images are unchanged; the extra bricks are conservative.
 
 **Compact scenes must not use the world stack.** The fitted policy above is part
-of the fix, not a convenience: a 2 km stack on a 2 m object is 0.5 m bricks.
+of the fix, not a convenience: a 2 km stack on a 2 m object is 0.25 m bricks.
 With the fitted stack the `csg` clipmap matches the teacher at 640×480 (PSNR
 47.4 dB against the single cascade's 48.1 dB) and no longer shows the blocky
 ridges or the hollow box.
 
 ![CSG on the fitted clipmap](../artifacts/clipmap_csg.png)
 
-*The `csg` preset on the fitted clipmap (3.3 m base, 8 levels). The box is solid
+*The `csg` preset on the fitted clipmap (3.3 m base, 9 levels). The box is solid
 and the cylinder cut is clean; before the fix this was a hollow, ridged shell.*
 
 ## 6. Traversal
@@ -228,12 +230,12 @@ ownership, full rebuild per pose. Raw data:
 
 | Pose | Bricks | Plan | Bake | Render p50 | p95 | Atlas | Bricks/ray |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `hero_eye` | 92,149 | 1.09 s | 1.68 s | 31.6 ms | 36.1 | 35.1 % | 8.05 |
-| `hero_air` | 69,368 | 0.90 s | 1.52 s | 25.3 ms | 34.2 | 26.5 % | 4.28 |
-| `mid_air` | 29,282 | 0.63 s | 0.73 s | 31.2 ms | 39.8 | 11.2 % | 3.67 |
-| `far_eye` | 60,615 | 0.56 s | 0.76 s | 31.6 ms | 34.0 | 23.1 % | 6.78 |
-| `edge_out` | 54,544 | 0.54 s | 0.73 s | 30.1 ms | 32.6 | 20.8 % | 2.54 |
-| `cave` | 99,144 | 0.98 s | 2.01 s | 10.2 ms | 17.7 | 37.8 % | 1.61 |
+| `hero_eye` | 98,519 | 1.05 s | 1.69 s | 31.2 ms | 32.3 | 37.6 % | 7.01 |
+| `hero_air` | 69,368 | 0.86 s | 1.53 s | 27.6 ms | 32.7 | 26.5 % | 4.28 |
+| `mid_air` | 29,282 | 0.62 s | 0.72 s | 32.9 ms | 38.0 | 11.2 % | 3.67 |
+| `far_eye` | 66,759 | 0.58 s | 0.77 s | 33.0 ms | 39.3 | 25.5 % | 6.78 |
+| `edge_out` | 59,532 | 0.55 s | 0.81 s | 26.6 ms | 29.0 | 22.7 % | 2.54 |
+| `cave` | 99,144 | 1.01 s | 1.77 s | 6.4 ms | 11.5 | 37.8 % | 1.61 |
 
 Each renderer holds the 128 MB atlas plus a 128 MB bake staging buffer, so the
 measured footprint is ~280 MiB per pose including metadata and the packed edit
@@ -244,30 +246,30 @@ Reading the numbers:
 - **The atlas is not the constraint.** The worst pose uses 38 % of a 512³ atlas
   with no eviction, matching the capacity estimate in
   [`large-world-scene.md`](large-world-scene.md) §6.
-- **The 60 fps target is Phase 9's.** 1080p p50 is 10–32 ms; the plan does not
+- **The 60 fps target is Phase 9's.** 1080p p50 is 6–33 ms; the plan does not
   ask Phase 6 to hit 16.7 ms, and the p95 column is three samples per pose, so
   treat the spikes as noise to investigate in Phase 9, not as a regression.
 - **Bake is now bake-bound, not plan-bound, at the hero pose.** 1.7 s for 92k
   bricks at 1080p is a static-build cost; Phase 7 removes the full rebuild, and
   Phase 9 profiles the bake kernel.
-- **Plan cost is still the folded-tree descent** (~0.5–1.0 s for eight levels),
+- **Plan cost is still the folded-tree descent** (~0.5–1.0 s for nine levels),
   exactly the measurement `large-world-scene.md` §6 predicted. Level 0 at
-  `hero_air` is legitimately empty: an aerial focus sees only sky in a 32 m box.
+  `hero_air` is legitimately empty: an aerial focus sees only sky in the fine boxes.
 
 ## 9. Known limitations
 
-- **Compact scenes use the fitted stack, not the 32 m one.** That is deliberate
-  and keeps level 0 comparable to a single-cascade fit; the 32 m base is for
+- **Compact scenes use the fitted stack, not the 16 m one.** That is deliberate
+  and keeps level 0 comparable to a single-cascade fit; the 16 m base is for
   world-scale scenes only.
 - **Thin features are chunky, not gone.** A 0.4 m bridge deck at level 0
-  (0.5 m bricks, 7 cm cells) renders as a beaded tube; a 4 cm railing is below
-  two cells and is a wavy approximation. The coarse levels cannot represent
-  these at all. This is the documented lossy trade from PLAN §4.5; the cutoff is
-  ~14 cm at level 0, ~28 cm at level 1, and doubles per level.
+  (25 cm bricks, 3.6 cm cells) renders cleanly; a 4 cm railing is about one cell
+  at level 0 and is a wavy approximation, and beyond 8 m it falls to level 1
+  (7.1 cm cells). The cutoff is ~7 cm at level 0, ~14 cm at level 1, and doubles
+  per level. This is the documented lossy trade from PLAN §4.5.
 - **Sub-cell features can vanish at range.** A CPU-teacher comparison on the
   hero pose (240 rays) found 4 misses and 6 depth differences over 1 m: all of
   them a 4 cm railing at 3–5 m or a building corner within ~0.2 m of a coarse
-  cell. That is the resolution limit of the level that owns the point, not a
+  cell. The 16 m base halves that cutoff; it does not remove it. That is the resolution limit of the level that owns the point, not a
   traversal error. `scaled_rings` was a real culling bug and is fixed (§5).
 - **Full nested is a planning experiment.** It plans duplicate centre bricks
   but traverses the same shells as ring, so it is slower to build and identical
