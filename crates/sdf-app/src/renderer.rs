@@ -91,7 +91,7 @@ pub struct Renderer {
 }
 
 enum Kind {
-    Teacher(GpuTeacher),
+    Teacher(Box<GpuTeacher>),
     Brickmap(Box<BrickmapRenderer>),
     Dense(Box<DenseRenderer>),
 }
@@ -119,10 +119,10 @@ impl Renderer {
         let started = Instant::now();
         let step_scale = 1.0 / scene.lipschitz().max(1.0) as f32;
         let kind = match backend {
-            Backend::Teacher => Kind::Teacher(
+            Backend::Teacher => Kind::Teacher(Box::new(
                 GpuTeacher::new(device, queue, tape, width, height, step_scale)
                     .map_err(|e| format!("teacher: {e}"))?,
-            ),
+            )),
             Backend::Brickmap => {
                 let plan_started = Instant::now();
                 let build = sdf_core::build_brickmap(scene, sdf_core::BRICK_GRID)
