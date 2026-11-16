@@ -544,3 +544,116 @@ fn gpu_pointer_grids_match_the_plan() {
     }
     assert!(checked > 0);
 }
+
+#[test]
+fn gpu_scaled_rings_keeps_the_geometry_inside_the_torus_hole() {
+    // The torus-hole interval bug culled the upright ring and sphere from the
+    // active list, leaving see-through gaps that the teacher does not have.
+    let ctx = context();
+    let scene: Node = sdf_core::golden_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == "scaled_rings")
+        .map(|(_, scene)| scene)
+        .expect("scaled_rings");
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let camera = Camera::new(
+        Vec3::new(3.0, 2.2, 4.0),
+        Vec3::ZERO,
+        Vec3::Y,
+        45.0_f64.to_radians(),
+    );
+    let (config, focus) = sdf_core::fitted(&scene.aabb(), camera.eye, 8, Coverage::Ring);
+    let clipmap = Clipmap::around(config, focus).expect("clipmap");
+    let (iou, missed, deeper) = compare_with_teacher(
+        &ctx,
+        &scene,
+        &list,
+        &index,
+        clipmap,
+        160,
+        120,
+        &camera,
+        &settings(160, 120),
+    );
+    assert!(iou > 0.99, "hit IoU {iou}");
+    assert!(
+        missed < 0.02,
+        "missed {:.2}% of teacher hits",
+        missed * 100.0
+    );
+    assert!(
+        deeper < 0.02,
+        "deeper on {:.2}% of shared hits",
+        deeper * 100.0
+    );
+}
+
+#[test]
+fn gpu_full_nested_world_renders_the_same_surface_as_ring() {
+    // Full nested *plans* the centre twice; traversal must still own each point
+    // through its finest level. Before this, a level-7 brick over the city
+    // became a wall in the sky in full mode and the two modes differed on 18 %
+    // of pixels.
+    use sdf_core::large_world::{LargeWorld, LargeWorldParams};
+    let ctx = context();
+    let world = LargeWorld::generate(LargeWorldParams::default());
+    let scene = world.edits.to_node();
+    let index = EditIndex::build(&world.edits);
+    let pose = &world.poses[0];
+    let camera = Camera::new(pose.eye, pose.target, Vec3::Y, 45.0_f64.to_radians());
+    let settings = settings(160, 120);
+
+    let mut frames = Vec::new();
+    for coverage in [Coverage::Ring, Coverage::FullNested] {
+        let clipmap = Clipmap::around(
+            ClipmapConfig {
+                coverage,
+                ..ClipmapConfig::default()
+            },
+            pose.eye,
+        )
+        .expect("clipmap");
+        let plan = ClipmapPlan::plan(&scene, clipmap, atlas_capacity(512)).expect("plan");
+        let mut renderer = ClipmapRenderer::new(
+            ctx.device(),
+            ctx.queue(),
+            &world.edits,
+            &index,
+            plan,
+            ClipmapRenderConfig {
+                width: 160,
+                height: 120,
+                atlas_side: 512,
+                step_scale: 1.0 / scene.lipschitz().max(1.0) as f32,
+            },
+        )
+        .expect("renderer");
+        renderer.build().expect("bake");
+        renderer
+            .render(&camera, &settings, DebugView::Shaded)
+            .expect("render");
+        frames.push(renderer.read_frame().expect("readback"));
+    }
+
+    let (ring, full) = (&frames[0], &frames[1]);
+    let mut mismatched = 0usize;
+    let mut deeper = 0usize;
+    for i in 0..ring.gbuffer.pixel_count() {
+        let a = ring.gbuffer.hit[i] == 1;
+        let b = full.gbuffer.hit[i] == 1;
+        if a != b {
+            mismatched += 1;
+        } else if a && (ring.gbuffer.depth[i] - full.gbuffer.depth[i]).abs() > 0.1 {
+            deeper += 1;
+        }
+    }
+    assert!(
+        mismatched <= 2,
+        "{mismatched} hit/miss differences between ring and full nested"
+    );
+    assert!(
+        deeper <= 2,
+        "{deeper} depth differences between ring and full nested"
+    );
+}

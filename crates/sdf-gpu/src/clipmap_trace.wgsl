@@ -379,7 +379,6 @@ fn trace_level(
 fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hit {
     let max_distance = params.misc.w;
     let level_count = params.atlas_info.z;
-    let ring = params.atlas_info.w != 0u;
     var steps: u32 = 0u;
     for (var level: u32 = 0u; level < level_count; level = level + 1u) {
         let desc = levels[level];
@@ -392,10 +391,16 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hi
             continue;
         }
 
+        // Always clip to the owned shell, even when every level was planned
+        // as a full nested grid. A coarse duplicate reached only where the
+        // fine level misses is exactly where a coarse false surface shows up
+        // (a 64 m brick over a 60 m tower becomes a wall in the sky), so the
+        // centre belongs to the fine levels in every mode. Full nested stays a
+        // planning/memory experiment, not a different image.
         var inner_enter = t_enter;
         var inner_exit = t_exit;
         var split = false;
-        if (ring && level > 0u) {
+        if (level > 0u) {
             let finer = levels[level - 1u];
             let fmin = finer.origin_extent.xyz;
             let fmax = fmin + vec3<f32>(finer.origin_extent.w);

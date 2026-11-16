@@ -437,3 +437,48 @@ fn surface_on_a_brick_face_keeps_the_solid_side_brick() {
         "solid-side brick {coords:?} was dropped"
     );
 }
+
+#[test]
+fn scaled_rings_keeps_the_edits_inside_the_torus_hole() {
+    // `scaled_rings` hides the upright ring and the central sphere inside the
+    // flat torus's hole. The torus interval used to report the hole as solid,
+    // so the active-list fold dropped both edits and the clipmap rendered the
+    // hole as background. The hole must keep every edit that can matter.
+    use sdf_core::bake::{ActivePolicy, active_edits_with, fold_active};
+    use sdf_core::golden_scenes;
+
+    let scene = golden_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == "scaled_rings")
+        .map(|(_, scene)| scene)
+        .expect("scaled_rings");
+    let list = sdf_core::EditList::from_node(&scene).expect("flatten");
+    let index = sdf_core::EditIndex::build(&list);
+    let (config, focus) =
+        sdf_core::fitted(&scene.aabb(), Vec3::new(3.0, 2.2, 4.0), 8, Coverage::Ring);
+    let clipmap = Clipmap::around(config, focus).expect("clipmap");
+    let plan = ClipmapPlan::plan(&scene, clipmap, atlas_capacity(512)).expect("plan");
+    let level = plan.clipmap.level(0).expect("level 0");
+    let coords = level.brick_coords(Vec3::ZERO).expect("origin brick");
+    let domain = level.domain().expect("domain");
+    let cell = level.brick_index(coords);
+    let active = active_edits_with(&list, &index, &domain, cell, ActivePolicy::Interval);
+    assert_eq!(
+        active,
+        vec![0, 1, 2],
+        "torus-hole brick dropped an edit: {active:?}"
+    );
+
+    // And the fold agrees with the scene at points around the hole.
+    let all: Vec<u32> = (0..list.len() as u32).collect();
+    for p in [
+        Vec3::new(0.1, 0.1, 0.1),
+        Vec3::new(-0.1, -0.1, 0.0),
+        Vec3::new(0.0, 0.25, 0.0),
+    ] {
+        assert!(
+            (fold_active(&list, &active, p) - fold_active(&list, &all, p)).abs() < 1e-6,
+            "active fold differs at {p:?}"
+        );
+    }
+}

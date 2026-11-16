@@ -31,9 +31,17 @@ fn main() -> Result<(), String> {
         .unwrap_or(8);
 
     let ctx = GpuContext::new_metal().map_err(|error| format!("Metal: {error}"))?;
-    let preset =
-        Preset::from_name(scene_name).ok_or_else(|| format!("unknown scene {scene_name}"))?;
-    let scene: Node = preset.build();
+    let scene: Node = if let Some(golden) = scene_name.strip_prefix("golden:") {
+        sdf_core::golden_scenes()
+            .into_iter()
+            .find(|(name, _)| *name == golden)
+            .map(|(_, scene)| scene)
+            .ok_or_else(|| format!("unknown golden scene {golden}"))?
+    } else {
+        Preset::from_name(scene_name)
+            .ok_or_else(|| format!("unknown scene {scene_name}"))?
+            .build()
+    };
     let camera = Camera::new(
         Vec3::new(3.0, 2.2, 4.0),
         Vec3::ZERO,
