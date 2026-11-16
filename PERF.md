@@ -156,6 +156,38 @@ cargo run --release -p sdf-gpu --example clipmap_measure -- \
 cargo test -p sdf-gpu --test clipmap
 ```
 
+### 6. Camera-following streaming (Phase 7)
+
+The 1200-frame committed flythrough (`clipmap_flythrough`, 20 s path,
+1920×1080, edge budget 4096) measures **render p50 12.1 ms / p95 16.4 ms** and
+**frame p50 12.1 ms / p95 16.7 ms / p99 28.3 ms**. That is the Phase 6 render
+cost plus 4 recenters and 3,205 edge bricks; streaming does not make the common
+frame more expensive. The p99 is planning, not rendering.
+
+The path averages ~1 m/frame. The entering band for a 1 m shift is far above
+the 60k cap, so most frames intentionally keep the published stack and four
+updates fit where the path slows. A slowed 4800-frame run (320×180) exercises
+the update path continuously: **147 recenters, 56,521 edge bricks baked, 76,054
+retired**, frame p50 1.7 ms / p95 15.9 ms. The streaming CPU (recenter + batch
+plan + bake submission) is 7.2 s over 4800 frames in that run, i.e. 1.5 ms per
+frame amortized; the p95 is the cold `CellPlanner` descent on a new window.
+
+Two edits make the update cheap enough to budget:
+
+- **Stable slots.** A brick keeps its atlas slot across a recenter; the atlas
+  address is the slot, so the trace shader did not change. Leaving slots go
+  through the existing retire list, and only the entering band is copied into
+  the atlas (one 8³ buffer-to-texture copy per brick).
+- **Batch occupancy descent.** `CellPlanner` plans a batch through one shared
+  octree descent instead of one path per brick. A per-brick path re-prunes every
+  ancestor; the first version spent 235 ms on 1024 edge cells, the batch version
+  spends a few ms and uses the published map to hide the rest.
+
+The fast-flight cap is the deliberate trade: above it the published fine levels
+stay stale and the coarse levels cover the view. The far-camera GPU test
+(camera ~1.3 km from the built focus, no updates) still gets IoU ≥ 0.97 against
+the teacher with no region-sized holes.
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |

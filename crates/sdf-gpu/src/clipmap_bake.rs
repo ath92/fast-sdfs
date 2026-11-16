@@ -45,6 +45,8 @@ pub struct ClipmapBake {
     pub ref_words: usize,
     /// Edits referenced by at least one brick.
     pub referenced: usize,
+    /// Per-edit fold word `op | k_index << 8`, reused by streaming jobs.
+    pub opk: Vec<u32>,
 }
 
 impl ClipmapBake {
@@ -57,6 +59,7 @@ impl ClipmapBake {
         let mut consts: Vec<f32> = Vec::new();
         let mut edit_info: Vec<GpuTapeInfo> = Vec::with_capacity(edits.len());
         let mut k_index: Vec<u32> = Vec::with_capacity(edits.len());
+        let mut opk: Vec<u32> = Vec::with_capacity(edits.len());
         for edit in edits {
             let tape: Tape =
                 compile(&edit.node).map_err(|error| format!("edit {}: {error}", edit.id))?;
@@ -68,7 +71,9 @@ impl ClipmapBake {
             for &constant in tape.constants() {
                 consts.push(constant as f32);
             }
-            k_index.push(consts.len() as u32);
+            let k = consts.len() as u32;
+            k_index.push(k);
+            opk.push(u32::from(edit.op.kind()) | (k << 8));
             consts.push(edit.op.blend() as f32);
             edit_info.push(GpuTapeInfo {
                 instr_offset,
@@ -146,6 +151,7 @@ impl ClipmapBake {
             edits: edits.len(),
             ref_words,
             referenced: referenced.iter().filter(|used| **used).count(),
+            opk,
         })
     }
 

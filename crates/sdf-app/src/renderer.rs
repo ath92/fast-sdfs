@@ -94,9 +94,11 @@ pub struct BuildRequest<'a> {
     /// 2 km scene would be 32 m bricks.
     pub brickmap_domain: Option<BrickmapDomain>,
     /// Focus point for the multi-level clipmap. The viewer rebuilds on demand,
-    /// so this is the camera position at build time (Phase 6 is static-focus;
-    /// Phase 7 makes recentring incremental).
+    /// so this is the camera position at build time.
     pub clipmap_focus: Vec3,
+    /// Follow the camera with the budgeted incremental clipmap update instead of
+    /// making `B` the only way to move the stack.
+    pub clipmap_streaming: bool,
 }
 
 pub struct Renderer {
@@ -133,6 +135,7 @@ impl Renderer {
             brickmap_mode,
             brickmap_domain,
             clipmap_focus,
+            clipmap_streaming,
         } = request;
         let started = Instant::now();
         let step_scale = 1.0 / scene.lipschitz().max(1.0) as f32;
@@ -181,24 +184,25 @@ impl Renderer {
                 let plan = ClipmapPlan::plan(scene, clipmap, atlas_capacity(512))
                     .map_err(|error| format!("clipmap plan: {error}"))?;
                 let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
-                let mut renderer = ClipmapRenderer::new(
-                    device,
-                    queue,
-                    &list,
-                    &index,
-                    plan,
-                    ClipmapRenderConfig {
-                        width,
-                        height,
-                        atlas_side: 512,
-                        step_scale,
-                    },
-                )
-                .map_err(|error| format!("clipmap: {error}"))?;
+                let config = ClipmapRenderConfig {
+                    width,
+                    height,
+                    atlas_side: 512,
+                    step_scale,
+                };
+                let mut renderer = if clipmap_streaming {
+                    ClipmapRenderer::new_streaming(device, queue, scene, plan, config)
+                        .map_err(|error| format!("clipmap stream: {error}"))?
+                } else {
+                    let mut renderer =
+                        ClipmapRenderer::new(device, queue, &list, &index, plan, config)
+                            .map_err(|error| format!("clipmap: {error}"))?;
+                    renderer
+                        .build()
+                        .map_err(|error| format!("clipmap bake: {error}"))?;
+                    renderer
+                };
                 renderer.set_plan_ms(plan_ms);
-                renderer
-                    .build()
-                    .map_err(|error| format!("clipmap bake: {error}"))?;
                 Kind::Clipmap(Box::new(renderer))
             }
             Backend::Dense => {
@@ -236,10 +240,44 @@ impl Renderer {
         self.build_ms
     }
 
+    /// Advance the camera-following clipmap update, if this renderer streams.
+    pub fn clipmap_stream_step(
+        &mut self,
+        scene: &Node,
+        eye: Vec3,
+        forward: Vec3,
+        budget: usize,
+    ) -> Option<Result<sdf_gpu::StreamStep, String>> {
+        match &mut self.kind {
+            Kind::Clipmap(renderer) if renderer.is_streaming() => {
+                Some(renderer.stream_step(scene, eye, forward, budget))
+            }
+            _ => None,
+        }
+    }
+
     /// Clipmap build statistics, or `None` for other backends.
     pub fn clipmap_stats(&self) -> Option<ClipmapStats> {
         match &self.kind {
             Kind::Clipmap(renderer) => Some(renderer.stats()),
+            _ => None,
+        }
+    }
+
+    /// Streaming counters and queued edge work, or `None` for a static clipmap.
+    pub fn clipmap_stream_stats(&self) -> Option<(sdf_core::StreamStats, usize)> {
+        match &self.kind {
+            Kind::Clipmap(renderer) => renderer
+                .stream()
+                .map(|stream| (stream.stats(), stream.pending_bricks())),
+            _ => None,
+        }
+    }
+
+    /// Radius the clipmap can still cover from its published focus.
+    pub fn clipmap_draw_distance(&self) -> Option<f64> {
+        match &self.kind {
+            Kind::Clipmap(renderer) => Some(renderer.draw_distance()),
             _ => None,
         }
     }

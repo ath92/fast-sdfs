@@ -55,12 +55,15 @@ ppm_to_png() {
   return 1
 }
 
-step tests cargo test --workspace -- --nocapture
+step tests cargo test --workspace -- --test-threads=1 --nocapture
 step baseline cargo run -q -p sdf-gpu --release --example golden_baseline -- check
 step performance cargo run -q -p sdf-gpu --release --example golden_perf -- check
 step clipmap-holes cargo run -q -p sdf-gpu --release --example clipmap_no_holes -- 160 90
 step clipmap-captures env SDF_CLIPMAP_CAPTURE_DIR="$REVIEW/raw/clipmap" \
   cargo run -q -p sdf-gpu --release --example clipmap_measure -- "$REVIEW/data/clipmap_seed0.json"
+step clipmap-flythrough env SDF_FLY_WIDTH=640 SDF_FLY_HEIGHT=360 \
+  SDF_FLY_CAPTURE="$REVIEW/raw/clipmap/flythrough.ppm" SDF_FLY_CAPTURE_FRAME=600 \
+  cargo run -q -p sdf-gpu --release --example clipmap_flythrough -- "$REVIEW/data/clipmap_flythrough.json"
 step build-cli cargo build -p sdf-cli --release
 
 BIN="$REPO/target/release/sdf-cli"

@@ -2,14 +2,16 @@
 
 **Status:** landed on `feature/clipmap-core`, 2026-11-16. This is the Phase 6
 slice of [`PLAN.md`](../PLAN.md) §6: level geometry, a shared-atlas bake, and
-fine-to-coarse field-only traversal for the 2 km world. Streaming (recentring
-without a rebuild) is Phase 7 and is not here.
+fine-to-coarse field-only traversal for the 2 km world. Camera-following
+streaming (recentring without a rebuild) is Phase 7; see
+[`clipmap-streaming.md`](clipmap-streaming.md).
 
 **What it renders:** the real `large_world_2km` edit list (~1,503 edits), nine
 nested `64³` brick grids around a focus point, one `512³` R8 atlas, lossy
 trilinear hits. At 1080p the committed poses render in 6–33 ms on the reference
-M4 Pro; the build is ~0.5–1.0 s of planning plus ~0.7–2.0 s of baking, because
-this phase deliberately rebuilds the whole stack instead of streaming.
+M4 Pro; the static build is ~0.5–1.0 s of planning plus ~0.7–2.0 s of baking.
+The Phase 7 stream replaces that with an atomic edge update; see
+[`clipmap-streaming.md`](clipmap-streaming.md).
 
 ![Two-kilometre clipmap at the hero pose](../artifacts/clipmap_large_world.png)
 
@@ -309,9 +311,10 @@ The gate is wired into `ci/metal_verify.sh` and `scripts/review.sh`.
 - **Full nested is a planning experiment.** It plans duplicate centre bricks
   but traverses the same shells as ring, so it is slower to build and identical
   on screen.
-- **No streaming.** `B` rebuilds the stack around the camera (0.5–2 s). Flying
-  far from the built focus keeps rendering, but near-field detail stays at the
-  old centre until a rebuild. Phase 7.
+- **Static unless streaming is enabled.** The base renderer still rebuilds the
+  stack on `B` (0.5–2 s). The viewer enables the Phase 7 stream by default; see
+  [`clipmap-streaming.md`](clipmap-streaming.md) for the recenter model and its
+  fast-flight cap.
 - **No incremental edits across levels.** A click edit recomposes the scene and
   rebuilds the whole stack. Phase 8 wires the edit BVH into per-level dirty
   regions.

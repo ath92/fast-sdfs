@@ -19,7 +19,9 @@ pub use brickmap::{
     BakeSource, BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, BrickmapStats, RebakeStats,
     TraceCounters,
 };
-pub use clipmap::{ClipmapCounters, ClipmapRenderConfig, ClipmapRenderer, ClipmapStats};
+pub use clipmap::{
+    ClipmapCounters, ClipmapRenderConfig, ClipmapRenderer, ClipmapStats, StreamStep,
+};
 pub use dense::DenseRenderer;
 
 /// Pack one tape instruction into two `u32` words for the GPU.

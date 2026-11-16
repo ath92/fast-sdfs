@@ -816,6 +816,23 @@ gate in `scripts/review.sh` and `ci/metal_verify.sh`.
 - Frustum-aware update priority; optional forward focus bias.
 - **Done:** a scripted 60 fps camera flythrough shows no holes or frame spikes above p95 budget.
 
+**Status (2026-11-16): implemented on `feature/clipmap-streaming`.** A recenter
+is atomic: the published origins and pointer grids keep rendering until every
+entering edge brick is baked, then the maps/origins swap and leaving slots go
+through the retire list. Bricks are keyed by world lattice coordinate and keep
+their atlas slot, so only the entering three-slab band is planned; ring
+ownership changes are a thin shell around the finer cube. Planning uses a
+cached, batch octree descent (`CellPlanner`), the GPU bakes four-word jobs into
+reused cell/instruction buffers and copies one 8³ region per brick, and the
+viewer streams by default (`B` is still a full rebuild). A 60k-brick entering
+cap is the fast-flight fallback: the published stack stays up instead of
+starting an update that cannot publish. The 1200-frame 1080p flythrough measures
+p50 12.1 ms / p95 16.7 ms / p99 28.3 ms; a slowed 4800-frame run does 147
+recenters. The absolute 60 fps target remains Phase 9. Exit tests: core
+recenter-equivalence against a fresh plan, GPU streamed-vs-fresh IoU/depth, and
+far-camera no-holes against the teacher. Design, limits, and reproduce commands:
+[`docs/clipmap-streaming.md`](docs/clipmap-streaming.md).
+
 ### Phase 8 — Dynamic edits at 60 fps (3 weeks)
 
 - Integrate edit BVH invalidation across all levels.

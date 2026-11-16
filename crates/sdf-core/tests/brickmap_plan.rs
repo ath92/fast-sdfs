@@ -1,5 +1,6 @@
 use sdf_core::brickmap::{
-    BRICK_GRID, EMPTY_SLOT, NODE_LEAF, TREE_NODE_COUNT, build_brickmap, plan_brickmap,
+    BRICK_GRID, BrickmapDomain, EMPTY_SLOT, NODE_LEAF, TREE_NODE_COUNT, build_brickmap,
+    plan_brickmap, plan_bricks_in_domain, plan_cells_in_domain,
 };
 use sdf_core::golden_scenes;
 
@@ -136,5 +137,34 @@ fn deduplicated_pruned_tapes_reuse_shared_bricks() {
     );
     for slot in 0..build.plan.slots() {
         assert!(build.tapes.tape_for_slot(slot as u32).is_some());
+    }
+}
+
+#[test]
+fn per_cell_planning_matches_a_full_plan_in_any_order() {
+    for (name, scene) in golden_scenes().into_iter().take(4) {
+        let domain = BrickmapDomain::from_bounds(&scene.aabb(), BRICK_GRID)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let (plan, _, _) = plan_bricks_in_domain(&scene, domain).unwrap();
+
+        let all: Vec<u32> = (0..domain.capacity() as u32).collect();
+        let full = plan_cells_in_domain(&scene, domain, &all).unwrap();
+        for (cell, &occupied) in plan.cells.iter().enumerate() {
+            assert_eq!(
+                full[cell],
+                occupied != EMPTY_SLOT,
+                "{name}: cell {cell} disagrees with the full plan"
+            );
+        }
+
+        // A scattered subset must give each cell the same answer as the full
+        // descent, independent of order.
+        let subset: Vec<u32> = (0..domain.capacity() as u32)
+            .filter(|cell| (cell.wrapping_mul(2_654_435_761) >> 7) % 5 == 0)
+            .collect();
+        let part = plan_cells_in_domain(&scene, domain, &subset).unwrap();
+        for (&cell, &occupied) in subset.iter().zip(&part) {
+            assert_eq!(occupied, full[cell as usize], "{name}: cell {cell}");
+        }
     }
 }

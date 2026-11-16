@@ -317,6 +317,10 @@ struct State {
     world_crop: f64,
     /// Domain the current brickmap was planned in, if it is a world crop.
     world_domain: Option<BrickmapDomain>,
+    /// Follow the camera with the incremental clipmap update.
+    clipmap_streaming: bool,
+    /// Edge bricks a streaming frame may plan and bake.
+    stream_budget: usize,
     renderer: Option<Renderer>,
     texture_id: Option<egui::TextureId>,
     /// Texture ids freed after the current frame's egui pass is submitted.
@@ -471,6 +475,17 @@ impl State {
             .ok()
             .and_then(|name| BrickmapRenderMode::from_name(&name))
             .unwrap_or(BrickmapRenderMode::Lossy);
+        // The world's product path streams; compact debug scenes keep the static
+        // build so captures stay comparable.
+        let clipmap_streaming = std::env::var("SDF_CLIPMAP_STREAM")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(scene_id == SceneId::LargeWorld);
+        let stream_budget = std::env::var("SDF_STREAM_BUDGET")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|budget| *budget > 0)
+            .unwrap_or(2048);
 
         let mut state = Self {
             window,
@@ -501,6 +516,8 @@ impl State {
                 .filter(|extent| *extent >= 64.0)
                 .unwrap_or(512.0),
             world_domain: None,
+            clipmap_streaming,
+            stream_budget,
             renderer: None,
             texture_id: None,
             retired_textures: Vec::new(),
@@ -750,6 +767,7 @@ impl State {
                 brickmap_mode: self.brickmap_mode,
                 brickmap_domain: domain,
                 clipmap_focus: self.camera.eye(),
+                clipmap_streaming: self.clipmap_streaming,
             },
         ) {
             Ok(renderer) => {
@@ -1232,6 +1250,16 @@ impl State {
                     if !row.is_empty() {
                         ui.monospace(row);
                     }
+                    if let Some((stream, pending)) = self
+                        .renderer
+                        .as_ref()
+                        .and_then(|renderer| renderer.clipmap_stream_stats())
+                    {
+                        ui.monospace(format!(
+                            "stream  {} recenters · {} baked · {} retired · {pending} pending",
+                            stream.updates, stream.baked, stream.retired
+                        ));
+                    }
                 }
                 ui.monospace(format!(
                     "eye  {:.2} {:.2} {:.2} · d {:.2}",
@@ -1400,9 +1428,50 @@ impl State {
         let egui_ctx = self.egui_ctx.clone();
         let full_output = egui_ctx.run(raw_input, |ctx| self.ui(ctx));
 
+        if self.backend == Backend::Clipmap {
+            // Safety net: if the camera outruns the published stack, rebuild
+            // around it rather than rendering past the stack's draw distance.
+            let eye = self.camera.eye();
+            if let Some(renderer) = self.renderer.as_ref() {
+                if let (Some(focus), Some(reach)) =
+                    (renderer.clipmap_focus(), renderer.clipmap_draw_distance())
+                {
+                    if (eye - focus).length() > reach * 0.75 {
+                        self.needs_rebuild = true;
+                    }
+                }
+            }
+        }
         if self.needs_rebuild {
             self.needs_rebuild = false;
             self.rebuild_renderer();
+        }
+        if self.backend == Backend::Clipmap {
+            let eye = self.camera.eye();
+            let forward = (self.camera.target - eye).normalize_or_zero();
+            let budget = self.stream_budget;
+            if let Some(renderer) = self.renderer.as_mut() {
+                match renderer.clipmap_stream_step(&self.scene, eye, forward, budget) {
+                    Some(Ok(step)) => {
+                        if step.planned > 0 || step.published.is_some() {
+                            self.render_needed = true;
+                        }
+                        if let Some(published) = &step.published {
+                            let stream = step.stream;
+                            self.status = format!(
+                                "streaming · {} edge baked · {} reused · {} retired · {} pending · {} levels",
+                                stream.baked,
+                                stream.reused,
+                                stream.retired,
+                                step.pending,
+                                published.dirty_count(),
+                            );
+                        }
+                    }
+                    Some(Err(error)) => self.status = format!("stream: {error}"),
+                    None => {}
+                }
+            }
         }
         if self.live || self.render_needed || self.camera_dirty {
             self.render_scene();

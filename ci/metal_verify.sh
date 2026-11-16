@@ -11,13 +11,19 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 echo "== Metal workspace tests =="
-cargo test --workspace -- --nocapture
+# One test thread: several GPU tests each create a Metal device, and running
+# them concurrently can deadlock inside the driver on some macOS versions.
+cargo test --workspace -- --test-threads=1 --nocapture
 
 echo "== Metal golden baseline =="
 cargo run -p sdf-gpu --example golden_baseline -- check
 
 echo "== clipmap no-holes gate (2 km, six poses, 160x90) =="
 cargo run -p sdf-gpu --release --example clipmap_no_holes -- 160 90
+
+echo "== clipmap streaming flythrough (640x360, 1200 frames) =="
+SDF_FLY_WIDTH=640 SDF_FLY_HEIGHT=360 \
+  cargo run -p sdf-gpu --release --example clipmap_flythrough -- /tmp/clipmap_flythrough_verify.json
 
 echo "== Metal performance baseline =="
 cargo run -p sdf-gpu --example golden_perf -- check

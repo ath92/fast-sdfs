@@ -17,6 +17,7 @@ pub mod bench;
 pub mod bounds;
 pub mod brickmap;
 pub mod clipmap;
+pub mod clipmap_stream;
 pub mod edit;
 pub mod edit_index;
 pub mod error;
@@ -41,14 +42,18 @@ pub use bake::{
 pub use bench::{bench_scenes, ten_thousand_spheres, thousand_spheres};
 pub use brickmap::{
     BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickProgram, BrickTree, BrickTreeNode,
-    BrickmapBuild, BrickmapDomain, BrickmapError, DeduplicatedPrunedTapes, EMPTY_SLOT, NODE_LEAF,
-    PRUNE_MARGIN_H, TRACE_SCAN_H, TREE_BRANCH, TREE_NODE_COUNT, build_brickmap,
+    BrickmapBuild, BrickmapDomain, BrickmapError, CellPlanner, DeduplicatedPrunedTapes, EMPTY_SLOT,
+    NODE_LEAF, PRUNE_MARGIN_H, TRACE_SCAN_H, TREE_BRANCH, TREE_NODE_COUNT, build_brickmap,
     build_brickmap_in_atlas, build_brickmap_in_domain, build_tree, plan_brickmap,
-    plan_bricks_in_atlas, plan_bricks_in_domain, plan_bricks_only, prune_value_exact,
+    plan_bricks_in_atlas, plan_bricks_in_domain, plan_bricks_only, plan_cells_in_domain,
+    prune_value_exact,
 };
 pub use clipmap::{
     COMPACT_SCENE_EXTENT, Clipmap, ClipmapConfig, ClipmapError, ClipmapLevel, ClipmapPlan,
     Coverage, LevelSegment, MAX_LEVELS, atlas_capacity, fitted, focus_point,
+};
+pub use clipmap_stream::{
+    BrickLattice, ClipmapStream, PublishStats, RecenterStats, StreamJob, StreamStats,
 };
 pub use edit::{Edit, EditError, EditId, EditList, EditOp};
 pub use edit_index::{EditIndex, EditIndexStats, EditNode};

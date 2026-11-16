@@ -591,6 +591,156 @@ pub fn plan_bricks_in_domain(
     Ok((build.plan, build.tree, unique))
 }
 
+/// Which of `cells` contain a surface, using the same interval descent as a
+/// full plan.
+///
+/// A full plan walks every cell of the domain. This walks only the octant path
+/// for each requested cell and stops as soon as an ancestor block cannot touch
+/// zero, so a streaming update can plan one edge band instead of a whole level.
+/// The answer is identical to reading the same cells out of
+/// [`plan_bricks_in_domain`]'s plan, which is what the clipmap streamer relies
+/// on when it reuses baked bricks across a recenter.
+pub fn plan_cells_in_domain(
+    scene: &Node,
+    domain: BrickmapDomain,
+    cells: &[u32],
+) -> Result<Vec<bool>, BrickmapError> {
+    let mut planner = CellPlanner::new(scene, domain)?;
+    planner.occupied(cells)
+}
+
+/// A lowered scene that answers per-cell occupancy queries.
+///
+/// Interning the scene is the expensive part of planning; a streaming update
+/// asks the same level about a few hundred edge cells per frame. Keeping the
+/// interned arena alive makes each cell one octant path instead of one full
+/// scene lowering.
+pub struct CellPlanner {
+    planner: Planner,
+    root: usize,
+    domain: BrickmapDomain,
+    /// Pruned subtree per `(node, block)`, so adjacent edge cells share their
+    /// ancestors instead of re-pruning the whole scene per cell.
+    cache: HashMap<(u64, u64), usize>,
+}
+
+impl CellPlanner {
+    pub fn new(scene: &Node, domain: BrickmapDomain) -> Result<Self, BrickmapError> {
+        if domain.cells() != BRICK_GRID {
+            return Err(BrickmapError::UnsupportedGrid(domain.cells()));
+        }
+        let mut planner = Planner::new(domain);
+        let root = planner.intern_scene(scene)?;
+        Ok(Self {
+            planner,
+            root,
+            domain,
+            cache: HashMap::new(),
+        })
+    }
+
+    pub fn domain(&self) -> BrickmapDomain {
+        self.domain
+    }
+
+    /// Which of `cells` contain a surface, in the same order.
+    pub fn occupied(&mut self, cells: &[u32]) -> Result<Vec<bool>, BrickmapError> {
+        if cells
+            .iter()
+            .any(|cell| *cell as usize >= self.domain.capacity())
+        {
+            return Err(BrickmapError::InvalidDomain(
+                "cell index is outside the domain",
+            ));
+        }
+        // Plan the whole batch through one shared octree descent. Doing a
+        // separate path per cell re-prunes every ancestor; a batch of 64 edge
+        // bricks instead shares all the blocks they have in common, which is
+        // what keeps a streaming update inside a frame budget.
+        let targets: Vec<(u32, [u32; 3], usize)> = cells
+            .iter()
+            .enumerate()
+            .map(|(position, &cell)| {
+                let (x, y, z) = self.domain.coords(cell);
+                (cell, [x, y, z], position)
+            })
+            .collect();
+        let mut out = vec![false; cells.len()];
+        self.descend_targets(
+            self.root,
+            [0, 0, 0],
+            self.domain.cells(),
+            &targets,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    /// `Planner::descend` restricted to the blocks that contain a target cell.
+    /// A block that cannot touch zero marks none of its targets; a size-one
+    /// block is the cell itself and was checked by its parent.
+    fn descend_targets(
+        &mut self,
+        index: usize,
+        min: [u32; 3],
+        size: u32,
+        targets: &[(u32, [u32; 3], usize)],
+        out: &mut [bool],
+    ) -> Result<(), BrickmapError> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        if size == 1 {
+            for (_, _, position) in targets {
+                out[*position] = true;
+            }
+            return Ok(());
+        }
+
+        let margin = self.domain.h() * PRUNE_MARGIN_H;
+        let h = self.domain.h();
+        let half = size / 2;
+        for dz in 0..2 {
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let child = [min[0] + dx * half, min[1] + dy * half, min[2] + dz * half];
+                    let subset: Vec<(u32, [u32; 3], usize)> = targets
+                        .iter()
+                        .filter(|(_, [x, y, z], _)| {
+                            *x >= child[0]
+                                && *x < child[0] + half
+                                && *y >= child[1]
+                                && *y < child[1] + half
+                                && *z >= child[2]
+                                && *z < child[2] + half
+                        })
+                        .copied()
+                        .collect();
+                    if subset.is_empty() {
+                        continue;
+                    }
+                    let block = self.planner.block_aabb(child, half);
+                    let interval = self.planner.interval(index, &block)?;
+                    if !interval_touches_zero(&interval, h) {
+                        continue;
+                    }
+                    let key = (index as u64, block_key(half, child));
+                    let pruned = match self.cache.get(&key) {
+                        Some(&pruned) => pruned,
+                        None => {
+                            let pruned = self.planner.prune(index, &block.expand(margin))?;
+                            self.cache.insert(key, pruned);
+                            pruned
+                        }
+                    };
+                    self.descend_targets(pruned, child, half, &subset, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Plan a brickmap without keeping the pruned tapes.
 ///
 /// This runs the same work as [`build_brickmap`]; it exists for structural tests

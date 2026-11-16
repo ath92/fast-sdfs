@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "adapter": "Apple M4 Pro",
+  "backend": "Metal",
+  "width": 1920,
+  "height": 1080,
+  "frames": 1200,
+  "budget": 4096,
+  "plan_ms": 430.649,
+  "render_p50_ms": 12.118,
+  "render_p95_ms": 16.433,
+  "frame_p50_ms": 12.118,
+  "frame_p95_ms": 16.672,
+  "frame_p99_ms": 28.296,
+  "recenters": 4,
+  "edge_baked": 3205,
+  "retired": 7406,
+  "max_pending": 61472,
+  "worst_pending_frame": 31,
+  "stream": {"updates": 4, "level_moves": 13, "reused": 386565, "edge": 127488, "empty": 124283, "baked": 3205, "retired": 7406}
+}
