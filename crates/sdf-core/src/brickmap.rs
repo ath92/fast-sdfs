@@ -420,6 +420,19 @@ pub fn build_brickmap_in_domain(
     planner.finish(scene, domain, cell_tapes)
 }
 
+/// Build a brickmap together with the program that produced it.
+///
+/// Same result as [`build_brickmap_in_domain`], but the returned [`BrickProgram`]
+/// has every ancestor prune cached, so dirty-brick updates start warm.
+pub fn build_brickmap_with_program(
+    scene: &Node,
+    domain: BrickmapDomain,
+) -> Result<(BrickmapBuild, BrickProgram<'_>), BrickmapError> {
+    let mut program = BrickProgram::new(scene, domain)?;
+    let build = program.plan()?;
+    Ok((build, program))
+}
+
 /// [`build_brickmap_in_domain`] into an explicit atlas pool.
 ///
 /// The pool gates capacity and records occupancy; the plan's slot indices stay
@@ -610,6 +623,77 @@ impl<'a> BrickProgram<'a> {
         })
     }
 
+    /// Plan every brick, leaving the cache warm for later updates.
+    ///
+    /// [`plan_bricks_in_domain`] does the same work with a planner it then drops,
+    /// so the first dirty update has to re-derive every ancestor prune. Keeping
+    /// the program around means a subsequent update costs its own bricks and
+    /// nothing else.
+    pub fn plan(&mut self) -> Result<BrickmapBuild, BrickmapError> {
+        let domain = self.planner.grid_domain;
+        let mut cell_tapes = vec![EMPTY_SLOT; domain.capacity()];
+        self.descend(self.root, [0, 0, 0], domain.cells(), &mut cell_tapes)?;
+        self.assemble(domain, cell_tapes)
+    }
+
+    /// Assemble a build from a per-cell tape table, borrowing the corpus so the
+    /// program stays usable.
+    fn assemble(
+        &mut self,
+        domain: BrickmapDomain,
+        cell_tapes: Vec<u32>,
+    ) -> Result<BrickmapBuild, BrickmapError> {
+        let candidate_count = cell_tapes
+            .iter()
+            .filter(|index| **index != EMPTY_SLOT)
+            .count();
+        let capacity = domain.capacity();
+        if candidate_count > capacity {
+            return Err(BrickmapError::CapacityExceeded {
+                candidates: candidate_count,
+                capacity,
+            });
+        }
+
+        let mut cells = vec![EMPTY_SLOT; capacity];
+        let mut brick_cells = Vec::with_capacity(candidate_count);
+        let mut brick_tapes = Vec::with_capacity(candidate_count);
+        for (cell, tape_index) in cell_tapes.iter().enumerate() {
+            if *tape_index == EMPTY_SLOT {
+                continue;
+            }
+            let slot = brick_cells.len() as u32;
+            cells[cell] = slot;
+            brick_cells.push(cell as u32);
+            brick_tapes.push(*tape_index);
+        }
+
+        let total_instructions: usize =
+            self.planner.tapes.iter().map(Tape::instruction_count).sum();
+        let tape_budget_exceeded = total_instructions > MAX_TAPE_INSTRUCTIONS;
+        let mut plan = BrickPlan {
+            domain,
+            cells,
+            brick_cells,
+            candidate_count,
+            tape_budget_exceeded,
+        };
+        let mut tapes = DeduplicatedPrunedTapes {
+            tapes: self.planner.tapes.clone(),
+            brick_tapes,
+            total_instructions,
+        };
+        if tape_budget_exceeded {
+            let global = compile(self._scene)?;
+            plan.tape_budget_exceeded = true;
+            tapes.total_instructions = global.instruction_count();
+            tapes.tapes = vec![global];
+            tapes.brick_tapes = vec![0; plan.slots()];
+        }
+        let tree = build_tree(&plan);
+        Ok(BrickmapBuild { plan, tree, tapes })
+    }
+
     /// The domain the bricks are planned in.
     pub fn domain(&self) -> BrickmapDomain {
         self.planner.grid_domain
@@ -628,6 +712,59 @@ impl<'a> BrickProgram<'a> {
         let index = self.prune_path(cell)?;
         let tape = self.planner.tape_of(index)?;
         Ok(self.planner.tapes[tape].clone())
+    }
+
+    /// `Planner::descend`, but every prune goes through the cache.
+    fn descend(
+        &mut self,
+        index: usize,
+        min: [u32; 3],
+        size: u32,
+        cell_tapes: &mut [u32],
+    ) -> Result<(), CompileError> {
+        let margin = self.planner.grid_domain.h() * PRUNE_MARGIN_H;
+        if size == 1 {
+            let domain = self.planner.block_aabb(min, 1).expand(margin);
+            let pruned = self.prune_block(index, min, 1, &domain)?;
+            let tape = self.planner.tape_of(pruned)?;
+            let linear = self.planner.linear(min);
+            cell_tapes[linear] = tape as u32;
+            return Ok(());
+        }
+
+        let half = size / 2;
+        for dz in 0..2 {
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let child = [min[0] + dx * half, min[1] + dy * half, min[2] + dz * half];
+                    let block = self.planner.block_aabb(child, half);
+                    if !self.planner.interval(index, &block)?.contains_zero() {
+                        continue;
+                    }
+                    let domain = block.expand(margin);
+                    let pruned = self.prune_block(index, child, half, &domain)?;
+                    self.descend(pruned, child, half, cell_tapes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Prune one block, reusing a previous answer for the same `(node, block)`.
+    fn prune_block(
+        &mut self,
+        index: usize,
+        min: [u32; 3],
+        size: u32,
+        domain: &Aabb,
+    ) -> Result<usize, CompileError> {
+        let key = (index as u64, block_key(size, min));
+        if let Some(&pruned) = self.cache.get(&key) {
+            return Ok(pruned);
+        }
+        let pruned = self.planner.prune(index, domain)?;
+        self.cache.insert(key, pruned);
+        Ok(pruned)
     }
 
     /// Walk the octant path for `cell`, pruning as it descends, and return the
@@ -673,13 +810,7 @@ impl<'a> BrickProgram<'a> {
         }
 
         let domain = self.planner.block_aabb(min, 1).expand(margin);
-        let key = (index as u64, block_key(1, min));
-        if let Some(&pruned) = self.cache.get(&key) {
-            return Ok(pruned);
-        }
-        let pruned = self.planner.prune(index, &domain)?;
-        self.cache.insert(key, pruned);
-        Ok(pruned)
+        self.prune_block(index, min, 1, &domain)
     }
 
     /// Number of cached pruned subtrees.

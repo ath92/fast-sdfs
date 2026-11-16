@@ -14,7 +14,8 @@ mod brickmap;
 mod dense;
 pub(crate) mod edit_bake;
 pub use brickmap::{
-    BakeSource, BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, BrickmapStats, TraceCounters,
+    BakeSource, BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, BrickmapStats, RebakeStats,
+    TraceCounters,
 };
 pub use dense::DenseRenderer;
 

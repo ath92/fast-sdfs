@@ -11,7 +11,9 @@
 use std::time::Instant;
 
 use sdf_core::bake::{ActivePolicy, active_edits_with};
-use sdf_core::brickmap::{BRICK_GRID, BrickProgram, BrickmapDomain, build_brickmap_in_domain};
+use sdf_core::brickmap::{
+    BRICK_GRID, BrickProgram, BrickmapDomain, build_brickmap_in_domain, build_brickmap_with_program,
+};
 use sdf_core::large_world::{LargeWorld, LargeWorldParams};
 use sdf_core::{EditIndex, EditList, Vec3};
 use sdf_gpu::{BakeSource, BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, GpuContext};
@@ -176,8 +178,49 @@ fn main() -> Result<(), String> {
         );
     }
     println!("* per brick, for the dirty-publish path\n");
+    // End to end through the update API: warm program, append tapes, point the
+    // slots, bake the dirty range, publish.
+    let (build, mut warm) =
+        build_brickmap_with_program(&node, domain).map_err(|e| e.to_string())?;
+    let warm_cells = build.plan.brick_cells.clone();
+    let mut live = BrickmapRenderer::new(
+        ctx.device(),
+        ctx.queue(),
+        &tape,
+        build,
+        plan_ms,
+        config(BakeSource::PrunedTapes),
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    live.build().map_err(|e| e.to_string())?;
+
+    println!("\nend-to-end update (rebake_cells + publish):\n");
     println!(
-        "For reference, today's tape path has no partial planner: a dirty update\n\
+        "{:>7} {:>14} {:>14} {:>12}",
+        "dirty", "rebake", "publish", "total"
+    );
+    for dirty in [100usize, 1_000] {
+        let cells: Vec<u32> = warm_cells.iter().copied().take(dirty).collect();
+        let mut stats = sdf_gpu::RebakeStats::default();
+        let started = Instant::now();
+        live.rebake_cells(&mut warm, &cells, &mut stats)
+            .map_err(|e| e.to_string())?;
+        let rebake_ms = started.elapsed().as_secs_f64() * 1e3;
+
+        let started = Instant::now();
+        live.copy_atlas().map_err(|e| e.to_string())?;
+        let publish_ms = started.elapsed().as_secs_f64() * 1e3;
+
+        println!(
+            "{dirty:>7} {rebake_ms:>12.2}ms {publish_ms:>12.2}ms {:>10.2}ms",
+            rebake_ms + publish_ms
+        );
+        let _ = stats;
+    }
+
+    println!(
+        "\nFor reference, today's tape path has no partial planner: a dirty update\n\
          replans and rebakes the level, {plan_ms:.0} ms plan + full bake."
     );
     Ok(())

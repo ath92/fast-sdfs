@@ -6,7 +6,10 @@
 //! should cost one prune plus one compile per brick.
 
 use sdf_core::Vec3;
-use sdf_core::brickmap::{BRICK_GRID, BrickProgram, BrickmapDomain, plan_bricks_in_domain};
+use sdf_core::brickmap::{
+    BRICK_GRID, BrickProgram, BrickmapDomain, build_brickmap_in_domain,
+    build_brickmap_with_program, plan_bricks_in_domain,
+};
 use sdf_core::large_world::{LargeWorld, LargeWorldParams};
 
 fn domain() -> BrickmapDomain {
@@ -83,4 +86,82 @@ fn pruning_cells_dedups_against_the_corpus() {
     for &index in &indices {
         assert!((index as usize) < program.tapes().len());
     }
+}
+
+#[test]
+fn building_with_a_program_matches_a_plain_build() {
+    // The warm-program build must be indistinguishable from the plain one: same
+    // slots, same cells, same tape indices, same tree.
+    let scene = sdf_core::Node::smooth_union(
+        sdf_core::Node::sphere(0.9),
+        sdf_core::Node::translate(
+            Vec3::new(0.6, 0.0, 0.0),
+            sdf_core::Node::cuboid(Vec3::splat(0.4)),
+        ),
+        0.15,
+    );
+    let domain = BrickmapDomain::from_bounds(&scene.aabb(), BRICK_GRID).expect("domain");
+
+    let plain = build_brickmap_in_domain(&scene, domain).expect("plain");
+    let (warm, program) = build_brickmap_with_program(&scene, domain).expect("warm");
+
+    assert_eq!(plain.plan.slots(), warm.plan.slots());
+    assert_eq!(plain.plan.cells, warm.plan.cells);
+    assert_eq!(plain.plan.brick_cells, warm.plan.brick_cells);
+    assert_eq!(plain.tapes.brick_tapes, warm.tapes.brick_tapes);
+    assert_eq!(plain.tapes.unique_tapes(), warm.tapes.unique_tapes());
+    assert_eq!(
+        plain.tapes.total_instructions,
+        warm.tapes.total_instructions
+    );
+    assert_eq!(plain.tree.nodes.len(), warm.tree.nodes.len());
+    assert!(
+        program.cache_len() > 0,
+        "the build should leave a warm cache"
+    );
+}
+
+#[test]
+fn a_warm_program_makes_updates_cheap() {
+    // The point of the cache: after a build, pruning a brick must not re-walk
+    // the whole scene. Compare a warm program against a fresh one.
+    let scene = sdf_core::Node::difference(
+        sdf_core::Node::sphere(1.0),
+        sdf_core::Node::translate(Vec3::new(0.4, 0.0, 0.0), sdf_core::Node::sphere(0.5)),
+    );
+    let domain = BrickmapDomain::from_bounds(&scene.aabb(), BRICK_GRID).expect("domain");
+    let (build, mut warm) = build_brickmap_with_program(&scene, domain).expect("warm build");
+    let cells: Vec<u32> = build.plan.brick_cells.iter().copied().take(200).collect();
+    // The build left the ancestor prunes cached; a cold program starts empty.
+    assert!(
+        warm.cache_len() > 1_000,
+        "the build should pre-warm the cache, got {}",
+        warm.cache_len()
+    );
+
+    let warm_started = std::time::Instant::now();
+    for &cell in &cells {
+        warm.prune_cell(cell).expect("prune");
+    }
+    let warm_ms = warm_started.elapsed().as_secs_f64() * 1e3;
+
+    let mut cold = BrickProgram::new(&scene, domain).expect("cold program");
+    let cold_started = std::time::Instant::now();
+    for &cell in &cells {
+        cold.prune_cell(cell).expect("prune");
+    }
+    let cold_ms = cold_started.elapsed().as_secs_f64() * 1e3;
+
+    assert!(
+        warm.cache_len() > cold.cache_len(),
+        "the warm program should know more prunes: {} vs {}",
+        warm.cache_len(),
+        cold.cache_len()
+    );
+    println!(
+        "warm {warm_ms:.2} ms, cold {cold_ms:.2} ms for {} bricks (cache {} vs {})",
+        cells.len(),
+        warm.cache_len(),
+        cold.cache_len()
+    );
 }

@@ -130,6 +130,15 @@ impl BrickmapRenderMode {
     }
 }
 
+/// Counters for an incremental rebake.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RebakeStats {
+    pub cells: usize,
+    pub new_tapes: u32,
+    pub new_instructions: u64,
+    pub gpu_ms: f64,
+}
+
 /// What the bake evaluates per brick.
 ///
 /// `PrunedTapes` is the Phase 4 path: one tape per brick, pruned on the CPU.
@@ -247,9 +256,13 @@ pub struct BrickmapRenderer {
     _brick_cells: wgpu::Buffer,
     brick_meta: wgpu::Buffer,
     _brick_tree: wgpu::Buffer,
-    _tape_instrs: wgpu::Buffer,
-    _tape_consts: wgpu::Buffer,
-    _tape_info: wgpu::Buffer,
+    tape_instrs: wgpu::Buffer,
+    tape_consts: wgpu::Buffer,
+    tape_info: wgpu::Buffer,
+    /// Words of `tape_instrs` and floats of `tape_consts` in use. Buffers are
+    /// allocated with headroom so an update appends instead of rebuilding.
+    tape_instrs_used: u32,
+    tape_consts_used: u32,
     tape_count: u32,
     counters_texture: wgpu::Texture,
     output_texture: wgpu::Texture,
@@ -472,16 +485,22 @@ impl BrickmapRenderer {
         // Exact refinement reads the pruned tapes, so it is off for edit lists:
         // the baked field is the surface (lossy) rather than a bracket.
         let tape_count = if source == 0 { plan.slots() as u32 } else { 0 };
+        // Headroom (a quarter, at least 64 KiB) so dirty-brick updates append
+        // tapes instead of rebuilding the buffers and bind group.
+        let instr_headroom = ((gpu_tape_instrs.len() / 4).max(16 * 1024)) as u64 * 4;
+        let const_headroom = ((gpu_tape_consts.len() / 4).max(16 * 1024)) as u64 * 4;
+        let tape_instrs_used = gpu_tape_instrs.len() as u32;
+        let tape_consts_used = gpu_tape_consts.len() as u32;
         let tape_instrs = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-brickmap-pruned-instrs"),
-            size: (gpu_tape_instrs.len() * size_of::<u32>()) as u64,
+            size: tape_instrs_used as u64 * 4 + instr_headroom,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         queue.write_buffer(&tape_instrs, 0, bytemuck::cast_slice(&gpu_tape_instrs));
         let tape_consts = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-brickmap-pruned-consts"),
-            size: (gpu_tape_consts.len() * 4) as u64,
+            size: tape_consts_used as u64 * 4 + const_headroom,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -781,9 +800,11 @@ impl BrickmapRenderer {
             _brick_cells: brick_cells,
             brick_meta,
             _brick_tree: brick_tree,
-            _tape_instrs: tape_instrs,
-            _tape_consts: tape_consts,
-            _tape_info: tape_info,
+            tape_instrs,
+            tape_consts,
+            tape_info,
+            tape_instrs_used,
+            tape_consts_used,
             tape_count,
             counters_texture,
             output_texture,
@@ -841,6 +862,124 @@ impl BrickmapRenderer {
 
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    /// Re-bake a set of dirty bricks from a warm [`sdf_core::BrickProgram`].
+    ///
+    /// Prunes and compiles only the given bricks, appends their tapes to the
+    /// corpus the shader reads, points each brick's slot at the new tape, and
+    /// bakes just those slots. Publishing is left to the caller
+    /// ([`Self::copy_atlas`] for now; a partial publish only pays off at atlas
+    /// sizes where the full copy does not).
+    ///
+    /// Only the pruned-tape source can do this: the active-list path re-derives
+    /// lists rather than tapes.
+    pub fn rebake_cells(
+        &mut self,
+        program: &mut sdf_core::BrickProgram<'_>,
+        cells: &[u32],
+        stats: &mut RebakeStats,
+    ) -> Result<(), String> {
+        if self.bake_source != 0 {
+            return Err("rebake_cells needs the pruned-tape bake source".to_string());
+        }
+        stats.cells = cells.len();
+        let mut slots: Vec<u32> = Vec::with_capacity(cells.len());
+        let mut instrs: Vec<u32> = Vec::new();
+        let mut consts: Vec<f32> = Vec::new();
+        let mut writes: Vec<(u32, GpuTapeInfo)> = Vec::with_capacity(cells.len());
+
+        for &cell in cells {
+            let Some(&slot) = self.plan.cells.get(cell as usize) else {
+                return Err(format!("cell {cell} is outside the plan"));
+            };
+            if slot == sdf_core::EMPTY_SLOT {
+                continue;
+            }
+            let tape = program
+                .prune_cell(cell)
+                .map_err(|error| format!("prune cell {cell}: {error}"))?;
+            let instr_offset = self.tape_instrs_used + (instrs.len() / 2) as u32;
+            let const_offset = self.tape_consts_used + consts.len() as u32;
+            for instruction in tape.instrs() {
+                instrs.extend_from_slice(&pack_instr(instruction));
+            }
+            for &constant in tape.constants() {
+                consts.push(constant as f32);
+            }
+            writes.push((
+                slot,
+                GpuTapeInfo {
+                    instr_offset,
+                    instr_count: tape.instruction_count() as u32,
+                    const_offset,
+                    output_reg: tape.output() as u32,
+                    registers: tape.register_count() as u32,
+                },
+            ));
+            slots.push(slot);
+            stats.new_instructions += tape.instruction_count() as u64;
+        }
+
+        if !instrs.is_empty() {
+            let (instr_free, const_free) = self.tape_headroom();
+            if instr_free < instrs.len() as u64 || const_free < consts.len() as u64 {
+                return Err(format!(
+                    "tape buffers are full ({instr_free} words, {const_free} constants free); \
+                     rebuild the chart instead"
+                ));
+            }
+            self.queue.write_buffer(
+                &self.tape_instrs,
+                u64::from(self.tape_instrs_used) * 4,
+                bytemuck::cast_slice(&instrs),
+            );
+            self.queue.write_buffer(
+                &self.tape_consts,
+                u64::from(self.tape_consts_used) * 4,
+                bytemuck::cast_slice(&consts),
+            );
+            self.tape_instrs_used += instrs.len() as u32;
+            self.tape_consts_used += consts.len() as u32;
+        }
+
+        for (slot, info) in &writes {
+            self.queue.write_buffer(
+                &self.tape_info,
+                u64::from(*slot) * size_of::<GpuTapeInfo>() as u64,
+                bytemuck::bytes_of(info),
+            );
+            stats.new_tapes += 1;
+        }
+
+        // The indirection turns a cell into its slot, so the bake needs runs of
+        // consecutive slots: dirty sets are contiguous along a row far more
+        // often than they are a single block.
+        slots.sort_unstable();
+        slots.dedup();
+        let started = Instant::now();
+        let mut index = 0;
+        while index < slots.len() {
+            let base = slots[index];
+            let mut count = 1u32;
+            while (index + count as usize) < slots.len()
+                && slots[index + count as usize] == base + count
+            {
+                count += 1;
+            }
+            self.bake_slots(base, count)?;
+            index += count as usize;
+        }
+        stats.gpu_ms = started.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    /// Words of tape instructions the buffers can still accept before an
+    /// update would need to rebuild them.
+    pub fn tape_headroom(&self) -> (u64, u64) {
+        let instr = self.tape_instrs.size() / 4 - u64::from(self.tape_instrs_used);
+        let consts = self.tape_consts.size() / 4 - u64::from(self.tape_consts_used);
+        (instr, consts)
     }
 
     /// The rendered image, for direct display (e.g. an `egui` texture).

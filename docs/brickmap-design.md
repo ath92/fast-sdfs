@@ -491,14 +491,32 @@ So the tape path with a warm program is the fastest update path measured:
 current full replan.** The first cells in a region pay the ancestor prunes
 (21.6 µs/brick at K=100), and later ones amortise it (3.7 µs at K=10,000).
 
-Two follow-ups this exposes:
+Both follow-ups are now closed:
 
-- The cache is per `BrickProgram`; a full build uses a fresh planner, so the
-  first update after a reload re-derives ancestors. Sharing one program between
-  the build and the updates, or persisting its per-level nodes as the clipmap
-  trees, removes that.
-- `BrickProgram::prune_cell` returns a cloned tape; an update path will want tape
-  indices so it can upload only the new corpus entries.
+- **Warm builds.** `build_brickmap_with_program` returns the `BrickmapBuild` *and*
+  the program, and `BrickProgram::plan` fills the cache while it descends
+  (`descend` routes every prune through `prune_block`). A level-3 build leaves
+  ~30k cached prunes, so the first update starts warm instead of re-deriving
+  ancestors. The build is byte-identical to the plain one — slots, cells, tape
+  indices, tree — which `tests/dirty_plan.rs` checks field by field.
+- **Incremental upload.** The tape instruction and constant buffers are allocated
+  with a quarter headroom (at least 64 KiB) and track their used lengths;
+  `BrickmapRenderer::rebake_cells` prunes the dirty cells, appends their tapes,
+  rewrites each slot's `GpuTapeInfo`, and bakes the affected slots as runs of
+  consecutive slots. It refuses when the headroom is exhausted rather than
+  corrupting the corpus, and only the pruned-tape source supports it.
+
+End to end on the level-3 world (`cargo run --release --example brickmap_rebake
+-p sdf-gpu`), including the atlas publish:
+
+| dirty | `rebake_cells` | publish | total |
+|---:|---:|---:|---:|
+| 100 | 5.30 ms | 2.61 ms | **7.9 ms** |
+| 1,000 | 8.56 ms | 2.62 ms | **11.2 ms** |
+
+Against 148 ms for a full replan, and inside a 16 ms frame. The publish is now
+the largest single component for small dirty sets, which is why the earlier
+section argues partial publishing only matters once the atlas grows.
 
 **Phase 5 update — publishing a dirty update is cheap, and per-brick copying is not.**
 `publish_slots` copies only the dirty 8³ regions; `copy_atlas` copies the whole
