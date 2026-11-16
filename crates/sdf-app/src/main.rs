@@ -337,6 +337,8 @@ struct State {
     stream_max_edge: usize,
     /// Last skipped-recenter count seen, for the "fast flight" status.
     last_stream_skipped: u64,
+    /// Consecutive frames with no camera input, for the at-rest rebuild.
+    still_frames: u32,
     /// Headless validation autopilot: metres per second along the view.
     autopilot: Option<f64>,
     renderer: Option<Renderer>,
@@ -559,6 +561,7 @@ impl State {
             fly_speed,
             stream_max_edge,
             last_stream_skipped: 0,
+            still_frames: 0,
             autopilot,
             renderer: None,
             texture_id: None,
@@ -1499,9 +1502,15 @@ impl State {
         let egui_ctx = self.egui_ctx.clone();
         let full_output = egui_ctx.run(raw_input, |ctx| self.ui(ctx));
 
+        if self.camera_dirty {
+            self.still_frames = 0;
+        } else {
+            self.still_frames = self.still_frames.saturating_add(1);
+        }
         if let Some(speed) = self.autopilot {
             self.camera.translate(speed / 60.0, 0.0, 0.0);
             self.camera_dirty = true;
+            self.still_frames = 0;
         }
         if self.backend == Backend::Clipmap {
             // Safety net: if the camera outruns the published stack, rebuild
@@ -1542,6 +1551,21 @@ impl State {
                                 "fast flight: edge band over the {}k cap · slow down or press B to rebuild",
                                 self.stream_max_edge / 1000
                             );
+                        }
+                        // A camera that outran the update while moving should
+                        // recover once it stops: rebuild around the current
+                        // position instead of leaving the stale stack up.
+                        if self.still_frames >= 45 && step.stream.skipped > 0 {
+                            let drift = self
+                                .renderer
+                                .as_ref()
+                                .and_then(|renderer| renderer.clipmap_focus())
+                                .map(|focus| (eye - focus).length())
+                                .unwrap_or(0.0);
+                            if drift > 2.0 {
+                                self.needs_rebuild = true;
+                                self.status = "rebuilding at rest after fast flight…".to_string();
+                            }
                         }
                         self.last_stream_skipped = step.stream.skipped;
                         if let Some(published) = &step.published {

@@ -135,6 +135,8 @@ pub struct StreamStats {
     pub retired: u64,
     /// Recenters refused because the entering band was over `max_edge`.
     pub skipped: u64,
+    /// Oversized recenters started after a run of skips, to catch up.
+    pub forced: u64,
 }
 
 /// What a started recenter changed.
@@ -199,6 +201,10 @@ pub struct ClipmapStream {
     /// Largest entering band a recenter may plan. A faster camera keeps the
     /// published stack instead of starting an update that cannot finish.
     max_edge: usize,
+    /// Consecutive skipped recenters after which one oversized catch-up update
+    /// is allowed; without it a fast camera can stay skipped forever.
+    force_after_skips: u64,
+    skipped_run: u64,
     stats: StreamStats,
 }
 
@@ -263,6 +269,8 @@ impl ClipmapStream {
             pending: None,
             allocator,
             max_edge: 60_000,
+            force_after_skips: 90,
+            skipped_run: 0,
             stats: StreamStats::default(),
         })
     }
@@ -342,6 +350,11 @@ impl ClipmapStream {
         self.max_edge = max_edge.max(1);
     }
 
+    /// Consecutive skips before one oversized catch-up update.
+    pub fn set_force_after_skips(&mut self, skips: u64) {
+        self.force_after_skips = skips.max(1);
+    }
+
     pub fn max_edge(&self) -> usize {
         self.max_edge
     }
@@ -393,7 +406,14 @@ impl ClipmapStream {
         }
         if estimate > self.max_edge {
             self.stats.skipped += 1;
-            return None;
+            self.skipped_run += 1;
+            if self.skipped_run < self.force_after_skips {
+                return None;
+            }
+            // A long skip run means the camera has left the published window
+            // behind. Allow one oversized update rather than staying stuck.
+            self.stats.forced += 1;
+            self.skipped_run = 0;
         }
 
         let mut levels = Vec::with_capacity(self.levels.len());
@@ -487,6 +507,7 @@ impl ClipmapStream {
             });
         }
 
+        self.skipped_run = 0;
         self.stats.updates += 1;
         self.stats.level_moves += u64::from(stats.level_moves);
         self.stats.reused += stats.reused;
