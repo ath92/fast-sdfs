@@ -194,7 +194,8 @@ fn main() -> Result<(), String> {
              \"build_ms\": {:.3}, \"bake_ms\": {:.3}, \"render_ms\": {:.3}, \"render_p95_ms\": {:.3}, \
              \"atlas_capacity\": {}, \"atlas_occupancy\": {:.4}, \"bricks_per_ray\": {:.3}, \
              \"segments_per_ray\": {:.3}, \"coverage_scans_per_ray\": {:.3}, \"edits\": {}, \
-             \"referenced_edits\": {}, \"persistent_bytes\": {}}}",
+             \"referenced_edits\": {}, \"atlas_bytes\": {}, \"staging_bytes\": {}, \
+             \"persistent_bytes\": {}}}",
             pose.name,
             slots,
             level_slots.join(", "),
@@ -210,6 +211,8 @@ fn main() -> Result<(), String> {
             counters.coverage_scans_per_ray(),
             stats.edits,
             stats.referenced_edits,
+            stats.atlas_bytes,
+            stats.staging_bytes,
             stats.persistent_bytes,
         ));
     }

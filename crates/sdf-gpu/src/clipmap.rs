@@ -106,6 +106,9 @@ pub struct ClipmapStats {
     pub total_slots: usize,
     pub atlas_capacity: usize,
     pub atlas_bytes: u64,
+    /// The packed R8 staging buffer used by the bake (transient per build, but
+    /// it lives for the renderer's lifetime, so it is counted in memory).
+    pub staging_bytes: u64,
     pub plan_ms: f64,
     pub bake_ms: f64,
     pub persistent_bytes: u64,
@@ -592,7 +595,9 @@ impl ClipmapRenderer {
         });
 
         let level_slots = plan.level_slots();
+        let staging_bytes = atlas_bytes;
         let persistent_bytes = atlas_bytes
+            + staging_bytes
             + (meta_count * size_of::<GpuBrickMeta>()) as u64
             + (bake.instrs.len() * size_of::<u32>()) as u64
             + (bake.consts.len() * size_of::<f32>()) as u64
@@ -606,6 +611,7 @@ impl ClipmapRenderer {
             total_slots: plan.total_slots,
             atlas_capacity: config.atlas_capacity(),
             atlas_bytes,
+            staging_bytes,
             plan_ms: 0.0,
             bake_ms: 0.0,
             persistent_bytes,
