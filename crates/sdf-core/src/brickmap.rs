@@ -576,6 +576,139 @@ pub fn plan_brickmap(scene: &Node, grid: u32) -> Result<(BrickPlan, BrickTree), 
     build_brickmap(scene, grid).map(|build| (build.plan, build.tree))
 }
 
+/// A scene lowered once, pruned per brick on demand.
+///
+/// [`plan_bricks_in_domain`] lowers the scene and then walks every cell, which is
+/// the right shape for a full build. A dirty-brick update wants the opposite:
+/// pay the lowering cost once, then compile only the bricks that changed. This
+/// keeps the lowered arena (and the leaf tapes interned with it) alive between
+/// calls, so a cell costs one prune plus one tape compile.
+///
+/// [`tapes`](Self::tapes) also reports the corpus built so far, which is what a
+/// renderer needs to upload.
+pub struct BrickProgram<'a> {
+    planner: Planner,
+    root: usize,
+    /// Pruned subtree per `(node, block)`, so an update reuses the ancestors a
+    /// full build already computed. Without it, every brick re-prunes the whole
+    /// scene at the top level: ~300 us instead of ~5 us.
+    cache: HashMap<(u64, u64), usize>,
+    _scene: &'a Node,
+}
+
+impl<'a> BrickProgram<'a> {
+    /// Lower `scene` for bricks in `domain`. This is the fixed cost of an
+    /// update, paid once.
+    pub fn new(scene: &'a Node, domain: BrickmapDomain) -> Result<Self, BrickmapError> {
+        let mut planner = Planner::new(domain);
+        let root = planner.intern_scene(scene)?;
+        Ok(Self {
+            planner,
+            root,
+            cache: HashMap::new(),
+            _scene: scene,
+        })
+    }
+
+    /// The domain the bricks are planned in.
+    pub fn domain(&self) -> BrickmapDomain {
+        self.planner.grid_domain
+    }
+
+    /// Compile the pruned tape for one brick.
+    ///
+    /// The tape is value-exact over the brick plus [`PRUNE_MARGIN_H`] voxels,
+    /// the same window [`plan_bricks_in_domain`] gives every brick.
+    ///
+    /// This follows the octant path from the root, pruning one level at a time,
+    /// rather than pruning the full tree at brick size. That is the difference
+    /// between a few microseconds and a few hundred: pruning the whole tree per
+    /// brick re-evaluates intervals for every edit.
+    pub fn prune_cell(&mut self, cell: u32) -> Result<Tape, CompileError> {
+        let index = self.prune_path(cell)?;
+        let tape = self.planner.tape_of(index)?;
+        Ok(self.planner.tapes[tape].clone())
+    }
+
+    /// Walk the octant path for `cell`, pruning as it descends, and return the
+    /// pruned node for that brick.
+    fn prune_path(&mut self, cell: u32) -> Result<usize, CompileError> {
+        let (x, y, z) = self.planner.grid_domain.coords(cell);
+        let margin = self.planner.grid_domain.h() * PRUNE_MARGIN_H;
+        let mut index = self.root;
+        let mut min = [0u32; 3];
+        let mut size = self.planner.grid_domain.cells();
+
+        while size > 1 {
+            let half = size / 2;
+            let child = [
+                if x >= min[0] + half {
+                    min[0] + half
+                } else {
+                    min[0]
+                },
+                if y >= min[1] + half {
+                    min[1] + half
+                } else {
+                    min[1]
+                },
+                if z >= min[2] + half {
+                    min[2] + half
+                } else {
+                    min[2]
+                },
+            ];
+            let domain = self.planner.block_aabb(child, half).expand(margin);
+            let key = (index as u64, block_key(size, child));
+            index = match self.cache.get(&key) {
+                Some(&pruned) => pruned,
+                None => {
+                    let pruned = self.planner.prune(index, &domain)?;
+                    self.cache.insert(key, pruned);
+                    pruned
+                }
+            };
+            min = child;
+            size = half;
+        }
+
+        let domain = self.planner.block_aabb(min, 1).expand(margin);
+        let key = (index as u64, block_key(1, min));
+        if let Some(&pruned) = self.cache.get(&key) {
+            return Ok(pruned);
+        }
+        let pruned = self.planner.prune(index, &domain)?;
+        self.cache.insert(key, pruned);
+        Ok(pruned)
+    }
+
+    /// Number of cached pruned subtrees.
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// The deduplicated tapes compiled so far.
+    pub fn tapes(&self) -> &[Tape] {
+        &self.planner.tapes
+    }
+
+    /// Tape indices for `cells`, in the same order, deduplicated against the
+    /// corpus built so far.
+    pub fn prune_cells(&mut self, cells: &[u32]) -> Result<Vec<u32>, CompileError> {
+        let mut indices = Vec::with_capacity(cells.len());
+        for &cell in cells {
+            let pruned = self.prune_path(cell)?;
+            indices.push(self.planner.tape_of(pruned)? as u32);
+        }
+        Ok(indices)
+    }
+}
+
+/// Pack a block's level and coordinates into a cache key.
+fn block_key(level: u32, min: [u32; 3]) -> u64 {
+    u64::from(level) << 48 | u64::from(min[0]) << 32 | u64::from(min[1]) << 16 | u64::from(min[2])
+}
+
 /// Rewrite `scene` into a value-exact form over `domain`.
 ///
 /// The returned node evaluates to exactly the same distance as the input for

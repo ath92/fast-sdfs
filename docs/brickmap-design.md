@@ -465,6 +465,41 @@ keep the edit list as the authoring and dirty-set representation. Revisit when
 either (a) an analytic edit-record evaluator removes the interpreter overhead, or
 (b) atlas memory pressure makes the 9 MB/level tape corpus matter.
 
+**Phase 5 update — incremental tape planning, and the prune cache.**
+The measurement above also showed the real blocker: `plan_bricks_in_domain` has no
+dirty-subset mode, so a tape-path update replanned the whole level (84 ms + a full
+bake, ~148 ms). `BrickProgram` fixes that: lower the scene once, then prune and
+compile one brick at a time.
+
+The first version was **300 µs/brick**, not the 4.5 µs the full plan implies, and
+the reason matters: `descend` prunes the *root* once per top-level octant and
+reuses the pruned child for every brick beneath it, while a single-brick update
+re-prunes the root from scratch — 1,500 child intervals for one brick.
+
+Caching pruned subtrees per `(node, block)` fixes it, which is also what a
+clipmap tree stores per level:
+
+| dirty | prune+compile | GPU rebake | total | per brick |
+|---:|---:|---:|---:|---:|
+| 100 | 0.79 ms | 1.37 ms | **2.16 ms** | 21.6 µs |
+| 1,000 | 1.82 ms | 2.59 ms | **4.41 ms** | 4.4 µs |
+| 10,000 | 20.8 ms | 16.6 ms | **37.4 ms** | 3.7 µs |
+| *today (no partial planner)* | *84 ms* | *64 ms* | *148 ms* | — |
+
+So the tape path with a warm program is the fastest update path measured:
+**2.2 ms for 100 dirty bricks against 8.3 ms for active lists and 148 ms for the
+current full replan.** The first cells in a region pay the ancestor prunes
+(21.6 µs/brick at K=100), and later ones amortise it (3.7 µs at K=10,000).
+
+Two follow-ups this exposes:
+
+- The cache is per `BrickProgram`; a full build uses a fresh planner, so the
+  first update after a reload re-derives ancestors. Sharing one program between
+  the build and the updates, or persisting its per-level nodes as the clipmap
+  trees, removes that.
+- `BrickProgram::prune_cell` returns a cloned tape; an update path will want tape
+  indices so it can upload only the new corpus entries.
+
 **Phase 5 update — the pool is a type (`sdf-core::atlas::SlotAllocator`).**
 Phase 4 could treat the atlas as `0..n` because one grid used the whole thing.
 The clipmap changes that: several levels, dirty rebakes and eviction all draw

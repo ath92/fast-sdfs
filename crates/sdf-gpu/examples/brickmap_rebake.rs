@@ -11,7 +11,7 @@
 use std::time::Instant;
 
 use sdf_core::bake::{ActivePolicy, active_edits_with};
-use sdf_core::brickmap::{BRICK_GRID, BrickmapDomain, build_brickmap_in_domain};
+use sdf_core::brickmap::{BRICK_GRID, BrickProgram, BrickmapDomain, build_brickmap_in_domain};
 use sdf_core::large_world::{LargeWorld, LargeWorldParams};
 use sdf_core::{EditIndex, EditList, Vec3};
 use sdf_gpu::{BakeSource, BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, GpuContext};
@@ -123,6 +123,36 @@ fn main() -> Result<(), String> {
             list_cpu + edit_gpu,
         );
         let _ = total_edits;
+    }
+
+    // Incremental tape planning: lower the scene once, then prune+compile only
+    // the dirty cells. This is the piece the tape path was missing.
+    let started = Instant::now();
+    let mut program = BrickProgram::new(&node, domain).map_err(|e| e.to_string())?;
+    let lower_ms = started.elapsed().as_secs_f64() * 1e3;
+    println!("\nlazy tape program: lowering the scene costs {lower_ms:.1} ms once\n");
+    println!(
+        "{:>7} {:>14} {:>14} {:>14} {:>12}",
+        "dirty", "prune+compile", "tape gpu", "tape total", "per brick"
+    );
+    for dirty in [100usize, 1_000, 10_000] {
+        let started = Instant::now();
+        for &cell in brick_cells.iter().take(dirty) {
+            program.prune_cell(cell).map_err(|e| e.to_string())?;
+        }
+        let prune_ms = started.elapsed().as_secs_f64() * 1e3;
+
+        let started = Instant::now();
+        tapes
+            .bake_slots(0, dirty as u32)
+            .map_err(|e| e.to_string())?;
+        let tape_gpu = started.elapsed().as_secs_f64() * 1e3;
+
+        println!(
+            "{dirty:>7} {prune_ms:>12.2}ms {tape_gpu:>12.2}ms {:>12.2}ms {:>10.2}us",
+            prune_ms + tape_gpu,
+            (prune_ms + tape_gpu) * 1000.0 / dirty as f64
+        );
     }
 
     println!(
