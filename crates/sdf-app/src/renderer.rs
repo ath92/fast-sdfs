@@ -6,9 +6,13 @@
 
 use std::time::Instant;
 
-use sdf_core::{BrickmapDomain, Camera, Node, RenderSettings, Tape, compile};
+use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
+use sdf_core::{
+    BrickmapDomain, Camera, EditIndex, EditList, Node, RenderSettings, Tape, Vec3, compile,
+};
 use sdf_gpu::{
-    BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, DebugView, DenseRenderer, GpuTeacher,
+    BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, ClipmapRenderConfig, ClipmapRenderer,
+    DebugView, DenseRenderer, GpuTeacher,
 };
 
 use crate::scenes::SceneId;
@@ -17,16 +21,18 @@ use crate::scenes::SceneId;
 pub enum Backend {
     Teacher,
     Brickmap,
+    Clipmap,
     Dense,
 }
 
 impl Backend {
-    pub const ALL: [Self; 3] = [Self::Teacher, Self::Brickmap, Self::Dense];
+    pub const ALL: [Self; 4] = [Self::Teacher, Self::Brickmap, Self::Clipmap, Self::Dense];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Teacher => "Teacher (exact sphere trace)",
-            Self::Brickmap => "Brickmap",
+            Self::Brickmap => "Brickmap (single cascade)",
+            Self::Clipmap => "Clipmap (8-level LOD)",
             Self::Dense => "Dense grid",
         }
     }
@@ -35,6 +41,7 @@ impl Backend {
         match self {
             Self::Teacher => "teacher",
             Self::Brickmap => "brickmap",
+            Self::Clipmap => "clipmap",
             Self::Dense => "dense",
         }
     }
@@ -86,6 +93,10 @@ pub struct BuildRequest<'a> {
     /// the scene AABB. Required for the large world: one 64³ grid fitted to a
     /// 2 km scene would be 32 m bricks.
     pub brickmap_domain: Option<BrickmapDomain>,
+    /// Focus point for the multi-level clipmap. The viewer rebuilds on demand,
+    /// so this is the camera position at build time (Phase 6 is static-focus;
+    /// Phase 7 makes recentring incremental).
+    pub clipmap_focus: Vec3,
 }
 
 pub struct Renderer {
@@ -97,6 +108,7 @@ pub struct Renderer {
 enum Kind {
     Teacher(Box<GpuTeacher>),
     Brickmap(Box<BrickmapRenderer>),
+    Clipmap(Box<ClipmapRenderer>),
     Dense(Box<DenseRenderer>),
 }
 
@@ -120,6 +132,7 @@ impl Renderer {
             dense_grid,
             brickmap_mode,
             brickmap_domain,
+            clipmap_focus,
         } = request;
         let started = Instant::now();
         let step_scale = 1.0 / scene.lipschitz().max(1.0) as f32;
@@ -151,6 +164,42 @@ impl Renderer {
                     .build()
                     .map_err(|e| format!("brickmap bake: {e}"))?;
                 Kind::Brickmap(Box::new(renderer))
+            }
+            Backend::Clipmap => {
+                let list = EditList::from_node(scene)
+                    .map_err(|error| format!("clipmap edit list: {error}"))?;
+                let index = EditIndex::build(&list);
+                let clipmap = Clipmap::around(
+                    ClipmapConfig {
+                        coverage: Coverage::Ring,
+                        ..ClipmapConfig::default()
+                    },
+                    clipmap_focus,
+                )
+                .map_err(|error| format!("clipmap: {error}"))?;
+                let plan_started = Instant::now();
+                let plan = ClipmapPlan::plan(scene, clipmap, atlas_capacity(512))
+                    .map_err(|error| format!("clipmap plan: {error}"))?;
+                let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
+                let mut renderer = ClipmapRenderer::new(
+                    device,
+                    queue,
+                    &list,
+                    &index,
+                    plan,
+                    ClipmapRenderConfig {
+                        width,
+                        height,
+                        atlas_side: 512,
+                        step_scale,
+                    },
+                )
+                .map_err(|error| format!("clipmap: {error}"))?;
+                renderer.set_plan_ms(plan_ms);
+                renderer
+                    .build()
+                    .map_err(|error| format!("clipmap bake: {error}"))?;
+                Kind::Clipmap(Box::new(renderer))
             }
             Backend::Dense => {
                 let renderer = DenseRenderer::new(
@@ -198,6 +247,7 @@ impl Renderer {
         match &self.kind {
             Kind::Teacher(r) => r.width(),
             Kind::Brickmap(r) => r.width(),
+            Kind::Clipmap(r) => r.width(),
             Kind::Dense(r) => r.width(),
         }
     }
@@ -206,6 +256,7 @@ impl Renderer {
         match &self.kind {
             Kind::Teacher(r) => r.height(),
             Kind::Brickmap(r) => r.height(),
+            Kind::Clipmap(r) => r.height(),
             Kind::Dense(r) => r.height(),
         }
     }
@@ -214,6 +265,7 @@ impl Renderer {
         match &self.kind {
             Kind::Teacher(r) => r.texture_view(),
             Kind::Brickmap(r) => r.texture_view(),
+            Kind::Clipmap(r) => r.texture_view(),
             Kind::Dense(r) => r.texture_view(),
         }
     }
@@ -227,6 +279,7 @@ impl Renderer {
         match &self.kind {
             Kind::Teacher(r) => r.render(camera, settings, debug),
             Kind::Brickmap(r) => r.render(camera, settings, debug),
+            Kind::Clipmap(r) => r.render(camera, settings, debug),
             Kind::Dense(r) => r.render(camera, settings, debug),
         }
     }
@@ -239,6 +292,7 @@ impl Renderer {
     pub fn depth_at(&self, x: usize, y: usize) -> Option<f32> {
         let gbuffer = match &self.kind {
             Kind::Brickmap(renderer) => renderer.read_frame().ok()?.gbuffer,
+            Kind::Clipmap(renderer) => renderer.read_frame().ok()?.gbuffer,
             Kind::Dense(renderer) => renderer.read_frame().ok()?.gbuffer,
             Kind::Teacher(teacher) => teacher.read_gbuffer().ok()?,
         };
@@ -268,6 +322,18 @@ impl Renderer {
                         stats.atlas_used as f64 / stats.atlas_capacity as f64 * 100.0
                     },
                     r.render_mode().label(),
+                    stats.plan_ms,
+                    stats.bake_ms,
+                    stats.persistent_bytes as f64 / (1024.0 * 1024.0),
+                )
+            }
+            Kind::Clipmap(r) => {
+                let stats = r.stats();
+                format!(
+                    "{} levels · {} bricks · atlas {:.1}% · ring · plan {:.0} ms · bake {:.0} ms ·                      {:.0} MiB",
+                    stats.levels,
+                    stats.total_slots,
+                    stats.occupancy() * 100.0,
                     stats.plan_ms,
                     stats.bake_ms,
                     stats.persistent_bytes as f64 / (1024.0 * 1024.0),
