@@ -106,6 +106,8 @@ Brick samples include both boundaries. Adjacent bricks **duplicate** the shared 
 - The cube domain keeps the traversal math identical to dense v0 and simplifies the first implementation.
 - `G = 64` is the largest power-of-four brick grid that fits one 64³-slot atlas. `G = 74` would give 518³ effective, but needs 405,224 slots, more than the 262,144 available.
 
+**Phase 5 update:** the grid is now an explicit `BrickmapDomain { origin, cells, brick_size }` rather than a constant plus scene-derived fields, so a level can be planned at any origin and extent. `cells` stays pinned at 64 for the reasons above — the fixed 4³ tree, the atlas slicing, and the WGSL traversal all assume it. `tests/brickmap_domain.rs` pins the single-cascade fit byte-for-byte and covers arbitrary domains.
+
 **Memory nuance:** a dense 448³ R8 grid is only ~90 MB. At this resolution the brickmap is not primarily a memory win; the 128 MB atlas is a fixed reservation. Its advantages are **empty-space skipping, tight leaf boxes, local updates in Phase 5, and scaling to cascades in Phase 6**. That is why dense v0 remains the baseline and the brickmap must prove itself on performance, not just bytes.
 
 ### 3.4 Alternatives considered

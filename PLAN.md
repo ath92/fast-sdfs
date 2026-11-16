@@ -2,11 +2,11 @@
 
 **Status:** new direction, 2026-11-16
 
-**Target:** 60 fps at 1080p on Apple Silicon/Metal, with a ~2.5 km draw distance and runtime SDF edits
+**Target:** 60 fps at 1080p on Apple Silicon/Metal, with a ~2 km draw distance over a 2 × 2 km world and runtime SDF edits
 
 **Rendering model:** lossy, field-only brickmap rendering. No exact per-pixel tape evaluation.
 
-**Companion notes:** [`research/notes.md`](research/notes.md), [`research/turitzin-dynamic-sdf-engine-video.md`](research/turitzin-dynamic-sdf-engine-video.md)
+**Companion notes:** [`research/notes.md`](research/notes.md), [`research/turitzin-dynamic-sdf-engine-video.md`](research/turitzin-dynamic-sdf-engine-video.md), [`docs/large-world-scene.md`](docs/large-world-scene.md)
 
 **Historical plan:** see the git history of this file for the earlier modeling-first plan.
 
@@ -38,13 +38,13 @@ Everything else follows from the video’s architecture and the existing brickma
 | Product target | Real-time game-world SDF renderer | High | — |
 | Platform | Apple Silicon/Metal first; wasm/WebGPU stays a compile-only guardrail | High | Web becomes a product target |
 | Resolution/frame | 1080p, 60 fps target; p50 ≤16.7 ms, p95 ≤20 ms | High | Thermal/power data proves unreachable |
-| Draw distance | ~2.5 km | High | Atlas capacity or overdraw makes it infeasible |
+| Draw distance | ~2 km over a 2 × 2 km world | High | Atlas capacity or overdraw makes it infeasible |
 | Render quality | Lossy field-only; no exact refine | High | Faceting/edge wobble is unacceptable for the game’s art direction |
-| LOD | Multi-level clipmap stack centered on camera | High | A single cascade meets the 2.5 km target after profiling |
+| LOD | Multi-level clipmap stack centered on camera | High | A single cascade meets the 2 km target after profiling |
 | Level overlap | Ring/annulus ownership in production; full nested grids for the first prototype | Medium | Ring implementation blocks delivery for too long |
 | Brick layout | 8³ R8 values covering 7³ cells | High | R16F or smaller bricks win a measured bake-off |
-| Atlas | Shared 3D R8 atlas across all levels | High | Atlas capacity cannot hold 2.5 km with culling |
-| Atlas budget | ~512 MB preferred; up to ~1 GB for the 2.5 km target | Medium | Reference GPU cannot hold it at 60 fps |
+| Atlas | Shared 3D R8 atlas across all levels | High | Atlas capacity cannot hold 2 km with culling |
+| Atlas budget | 512³ R8 = 128 MB preferred; up to ~1 GB for the 2 km target | Medium | Reference GPU cannot hold it at 60 fps |
 | Edit model | Ordered SDF edits + shared AABB tree | High | The authored CSG graph cannot be flattened to edits |
 | Bake evaluator | Per-brick active-edit lists | High | A different pruned-program scheme is measurably better |
 | Updates | Dirty bricks, budgeted rebake, retire list | High | Full rebake is fast enough at the target scale |
@@ -61,7 +61,7 @@ The rest of this document explains and qualifies these choices.
 ### Goals
 
 - Render large, editable SDF game worlds at **1080p60** on the reference Apple Silicon Mac.
-- Reach a **~2.5 km draw distance** with bounded memory and roughly constant screen-space brick size.
+- Reach a **~2 km draw distance** over a 2 × 2 km world with bounded memory and roughly constant screen-space brick size.
 - Use **field-only rendering** as the product path: trilinear reconstruction, field-gradient normals, no exact per-hit tape work.
 - Support **dynamic edits**: add/remove/move SDF edits and change their parameters while the camera moves.
 - Keep the world interactive: typical edits and camera motion should not drop rendering below 60 fps; heavy edits may be queued across frames.
@@ -86,14 +86,14 @@ The rest of this document explains and qualifies these choices.
 | Minimum machine | M1 Max-class, with reduced draw distance or resolution if needed | Prevents tuning exclusively to the newest GPU |
 | Target resolution | 1920×1080, 1 spp, native | Defines the ray and shading budget |
 | Frame budget | 16.7 ms p50, ≤20 ms p95 | 60 fps is the headline requirement |
-| Draw distance | ~2.5 km | Drives level count and atlas size |
-| World scale | 1–4 km, with a 2.5 km benchmark | Large enough to exercise clipmaps |
+| Draw distance | ~2 km | Drives level count and atlas size |
+| World scale | 2 × 2 km benchmark world | Large enough to exercise clipmaps |
 | Edits | 10k active edits v1; 100k as a stretch target | Drives active lists and edit BVH |
 | Update model | Dynamic edits and camera recentering | Both invalidate bricks |
 | Brick size | 8³ R8 samples / 7³ cells | Keeps the existing bake/atlas work |
 | Pointer grid | 64³ cells per level = 448³ effective cells | 512³-class resolution at every level |
-| Level count | 6–8 for 2.5 km, depending on base extent | The video does not pin a count; the target does |
-| Atlas budget | 512 MB preferred; up to 1 GB for the 2.5 km target | A 512³ R8 atlas is 128 MB; 1024³ is 1 GB |
+| Level count | 8 at a 32 m base extent for 2 km | The video does not pin a count; the target does |
+| Atlas budget | 128 MB preferred; up to 1 GB for the target | A 512³ R8 atlas is 128 MB; 1024³ is 1 GB |
 | Total acceleration memory | ≤1.5 GB max, ≤1 GB preferred | Atlas + maps + trees + active lists |
 | Memory model | One shared atlas across levels | Separate 128 MB atlases per level would not fit |
 | Precision | Camera-relative or focus-relative world coordinates | Keeps f32 stable over kilometres |
@@ -164,7 +164,7 @@ Every frame has two independent jobs:
 | CPU edit/BVH/recenter | 1–2 ms | Parallelized if needed |
 | Headroom | 1–2 ms | OS, presentation, spikes |
 
-The exact split will move. The constraint is hard: **p50 ≤16.7 ms at 1080p** on the reference machine for the 2.5 km benchmark. If the renderer cannot meet it at native 1080p, reduce internal resolution or draw distance before dropping the 60 fps target.
+The exact split will move. The constraint is hard: **p50 ≤16.7 ms at 1080p** on the reference machine for the 2 km benchmark. If the renderer cannot meet it at native 1080p, reduce internal resolution or draw distance before dropping the 60 fps target.
 
 ### 2.4 What changes from the current code
 
@@ -196,9 +196,9 @@ Retire from the product path:
 
 | Alternative | Why not as the primary path |
 |---|---|
-| Single cascade | Cannot cover 2.5 km at near-camera detail with bounded memory; one domain either coarsens the whole world or wastes memory near the camera. |
+| Single cascade | Cannot cover 2 km at near-camera detail with bounded memory; one domain either coarsens the whole world or wastes memory near the camera. |
 | Exact per-hit refinement | Costs a tape evaluation per hit, scales with edit complexity, and defeats the 60 fps target. |
-| Dense grid | O(N³) memory at 2.5 km; no local updates at the required scale. Keep as a small-scene oracle. |
+| Dense grid | O(N³) memory at 2 km; no local updates at the required scale. Keep as a small-scene oracle. |
 | Mesh + rasterization | Loses the editable SDF world and introduces meshing/regeneration latency. The video uses meshing only for physics. |
 | Hardware ray tracing/SVS | Fastest in some studies but not portable and not necessary for a primary-ray brickmap renderer. |
 | Path tracing | Far outside the 60 fps direct-lighting target. |
@@ -215,7 +215,7 @@ From the transcript at [11:36–12:43](research/turitzin-dynamic-sdf-engine-vide
 - All levels are **centered on and follow the player**.
 - Bricks **double in size at level transitions**, so their on-screen size stays roughly constant.
 - The author reports ~2×10⁷ brick-map cells for a 2.5 km draw distance, versus >2×10¹³ cells for a dense single-resolution grid — roughly a 10⁷× reduction.
-- The video does **not** state a fixed count of three levels. “Three” is a common implementation choice, but the count is a parameter of the base extent and draw distance. Our 2.5 km target likely needs 6–8 levels unless the base level is very large.
+- The video does **not** state a fixed count of three levels. “Three” is a common implementation choice, but the count is a parameter of the base extent and draw distance. Our 2 km target needs 8 levels at a 32 m base extent.
 
 This is the same family as:
 
@@ -376,7 +376,9 @@ All clipmap levels allocate bricks from one shared R8 3D atlas. This is essentia
 | trees/level | ~32 B/node | few MB per level | Traversal |
 | active edit lists | compact | proportional to dirty/visible bricks | Bake evaluator |
 
-**Atlas budget:** start at 512³ (128 MB) for a 1 km slice. For the 2.5 km target, plan for an atlas of **up to 1 GB** (1024³ R8 = 2,097,152 brick slots) if measurements show the surface-brick count requires it. The atlas size is a tunable: memory, capacity, and cache behavior all trade off.
+**Atlas budget:** start at 512³ (128 MB), which the scene estimate in
+[`docs/large-world-scene.md`](docs/large-world-scene.md) §6 puts at ~40% occupancy for the target
+world. If measurements exceed it, plan for an atlas of **up to 1 GB** (1024³ R8 = 2,097,152 brick slots) if measurements show the surface-brick count requires it. The atlas size is a tunable: memory, capacity, and cache behavior all trade off.
 
 Do not silently drop bricks when the atlas is full. Either:
 
@@ -469,7 +471,7 @@ brick_L  = 7 * cell_L
 origin_L = snap(focus - extent_L/2, brick_L)
 ```
 
-Example for a 2.5 km target (settings to tune):
+Example for the 2 km target (settings to tune; eight levels reach ±2048 m):
 
 | Level | Extent | Cell size (448 cells) | Brick size (7 cells) |
 |---:|---:|---:|---:|
@@ -517,7 +519,7 @@ Two implementations:
 - Coarse levels do not store bricks in the center region; the fine level is authoritative there.
 - Traversal clips each level to its shell, fine→coarse.
 - One-brick overlap at boundaries prevents cracks.
-- This is the geometry-clipmap form and is the memory-efficient target for 2.5 km.
+- This is the geometry-clipmap form and is the memory-efficient target for 2 km.
 
 Plan: implement full nested grids first for visual validation, then switch to ring ownership if memory measurements show duplication matters. Keep a debug flag to switch modes for comparison.
 
@@ -681,7 +683,7 @@ Later game presentation can add materials, shadows, and post-processing. Do not 
 
 | Metric | Target | Notes |
 |---|---|---|
-| Frame time, 1080p | p50 ≤16.7 ms, p95 ≤20 ms | 2.5 km benchmark, 1 spp |
+| Frame time, 1080p | p50 ≤16.7 ms, p95 ≤20 ms | 2 km benchmark, 1 spp |
 | Frame time, M1 Max-class | 60 fps at reduced draw distance/resolution | Document the reduction |
 | Typical edit update | ≤4 ms GPU, ≤2 ms CPU per frame | Edits queued if over budget |
 | Camera recenter | No frame >20 ms p95 during flythrough | Edge bakes budgeted |
@@ -705,9 +707,9 @@ Later game presentation can add materials, shadows, and post-processing. Do not 
 
 | Scene | Stresses |
 |---|---|
-| `large_world_2_5km` | 2.5 km terrain/structures, level count, atlas capacity, memory |
+| `large_world_2km` | 2 km world with terrain/structures, level count, atlas capacity, memory — content specified in [`docs/large-world-scene.md`](docs/large-world-scene.md) |
 | `clipmap_flythrough` | Camera motion, recenter band size, hysteresis, p95 frame time |
-| `edit_stress` | 10k edits, moving/digging edits, active lists, dirty rebuild |
+| `edit_stress` | 10k edits, moving/digging edits, active lists, dirty rebuild — reuse `ten_thousand_spheres` |
 | `lod_boundary` | Camera crossing level boundaries, cracks/seams |
 | `thin_features` | Railings/shells at near and far levels |
 | `compact_oracle` | Existing golden scenes, low-res field-only sanity vs teacher/dense |
@@ -715,7 +717,7 @@ Later game presentation can add materials, shadows, and post-processing. Do not 
 
 ### 9.4 Acceptance
 
-- 1080p60 p50/p95 on the reference machine for the 2.5 km benchmark.
+- 1080p60 p50/p95 on the reference machine for the 2 km benchmark.
 - Memory within budget; atlas pressure reported.
 - No visible holes, ghost geometry, or level-boundary cracks in the review captures.
 - Dynamic edits and camera flythrough do not produce frame spikes above the p95 budget for the benchmark edit set.
@@ -766,8 +768,8 @@ The current repo already has Phases 0–4 (teacher, dense, single-cascade brickm
 - Shared atlas allocation/free list/retire list.
 - Ordered edit list + edit BVH; per-brick active lists.
 - Field-only bake path using active lists; tape remains oracle.
-- Bake-value oracle tests: decoded atlas samples vs teacher SDF at the same coordinates, including all 512 samples of edited/dirty bricks (§9.5).
-- `large_world_2_5km` scene generator and baseline counters.
+- Bake-value oracle tests: decoded atlas samples vs teacher SDF at the same coordinates, including all 512 samples of edited/dirty bricks (§9.5). Flattener parity over the existing goldens plus a 3-scene `edit_golden` sibling set per [`docs/large-world-scene.md`](docs/large-world-scene.md) §9.
+- `large_world_2km` scene generator and baseline counters; content and camera poses per [`docs/large-world-scene.md`](docs/large-world-scene.md).
 - **Done:** one high-res level can cover a large world domain, active lists keep bake time bounded, the atlas allocator works under churn, and bake-value oracle tests pass within R8 quantization.
 
 ### Phase 6 — Clipmap core (3 weeks)
@@ -777,7 +779,7 @@ The current repo already has Phases 0–4 (teacher, dense, single-cascade brickm
 - Fine→coarse field traversal and composite hit selection.
 - Camera focus and snapped origins; debug views for levels/occupancy.
 - Lossy rendering at 1080p for the large-world scene.
-- **Done:** multi-level clipmap renders the 2.5 km scene, near/far detail is correct, and level transitions are visually acceptable.
+- **Done:** multi-level clipmap renders the 2 km scene, near/far detail is correct, and level transitions are visually acceptable.
 
 ### Phase 7 — Camera-following streaming (2–3 weeks)
 
@@ -795,7 +797,7 @@ The current repo already has Phases 0–4 (teacher, dense, single-cascade brickm
 - Edit stress benchmark; incremental vs full consistency tests.
 - **Done:** moving/digging/adding edits at gameplay rate keeps p50 60 fps and converges visually within the budget.
 
-### Phase 9 — Performance and 2.5 km acceptance (2–3 weeks)
+### Phase 9 — Performance and target-scale acceptance (2–3 weeks)
 
 - Profile traversal vs bake vs shading; tune DDA/tree, step safety, cache behavior.
 - Atlas capacity/culling/eviction tuning; memory report.
@@ -809,7 +811,7 @@ The current repo already has Phases 0–4 (teacher, dense, single-cascade brickm
 - Optional physics/collision mesh as a separate track (Jolt + CPU marching cubes), explicitly not part of the renderer milestone.
 - **Done:** the renderer looks presentable for the game prototype without regressing the 60 fps target.
 
-**First visible slice:** end of Phase 6 (~6–7 weeks from the Phase 5 start): a 2.5 km, multi-level, field-only render with a free camera. **Playable-feeling slice:** end of Phase 8: camera movement + edits at 60 fps, even if presentation is still clay.
+**First visible slice:** end of Phase 6 (~6–7 weeks from the Phase 5 start): a 2 km, multi-level, field-only render with a free camera. **Playable-feeling slice:** end of Phase 8: camera movement + edits at 60 fps, even if presentation is still clay.
 
 **Not in this plan:** exact refinement as a product path, teacher parity gates, modeling UI/exports, path tracing, physics as a renderer dependency.
 
@@ -819,7 +821,7 @@ The current repo already has Phases 0–4 (teacher, dense, single-cascade brickm
 
 | Risk | Likelihood | Impact | Mitigation |
 |---|---|---|---|
-| Atlas capacity cannot cover 2.5 km | Medium | High | Ring ownership, active culling, 1 GB atlas budget, reduce draw distance as documented fallback |
+| Atlas capacity cannot cover 2 km | Medium | High | Ring ownership, active culling, 1 GB atlas budget, reduce draw distance as documented fallback |
 | Clipmap recenter causes too many bakes | High | High | Snap to brick size, hysteresis, edge-only rebake, budget queue, reuse remap |
 | Dynamic edit rebuild too slow | High | High | Edit BVH, active lists, dirty old+new AABBs, queue across frames |
 | LOD transition cracks/popping | High | Medium | One-brick overlap, boundary tests, debug views, optional dither/fade |
@@ -841,13 +843,13 @@ The current repo already has Phases 0–4 (teacher, dense, single-cascade brickm
 - Field-only rendering is the product path.
 - Dynamic SDF edits and camera recentering are both in scope.
 - Multi-level clipmaps centered on the camera are the LOD mechanism.
-- 1080p60 and ~2.5 km draw distance are the primary targets.
+- 1080p60 and a ~2 km draw distance are the primary targets.
 - Exact/teacher/dense remain optional debugging oracles, not gates.
 - Metal first; wasm/WebGPU remains a compile-only guardrail.
 
 ### Open, to settle by measurement
 
-1. **Base extent and level count** for 2.5 km (starting point: 32 m, 8 levels).
+1. **Base extent and level count** for 2 km (settled: 32 m, 8 levels reaching ±2048 m).
 2. **Ring vs full nested grids** for V1 (prototype full, measure memory, then ring).
 3. **Atlas size/format** (512³ R8 vs 1024³ R8; 1 GB cap).
 4. **Brick size** (8³ vs smaller near-field bricks).
@@ -1041,7 +1043,7 @@ fn on_edit(edit: EditId, old_aabb: Aabb, new_aabb: Aabb) {
 
 | Scene | Contents | Pass criteria |
 |---|---|---|
-| `large_world_2_5km` | Procedural terrain, caves, scattered structures, 2.5 km draw | 1080p60; no holes; memory within budget |
+| `large_world_2km` | ~1500 ordered edits: terrain, caves, 400 structures, thin band, rocks; 2 km draw; 6 camera poses ([spec](docs/large-world-scene.md)) | 1080p60; no holes; memory within budget |
 | `clipmap_flythrough` | Scripted camera path through all levels | p95 ≤20 ms; no recenter holes |
 | `edit_stress` | 10k edits, moving/digging/adding | 60 fps p50; edits converge |
 | `lod_boundary` | Camera crossing level transitions | No cracks; visual review |

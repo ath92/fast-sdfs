@@ -1,12 +1,12 @@
 # Fast dynamic-SDF game renderer — field-only brickmaps + clipmap LOD
 
-A portable CSG signed-distance-field core, a field-only brickmap renderer, and a **GPU teacher** retained as an optional oracle. The project is moving to a game-world renderer: **1080p60**, **~2.5 km draw distance**, **dynamic SDF edits**, **lossy field-based rendering**, and **multi-level clipmap LOD**. The current repository is the single-cascade baseline for that work.
+A portable CSG signed-distance-field core, a field-only brickmap renderer, and a **GPU teacher** retained as an optional oracle. The project is moving to a game-world renderer: **1080p60**, **~2 km draw distance over a 2 × 2 km world**, **dynamic SDF edits**, **lossy field-based rendering**, and **multi-level clipmap LOD**. The current repository is the single-cascade baseline for that work.
 
 > **Direction change (2026-11-16):** [`PLAN.md`](PLAN.md) has been rewritten around the Turitzin-video architecture. Exact refinement, full-image teacher parity, and modeling-grade precision are no longer product goals. The teacher, dense grid, and exact brickmap mode stay available as optional debug/oracle paths; the product path is field-only. The teacher is still used for **bake-value oracle tests** — decoded atlas distances versus the teacher SDF at the same brick coordinates — because that isolates bake/active-list/update bugs from traversal quality. The viewer already starts in lossy mode.
 
 ![GPU teacher app](artifacts/app_gpu_snapshot.png)
 
-*Documentation-only UI snapshot of the interactive viewer from the teacher-era baseline. The viewer now starts on the lossy brickmap; the plan's target is a 2.5 km clipmap world at 60 fps.*
+*Documentation-only UI snapshot of the interactive viewer from the teacher-era baseline. The viewer now starts on the lossy brickmap; the plan's target is a 2 km clipmap world at 60 fps.*
 
 ## What works
 
@@ -14,7 +14,7 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 - **SSA tape compiler** with register reuse and a validating f64 evaluator.
 - **Dense-grid v0** (`sdf-gpu`): 3D R32F bake, trilinear traversal, and optional exact tape refine.
 - **Brickmap** (`sdf-gpu`): exact tape refinement (library/CLI default) or a **field-only lossy mode** that renders straight from the interpolated R8 brick distances, following the Turitzin video. The viewer starts in lossy mode; press **M** to compare with exact.
-- **New product path:** field-only brickmap rendering with multi-level clipmap LOD, shared atlas, dynamic edits, and a 1080p60 / ~2.5 km target. The teacher, dense grid, and exact brickmap are optional debug/oracle paths, not correctness gates. See [`PLAN.md`](PLAN.md).
+- **New product path:** field-only brickmap rendering with multi-level clipmap LOD, shared atlas, dynamic edits, and a 1080p60 / ~2 km target. The teacher, dense grid, and exact brickmap are optional debug/oracle paths, not correctness gates. See [`PLAN.md`](PLAN.md).
 - **G-buffer + metrics harness**: one-pass hit/depth/normal capture plus PSNR, SSIM, hit IoU, depth/normal percentiles, deterministic baselines, and a performance HUD.
 - **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
@@ -209,7 +209,7 @@ The scene list is discovered from `sdf-cli --list-scenes`; new golden scenes are
 
 ### Verification resolution policy
 
-> **New-plan policy:** the acceptance path is the 1080p60 / 2.5 km benchmark, update-consistency tests, and visual review. Exact/teacher **full-image** comparisons below are legacy oracle checks. The teacher is still a required oracle for **bake values** (decoded atlas samples versus teacher SDF at the same coordinates), not for full-frame parity.
+> **New-plan policy:** the acceptance path is the 1080p60 / 2 km benchmark, update-consistency tests, and visual review. Exact/teacher **full-image** comparisons below are legacy oracle checks. The teacher is still a required oracle for **bake values** (decoded atlas samples versus teacher SDF at the same coordinates), not for full-frame parity.
 
 - **Fast Metal parity:** 160×120. This is only a cheap teacher-equivalence check on Metal.
 - **Default verification:** 1280×720.
@@ -415,11 +415,11 @@ The plan reset is in [`PLAN.md`](PLAN.md) v2. Phases 0–4 are the existing base
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
 | 3 — dense grid v0 | ✅ (now optional small-scene oracle) |
 | 4 — single-cascade brickmap + field-only lossy mode | ✅ baseline |
-| 5 — world-scale foundation: explicit domains, shared atlas, edit BVH, active lists | pending |
+| 5 — world-scale foundation: explicit domains, shared atlas, edit BVH, active lists | 🚧 domains done; atlas/edit BVH/active lists next |
 | 6 — multi-level clipmap LOD core | pending |
 | 7 — camera-following streaming/recenter | pending |
 | 8 — dynamic edits at 60 fps | pending |
-| 9 — 1080p60 / 2.5 km acceptance and tuning | pending |
+| 9 — 1080p60 / 2 km acceptance and tuning | pending |
 | 10 — game presentation (materials/shadows/AA; physics separate) | later |
 
 ## Sandbox note
