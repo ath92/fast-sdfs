@@ -4,9 +4,9 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 
 > **Direction change (2026-11-16):** [`PLAN.md`](PLAN.md) has been rewritten around the Turitzin-video architecture. Exact refinement, full-image teacher parity, and modeling-grade precision are no longer product goals. The teacher, dense grid, and exact brickmap mode stay available as optional debug/oracle paths; the product path is field-only. The teacher is still used for **bake-value oracle tests** — decoded atlas distances versus the teacher SDF at the same brick coordinates — because that isolates bake/active-list/update bugs from traversal quality. The viewer already starts in lossy mode.
 
-![GPU teacher app](artifacts/app_gpu_snapshot.png)
+![Viewer on the 2 km clipmap](artifacts/clipmap_viewer.png)
 
-*Documentation-only UI snapshot of the interactive viewer from the teacher-era baseline. The viewer now starts on the clipmap for the 2 km world; the 60 fps target is Phase 9.*
+*The viewer on the clipmap backend: eight levels, 92,080 bricks, 35 % atlas occupancy, 66 fps at 1280×720 in this capture. The 1080p60 target is Phase 9.*
 
 ## What works
 
