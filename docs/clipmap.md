@@ -7,7 +7,7 @@ without a rebuild) is Phase 7 and is not here.
 
 **What it renders:** the real `large_world_2km` edit list (~1,503 edits), eight
 nested `64³` brick grids around a focus point, one `512³` R8 atlas, lossy
-trilinear hits. At 1080p the committed poses render in 9–29 ms on the reference
+trilinear hits. At 1080p the committed poses render in 10–32 ms on the reference
 M4 Pro; the build is ~0.5–1.0 s of planning plus ~0.7–2.0 s of baking, because
 this phase deliberately rebuilds the whole stack instead of streaming.
 
@@ -45,6 +45,14 @@ against PLAN §6, the half-brick centring tolerance, and whole-brick movement.
 The stack reaches ±2048 m, which is the settled 2 km draw distance; no ninth
 level.
 
+`fitted()` applies one policy: a scene no larger than 64 m gets a base extent of
+1.25 × its largest dimension (at least 0.5 m) and is centred on its own bounds,
+while larger scenes keep the 32 m eye-centred world stack. Without this, the
+`csg` preset (2.65 m across) would get 0.5 m bricks where the single-cascade
+brickmap fits 3 cm ones, which reads as a resolution regression. The viewer uses
+`fitted()` for every scene; the benchmark example builds the world stack
+explicitly.
+
 ## 2. Ownership: full nested first, ring behind a flag
 
 `Coverage::FullNested` lets every level cover its whole cube and relies on the
@@ -62,8 +70,8 @@ Measured at `hero_air`, `seed = 0`, `density = 1.0`:
 
 | Coverage | Bricks | Atlas share |
 |---|---:|---:|
-| Full nested | 88,062 | 33.6 % of 512³ |
-| Ring | 69,306 | 26.4 % |
+| Full nested | 88,133 | 33.6 % of 512³ |
+| Ring | 69,368 | 26.5 % |
 
 Ring removes 21 % of the payload, almost all of it in levels 3–7. Full nested is
 kept as a selectable mode (`SDF_CLIPMAP_COVERAGE=full`) for A/B work; a
@@ -105,7 +113,44 @@ consumer needs the *global* slot count for its edit-info offset while the
 dispatch covers only one level. That is the only change to the shared bake
 shader, and the single-cascade path passes `base + count` for the same value.
 
-## 5. Traversal
+## 5. Correctness: boundary faces and compact scenes
+
+**A surface exactly on a brick face needs a solid-side brick.** Interval
+arithmetic can put the solid-side brick's upper bound a few ULPs below zero when
+the surface lies exactly on its face. The planner then drops the brick, the
+air-side brick stores an all-positive R8 field, and a ray falls through the
+surface until it hits the next occupied brick inside the solid. That reads as a
+hole into a hollow shell: the `csg` preset's box front did exactly this at
+base 16 because the face is lattice-aligned.
+
+The fix is a `ZERO_MARGIN_H` slack of 1e-3 voxels on the planner's zero test, in
+both the full-build and incremental descents. It only ever *keeps* bricks that
+come within that slack of a surface, so it is conservative.
+
+Two tests pin it: a CPU plan test asserts the solid-side brick survives for the
+`csg` box, and a GPU test renders that scene and requires the clipmap depth to
+track the teacher (IoU > 0.99, < 2 % of shared hits more than 5 cm deep). Both
+go red with the margin removed — the GPU test reports 11 % of pixels on the
+wrong surface.
+
+The planner is shared with the single-cascade brickmap, so nine curved golden
+scenes (`torus`, `smooth_blob`, `smooth_cut`, `smooth_intersect`,
+`sculpted_block`, `lattice_smooth`, `smooth_ring`, `trefoil_knot`,
+`orb_cluster`) had their plan fingerprints re-pinned. Their 160×120 golden
+images are unchanged; the extra bricks are conservative.
+
+**Compact scenes must not use the world stack.** The fitted policy above is part
+of the fix, not a convenience: a 2 km stack on a 2 m object is 0.5 m bricks.
+With the fitted stack the `csg` clipmap matches the teacher at 640×480 (PSNR
+47.4 dB against the single cascade's 48.1 dB) and no longer shows the blocky
+ridges or the hollow box.
+
+![CSG on the fitted clipmap](../artifacts/clipmap_csg.png)
+
+*The `csg` preset on the fitted clipmap (3.3 m base, 8 levels). The box is solid
+and the cylinder cut is clean; before the fix this was a hollow, ridged shell.*
+
+## 6. Traversal
 
 `Ray → per-level shells → DDA → lossy march`:
 
@@ -126,7 +171,7 @@ therefore derives each brick's AABB from the level descriptor instead of mixing
 frames. That is also why the hit returns `t` (a distance) rather than a world
 position.
 
-## 6. Debug views and counters
+## 7. Debug views and counters
 
 - `DebugView::Level` (`SDF_DEBUG=level`, or the viewer's Debug menu) colours the
   hit by owning level: level 0 is dark grey, level 1 red, level 2 green, level 3
@@ -140,7 +185,7 @@ position.
 
 ![Level colouring](../artifacts/clipmap_levels.png)
 
-## 7. Measured
+## 8. Measured
 
 Reference Apple M4 Pro (Metal), 1920×1080, `seed = 0`, `density = 1.0`, ring
 ownership, full rebuild per pose. Raw data:
@@ -148,12 +193,12 @@ ownership, full rebuild per pose. Raw data:
 
 | Pose | Bricks | Plan | Bake | Render p50 | p95 | Atlas | Bricks/ray |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `hero_eye` | 92,080 | 1.04 s | 1.63 s | 28.8 ms | 41.7 | 35.1 % | 8.04 |
-| `hero_air` | 69,306 | 0.88 s | 1.48 s | 25.4 ms | 25.4 | 26.4 % | 4.28 |
-| `mid_air` | 29,270 | 0.62 s | 0.70 s | 27.9 ms | 55.4 | 11.2 % | 3.67 |
-| `far_eye` | 60,379 | 0.56 s | 0.72 s | 23.9 ms | 27.8 | 23.0 % | 6.78 |
-| `edge_out` | 54,139 | 0.54 s | 0.75 s | 20.4 ms | 24.1 | 20.7 % | 2.54 |
-| `cave` | 99,095 | 0.98 s | 1.94 s | 8.9 ms | 13.8 | 37.8 % | 1.61 |
+| `hero_eye` | 92,149 | 1.09 s | 1.68 s | 31.6 ms | 36.1 | 35.1 % | 8.05 |
+| `hero_air` | 69,368 | 0.90 s | 1.52 s | 25.3 ms | 34.2 | 26.5 % | 4.28 |
+| `mid_air` | 29,282 | 0.63 s | 0.73 s | 31.2 ms | 39.8 | 11.2 % | 3.67 |
+| `far_eye` | 60,615 | 0.56 s | 0.76 s | 31.6 ms | 34.0 | 23.1 % | 6.78 |
+| `edge_out` | 54,544 | 0.54 s | 0.73 s | 30.1 ms | 32.6 | 20.8 % | 2.54 |
+| `cave` | 99,144 | 0.98 s | 2.01 s | 10.2 ms | 17.7 | 37.8 % | 1.61 |
 
 Each renderer holds the 128 MB atlas plus a 128 MB bake staging buffer, so the
 measured footprint is ~280 MiB per pose including metadata and the packed edit
@@ -164,7 +209,7 @@ Reading the numbers:
 - **The atlas is not the constraint.** The worst pose uses 38 % of a 512³ atlas
   with no eviction, matching the capacity estimate in
   [`large-world-scene.md`](large-world-scene.md) §6.
-- **The 60 fps target is Phase 9's.** 1080p p50 is 9–29 ms; the plan does not
+- **The 60 fps target is Phase 9's.** 1080p p50 is 10–32 ms; the plan does not
   ask Phase 6 to hit 16.7 ms, and the p95 column is three samples per pose, so
   treat the spikes as noise to investigate in Phase 9, not as a regression.
 - **Bake is now bake-bound, not plan-bound, at the hero pose.** 1.7 s for 92k
@@ -174,8 +219,11 @@ Reading the numbers:
   exactly the measurement `large-world-scene.md` §6 predicted. Level 0 at
   `hero_air` is legitimately empty: an aerial focus sees only sky in a 32 m box.
 
-## 8. Known limitations
+## 9. Known limitations
 
+- **Compact scenes use the fitted stack, not the 32 m one.** That is deliberate
+  and keeps level 0 comparable to a single-cascade fit; the 32 m base is for
+  world-scale scenes only.
 - **Thin features are chunky, not gone.** A 0.4 m bridge deck at level 0
   (0.5 m bricks, 7 cm cells) renders as a beaded tube; a 4 cm railing is below
   two cells and is a wavy approximation. The coarse levels cannot represent
@@ -192,7 +240,7 @@ Reading the numbers:
   pose is 38 %, so this is headroom, not a blocker.
 - **p95 is not yet 60 fps.** Phase 9 owns traversal/bake profiling.
 
-## 9. Reproduce
+## 10. Reproduce
 
 ```bash
 # Per-pose plan/bake/render at 1080p, and the committed perf JSON
@@ -209,7 +257,10 @@ SDF_CLIPMAP_COVERAGE=full SDF_CLIPMAP_POSE=hero_eye \
 SDF_CLIPMAP_LEVELS=1 SDF_CLIPMAP_POSE=hero_eye \
   cargo run --release -p sdf-gpu --example clipmap_measure -- /tmp/one.json
 
-# GPU oracle and compositing tests
+# A/B a compact scene against the teacher and the single cascade (PSNR, depth)
+cargo run --release -p sdf-gpu --example clipmap_compare -- 4 fitted ring csg 8
+
+# GPU oracle, boundary, grid, and compositing tests
 cargo test -p sdf-gpu --test clipmap
 
 # Viewer: starts on the clipmap for the large world; B rebuilds around the camera
@@ -218,7 +269,7 @@ SDF_SCENE=large_world SDF_WORLD_POSE=3 cargo run --release -p sdf-app
 SDF_SCENE=large_world SDF_DEBUG=level cargo run --release -p sdf-app
 ```
 
-## 10. Code seams
+## 11. Code seams
 
 | Path | Purpose |
 |---|---|
@@ -229,5 +280,6 @@ SDF_SCENE=large_world SDF_DEBUG=level cargo run --release -p sdf-app
 | `crates/sdf-gpu/src/clipmap_trace.wgsl` | Fine-to-coarse shell traversal, lossy march, level debug view |
 | `crates/sdf-gpu/tests/clipmap.rs` | Bake-value oracle, ring/full parity, coarse-level far-field hits |
 | `crates/sdf-gpu/examples/clipmap_measure.rs` | Per-pose perf JSON and captures |
+| `crates/sdf-gpu/examples/clipmap_compare.rs` | Teacher/single-cascade A/B with depth and PSNR |
 | `crates/sdf-app/src/renderer.rs` | `Clipmap` backend and rebuild-on-demand wiring |
 | `harness/perf/clipmap_seed0.json` | Committed 1080p baseline |
