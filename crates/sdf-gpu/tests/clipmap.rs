@@ -76,7 +76,7 @@ fn build_renderer(
 }
 
 #[test]
-fn baked_atlas_matches_the_teacher_at_brick_samples() {
+fn gpu_baked_atlas_matches_the_teacher_at_brick_samples() {
     let ctx = context();
     let scene = compact_scene();
     let list = EditList::from_node(&scene).expect("flatten");
@@ -155,7 +155,7 @@ fn baked_atlas_matches_the_teacher_at_brick_samples() {
 }
 
 #[test]
-fn ring_and_full_nested_render_the_same_surface() {
+fn gpu_ring_and_full_nested_render_the_same_surface() {
     let ctx = context();
     let scene = compact_scene();
     let list = EditList::from_node(&scene).expect("flatten");
@@ -231,7 +231,7 @@ fn ring_and_full_nested_render_the_same_surface() {
 }
 
 #[test]
-fn coarse_levels_render_geometry_beyond_the_fine_cube() {
+fn gpu_coarse_levels_render_geometry_beyond_the_fine_cube() {
     let ctx = context();
     let ground = Node::translate(
         Vec3::new(0.0, -1.0, 0.0),
