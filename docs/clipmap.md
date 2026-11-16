@@ -74,9 +74,16 @@ Measured at `hero_air`, `seed = 0`, `density = 1.0`:
 | Ring | 69,368 | 26.5 % |
 
 Ring removes 21 % of the payload, almost all of it in levels 3–7. Full nested is
-kept as a selectable mode (`SDF_CLIPMAP_COVERAGE=full`) for A/B work; a
-ring-versus-full render of the same scene agrees at IoU > 0.99 with identical
-depths on the shared surface (`crates/sdf-gpu/tests/clipmap.rs`).
+kept as a selectable planning mode (`SDF_CLIPMAP_COVERAGE=full`) for A/B work.
+
+**Traversal always owns the centre through the fine levels**, even when the
+plan is full nested: both modes clip each level to the shell outside its finer
+neighbour. Planning a coarse level through the centre and then sourcing a ray
+from it only where the fine level missed is unsound in practice — a 64 m brick
+over a 60 m tower becomes a wall in the sky. With shell clipping the two modes
+agree except for a handful of shell-boundary pixels (9 of 921,600 in the 720p
+comparison; the regression test allows two 160×120 pixels); the full plan is now
+a memory/plan-time comparison, not a different picture.
 
 ## 3. Atlas and slots
 
@@ -113,7 +120,7 @@ consumer needs the *global* slot count for its edit-info offset while the
 dispatch covers only one level. That is the only change to the shared bake
 shader, and the single-cascade path passes `base + count` for the same value.
 
-## 5. Correctness: boundary faces and compact scenes
+## 5. Correctness: boundary faces, torus holes, and compact scenes
 
 **A surface exactly on a brick face needs a solid-side brick.** Interval
 arithmetic can put the solid-side brick's upper bound a few ULPs below zero when
@@ -132,6 +139,34 @@ Two tests pin it: a CPU plan test asserts the solid-side brick survives for the
 track the teacher (IoU > 0.99, < 2 % of shared hits more than 5 cm deep). Both
 go red with the margin removed — the GPU test reports 11 % of pixels on the
 wrong surface.
+
+**A torus hole is not solid.** The active-list fold culls an edit when an
+interval proves it cannot win, and `Node::interval`'s fallback for a primitive
+was built from its AABB and its inradius. For a torus the inradius is the hole
+radius, so a brick inside the hole — where the field is *positive* — was
+reported as negative (interval `[-0.66, -0.31]` for a torus whose hole value is
+`+0.66`). The fold then treated the already-positive accumulator as solid and
+dropped the later smooth unions. In `scaled_rings` that removed the upright
+ring and the centre sphere wherever the flat ring's hole covered them: the
+gaps that looked like a subtraction node.
+
+The torus now has its own interval, computed from the radial and axial ranges
+of the box (`sqrt((rho - R)^2 + y^2) - r` is monotone in each over a box). The
+generic fallback also uses the primitive's own centre value plus the box
+radius for its upper bound, which stays correct for any 1-Lipschitz shape and
+is identical to the old bound for convex primitives. A CPU test asserts the
+hole interval is strictly positive and the brick's active list is all three
+edits; a GPU test renders `scaled_rings` and tracks the teacher (IoU > 0.99,
+< 2 % missed).
+
+![Scaled rings on the fitted clipmap](../artifacts/clipmap_scaled_rings.png)
+
+*`scaled_rings` after the torus-interval fix. Before it, the upright ring and
+sphere were cut away inside the flat ring's hole.*
+
+**Full nested traversal no longer duplicates the centre.** See §2: both
+coverage modes clip to shells, so a coarse level cannot draw a false surface
+where a finer level correctly sees sky.
 
 The planner is shared with the single-cascade brickmap, so nine curved golden
 scenes (`torus`, `smooth_blob`, `smooth_cut`, `smooth_intersect`,
@@ -229,6 +264,14 @@ Reading the numbers:
   two cells and is a wavy approximation. The coarse levels cannot represent
   these at all. This is the documented lossy trade from PLAN §4.5; the cutoff is
   ~14 cm at level 0, ~28 cm at level 1, and doubles per level.
+- **Sub-cell features can vanish at range.** A CPU-teacher comparison on the
+  hero pose (240 rays) found 4 misses and 6 depth differences over 1 m: all of
+  them a 4 cm railing at 3–5 m or a building corner within ~0.2 m of a coarse
+  cell. That is the resolution limit of the level that owns the point, not a
+  traversal error. `scaled_rings` was a real culling bug and is fixed (§5).
+- **Full nested is a planning experiment.** It plans duplicate centre bricks
+  but traverses the same shells as ring, so it is slower to build and identical
+  on screen.
 - **No streaming.** `B` rebuilds the stack around the camera (0.5–2 s). Flying
   far from the built focus keeps rendering, but near-field detail stays at the
   old centre until a rebuild. Phase 7.
@@ -259,6 +302,7 @@ SDF_CLIPMAP_LEVELS=1 SDF_CLIPMAP_POSE=hero_eye \
 
 # A/B a compact scene against the teacher and the single cascade (PSNR, depth)
 cargo run --release -p sdf-gpu --example clipmap_compare -- 4 fitted ring csg 8
+cargo run --release -p sdf-gpu --example clipmap_compare -- 1 fitted ring golden:scaled_rings 8
 
 # GPU oracle, boundary, grid, and compositing tests
 cargo test -p sdf-gpu --test clipmap

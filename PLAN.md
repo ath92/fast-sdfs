@@ -525,7 +525,10 @@ Plan: implement full nested grids first for visual validation, then switch to ri
 
 **Measured (2026-11-16):** both modes are implemented. Ring removes 21 % of the
 bricks at `hero_air` (69,368 versus 88,133) with the same rendered surface, so it
-is the default; full nested remains the debugging mode.
+is the default. Traversal owns the centre through the fine levels in **both**
+modes: full nested only duplicates the *plan*; allowing a coarse duplicate to
+source a ray where the fine level missed turned a 64 m brick over a tower into a
+wall in the sky. The two modes now render the same image.
 
 ### 6.4 Traversal across levels
 
@@ -793,10 +796,11 @@ lists across all levels; traversal is fine-to-coarse and focus-relative. All six
 committed poses render at 1080p in 10–32 ms p50 (60 fps is Phase 9's target). The
 viewer opens the world on the clipmap backend and `B` rebuilds around the camera;
 streaming and incremental updates remain Phases 7–8. Design, measurements, and
-known thin-feature limits: [`docs/clipmap.md`](docs/clipmap.md). A correctness
-bug found after the first capture — a surface exactly on a brick face could lose
-its solid-side brick — is fixed with a planner zero margin and pinned by CPU and
-GPU tests.
+known thin-feature limits: [`docs/clipmap.md`](docs/clipmap.md). Two correctness
+bugs found after the first captures are fixed and pinned by CPU and GPU tests: a
+surface exactly on a brick face could lose its solid-side brick (planner zero
+margin), and a torus interval reported its hole as solid, so active-list culling
+dropped edits inside it (`scaled_rings` gaps).
 
 ### Phase 7 — Camera-following streaming (2–3 weeks)
 
