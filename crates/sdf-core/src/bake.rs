@@ -30,8 +30,9 @@
 //! window the pruned-tape path uses, so both paths cover the same geometry.
 
 use crate::brickmap::{BRICK_SAMPLES, BrickmapDomain, EMPTY_SLOT};
-use crate::edit::{EditId, EditList};
-use crate::math::Vec3;
+use crate::edit::{Edit, EditId, EditList, EditOp};
+use crate::interval::Interval;
+use crate::math::{Aabb, Vec3};
 
 /// Samples per brick, per axis.
 const SIDE: usize = BRICK_SAMPLES as usize;
@@ -156,6 +157,10 @@ pub fn bake_brick(
 /// How aggressively to drop edits from a brick's fold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivePolicy {
+    /// Value-based dominance: drop an edit only when its interval over the brick
+    /// proves it can never win the fold. Sound for hard *and* smooth operators,
+    /// and the default.
+    Interval,
     /// Tight margin for every edit. Fast, and **approximate where smooth
     /// operators are involved**: a dropped smooth edit shifts the field by up to
     /// `k/4` wherever the blend is live (see [`active_edits`]).
@@ -188,7 +193,7 @@ pub fn active_edits(
     domain: &BrickmapDomain,
     cell: u32,
 ) -> Vec<EditId> {
-    active_edits_with(list, index, domain, cell, ActivePolicy::Box)
+    active_edits_with(list, index, domain, cell, ActivePolicy::Interval)
 }
 
 /// [`active_edits`] with an explicit policy.
@@ -203,6 +208,7 @@ pub fn active_edits_with(
     let edits = list.edits();
 
     match policy {
+        ActivePolicy::Interval => dominance_active_edits(list, domain, cell),
         ActivePolicy::Box => {
             // The widening below is a heuristic, not a proof: it assumes the
             // surface passes through the brick, which a conservative candidate
@@ -235,6 +241,104 @@ pub fn active_edits_with(
     }
 }
 
+/// Sound active list: walk the list in order and drop an edit only when the
+/// accumulated interval proves it cannot be selected over the brick.
+///
+/// This is the mechanism the Phase 4 tape pruner uses, applied to the ordered
+/// list instead of a tree. It is what makes smooth operators safe: the blend is
+/// live wherever `|acc - b| < k`, and an interval says exactly that, while a box
+/// test says nothing about it.
+///
+/// Cost is linear in the list per brick. The box policies exist for callers that
+/// have measured that they can afford the approximation instead.
+///
+/// The bounds are deliberately the plain interval fold. Seeding them with a
+/// single evaluation at the brick centre would be much tighter (measured: 13.6
+/// -> 2.2 active edits at a 4 m brick), but it needs a Lipschitz constant for the
+/// accumulated field, and smooth operators push that above 1: `smooth_min`
+/// subtracts `h^2 k/4`, whose gradient can add another unit. That tightening
+/// needs an `L`-aware bound per fold step, so it is left for a follow-up rather
+/// than assumed sound.
+pub fn dominance_active_edits(list: &EditList, domain: &BrickmapDomain, cell: u32) -> Vec<EditId> {
+    let brick = prune_domain(domain, cell);
+    let edits = list.edits();
+    let mut out = Vec::with_capacity(8);
+    // The empty accumulator is `+inf`, the identity of the fold for a leading
+    // union; the list guarantees its first edit is one.
+    let mut acc = Interval::infinite();
+
+    for (index, edit) in edits.iter().enumerate() {
+        if index > 0 && dominated(edit, &acc, &brick) {
+            continue;
+        }
+        out.push(index as EditId);
+        acc = fold_interval(acc, edit.op, edit.node.interval(&brick));
+    }
+    out
+}
+
+/// True when `edit` provably cannot change the fold over `brick`.
+///
+/// Every branch uses a *lower* bound on the edit's field (the distance from the
+/// brick to the edit's box) or an *upper* bound where the operator needs one.
+fn dominated(edit: &Edit, acc: &Interval, brick: &Aabb) -> bool {
+    let lower = box_distance(brick, &edit.aabb);
+    match edit.op {
+        // min(acc, b) = acc when b >= acc everywhere.
+        EditOp::Union => lower >= acc.hi,
+        // The blend is inactive and the min is unchanged.
+        EditOp::SmoothUnion { k } => lower >= acc.hi + k,
+        // max(acc, -b) = acc when -b <= acc, i.e. b >= -acc.
+        EditOp::Subtract => lower >= -acc.lo,
+        EditOp::SmoothSubtract { k } => lower >= k - acc.lo,
+        // max(acc, b) = acc when b <= acc everywhere; needs an upper bound.
+        EditOp::Intersect => edit_upper(edit, brick) <= acc.lo,
+        EditOp::SmoothIntersect { k } => edit_upper(edit, brick) <= acc.lo - k,
+    }
+}
+
+/// Upper bound on an edit's field over the brick, from its box only.
+fn edit_upper(edit: &Edit, brick: &Aabb) -> f64 {
+    let centre = edit.aabb.center();
+    let mut far = 0.0f64;
+    for x in [brick.min.x, brick.max.x] {
+        for y in [brick.min.y, brick.max.y] {
+            for z in [brick.min.z, brick.max.z] {
+                far = far.max((Vec3::new(x, y, z) - centre).length());
+            }
+        }
+    }
+    // Any point inside the box is at most half a diagonal from the shape, and
+    // the field is 1-Lipschitz.
+    far + edit.aabb.size().length() * 0.5
+}
+
+fn fold_interval(acc: Interval, op: EditOp, b: Interval) -> Interval {
+    match op {
+        EditOp::Union => Interval::new(acc.lo.min(b.lo), acc.hi.min(b.hi)),
+        EditOp::Intersect => Interval::new(acc.lo.max(b.lo), acc.hi.max(b.hi)),
+        EditOp::Subtract => {
+            let b = b.neg();
+            Interval::new(acc.lo.max(b.lo), acc.hi.max(b.hi))
+        }
+        EditOp::SmoothUnion { k } => Interval::new(acc.lo.min(b.lo) - k * 0.25, acc.hi.min(b.hi)),
+        EditOp::SmoothSubtract { k } => {
+            let b = b.neg();
+            Interval::new(acc.lo.max(b.lo), acc.hi.max(b.hi) + k * 0.25)
+        }
+        EditOp::SmoothIntersect { k } => {
+            Interval::new(acc.lo.max(b.lo), acc.hi.max(b.hi) + k * 0.25)
+        }
+    }
+}
+
+fn box_distance(a: &Aabb, b: &Aabb) -> f64 {
+    let dx = (b.min.x - a.max.x).max(a.min.x - b.max.x).max(0.0);
+    let dy = (b.min.y - a.max.y).max(a.min.y - b.max.y).max(0.0);
+    let dz = (b.min.z - a.max.z).max(a.min.z - b.max.z).max(0.0);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
 /// Every edit id in the list, in order: the unpruned bake.
 pub fn all_edits(list: &EditList) -> Vec<EditId> {
     (0..list.len() as EditId).collect()
@@ -252,7 +356,7 @@ pub fn bake_level(
     domain: &BrickmapDomain,
     cells: &[u32],
 ) -> Vec<BrickBake> {
-    bake_level_with(list, index, domain, cells, ActivePolicy::Box)
+    bake_level_with(list, index, domain, cells, ActivePolicy::Interval)
 }
 
 /// [`bake_level`] with an explicit policy.

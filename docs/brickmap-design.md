@@ -344,35 +344,52 @@ brick_cells[slot] = cell
 - If candidates exceed capacity, **fail the build** with `BrickCapacityExceeded`; do not silently drop bricks. The UI/debug report must show the candidate count and the shortfall.
 
 **Phase 5 update — the bake path from active edit lists (`sdf-core::bake`).**
-The product bake folds a brick's *active* edits instead of a pruned tape. Measured
-on the generated world (4 m bricks, 256 m level, sampled every 37th brick):
+The product bake folds a brick's *active* edits instead of a pruned tape, and the
+active list is chosen by **interval dominance**, not by box overlap.
 
-| | |
+The difference is not academic. A box test is sound for hard operators: the
+surface of a brick is formed by an edit whose own box contains it. A **smooth**
+operator breaks that, because `smooth_min(a, b, k)` pulls the field down by up to
+`k/4` wherever `|a − b| < k`, and the region where two fields are within `k` of
+each other reaches far outside either box — two lobes 0.3 apart with a 0.22 blend
+still cancel along their midline. Measured on `smooth_blob`:
+
+| Selection | Worst near-surface error |
 |---|---|
-| Mean active edits per brick | 1.6 (max 5) of 859 |
-| Worst near-surface error vs the full fold | 0.500 steps — exactly quantization |
-| Sign flips | 0 |
+| Box overlap | **182 quantization steps** |
+| Interval dominance | **0.00 steps** (exact) |
 
-So for the world, culling by edit box is exact to the R8 resolution. It is **not
-exact in general**, and the failure is specific and worth writing down:
+So `SlotAllocator`-style policy now lives in `bake.rs`:
 
-- A box test is sound for hard operators because the surface of a brick is
-  formed by an edit whose own box contains it.
-- A **smooth** operator breaks that. `smooth_min(a, b, k)` pulls the field down by
-  up to `k/4` wherever `|a − b| < k`, which happens far outside `b`'s box: two
-  lobes with a 0.22 blend still cancel along their midline. A sample there can be
-  1 mm from the surface while every individual edit is 5 cm away, so "near" is a
-  question about values, not boxes.
-- Measured on `smooth_blob` (5 lobes, k = 0.22): the culled bake is up to 44
-  quantization steps off near the surface. `tests/active_bake.rs` keeps that as a
-  tripwire test (`smooth_blends_are_not_box_local`) so the gap cannot be
-  forgotten and the day it closes is visible.
+```text
+acc = +inf
+for edit in order:
+    drop unless its interval can win:  lower >= acc.hi (+k)   for unions
+                                       lower >= -acc.lo (+k)  for subtracts
+                                       upper <= acc.lo (-k)   for intersects
+    keep:  acc = interval fold(acc, op, edit.interval(brick))
+```
 
-The fix is the mechanism Phase 4 already uses: interval dominance. Keep an edit
-unless the accumulated interval proves it can never be selected, which needs
-interval bounds per edit (cheap: an interval evaluator over the edit's subtree)
-rather than a box query. `ActivePolicy::AllSmooth` is the correct-but-wide
-fallback today; it is exact and folds every smooth edit in the list.
+`Node::interval` ([`bounds.rs`](../crates/sdf-core/src/bounds.rs)) supplies the
+bounds, conservatively and therefore soundly: exact for spheres, box-distance
+based for the other primitives, corner-bounding for transforms, and the infinite
+interval for unbounded repetitions. `tests/active_bake.rs` checks every scene
+against the §9.5 acceptance rules per sample and pins both halves of the table
+above, so a regression in either direction fails.
+
+Cost, measured on the world (1,503 edits):
+
+| Policy | Mean active edits, 256 m level | 4096 m level | Query time per level |
+|---|---:|---:|---:|
+| Interval (sound, default) | 13.6 | 70.4 | 67 ms |
+| Box (fast, unsound for blends) | 1.4 | 27.8 | 26 ms |
+
+The bounds are the plain interval fold. Seeding them with one evaluation at the
+brick centre is much tighter (measured 13.6 → 2.2 active edits at 4 m bricks) but
+needs a Lipschitz constant for the accumulated field, and smooth operators push
+that above 1 (`smooth_min`'s `h²k/4` term can add a unit of gradient). That
+tightening needs an `L`-aware fold bound and is the next optimisation, not a
+safe assumption.
 
 **Phase 5 update — the pool is a type (`sdf-core::atlas::SlotAllocator`).**
 Phase 4 could treat the atlas as `0..n` because one grid used the whole thing.

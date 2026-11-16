@@ -59,7 +59,7 @@ scales rocks and structures only.
 | Band | Edits | Geometry | Typical AABB | Ops |
 |---|---:|---|---|---|
 | Ground | 1 | Cuboid, half-extents (1600, 30, 1600), top at Y = 0 | world | union (identity base) |
-| Hills | 32 | Non-uniformly scaled spheres, radius 60–250 m squashed to 5–30 m height, smooth-unioned | 60–250 m | smooth_union, k = 8–20 m |
+| Hills | 31 | Spheres of radius 60–250 m seated below grade, so the visible part is a dome | 60–250 m | smooth_union, k = 2.5–7 m |
 | Caves | 33 | 30 tunnels: capsule = `RoundedBox{half:(ε, L/2, ε), rounding: r}`, r = 3–6 m, L = 40–300 m, plus 3 caverns (sphere r = 15–25 m) | 3–25 m | subtract, k = 0 except 3 tunnels with k = 2 m |
 | Structures | 408 | 400 buildings: rounded box, footprint 6–14 m, height 5–35 m, minus 1–3 door/window cutouts; 8 pinned hero towers (40–60 m) with hollow interiors and arched openings | 3–30 m | union; subtree uses subtract |
 | Thin band | 136 | 120 railing runs (posts r = 0.05 m, rails r = 0.04 m, 1.2 m high, 4 m spans), 6 bridges (0.4 m deck, 20 m span), 10 shells (0.15 m) — all within 200 m of origin | 0.5–20 m | union |
@@ -110,19 +110,19 @@ oracle failure (§8), which is exactly the split we want.
 
 `cargo run --release --example large_world_counts -p sdf-core -- 1.0` plans every
 level around a camera pose and counts candidate bricks. Measured 2026-11-16 on
-`seed = 0`, `density = 1.0` (1503 edits, fingerprint `0x0f60c913c5c626af`):
+`seed = 0`, `density = 1.0` (1503 edits, fingerprint `0x230757f91b9fab7d`):
 
 | Level | Extent | Brick | `hero_air` | `far_eye` |
 |---:|---:|---:|---:|---:|
 | 0 | 32 m | 0.5 m | 0 | 9,535 |
 | 1 | 64 m | 1 m | 563 | 9,529 |
-| 2 | 128 m | 2 m | 9,675 | 14,871 |
-| 3 | 256 m | 4 m | 20,189 | 13,720 |
-| 4 | 512 m | 8 m | 15,851 | 9,892 |
-| 5 | 1024 m | 16 m | 18,119 | 9,015 |
-| 6 | 2048 m | 32 m | 19,195 | 5,920 |
-| 7 | 4096 m | 64 m | 4,182 | 4,173 |
-| **Total** | | | **87,774 (33.5 %)** | **76,655 (29.2 %)** |
+| 2 | 128 m | 2 m | 9,675 | 14,995 |
+| 3 | 256 m | 4 m | 20,189 | 14,014 |
+| 4 | 512 m | 8 m | 15,875 | 10,005 |
+| 5 | 1024 m | 16 m | 18,234 | 9,068 |
+| 6 | 2048 m | 32 m | 19,353 | 5,950 |
+| 7 | 4096 m | 64 m | 4,173 | 4,164 |
+| **Total** | | | **88,062 (33.6 %)** | **77,260 (29.5 %)** |
 
 **Conclusion: a 512³ atlas is enough; the 1 GB atlas in PLAN §5.2 is not
 needed.** The worst measured pose uses a third of the slots (45 MB of brick
@@ -172,25 +172,24 @@ mid_air → far_eye → edge_out` at 60 fps (1200 frames), used for Phase 7 p95.
 - **Atlas pressure.** Report occupancy, high-water mark, allocator frees per
   frame, and a hard failure if a bake cannot get a slot (PLAN §5.2 forbids
   silent drops).
-- **Active-list width.** Histogram of active edits per baked brick. Measured
-  (`cargo run --release --example large_world_active -p sdf-core`, hero-air
-  pose, seed 0):
+- **Active-list width.** Histogram of active edits per baked brick, measured with
+  the *sound* policy (`ActivePolicy::Interval`, value-based dominance;
+  `cargo run --release --example large_world_active -p sdf-core`):
 
-  | Level | Extent | Bricks | Mean | p95 | Max |
-  |---:|---:|---:|---:|---:|---:|
-  | 1 | 64 m | 563 | 1.0 | 1 | 1 |
-  | 2 | 128 m | 9,675 | 1.3 | 3 | 4 |
-  | 3 | 256 m | 20,189 | 1.3 | 2 | 4 |
-  | 4 | 512 m | 15,851 | 1.7 | 3 | 6 |
-  | 5 | 1024 m | 18,119 | 2.0 | 4 | 9 |
-  | 6 | 2048 m | 19,195 | 3.2 | 7 | 20 |
-  | 7 | 4096 m | 4,182 | 7.1 | 17 | 50 |
+  | Level | Extent | Bricks | Mean | p95 | Max | Query time |
+  |---:|---:|---:|---:|---:|---:|---:|
+  | 1 | 64 m | 563 | 8.5 | 10 | 11 | 2 ms |
+  | 3 | 256 m | 20,189 | 13.6 | 23 | 29 | 67 ms |
+  | 4 | 512 m | 15,875 | 18.5 | 30 | 42 | 58 ms |
+  | 5 | 1024 m | 18,234 | 22.4 | 40 | 74 | 60 ms |
+  | 6 | 2048 m | 19,353 | 31.9 | 56 | 127 | 69 ms |
+  | 7 | 4096 m | 4,173 | 70.4 | 133 | 231 | 24 ms |
 
-  The fold is therefore 1–7 edits instead of 1,503 for a typical brick, and the
-  p95 stays under 20 until the outermost level. Query cost is 1–2 ms for ~19k
-  bricks, against 200–300 ms for the current interval descent over the folded
-  tree: the active-list path is what makes a rebake proportional to dirty bricks
-  rather than to scene size. A long tail would mean a band's AABBs are wrong.
+  The fold is therefore 8–70 edits instead of 1,503, and the whole per-level query
+  pass costs 2–69 ms against 190–280 ms for the interval descent over the folded
+  tree. Box-only culling gets the width down to 1–28 but is *unsound* for smooth
+  blends (see `docs/brickmap-design.md`); the difference is the price of
+  correctness, and tightening the interval bounds is the obvious next win.
 - **Thin features.** The 0.04 m rail must be visible at ≤ 20 m at level 0 and
   may legitimately vanish at levels where 2 cells > 0.04 m; document the
   cut-off per level rather than failing it.

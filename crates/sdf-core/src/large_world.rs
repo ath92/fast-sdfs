@@ -168,7 +168,12 @@ impl LargeWorld {
                 continue;
             }
             let hill = Node::translate(centre, Node::sphere(radius));
-            let blend = 8.0 + rng.unit() * 12.0;
+            // Blend radius matters twice: visually it is how softly the dome
+            // meets the ground, and for culling it is how far the edit's
+            // influence reaches beyond its box (see `bake::active_edits`). 8-20 m
+            // on 60-250 m hills was several bricks wide at coarse levels, so the
+            // range is now 2.5-7 m: still soft, far cheaper to cull.
+            let blend = 2.5 + rng.unit() * 4.5;
             let _ = index;
             self.edits.push(EditOp::SmoothUnion { k: blend }, hill);
             self.counts.hills += 1;

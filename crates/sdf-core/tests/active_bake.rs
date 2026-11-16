@@ -74,7 +74,7 @@ fn check_bake(
 }
 
 #[test]
-fn hard_operator_scenes_bake_within_the_acceptance_rules() {
+fn every_golden_scene_bakes_within_the_acceptance_rules() {
     let mut checked = 0;
     let mut worst_overall = 0.0f64;
 
@@ -82,11 +82,6 @@ fn hard_operator_scenes_bake_within_the_acceptance_rules() {
         let Ok(list) = EditList::from_node(&scene) else {
             continue;
         };
-        // Smooth blends are not safe to cull by box: see
-        // `smooth_blends_are_not_box_local` below.
-        if list.max_blend_radius() > 0.0 {
-            continue;
-        }
         let index = EditIndex::build(&list);
         let domain = compact_domain(&scene);
         let (plan, _, _) = plan_bricks_in_domain(&scene, domain).expect("plan");
@@ -97,7 +92,7 @@ fn hard_operator_scenes_bake_within_the_acceptance_rules() {
 
         let mut culled = 0;
         for &cell in plan.brick_cells.iter().take(200) {
-            let active = active_edits_with(&list, &index, &domain, cell, ActivePolicy::Box);
+            let active = active_edits_with(&list, &index, &domain, cell, ActivePolicy::Interval);
             if active.len() < list.len() {
                 culled += 1;
             }
@@ -117,29 +112,18 @@ fn hard_operator_scenes_bake_within_the_acceptance_rules() {
         }
     }
 
-    assert!(checked >= 7, "only {checked} hard-only golden scenes baked");
-    println!("hard-only goldens: {checked} scenes, worst error {worst_overall:.3} steps");
+    assert!(checked >= 20, "only {checked} golden scenes baked");
+    println!("goldens: {checked} scenes, worst error {worst_overall:.3} steps");
 }
 
-/// Documents a defect rather than a property: with a smooth operator in the
-/// list, dropping an edit whose box misses the brick still moves the surface.
+/// Interval dominance is the fix for the box test's blind spot: it compares
+/// values, so it sees the blend band that `smooth_blob`'s lobes share.
 ///
-/// `smooth_min(a, b, k)` pulls the field down by up to `k/4` wherever
-/// `|a - b| < k`, which happens far outside `b`'s box — two lobes 0.3 apart with
-/// a 0.22 blend still cancel near their midline. A brick's sample there can be
-/// 1 mm from the surface while every individual edit is 5 cm away, so *which*
-/// edits are near is a question about values, not boxes.
-///
-/// The fix is interval dominance, the mechanism the Phase 4 tape pruner already
-/// uses (keep `b` unless the accumulated interval proves it can never win). When
-/// that lands this test starts failing, which is the signal to delete it and
-/// enable `smooth_operator_scenes_bake_within_the_acceptance_rules`.
-///
-/// The generated world is deliberately not an example of this: its blend radii
-/// are small relative to the shapes, so the measured near-surface error there is
-/// 0.5 steps (`the_generated_world_bakes_within_the_acceptance_rules`).
+/// This pins both halves — the box policy is measurably wrong on that scene, the
+/// interval policy is within quantization — so a regression in either direction
+/// is visible.
 #[test]
-fn smooth_blends_are_not_box_local() {
+fn interval_dominance_fixes_the_smooth_blind_spot() {
     let scene = scene_named("smooth_blob");
     let list = EditList::from_node(&scene).expect("flatten");
     let index = EditIndex::build(&list);
@@ -147,24 +131,43 @@ fn smooth_blends_are_not_box_local() {
     let (plan, _, _) = plan_bricks_in_domain(&scene, domain).expect("plan");
     let all: Vec<u32> = (0..list.len() as u32).collect();
 
-    let mut worst = 0.0f64;
+    let mut box_worst = 0.0f64;
+    let mut interval_worst = 0.0f64;
     for &cell in plan.brick_cells.iter().take(200) {
         let full = bake_brick(&list, &all, &domain, cell);
-        let active = active_edits_with(&list, &index, &domain, cell, ActivePolicy::Box);
-        let culled = bake_brick(&list, &active, &domain, cell);
         let step = full.step();
+
+        let boxed = bake_brick(
+            &list,
+            &active_edits_with(&list, &index, &domain, cell, ActivePolicy::Box),
+            &domain,
+            cell,
+        );
+        let interval = bake_brick(
+            &list,
+            &active_edits_with(&list, &index, &domain, cell, ActivePolicy::Interval),
+            &domain,
+            cell,
+        );
         for sample in 0..BRICK_SAMPLES_3 {
             let truth = full.decode(sample);
             if truth.abs() <= 2.0 * step {
-                worst = worst.max((culled.decode(sample) - truth).abs() / step);
+                box_worst = box_worst.max((boxed.decode(sample) - truth).abs() / step);
+                interval_worst = interval_worst.max((interval.decode(sample) - truth).abs() / step);
             }
         }
     }
+
     assert!(
-        worst > 1.0,
-        "box culling now matches the full fold on smooth blends ({worst:.2} steps); delete this \
-         test and enable the smooth acceptance test"
+        box_worst > 1.0,
+        "box culling now matches the full fold on smooth blends; the test that documents the \
+         blind spot can go ({box_worst:.2} steps)"
     );
+    assert!(
+        interval_worst <= 0.5 + 1e-6,
+        "interval dominance should be exact to quantization, got {interval_worst:.2} steps"
+    );
+    println!("smooth_blob: box {box_worst:.1} steps, interval {interval_worst:.2} steps");
 }
 
 #[test]
@@ -205,9 +208,8 @@ fn the_unpruned_bake_is_exact_for_every_sample() {
 fn culling_never_moves_a_surface_sample() {
     // The invariant behind the acceptance rule: samples near zero come from an
     // edit that stays active, so culling cannot move the surface itself.
-    let scene = scene_named("menger_cut");
+    let scene = scene_named("smooth_cut");
     let list = EditList::from_node(&scene).expect("flatten");
-    assert_eq!(list.max_blend_radius(), 0.0, "this test is about hard ops");
     let index = EditIndex::build(&list);
     let domain = compact_domain(&scene);
     let (plan, _, _) = plan_bricks_in_domain(&scene, domain).expect("plan");
@@ -218,7 +220,7 @@ fn culling_never_moves_a_surface_sample() {
         if bake.is_uncertain() {
             continue;
         }
-        let active = active_edits_with(&list, &index, &domain, cell, ActivePolicy::Box);
+        let active = active_edits_with(&list, &index, &domain, cell, ActivePolicy::Interval);
         let culled = bake_brick(&list, &active, &domain, cell);
         for sample in 0..BRICK_SAMPLES_3 {
             let truth = bake.decode(sample);
@@ -235,9 +237,10 @@ fn culling_never_moves_a_surface_sample() {
 
 #[test]
 fn neighbouring_bricks_agree_on_their_shared_face() {
-    let scene = Node::difference(
+    let scene = Node::smooth_union(
         Node::sphere(0.9),
-        Node::translate(Vec3::new(0.6, 0.0, 0.0), Node::sphere(0.5)),
+        Node::translate(Vec3::new(0.6, 0.0, 0.0), Node::sphere(0.7)),
+        0.2,
     );
     let list = EditList::from_node(&scene).expect("flatten");
     let index = EditIndex::build(&list);
@@ -254,8 +257,9 @@ fn neighbouring_bricks_agree_on_their_shared_face() {
         if plan.cells[neighbour as usize] == sdf_core::EMPTY_SLOT {
             continue;
         }
-        let left_active = active_edits_with(&list, &index, &domain, cell, ActivePolicy::Box);
-        let right_active = active_edits_with(&list, &index, &domain, neighbour, ActivePolicy::Box);
+        let left_active = active_edits_with(&list, &index, &domain, cell, ActivePolicy::Interval);
+        let right_active =
+            active_edits_with(&list, &index, &domain, neighbour, ActivePolicy::Interval);
         let left = bake_brick(&list, &left_active, &domain, cell);
         let right = bake_brick(&list, &right_active, &domain, neighbour);
 
@@ -299,7 +303,7 @@ fn the_generated_world_bakes_within_the_acceptance_rules() {
         if n % 37 != 0 {
             continue;
         }
-        let active = active_edits_with(&world.edits, &index, &domain, cell, ActivePolicy::Box);
+        let active = active_edits_with(&world.edits, &index, &domain, cell, ActivePolicy::Interval);
         assert!(
             !active.is_empty(),
             "brick {cell} is a candidate with no edits"
@@ -310,9 +314,6 @@ fn the_generated_world_bakes_within_the_acceptance_rules() {
         let bake = bake_brick(&world.edits, &active, &domain, cell);
         let (brick_worst, sign_errors) = check_bake(&world.edits, &domain, cell, &bake);
         worst = worst.max(brick_worst);
-        // The world blends terrain with a 20 m radius, so near-surface samples
-        // are only guaranteed to keep their sign until smooth culling is value
-        // based; the error is reported rather than asserted to quantization.
         assert_eq!(sign_errors, 0, "world brick {cell} changed sign");
         checked += 1;
     }

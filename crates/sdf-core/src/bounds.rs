@@ -1,0 +1,267 @@
+//! Conservative interval bounds of a scene graph over a box.
+//!
+//! [`Node::interval`] answers "what range can this field take inside this box?",
+//! which is what separates a *sound* active list from a lucky one. A box test
+//! can only say an edit is somewhere else; an interval can say the edit can
+//! never win the fold, which is the real condition ([`crate::bake`]).
+//!
+//! Every branch is conservative: the returned interval contains the true field
+//! for every point of the box. Tighter is better (it culls more), so primitives
+//! use their own geometry where it is cheap and fall back to their bounding box
+//! where it is not. Unbounded nodes (`Repeat`, `RepeatMod`) return the infinite
+//! interval, which is sound and simply keeps those edits active.
+
+use crate::interval::Interval;
+use crate::math::{Aabb, Vec3};
+use crate::primitive::Primitive;
+use crate::scene::Node;
+
+/// Distance between two boxes; zero when they touch.
+fn box_distance(a: &Aabb, b: &Aabb) -> f64 {
+    let dx = (b.min.x - a.max.x).max(a.min.x - b.max.x).max(0.0);
+    let dy = (b.min.y - a.max.y).max(a.min.y - b.max.y).max(0.0);
+    let dz = (b.min.z - a.max.z).max(a.min.z - b.max.z).max(0.0);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Largest distance from any corner of `domain` to `point`.
+fn farthest_corner(domain: &Aabb, point: Vec3) -> f64 {
+    let mut best = 0.0f64;
+    for x in [domain.min.x, domain.max.x] {
+        for y in [domain.min.y, domain.max.y] {
+            for z in [domain.min.z, domain.max.z] {
+                best = best.max((Vec3::new(x, y, z) - point).length());
+            }
+        }
+    }
+    best
+}
+
+/// The largest box contained in the primitive's shape, as a radius around its
+/// centre: used for a cheap upper bound.
+fn inradius(primitive: &Primitive) -> f64 {
+    match *primitive {
+        Primitive::Sphere { radius } => radius,
+        Primitive::RoundedBox { half_extents, .. } => half_extents.min_element(),
+        Primitive::Cylinder {
+            radius,
+            half_height,
+        } => radius.min(half_height),
+        Primitive::Torus { major, minor } => (major - minor).max(0.0),
+        Primitive::Plane { .. } => 0.0,
+        Primitive::Slab { .. } => 0.0,
+    }
+}
+
+fn primitive_interval(primitive: &Primitive, domain: &Aabb, centre: Vec3) -> Interval {
+    match primitive {
+        Primitive::Plane { .. } | Primitive::Slab { .. } => Interval::infinite(),
+        Primitive::Sphere { radius } => {
+            // Exact: distance to the centre minus the radius.
+            let low = box_distance(domain, &Aabb::from_center_half(centre, Vec3::ZERO)) - radius;
+            Interval::new(low, farthest_corner(domain, centre) - radius)
+        }
+        _ => {
+            // Conservative both ways: the shape sits inside its own box, so the
+            // field is at least the distance to that box (minus how deep the
+            // shape reaches inside it), and at most the distance to the centre
+            // minus the shape's inradius.
+            let box_to_shape = box_distance(domain, &primitive.aabb());
+            let low = box_to_shape - inradius(primitive);
+            let high = farthest_corner(domain, centre) - inradius(primitive);
+            Interval::new(low, high.max(low))
+        }
+    }
+}
+
+impl Node {
+    /// Conservative range of the field over `domain`.
+    pub fn interval(&self, domain: &Aabb) -> Interval {
+        if domain.is_empty() {
+            // No points, no constraint. `Interval::point(0.0)` keeps callers'
+            // arithmetic finite without claiming anything about the field.
+            return Interval::point(0.0);
+        }
+        match self {
+            Self::Primitive(primitive) => primitive_interval(primitive, domain, Vec3::ZERO),
+            Self::Transform { transform, child } => {
+                // Transform the box and bound the child over the enclosing box:
+                // a superset of the true region is still sound.
+                let mut local = Aabb::empty();
+                for x in [domain.min.x, domain.max.x] {
+                    for y in [domain.min.y, domain.max.y] {
+                        for z in [domain.min.z, domain.max.z] {
+                            let p = transform.world_to_local_point(Vec3::new(x, y, z));
+                            local = local.union(&Aabb::new(p, p));
+                        }
+                    }
+                }
+                child.interval(&local)
+            }
+            Self::ScaleExact { scale, child } => {
+                let s = scale.abs();
+                let local = Aabb::new(domain.min / *scale, domain.max / *scale);
+                child.interval(&local).mul(Interval::point(s))
+            }
+            Self::Offset { child, distance } => {
+                child.interval(domain).sub(Interval::point(*distance))
+            }
+            Self::Shell { child, thickness } => child
+                .interval(domain)
+                .abs()
+                .sub(Interval::point(*thickness)),
+            Self::Union(children) => children.iter().fold(Interval::infinite(), |acc, child| {
+                let child = child.interval(domain);
+                Interval::new(acc.lo.min(child.lo), acc.hi.min(child.hi))
+            }),
+            Self::Intersection(children) => children.iter().fold(
+                Interval::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+                |acc, child| {
+                    let child = child.interval(domain);
+                    Interval::new(acc.lo.max(child.lo), acc.hi.max(child.hi))
+                },
+            ),
+            Self::Difference { a, b } => {
+                let a = a.interval(domain);
+                let b = b.interval(domain).neg();
+                Interval::new(a.lo.max(b.lo), a.hi.max(b.hi))
+            }
+            Self::SmoothUnion { a, b, k } => {
+                let a = a.interval(domain);
+                let b = b.interval(domain);
+                // `smooth_min` can subtract up to k/4 and never exceeds `min`.
+                Interval::new(a.lo.min(b.lo) - k * 0.25, a.hi.min(b.hi))
+            }
+            Self::SmoothIntersection { a, b, k } => {
+                let a = a.interval(domain);
+                let b = b.interval(domain);
+                Interval::new(a.lo.max(b.lo), a.hi.max(b.hi) + k * 0.25)
+            }
+            Self::SmoothDifference { a, b, k } => {
+                let a = a.interval(domain);
+                let b = b.interval(domain).neg();
+                Interval::new(a.lo.max(b.lo), a.hi.max(b.hi) + k * 0.25)
+            }
+            // Unbounded in extent: the field repeats everywhere, so the only
+            // sound answer is the whole line.
+            Self::Repeat { .. } | Self::RepeatMod { .. } => Interval::infinite(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Vec3;
+
+    fn assert_contains(node: &Node, domain: &Aabb) {
+        let interval = node.interval(domain);
+        let mut state = 0x1234_5678u64;
+        for _ in 0..64 {
+            let mut next = |lo: f64, hi: f64| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let t = (state >> 11) as f64 / (1u64 << 53) as f64;
+                lo + (hi - lo) * t
+            };
+            let p = Vec3::new(
+                next(domain.min.x, domain.max.x),
+                next(domain.min.y, domain.max.y),
+                next(domain.min.z, domain.max.z),
+            );
+            let value = node.eval(p);
+            assert!(
+                interval.contains(value) || value.is_infinite(),
+                "interval {interval:?} missed {value} at {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn primitives_bound_their_own_field() {
+        let domain = Aabb::from_center_half(Vec3::new(0.6, 0.1, -0.2), Vec3::splat(0.4));
+        for node in [
+            Node::sphere(0.7),
+            Node::cuboid(Vec3::splat(0.5)),
+            Node::rounded_box(Vec3::splat(0.4), 0.1),
+            Node::cylinder(0.3, 0.6),
+            Node::torus(0.5, 0.15),
+        ] {
+            assert_contains(&node, &domain);
+        }
+    }
+
+    #[test]
+    fn a_sphere_interval_is_exact() {
+        let node = Node::sphere(1.0);
+        let domain = Aabb::from_center_half(Vec3::new(3.0, 0.0, 0.0), Vec3::splat(0.5));
+        let interval = node.interval(&domain);
+        // Nearest corner is 2.5 from the centre; the sphere has radius 1.
+        assert!((interval.lo - 1.5).abs() < 1e-12, "lo {}", interval.lo);
+        // The farthest point of the box is a corner, not the far face centre.
+        let far_corner = (Vec3::new(3.5, 0.5, 0.5)).length();
+        assert!(
+            (interval.hi - (far_corner - 1.0)).abs() < 1e-12,
+            "hi {}",
+            interval.hi
+        );
+    }
+
+    #[test]
+    fn operators_combine_soundly() {
+        let domain = Aabb::from_center_half(Vec3::new(0.2, -0.3, 0.4), Vec3::splat(0.6));
+        let cases = vec![
+            Node::union(vec![
+                Node::sphere(0.8),
+                Node::translate(Vec3::splat(0.5), Node::sphere(0.4)),
+            ]),
+            Node::intersection(vec![Node::sphere(0.9), Node::cuboid(Vec3::splat(0.6))]),
+            Node::difference(
+                Node::sphere(0.9),
+                Node::translate(Vec3::splat(0.3), Node::sphere(0.5)),
+            ),
+            Node::smooth_union(Node::sphere(0.7), Node::sphere(0.6), 0.25),
+            Node::smooth_difference(Node::sphere(0.9), Node::sphere(0.5), 0.2),
+            Node::shell(Node::sphere(0.8), 0.1),
+            Node::offset(Node::sphere(0.6), 0.1),
+            Node::scale_exact(0.5, Node::sphere(0.9)),
+            Node::translate(
+                Vec3::splat(0.3),
+                Node::rotate_y(0.6, Node::cuboid(Vec3::splat(0.5))),
+            ),
+        ];
+        for node in cases {
+            assert_contains(&node, &domain);
+        }
+    }
+
+    #[test]
+    fn a_box_far_from_the_shape_has_a_positive_lower_bound() {
+        let node = Node::sphere(0.5);
+        let domain = Aabb::from_center_half(Vec3::new(4.0, 0.0, 0.0), Vec3::splat(0.5));
+        let interval = node.interval(&domain);
+        assert!(
+            interval.lo > 2.9,
+            "lower bound {} should be positive",
+            interval.lo
+        );
+        assert!(interval.hi > interval.lo);
+    }
+
+    #[test]
+    fn empty_domains_are_harmless() {
+        let node = Node::sphere(1.0);
+        let interval = node.interval(&Aabb::empty());
+        assert!(interval.lo.is_finite() && interval.hi.is_finite());
+    }
+
+    #[test]
+    fn unbounded_nodes_report_the_whole_line() {
+        let node = Node::repeat_mod(Vec3::splat(1.0), Node::sphere(0.3));
+        let interval = node.interval(&Aabb::from_center_half(Vec3::ZERO, Vec3::splat(1.0)));
+        assert!(!interval.is_finite());
+        assert!(
+            node.interval(&Aabb::from_center_half(Vec3::ZERO, Vec3::splat(1.0)))
+                .contains(0.0)
+        );
+    }
+}

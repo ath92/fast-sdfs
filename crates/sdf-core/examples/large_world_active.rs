@@ -11,6 +11,7 @@
 
 use std::time::Instant;
 
+use sdf_core::bake::{ActivePolicy, active_edits_with};
 use sdf_core::brickmap::{BRICK_GRID, BrickmapDomain, plan_bricks_in_domain};
 use sdf_core::large_world::{LargeWorld, LargeWorldParams};
 use sdf_core::{EditIndex, Vec3};
@@ -63,11 +64,16 @@ fn main() {
         let (plan, _tree, _unique) = plan_bricks_in_domain(&node, domain).expect("plan");
 
         let mut widths = Vec::with_capacity(plan.slots());
-        let mut active: Vec<u32> = Vec::new();
         let query_started = Instant::now();
+        // Interval dominance: the sound policy. `ActivePolicy::Box` is the fast,
+        // approximate variant kept for comparison.
+        let policy = if std::env::var_os("BOX_POLICY").is_some() {
+            ActivePolicy::Box
+        } else {
+            ActivePolicy::Interval
+        };
         for &cell in &plan.brick_cells {
-            index.candidates_into(&plan.prune_domain(cell), &mut active);
-            widths.push(active.len());
+            widths.push(active_edits_with(&world.edits, &index, &domain, cell, policy).len());
         }
         let query_ms = query_started.elapsed().as_secs_f64() * 1e3;
 
