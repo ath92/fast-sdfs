@@ -12,7 +12,7 @@ use sdf_core::{
 };
 use sdf_gpu::{
     BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, ClipmapRenderConfig, ClipmapRenderer,
-    DebugView, DenseRenderer, GpuTeacher,
+    ClipmapStats, DebugView, DenseRenderer, GpuTeacher,
 };
 
 use crate::scenes::SceneId;
@@ -234,6 +234,14 @@ impl Renderer {
 
     pub fn build_ms(&self) -> f64 {
         self.build_ms
+    }
+
+    /// Clipmap build statistics, or `None` for other backends.
+    pub fn clipmap_stats(&self) -> Option<ClipmapStats> {
+        match &self.kind {
+            Kind::Clipmap(renderer) => Some(renderer.stats()),
+            _ => None,
+        }
     }
 
     /// Focus the clipmap was built around, or `None` for other backends.

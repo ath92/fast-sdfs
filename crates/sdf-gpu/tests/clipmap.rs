@@ -657,3 +657,74 @@ fn gpu_full_nested_world_renders_the_same_surface_as_ring() {
         "{deeper} depth differences between ring and full nested"
     );
 }
+
+#[test]
+fn gpu_camera_on_a_shell_boundary_tracks_the_teacher() {
+    // Camera exactly on a level face and exactly on a level corner. These are
+    // the shell-entry cases where a t_enter/t_exit tie could skip a level.
+    let ctx = context();
+    let scene: Node = Node::union([
+        Node::sphere(1.0),
+        Node::translate(
+            Vec3::new(0.0, -1.0, 0.0),
+            Node::cuboid(Vec3::new(3.0, 0.2, 3.0)),
+        ),
+    ]);
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let clipmap = Clipmap::around(
+        ClipmapConfig {
+            base_extent: 4.0,
+            levels: 4,
+            coverage: Coverage::Ring,
+            ..ClipmapConfig::default()
+        },
+        Vec3::ZERO,
+    )
+    .expect("clipmap");
+    let tight = RenderSettings {
+        width: 160,
+        height: 120,
+        max_steps: 512,
+        epsilon: 1e-4,
+        max_distance: 100.0,
+    };
+
+    for (label, eye, target) in [
+        ("face", Vec3::new(2.0, 0.0, 0.0), Vec3::new(-2.0, 0.0, 0.0)),
+        ("corner", Vec3::new(2.0, 2.0, 2.0), Vec3::ZERO),
+        (
+            "grazing",
+            Vec3::new(2.0, 0.1, 0.0),
+            Vec3::new(-2.0, 0.1, 0.0),
+        ),
+    ] {
+        let camera = Camera {
+            eye,
+            target,
+            ..Camera::default()
+        };
+        let (iou, missed, deeper) = compare_with_teacher(
+            &ctx,
+            &scene,
+            &list,
+            &index,
+            clipmap.clone(),
+            160,
+            120,
+            &camera,
+            &tight,
+        );
+        assert!(iou > 0.99, "{label}: hit IoU {iou}");
+        assert!(
+            missed < 0.02,
+            "{label}: missed {:.2}% of teacher hits",
+            missed * 100.0
+        );
+        assert!(
+            deeper < 0.02,
+            "{label}: deeper on {:.2}% of shared hits",
+            deeper * 100.0
+        );
+    }
+}

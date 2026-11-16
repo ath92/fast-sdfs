@@ -483,3 +483,55 @@ fn scaled_rings_keeps_the_edits_inside_the_torus_hole() {
         );
     }
 }
+
+#[test]
+fn grazing_and_corner_rays_tile_the_shells_without_gaps() {
+    // Rays that run along a level face or exactly through a level corner used
+    // to be the risky case for shell subtraction: the entry/exit times tie and
+    // a naive interval subtraction can drop or duplicate a shell.
+    let clipmap = Clipmap::new(config(4, Coverage::Ring)).expect("clipmap");
+    let origin = Vec3::ZERO;
+
+    for (label, direction) in [
+        ("corner", Vec3::new(1.0, 1.0, 1.0).normalize()),
+        ("face", Vec3::new(1.0, 0.0, 0.0)),
+        ("grazing", Vec3::new(1.0, 0.02, 0.0).normalize()),
+    ] {
+        let segments = clipmap.ray_segments(origin, direction, 500.0);
+        assert!(!segments.is_empty(), "{label}: no segments");
+        assert_eq!(segments[0].level, 0, "{label}");
+        assert_eq!(segments[0].t_enter, 0.0, "{label}");
+        assert_eq!(segments.last().expect("last").level, 3, "{label}");
+        for pair in segments.windows(2) {
+            assert_eq!(pair[1].level, pair[0].level + 1, "{label}: order");
+            assert!(
+                approx(pair[0].t_exit, pair[1].t_enter),
+                "{label}: gap at level {} exit {} / level {} enter {}",
+                pair[0].level,
+                pair[0].t_exit,
+                pair[1].level,
+                pair[1].t_enter
+            );
+        }
+        let covered: f64 = segments
+            .iter()
+            .map(|segment| segment.t_exit - segment.t_enter)
+            .sum();
+        assert!(
+            approx(covered, segments.last().expect("last").t_exit),
+            "{label}: segments overlap or leave gaps"
+        );
+    }
+
+    // A ray starting exactly on the fine cube's face must not lose the level-0
+    // shell to a zero-length intersection.
+    let face_origin = Vec3::new(8.0, 0.0, 0.0);
+    let segments = clipmap.ray_segments(face_origin, Vec3::Z, 500.0);
+    assert_eq!(segments.first().expect("first").level, 0);
+    for pair in segments.windows(2) {
+        assert!(
+            pair[0].t_exit <= pair[1].t_enter + 1e-9,
+            "face start: overlapping shells"
+        );
+    }
+}

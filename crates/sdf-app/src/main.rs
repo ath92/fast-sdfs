@@ -1204,6 +1204,35 @@ impl State {
                     self.tape.register_count()
                 ));
                 ui.monospace(details);
+                if let Some(stats) = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|renderer| renderer.clipmap_stats())
+                {
+                    ui.separator();
+                    ui.monospace(format!(
+                        "clipmap occupancy {:.1}% · {} / {} slots · {} levels",
+                        stats.occupancy() * 100.0,
+                        stats.total_slots,
+                        stats.atlas_capacity,
+                        stats.levels
+                    ));
+                    ui.add(
+                        egui::ProgressBar::new(stats.occupancy() as f32)
+                            .desired_width(260.0)
+                            .text(format!("atlas {:.1}%", stats.occupancy() * 100.0)),
+                    );
+                    let mut row = String::new();
+                    for (level, slots) in stats.level_slots.iter().enumerate() {
+                        row.push_str(&format!("L{level} {slots:>6}  "));
+                        if level % 3 == 2 {
+                            ui.monospace(std::mem::take(&mut row));
+                        }
+                    }
+                    if !row.is_empty() {
+                        ui.monospace(row);
+                    }
+                }
                 ui.monospace(format!(
                     "eye  {:.2} {:.2} {:.2} · d {:.2}",
                     eye.x, eye.y, eye.z, self.camera.distance

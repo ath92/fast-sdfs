@@ -30,7 +30,7 @@ case "$REVIEW" in
 esac
 
 rm -rf -- "$REVIEW"
-mkdir -p "$REVIEW"/{logs,data,golden/gpu,golden/cpu,golden/dense,golden/brickmap,golden/brickmap_lossy,debug,curated,raw/gpu,raw/cpu,raw/debug,raw/dense,raw/brickmap,raw/brickmap_lossy}
+mkdir -p "$REVIEW"/{logs,data,golden/gpu,golden/cpu,golden/dense,golden/brickmap,golden/brickmap_lossy,clipmap,debug,curated,raw/gpu,raw/cpu,raw/debug,raw/dense,raw/brickmap,raw/brickmap_lossy,raw/clipmap}
 LOG="$REVIEW/logs"
 FAIL=0
 
@@ -58,6 +58,9 @@ ppm_to_png() {
 step tests cargo test --workspace -- --nocapture
 step baseline cargo run -q -p sdf-gpu --release --example golden_baseline -- check
 step performance cargo run -q -p sdf-gpu --release --example golden_perf -- check
+step clipmap-holes cargo run -q -p sdf-gpu --release --example clipmap_no_holes -- 160 90
+step clipmap-captures env SDF_CLIPMAP_CAPTURE_DIR="$REVIEW/raw/clipmap" \
+  cargo run -q -p sdf-gpu --release --example clipmap_measure -- "$REVIEW/data/clipmap_seed0.json"
 step build-cli cargo build -p sdf-cli --release
 
 BIN="$REPO/target/release/sdf-cli"
@@ -133,6 +136,13 @@ for scene in $SCENES; do
     echo "missing pair: $scene" >&2
     FAIL=1
   fi
+done
+
+# Clipmap captures: PPM from the measurement example, PNG for the gallery.
+for ppm in "$REVIEW"/raw/clipmap/*.ppm; do
+  [[ -e "$ppm" ]] || continue
+  name="$(basename "$ppm" .ppm)"
+  ppm_to_png "$ppm" "$REVIEW/clipmap/$name.png" || FAIL=1
 done
 
 # A representative set of teacher debug views.
@@ -291,6 +301,7 @@ HTML
   gallery "Golden scenes — CPU reference" "$REVIEW/golden/cpu"
   gallery "Golden scenes — brickmap exact" "$REVIEW/golden/brickmap"
   gallery "Golden scenes — brickmap lossy" "$REVIEW/golden/brickmap_lossy"
+  gallery "Clipmap — large world (2 km, 16 m base)" "$REVIEW/clipmap"
   gallery "Debug views — repeat_lattice" "$REVIEW/debug"
   gallery "Curated documentation images" "$REVIEW/curated"
   cat <<'HTML'
