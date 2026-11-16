@@ -28,7 +28,7 @@ fn main() -> Result<(), String> {
     let levels: u32 = args
         .get(4)
         .and_then(|value| value.parse().ok())
-        .unwrap_or(8);
+        .unwrap_or(9);
 
     let ctx = GpuContext::new_metal().map_err(|error| format!("Metal: {error}"))?;
     let scene: Node = if let Some(golden) = scene_name.strip_prefix("golden:") {

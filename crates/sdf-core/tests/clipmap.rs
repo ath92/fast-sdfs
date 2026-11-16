@@ -42,12 +42,12 @@ fn is_whole_brick(origin: Vec3, brick: f64) -> bool {
 
 #[test]
 fn level_geometry_matches_the_settled_table() {
-    let clipmap = Clipmap::new(config(8, Coverage::FullNested)).expect("clipmap");
-    assert_eq!(clipmap.level_count(), 8);
-    assert_eq!(clipmap.levels().len(), 8);
+    let clipmap = Clipmap::new(config(9, Coverage::FullNested)).expect("clipmap");
+    assert_eq!(clipmap.level_count(), 9);
+    assert_eq!(clipmap.levels().len(), 9);
 
     for (index, level) in clipmap.levels().iter().enumerate() {
-        let expected_extent = 32.0 * 2f64.powi(index as i32);
+        let expected_extent = 16.0 * 2f64.powi(index as i32);
         assert!(approx(level.extent(), expected_extent));
         assert_eq!(level.grid(), BRICK_GRID);
         assert!(approx(
@@ -127,8 +127,8 @@ fn snapping_moves_origins_in_whole_bricks_only_when_a_brick_is_crossed() {
 
 #[test]
 fn ownership_is_finest_level_for_ring_and_all_levels_for_full() {
-    let ring = Clipmap::new(config(8, Coverage::Ring)).expect("ring");
-    let full = Clipmap::new(config(8, Coverage::FullNested)).expect("full");
+    let ring = Clipmap::new(config(9, Coverage::Ring)).expect("ring");
+    let full = Clipmap::new(config(9, Coverage::FullNested)).expect("full");
     let direction = Vec3::new(0.3, 0.2, -1.0).normalize();
 
     for distance in [0.5, 8.0, 20.0, 33.0, 70.0, 300.0, 1500.0] {
@@ -159,7 +159,7 @@ fn ownership_is_finest_level_for_ring_and_all_levels_for_full() {
 
 #[test]
 fn ring_ray_segments_tile_the_draw_distance_with_no_gaps() {
-    let clipmap = Clipmap::new(config(8, Coverage::Ring)).expect("clipmap");
+    let clipmap = Clipmap::new(config(9, Coverage::Ring)).expect("clipmap");
     let origin = Vec3::new(0.0, 1.7, 0.0);
     let direction = Vec3::new(0.25, 0.05, -0.96).normalize();
     let segments = clipmap.ray_segments(origin, direction, 2500.0);
@@ -167,7 +167,7 @@ fn ring_ray_segments_tile_the_draw_distance_with_no_gaps() {
     assert!(!segments.is_empty());
     assert_eq!(segments[0].level, 0);
     assert_eq!(segments[0].t_enter, 0.0);
-    assert_eq!(segments.last().expect("last").level, 7);
+    assert_eq!(segments.last().expect("last").level, 8);
     for pair in segments.windows(2) {
         assert_eq!(pair[1].level, pair[0].level + 1, "fine-to-coarse order");
         assert!(
@@ -186,9 +186,9 @@ fn ring_ray_segments_tile_the_draw_distance_with_no_gaps() {
     let span = segments.last().expect("last").t_exit;
     assert!(approx(covered, span));
 
-    let full = Clipmap::new(config(8, Coverage::FullNested)).expect("full");
+    let full = Clipmap::new(config(9, Coverage::FullNested)).expect("full");
     let full_segments = full.ray_segments(origin, direction, 2500.0);
-    assert_eq!(full_segments.len(), 8);
+    assert_eq!(full_segments.len(), 9);
     for segment in &full_segments {
         assert!(segment.t_enter < segment.t_exit);
     }
@@ -255,7 +255,8 @@ fn plan_packs_levels_into_one_global_slot_range() {
 
 #[test]
 fn ring_plan_drops_bricks_owned_by_the_finer_level() {
-    let scene = Node::sphere(20.0);
+    // Small enough that level 0 (16 m) has surface bricks of its own.
+    let scene = Node::sphere(5.0);
     let capacity = atlas_capacity(512);
     let full = ClipmapPlan::plan(
         &scene,
@@ -337,14 +338,14 @@ fn focus_bias_moves_the_stack_forward_without_rotating_it() {
     let eye = Vec3::new(4.0, 2.0, -6.0);
     let forward = Vec3::new(0.0, 0.0, -1.0);
     let focus = focus_point(base, eye, forward);
-    assert!(approx(focus.z, eye.z - 8.0));
+    assert!(approx(focus.z, eye.z - 4.0));
     assert!(approx(focus.x, eye.x) && approx(focus.y, eye.y));
 
     // A zero forward vector leaves the focus at the eye rather than producing NaN.
     assert_eq!(focus_point(base, eye, Vec3::ZERO), eye);
     // The config is still axis-aligned.
     let clipmap = Clipmap::for_camera(base, eye, forward).expect("clipmap");
-    assert!(approx(clipmap.focus().z, eye.z - 8.0));
+    assert!(approx(clipmap.focus().z, eye.z - 4.0));
 }
 
 #[test]
@@ -390,8 +391,8 @@ fn invalid_configs_are_rejected() {
 fn compact_scenes_get_a_fitted_stack_and_the_world_keeps_the_eye_stack() {
     let compact = Node::sphere(1.3).aabb();
     let eye = Vec3::new(3.0, 2.2, 4.0);
-    let (config, focus) = sdf_core::fitted(&compact, eye, 8, Coverage::Ring);
-    assert!(config.levels == 8 && config.coverage == Coverage::Ring);
+    let (config, focus) = sdf_core::fitted(&compact, eye, 9, Coverage::Ring);
+    assert!(config.levels == 9 && config.coverage == Coverage::Ring);
     assert!(
         config.base_extent < sdf_core::COMPACT_SCENE_EXTENT,
         "fitted base {}",
@@ -404,7 +405,7 @@ fn compact_scenes_get_a_fitted_stack_and_the_world_keeps_the_eye_stack() {
     assert_eq!(focus, compact.center());
 
     let world = Node::cuboid(Vec3::new(1600.0, 30.0, 1600.0)).aabb();
-    let (config, focus) = sdf_core::fitted(&world, eye, 8, Coverage::Ring);
+    let (config, focus) = sdf_core::fitted(&world, eye, 9, Coverage::Ring);
     assert!(approx(
         config.base_extent,
         sdf_core::clipmap::DEFAULT_BASE_EXTENT
@@ -455,7 +456,7 @@ fn scaled_rings_keeps_the_edits_inside_the_torus_hole() {
     let list = sdf_core::EditList::from_node(&scene).expect("flatten");
     let index = sdf_core::EditIndex::build(&list);
     let (config, focus) =
-        sdf_core::fitted(&scene.aabb(), Vec3::new(3.0, 2.2, 4.0), 8, Coverage::Ring);
+        sdf_core::fitted(&scene.aabb(), Vec3::new(3.0, 2.2, 4.0), 9, Coverage::Ring);
     let clipmap = Clipmap::around(config, focus).expect("clipmap");
     let plan = ClipmapPlan::plan(&scene, clipmap, atlas_capacity(512)).expect("plan");
     let level = plan.clipmap.level(0).expect("level 0");

@@ -32,7 +32,7 @@ impl Backend {
         match self {
             Self::Teacher => "Teacher (exact sphere trace)",
             Self::Brickmap => "Brickmap (single cascade)",
-            Self::Clipmap => "Clipmap (8-level LOD)",
+            Self::Clipmap => "Clipmap (9-level LOD)",
             Self::Dense => "Dense grid",
         }
     }
@@ -169,8 +169,12 @@ impl Renderer {
                 let list = EditList::from_node(scene)
                     .map_err(|error| format!("clipmap edit list: {error}"))?;
                 let index = EditIndex::build(&list);
-                let (clipmap_config, focus) =
-                    sdf_core::fitted(&scene.aabb(), clipmap_focus, 8, Coverage::Ring);
+                let (clipmap_config, focus) = sdf_core::fitted(
+                    &scene.aabb(),
+                    clipmap_focus,
+                    sdf_core::clipmap::DEFAULT_LEVEL_COUNT,
+                    Coverage::Ring,
+                );
                 let clipmap = Clipmap::around(clipmap_config, focus)
                     .map_err(|error| format!("clipmap: {error}"))?;
                 let plan_started = Instant::now();

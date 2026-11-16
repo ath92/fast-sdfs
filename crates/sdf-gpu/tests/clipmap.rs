@@ -418,7 +418,7 @@ fn gpu_fitted_clipmap_tracks_the_teacher_on_compact_scenes() {
         target: Vec3::ZERO,
         ..Camera::default()
     };
-    let (config, focus) = sdf_core::fitted(&scene.aabb(), camera.eye, 8, Coverage::Ring);
+    let (config, focus) = sdf_core::fitted(&scene.aabb(), camera.eye, 9, Coverage::Ring);
     // Fitted mode must not regress to the world-scale stack.
     assert!(
         config.base_extent < 4.0,
@@ -563,7 +563,7 @@ fn gpu_scaled_rings_keeps_the_geometry_inside_the_torus_hole() {
         Vec3::Y,
         45.0_f64.to_radians(),
     );
-    let (config, focus) = sdf_core::fitted(&scene.aabb(), camera.eye, 8, Coverage::Ring);
+    let (config, focus) = sdf_core::fitted(&scene.aabb(), camera.eye, 9, Coverage::Ring);
     let clipmap = Clipmap::around(config, focus).expect("clipmap");
     let (iou, missed, deeper) = compare_with_teacher(
         &ctx,

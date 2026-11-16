@@ -65,7 +65,7 @@ fn main() -> Result<(), String> {
     };
     let config = ClipmapConfig {
         coverage,
-        levels: env_u32("SDF_CLIPMAP_LEVELS", 8),
+        levels: env_u32("SDF_CLIPMAP_LEVELS", 9),
         ..ClipmapConfig::default()
     };
 
@@ -220,12 +220,14 @@ fn main() -> Result<(), String> {
     let notes = std::env::var("SDF_PERF_NOTES")
         .unwrap_or_else(|_| "unrecorded; set SDF_PERF_NOTES when capturing".to_string());
     let out = format!(
-        "{{\n  \"version\": 1,\n  \"adapter\": \"{}\",\n  \"backend\": \"{:?}\",\n  \"width\": {},\n  \"height\": {},\n  \"coverage\": \"{}\",\n  \"base_extent\": 32.0,\n  \"levels\": 8,\n  \"atlas_side\": 512,\n  \"notes\": \"{}\",\n  \"cases\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"version\": 1,\n  \"adapter\": \"{}\",\n  \"backend\": \"{:?}\",\n  \"width\": {},\n  \"height\": {},\n  \"coverage\": \"{}\",\n  \"base_extent\": {:.1},\n  \"levels\": {},\n  \"atlas_side\": 512,\n  \"notes\": \"{}\",\n  \"cases\": [\n{}\n  ]\n}}\n",
         info.name,
         info.backend,
         width,
         height,
         coverage.short(),
+        config.base_extent,
+        config.levels,
         notes,
         rows.join(",\n")
     );

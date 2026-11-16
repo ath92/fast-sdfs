@@ -459,6 +459,11 @@ fn gamma(c: vec3<f32>) -> vec3<f32> {
 /// Debug colour by level: bit-pattern primaries so neighbouring levels are
 /// unmistakable rather than a subtle gradient.
 fn level_color(level: u32) -> vec3<f32> {
+    // Eight levels fit the RGB bit pattern; the ninth (4096 m) gets orange so
+    // it cannot alias level 0's dark grey.
+    if (level == 8u) {
+        return vec3<f32>(1.0, 0.5, 0.0);
+    }
     let bits = vec3<f32>(
         f32(level & 1u),
         f32((level >> 1u) & 1u),

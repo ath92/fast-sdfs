@@ -32,13 +32,13 @@ use crate::scene::Node;
 
 /// Extent of level 0, in metres.
 ///
-/// 32 m with a `64³` grid gives 7.1 cm cells and 50 cm bricks. That is the near
-/// field the game's thinnest features need; the settled 8-level table in PLAN §6
+/// 16 m with a `64³` grid gives 3.6 cm cells and 25 cm bricks. That is the near
+/// field the game's thinnest features need; the settled 9-level table in PLAN §6
 /// starts here and reaches ±2048 m.
-pub const DEFAULT_BASE_EXTENT: f64 = 32.0;
+pub const DEFAULT_BASE_EXTENT: f64 = 16.0;
 
-/// Settled level count for the 2 km target.
-pub const DEFAULT_LEVEL_COUNT: u32 = 8;
+/// Settled level count for the 2 km target (16 m base doubled nine times).
+pub const DEFAULT_LEVEL_COUNT: u32 = 9;
 
 /// Upper bound on the level count. The atlas, not this constant, is the real
 /// limit; it only keeps a typo from allocating an absurd descriptor table.
