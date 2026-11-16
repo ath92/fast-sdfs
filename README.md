@@ -11,6 +11,7 @@ A portable CSG signed-distance-field core, a CPU reference renderer, and a **GPU
 - **Portable core** (`sdf-core`): primitives (incl. unbounded slabs), CSG, smooth ops, transforms, distance-preserving scale, finite and periodic (`RepeatMod`) repetition, offset/shell, conservative AABBs, Lipschitz bounds.
 - **SSA tape compiler** with register reuse and a validating f64 evaluator.
 - **Dense-grid v0** (`sdf-gpu`): 3D R32F bake, trilinear traversal, and optional exact tape refine.
+- **Brickmap** (`sdf-gpu`): exact tape refinement (default) or a **field-only lossy mode** that renders straight from the interpolated R8 brick distances, following the Turitzin video.
 - **G-buffer + metrics harness**: one-pass hit/depth/normal capture plus PSNR, SSIM, hit IoU, depth/normal percentiles, deterministic baselines, and a performance HUD.
 - **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
@@ -63,6 +64,11 @@ cargo run -p sdf-cli --release -- \
   --scene golden:repeat_lattice --backend brickmap --bricks 64 \
   --width 640 --height 480 --out artifacts/brickmap_repeat.ppm
 
+# Lossy field-only brickmap render (no exact tape refine)
+cargo run -p sdf-cli --release -- \
+  --scene golden:repeat_lattice --backend brickmap --brickmap-mode lossy \
+  --bricks 64 --width 1280 --height 720 --out artifacts/brickmap_lossy_repeat.ppm
+
 # Periodic-repeat Menger: 232 tape instructions instead of 16,306
 cargo run -p sdf-cli --release -- \
   --scene example:menger_mod2 --backend gpu \
@@ -78,7 +84,7 @@ cargo run -p sdf-gpu --example bench --release -- 1920 1080 golden:smooth_cut
 cargo check -p sdf-core --target wasm32-unknown-unknown
 ```
 
-CLI options: `--scene <preset>|golden:<name>|example:<name>`, `--backend cpu|gpu|dense|brickmap`, `--grid <n>` (dense only), `--bricks <n>` (brickmap only; Phase 4 requires 64), `--debug shaded|depth|normal|steps|hit|sdf`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`, `--list-scenes`.
+CLI options: `--scene <preset>|golden:<name>|example:<name>`, `--backend cpu|gpu|dense|brickmap`, `--grid <n>` (dense only), `--bricks <n>` (brickmap only; Phase 4 requires 64), `--brickmap-mode exact|lossy` (brickmap only), `--debug shaded|depth|normal|steps|hit|sdf`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`, `--list-scenes`.
 
 ## Two Menger sponges
 
@@ -192,7 +198,7 @@ The app shows a live performance HUD (last/avg ms, fps, sample count) in the bot
 bash scripts/review.sh
 ```
 
-This runs the full test suite, checks both baselines, renders every golden scene on GPU, CPU, dense v0 (256³), and the Phase 4 brickmap (64³ bricks / 448³ effective), captures all debug views, copies the curated images, and writes a browser-viewable `review/index.html`. The dense/teacher and brickmap/teacher pair galleries are the first sections, one pair per scene.
+This runs the full test suite, checks both baselines, renders every golden scene on GPU, CPU, dense v0 (256³), and the Phase 4 brickmap (64³ bricks / 448³ effective), captures all debug views, copies the curated images, and writes a browser-viewable `review/index.html`. The dense/teacher, brickmap/teacher, and brickmap-exact/lossy pair galleries are the first sections.
 
 The scene list is discovered from `sdf-cli --list-scenes`; new golden scenes are picked up automatically. When a new render backend lands, add it to the pair section in `scripts/review.sh` so the manual review stays current. The `review/` folder is git-ignored. Requires macOS `sips` and a Metal adapter.
 
@@ -215,6 +221,9 @@ the harness verifies; only the camera controls and HUD are app-local.
 - **Scene:** the five presets plus all 24 golden scenes.
 - **Backend:** teacher (exact sphere trace, no acceleration), brickmap, or dense grid
   (64³–384³). Switching rebuilds and bakes; the build time is in the HUD.
+- **Brickmap mode:** exact (tape refinement) or lossy (brickmap field only). Toggling
+  the mode only changes a trace uniform, so it **does not rebake**; use it to A/B the
+  two hit paths on the same camera and camera path.
 - **Output:** 640×360 / 960×540 / 1280×720 / 1920×1080. The renderer is built for a fixed
   size and the image is scaled to the window, so timings stay comparable across window sizes.
 - **Live:** render every frame (sustained timing). Turn it off to re-render only when the
@@ -230,6 +239,7 @@ the harness verifies; only the camera controls and HUD are app-local.
 | Shift (held during flight) | 4× fly speed |
 | F / R | Frame the scene / reset the camera |
 | Space | Pause or resume live rendering |
+| M | Toggle brickmap exact/lossy mode (no rebake) |
 | P | Save a UI snapshot |
 | Esc | Quit |
 
@@ -237,14 +247,96 @@ The HUD reports last and rolling-average frame time (wall clock around submit +
 `poll(Wait)`, so it measures completed GPU work), FPS, renderer build time, scene/tape
 stats, and the acceleration-structure summary (brick count, plan/bake split, dense grid).
 
-Scripted launches use `SDF_SCENE` (preset name or golden name, with or without `golden:`)
-and `SDF_BACKEND` (`teacher`, `brickmap`, `dense`). `SDF_EXIT_AFTER_FRAMES` renders N
-frames, prints a one-line summary, and exits — useful as a smoke test:
+Scripted launches use `SDF_SCENE` (preset name or golden name, with or without `golden:`),
+`SDF_BACKEND` (`teacher`, `brickmap`, `dense`), and `SDF_BRICKMAP_MODE`
+(`exact`, `lossy`; brickmap only). `SDF_EXIT_AFTER_FRAMES` renders N frames, prints a
+one-line summary, and exits — useful as a smoke test:
 
 ```bash
 SDF_SCENE=smooth_blob SDF_BACKEND=teacher \
 SDF_EXIT_AFTER_FRAMES=120 cargo run -p sdf-app --release
 ```
+
+## Brickmap exact vs lossy (field-only)
+
+The brickmap has two hit-resolution modes:
+
+- **Exact** (default) is the Phase 4 path. The stored field finds a candidate, then the
+  per-brick pruned tape bisects the hit and supplies the gradient normal.
+- **Lossy** is the approach from the Turitzin video: the trilinearly interpolated R8
+  brick distances *are* the surface. There is no exact-tape bracket, bisection, coverage
+  scan or tape normal on this path. Hit placement linearly interpolates the last outside
+  sample to the hit epsilon, and normals are the analytic gradient of the same trilinear
+  interpolant. A bounded field-only scan closes grazing/brick-boundary silhouettes.
+
+The mode is exposed in the viewer as **Brickmap → Mode** (or **M**). Switching it only
+changes the trace uniform; the atlas, brick map, tree and tapes are shared, so toggling
+does **not** rebake. In the CLI it is `--brickmap-mode exact|lossy`; in scripted app
+launches it is `SDF_BRICKMAP_MODE=exact|lossy`.
+
+```bash
+# Exact vs lossy on the same scene and camera
+cargo run -p sdf-cli --release -- --scene golden:menger2 --backend brickmap \
+  --brickmap-mode exact --width 1280 --height 720 --out /tmp/menger2_exact.ppm
+cargo run -p sdf-cli --release -- --scene golden:menger2 --backend brickmap \
+  --brickmap-mode lossy --width 1280 --height 720 --out /tmp/menger2_lossy.ppm
+
+# Starts the viewer in lossy mode; press M to compare
+SDF_SCENE=golden:trefoil_knot SDF_BACKEND=brickmap SDF_BRICKMAP_MODE=lossy \
+  cargo run -p sdf-app --release
+```
+
+**What to look for.** At 64³ bricks (448³ effective cells) the two modes are close, but
+lossy should show the video's expected failure modes: silhouette/corner wobble at the
+voxel scale, faceting or banding in normals on smooth surfaces, small depth shifts on
+thin features, and occasional one-pixel edge differences. It should not show holes or a
+different object; `gpu_brickmap_lossy_mode_tracks_exact_geometry` gates IoU > 0.99 on
+`thin_shell`, `smooth_maze` and `scaled_rings`. The `sdf` debug view reports the
+interpolated field value at the hit (near the hit epsilon) rather than an exact-tape
+zero. Lossy is a **preview/performance mode**, not a verification path: the exact mode
+remains the quality baseline and the parity gate.
+
+**Measured cost** (1280×720, Apple M4 Pro/Metal, same-session A/B with the mode order
+reversed in a second round; p50 of three renders per scene; raw captures are the first
+round in `harness/perf/brickmap_modes_*_v0.json`):
+
+| Scene | Exact (ms) | Lossy (ms) | Speedup |
+|---|---:|---:|---:|
+| `csg` | 34.9 | 1.4 | ~25× |
+| `smooth_blob` | 26.6 | 1.3 | ~20× |
+| `smooth_maze` | 41.3 | 2.6 | ~16× |
+| `menger2` | 73.0 | 1.5 | ~49× |
+| `trefoil_knot` | 240.4 | 2.4 | ~100× |
+| `orb_cluster` | 307.4 | 2.6 | ~118× |
+| `helix_tower` | 72.9 | 2.6 | ~28× |
+| `scaled_rings` | 22.8 | 3.9 | ~6× |
+
+The win is largest where per-hit tape work dominates; compact scenes are already cheap in
+exact mode, so the fixed brick traversal is most of lossy's cost there. Trace counters
+show the mechanism directly: lossy reports zero bracket scans and zero near-hit scans per
+ray, while exact mode spends ~13 tape evaluations per hit on the same scenes.
+
+Reference quality against exact mode (160×120, same camera): `thin_shell` PSNR 56.1 dB,
+IoU 1.0000, normal p95 2.2°; `smooth_maze` 52.5 dB, 1.0000, 3.6°; `scaled_rings` 47.0 dB,
+0.9989, 4.7°.
+
+![Brickmap exact vs lossy](artifacts/brickmap_lossy_compare.png)
+
+*Exact (left), lossy (middle), and the amplified difference (right) for `trefoil_knot`,
+`menger2`, and `scaled_rings` at 1280×720. Lossy keeps the object and silhouette but
+exposes normal faceting and voxel-scale edge wobble — the trade the video accepts for the
+removal of per-hit tape work.*
+
+![Brickmap normals, exact vs lossy](artifacts/brickmap_lossy_normals.png)
+
+*Normal debug view makes the mechanism visible: exact mode uses the tape gradient, lossy
+mode the analytic trilinear field gradient, which facets at voxel boundaries.*
+
+![Viewer in lossy mode](artifacts/app_brickmap_lossy.png)
+
+*The viewer's `Mode` combo and live HUD, on `menger2` in lossy mode at 1280×720. The
+in-app frame time is ~2.9 ms; pressing **M** switches back to exact mode without a
+rebake (exact is ~73 ms for this scene on the same machine).*
 
 ## UI snapshots (documentation only)
 
@@ -381,7 +473,9 @@ Implementation contract: [docs/brickmap-design.md](docs/brickmap-design.md) §5.
 
 **1280×720 build / render:** `csg` 35 / 35 ms, `smooth_blob` 25 / 33 ms, `smooth_maze` 47 / 44 ms, `helix_tower` 33 / 79 ms, `trefoil_knot` 125 / 255 ms, `orb_cluster` 364 / 340 ms, `menger2` 258 / 74 ms, `menger_cut` 276 / 69 ms. Compare the pre-fix checkpoint: `menger2` build was 1.63 s and `menger_cut` was 13.3 s build / 8.6 s render.
 
-**Trace counters.** `read_counters()` reports bricks, bracket scans, near-hit scans and coverage scans per ray. For `menger2` that is ~14 exact-tape scan samples per ray against ~13 exact-tape evaluations per hit, so the remaining render cost is split between the correction nets and the hit refinement; the counters themselves cost < 3%.
+**Trace counters.** `read_counters()` reports bricks, bracket scans, near-hit scans and coverage scans per ray. For `menger2` that is ~14 exact-tape scan samples per ray against ~13 exact-tape evaluations per hit, so the remaining render cost is split between the correction nets and the hit refinement; the counters themselves cost < 3%. In lossy mode both exact scan counters are zero by construction; the fourth counter then counts bounded field-only coverage scans.
+
+**Lossy mode.** `BrickmapConfig::render_mode` selects `BrickmapRenderMode::{Exact, Lossy}`. Lossy skips the exact bracket/bisection/coverage scans and tape normals and shades the interpolated field instead, following the field-only rendering approach in the Turitzin video (see [research notes](research/notes.md#10-mike-turitzin--dynamic-sdf-game-engine-video-2026)). It is a preview/performance mode, not part of the parity gate. At 1280×720 it is ~6–118× faster than exact mode on the scenes measured in the section above; exact remains the default.
 
 The camera-level exact fallback stays **removed**: the brickmap resolves hits through its own candidate/refinement path.
 

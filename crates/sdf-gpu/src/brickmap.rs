@@ -82,13 +82,60 @@ struct GpuTapeInfo {
     registers: u32,
 }
 
+/// How a brickmap hit is resolved.
+///
+/// `Exact` is the Phase 4 quality path: the stored field only finds a candidate
+/// hit, then the per-brick pruned tape supplies the hit point and normal. `Lossy`
+/// is the field-only path from the Turitzin video: the trilinearly interpolated
+/// R8 values are the surface, so there is no tape evaluation at a hit. It is
+/// faster and visibly wobblier, which is the point of having it as a mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BrickmapRenderMode {
+    /// Stored field bracket + exact pruned-tape bisection and tape normal.
+    #[default]
+    Exact,
+    /// Trilinear brickmap field only; hit point, depth and normal come from the
+    /// interpolated distances. No exact-tape scans or refinement.
+    Lossy,
+}
+
+impl BrickmapRenderMode {
+    pub const ALL: [Self; 2] = [Self::Exact, Self::Lossy];
+
+    pub fn exact_refine(self) -> bool {
+        matches!(self, Self::Exact)
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Lossy => "lossy",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Exact => "Exact (tape refine)",
+            Self::Lossy => "Lossy (brickmap field)",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "exact" | "refine" | "tape" => Some(Self::Exact),
+            "lossy" | "field" | "fast" => Some(Self::Lossy),
+            _ => None,
+        }
+    }
+}
+
 /// Configuration for one single-cascade brickmap.
 #[derive(Clone, Copy, Debug)]
 pub struct BrickmapConfig {
     pub brick_grid: u32,
     pub width: u32,
     pub height: u32,
-    pub exact_refine: bool,
+    pub render_mode: BrickmapRenderMode,
 }
 
 impl Default for BrickmapConfig {
@@ -97,7 +144,7 @@ impl Default for BrickmapConfig {
             brick_grid: sdf_core::brickmap::BRICK_GRID,
             width: 640,
             height: 480,
-            exact_refine: true,
+            render_mode: BrickmapRenderMode::Exact,
         }
     }
 }
@@ -127,11 +174,12 @@ pub struct TraceCounters {
     pub pixels: u64,
     /// Bricks whose AABB a ray entered.
     pub bricks: u64,
-    /// Exact-tape bracket scans (narrow plus widened).
+    /// Exact-tape bracket scans (narrow plus widened). Always zero in lossy mode.
     pub brackets: u64,
-    /// Near-hit scans for grazing rays with no sign change.
+    /// Near-hit scans for grazing rays with no sign change. Always zero in lossy mode.
     pub near_scans: u64,
-    /// End-of-march surface-brick coverage scans.
+    /// End-of-march surface-brick scans: exact-tape coverage in exact mode, a
+    /// bounded field-only coverage scan in lossy mode.
     pub coverage_scans: u64,
 }
 
@@ -153,6 +201,10 @@ impl TraceCounters {
     }
 
     /// Upper bound on exact-tape evaluations per ray from the scan nets alone.
+    ///
+    /// This is meaningful in exact mode. In lossy mode the coverage counter
+    /// counts field samples, not tape evaluations, so do not compare this value
+    /// across modes.
     pub fn scan_samples_per_ray(&self) -> f64 {
         (self.brackets * 32 + self.near_scans * 64 + self.coverage_scans * 96) as f64
             / self.pixels.max(1) as f64
@@ -191,7 +243,7 @@ pub struct BrickmapRenderer {
     grid: u32,
     atlas_width: u32,
     output_reg: u32,
-    exact_refine: bool,
+    render_mode: BrickmapRenderMode,
     step_scale: f32,
     stats: BrickmapStats,
 }
@@ -703,7 +755,7 @@ impl BrickmapRenderer {
             grid: config.brick_grid,
             atlas_width,
             output_reg: tape.output() as u32,
-            exact_refine: config.exact_refine,
+            render_mode: config.render_mode,
             step_scale: 1.0,
             stats,
         })
@@ -716,6 +768,18 @@ impl BrickmapRenderer {
 
     pub fn grid(&self) -> u32 {
         self.grid
+    }
+
+    pub fn render_mode(&self) -> BrickmapRenderMode {
+        self.render_mode
+    }
+
+    /// Switch hit-resolution mode without rebuilding the brickmap.
+    ///
+    /// Only the trace uniform changes; the atlas, map, tree and tapes are mode
+    /// independent. This is what lets the viewer A/B exact vs lossy cheaply.
+    pub fn set_render_mode(&mut self, mode: BrickmapRenderMode) {
+        self.render_mode = mode;
     }
 
     pub fn width(&self) -> u32 {
@@ -1005,7 +1069,7 @@ impl BrickmapRenderer {
                 self.grid,
                 self.plan.slots() as u32,
                 self.output_reg,
-                u32::from(self.exact_refine),
+                u32::from(self.render_mode.exact_refine()),
             ],
             atlas_info: [self.atlas_width, 0, 0, 0],
             step_scale: [self.step_scale, TRACE_SCAN_H as f32, 0.0, 0.0],
@@ -1350,5 +1414,23 @@ fn sampled_texture_entry_3d_uint(binding: u32) -> wgpu::BindGroupLayoutEntry {
             multisampled: false,
         },
         count: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BrickmapRenderMode;
+
+    #[test]
+    fn render_mode_names_round_trip() {
+        for mode in BrickmapRenderMode::ALL {
+            assert_eq!(BrickmapRenderMode::from_name(mode.short()), Some(mode));
+            assert_eq!(mode.exact_refine(), mode == BrickmapRenderMode::Exact);
+        }
+        assert_eq!(
+            BrickmapRenderMode::from_name("fast"),
+            Some(BrickmapRenderMode::Lossy)
+        );
+        assert_eq!(BrickmapRenderMode::from_name("bogus"), None);
     }
 }

@@ -620,6 +620,8 @@ This provides:
 
 Cost: a handful of tape evaluations per hit pixel; acceptable, especially if the per-brick pruned tape is short. Budget it: cap iterations, use the pruned tape, and consider a two-stage refine (brick gradient for the first hit, exact only near silhouettes/edges) if profiling shows it dominates.
 
+**Field-only lossy alternative.** The Turitzin video skips this step entirely: the trilinear brick field is the surface, and depth/normals come from the interpolated distances. That is implemented as `BrickmapRenderMode::Lossy` (`--brickmap-mode lossy` in the CLI, **M** in the viewer) as a performance/preview escape hatch. It removes all per-hit tape work at the cost of voxel-scale silhouette wobble and normal faceting. Exact refinement stays the default and the verification path; do not use lossy renders in parity gates or baselines.
+
 ### 5.6 Thin features and conservative candidates
 
 This is the most important robustness design decision.

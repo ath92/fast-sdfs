@@ -30,7 +30,7 @@ case "$REVIEW" in
 esac
 
 rm -rf -- "$REVIEW"
-mkdir -p "$REVIEW"/{logs,data,golden/gpu,golden/cpu,golden/dense,golden/brickmap,debug,curated,raw/gpu,raw/cpu,raw/debug,raw/dense,raw/brickmap}
+mkdir -p "$REVIEW"/{logs,data,golden/gpu,golden/cpu,golden/dense,golden/brickmap,golden/brickmap_lossy,debug,curated,raw/gpu,raw/cpu,raw/debug,raw/dense,raw/brickmap,raw/brickmap_lossy}
 LOG="$REVIEW/logs"
 FAIL=0
 
@@ -113,10 +113,23 @@ for scene in $SCENES; do
     echo "failed: brickmap $scene" >>"$LOG/render.txt"
     FAIL=1
   fi
+
+  # Same brickmap and camera, field-only hit path: no exact tape refinement.
+  ppm="$REVIEW/raw/brickmap_lossy/$scene.ppm"
+  png="$REVIEW/golden/brickmap_lossy/$scene.png"
+  echo "render brickmap lossy $scene" >>"$LOG/render.txt"
+  if "$BIN" --scene "golden:$scene" --backend brickmap --bricks 64 \
+    --brickmap-mode lossy \
+    --width 640 --height 480 --out "$ppm" >>"$LOG/render.txt" 2>&1; then
+    ppm_to_png "$ppm" "$png" || FAIL=1
+  else
+    echo "failed: brickmap lossy $scene" >>"$LOG/render.txt"
+    FAIL=1
+  fi
 done
 
 for scene in $SCENES; do
-  if [[ ! -f "$REVIEW/golden/gpu/$scene.png" || ! -f "$REVIEW/golden/dense/$scene.png" || ! -f "$REVIEW/golden/brickmap/$scene.png" ]]; then
+  if [[ ! -f "$REVIEW/golden/gpu/$scene.png" || ! -f "$REVIEW/golden/dense/$scene.png" || ! -f "$REVIEW/golden/brickmap/$scene.png" || ! -f "$REVIEW/golden/brickmap_lossy/$scene.png" ]]; then
     echo "missing pair: $scene" >&2
     FAIL=1
   fi
@@ -189,6 +202,29 @@ brickmap_pair_gallery() {
   echo "</div>"
 }
 
+brickmap_lossy_pair_gallery() {
+  echo "<h2>Golden scenes — brickmap exact vs lossy (field only)</h2>"
+  echo "<p>Same baked brickmap and camera; lossy shades the interpolated R8 field with no exact-tape refine.</p>"
+  echo "<div class=\"pairs\">"
+  for exact in "$REVIEW/golden/brickmap"/*.png; do
+    [[ -e "$exact" ]] || continue
+    local scene
+    scene="$(basename "$exact" .png)"
+    local lossy="$REVIEW/golden/brickmap_lossy/$scene.png"
+    [[ -e "$lossy" ]] || continue
+    local exact_rel="${exact#"$REVIEW/"}"
+    local lossy_rel="${lossy#"$REVIEW/"}"
+    echo "<div class=\"pair\">"
+    echo "<div class=\"pair-title\">$scene</div>"
+    echo "<div class=\"pair-row\">"
+    echo "<figure><a href=\"$exact_rel\"><img src=\"$exact_rel\" loading=\"lazy\"></a><figcaption>brickmap exact</figcaption></figure>"
+    echo "<figure><a href=\"$lossy_rel\"><img src=\"$lossy_rel\" loading=\"lazy\"></a><figcaption>brickmap lossy</figcaption></figure>"
+    echo "</div>"
+    echo "</div>"
+  done
+  echo "</div>"
+}
+
 gallery() {
   local title="$1" dir="$2"
   local count=0
@@ -250,9 +286,11 @@ HTML
   echo "</div>"
   pair_gallery
   brickmap_pair_gallery
+  brickmap_lossy_pair_gallery
   gallery "Golden scenes — GPU teacher" "$REVIEW/golden/gpu"
   gallery "Golden scenes — CPU reference" "$REVIEW/golden/cpu"
-  gallery "Golden scenes — brickmap" "$REVIEW/golden/brickmap"
+  gallery "Golden scenes — brickmap exact" "$REVIEW/golden/brickmap"
+  gallery "Golden scenes — brickmap lossy" "$REVIEW/golden/brickmap_lossy"
   gallery "Debug views — repeat_lattice" "$REVIEW/debug"
   gallery "Curated documentation images" "$REVIEW/curated"
   cat <<'HTML'

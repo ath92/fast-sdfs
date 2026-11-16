@@ -6,6 +6,7 @@
 //! - Left drag: orbit · Right/middle drag (or Shift+left): pan · Wheel/pinch: zoom
 //! - W/A/S/D: fly forward/left/back/right · Q/E: down/up · Shift: 4× speed
 //! - F: frame the scene · R: reset the camera · Space: pause live rendering
+//! - M: toggle brickmap exact/lossy mode (no rebake)
 //! - P: save a UI snapshot of the current frame · Esc: quit
 //!
 //! `P` saves the egui frame for documentation. It is NOT a verification capture:
@@ -27,7 +28,7 @@ use egui_wgpu::ScreenDescriptor;
 use renderer::{Backend, BuildRequest, OutputSize, Renderer};
 use scenes::{SceneEntry, SceneId};
 use sdf_core::{Node, Preset, RenderSettings, Tape};
-use sdf_gpu::DebugView;
+use sdf_gpu::{BrickmapRenderMode, DebugView};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -120,6 +121,10 @@ impl ApplicationHandler for App {
                 KeyCode::KeyP => {
                     state.capture_requested = true;
                     state.window.request_redraw();
+                    return;
+                }
+                KeyCode::KeyM => {
+                    state.toggle_brickmap_mode();
                     return;
                 }
                 _ => {}
@@ -232,6 +237,7 @@ struct State {
 
     camera: OrbitCamera,
     backend: Backend,
+    brickmap_mode: BrickmapRenderMode,
     output: OutputSize,
     dense_grid: u32,
     debug: DebugView,
@@ -362,6 +368,10 @@ impl State {
             .ok()
             .and_then(|name| backend_from_env(&name))
             .unwrap_or(Backend::Brickmap);
+        let brickmap_mode = std::env::var("SDF_BRICKMAP_MODE")
+            .ok()
+            .and_then(|name| BrickmapRenderMode::from_name(&name))
+            .unwrap_or(BrickmapRenderMode::Exact);
 
         let state = Self {
             window,
@@ -378,6 +388,7 @@ impl State {
             tape,
             camera,
             backend,
+            brickmap_mode,
             output: OutputSize::W720p,
             dense_grid: 256,
             debug: DebugView::Shaded,
@@ -406,12 +417,44 @@ impl State {
     }
 
     fn set_title(&self) {
+        let mode = if self.backend == Backend::Brickmap {
+            format!(" — {}", self.brickmap_mode.short())
+        } else {
+            String::new()
+        };
         self.window.set_title(&format!(
-            "SDF viewer — {} — {} — {}",
+            "SDF viewer — {} — {}{} — {}",
             self.scene_id.label(),
             self.backend.short(),
+            mode,
             self.output.label()
         ));
+    }
+
+    fn toggle_brickmap_mode(&mut self) {
+        if self.backend != Backend::Brickmap {
+            return;
+        }
+        let mode = match self.brickmap_mode {
+            BrickmapRenderMode::Exact => BrickmapRenderMode::Lossy,
+            BrickmapRenderMode::Lossy => BrickmapRenderMode::Exact,
+        };
+        self.apply_brickmap_mode(mode);
+    }
+
+    /// Switch brickmap hit mode in place (no rebuild/rebake) and request one frame.
+    fn apply_brickmap_mode(&mut self, mode: BrickmapRenderMode) {
+        if self.brickmap_mode == mode {
+            return;
+        }
+        self.brickmap_mode = mode;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_brickmap_mode(mode);
+        }
+        self.render_needed = true;
+        self.set_title();
+        self.status = format!("brickmap mode: {}", mode.label());
+        self.window.request_redraw();
     }
 
     fn load_scene(&mut self, id: SceneId) {
@@ -457,6 +500,7 @@ impl State {
                 width,
                 height,
                 dense_grid: self.dense_grid,
+                brickmap_mode: self.brickmap_mode,
             },
         ) {
             Ok(renderer) => {
@@ -574,6 +618,22 @@ impl State {
                     });
 
                 ui.separator();
+                if self.backend == Backend::Brickmap {
+                    ui.label("Mode");
+                    let mut selected = self.brickmap_mode;
+                    egui::ComboBox::from_id_salt("brickmap-mode")
+                        .width(180.0)
+                        .selected_text(selected.label())
+                        .show_ui(ui, |ui| {
+                            for mode in BrickmapRenderMode::ALL {
+                                ui.selectable_value(&mut selected, mode, mode.label());
+                            }
+                        });
+                    if selected != self.brickmap_mode {
+                        self.apply_brickmap_mode(selected);
+                    }
+                    ui.separator();
+                }
                 egui::ComboBox::from_id_salt("output")
                     .width(110.0)
                     .selected_text(self.output.label())
@@ -646,7 +706,7 @@ impl State {
                 ui.separator();
                 ui.small(
                     "Drag: orbit · right/shift-drag: pan · wheel: zoom · WASD: fly · QE: down/up · \
-                     shift: fast · F: frame · R: reset · space: pause · P: snapshot · esc: quit",
+                     shift: fast · F: frame · R: reset · space: pause · M: brickmap mode · P: snapshot · esc: quit",
                 );
             });
 
@@ -706,6 +766,11 @@ impl State {
         let build_ms = self.renderer.as_ref().map(|r| r.build_ms()).unwrap_or(0.0);
         let (width, height) = self.output.dims();
         let eye = self.camera.eye();
+        let mode = if self.backend == Backend::Brickmap {
+            format!(" · {}", self.brickmap_mode.short())
+        } else {
+            String::new()
+        };
 
         egui::Window::new("Performance")
             .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
@@ -715,9 +780,10 @@ impl State {
                 // One line per metric: the HUD is a readout, not prose.
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 ui.monospace(format!(
-                    "{} · {} · {}×{}",
+                    "{} · {}{} · {}×{}",
                     self.scene_id.label(),
                     self.backend.short(),
+                    mode,
                     width,
                     height
                 ));

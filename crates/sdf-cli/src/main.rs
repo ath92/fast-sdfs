@@ -22,6 +22,7 @@ struct Args {
     debug: String,
     grid: u32,
     bricks: u32,
+    brickmap_mode: String,
     list_scenes: bool,
 }
 
@@ -39,6 +40,7 @@ impl Default for Args {
             debug: "shaded".to_string(),
             grid: 256,
             bricks: 64,
+            brickmap_mode: "exact".to_string(),
             list_scenes: false,
         }
     }
@@ -62,6 +64,7 @@ Options:
   --debug <shaded|depth|normal|steps|hit|sdf>  GPU/dense/brickmap debug view (default: shaded)
   --grid <n>                               Dense grid resolution, 8..=512 (default: 256)
   --bricks <n>                             Brickmap top-level grid (Phase 4: 64)
+  --brickmap-mode <exact|lossy>            Brickmap hit mode (default: exact)
   --list-scenes                            List preset, golden, and example scene names
   -h, --help                               Show this help
 "
@@ -122,6 +125,9 @@ fn parse_args() -> Result<Args, String> {
     if args.bricks != 64 {
         return Err("--bricks must be 64 in Phase 4".to_string());
     }
+    if sdf_gpu::BrickmapRenderMode::from_name(&args.brickmap_mode).is_none() {
+        return Err("--brickmap-mode must be exact or lossy".to_string());
+    }
     if DebugView::from_name(&args.debug).is_none() {
         return Err("--debug must be shaded|depth|normal|steps|hit|sdf".to_string());
     }
@@ -178,6 +184,7 @@ fn parse_option(
                 .parse()
                 .map_err(|_| "--bricks expects an integer".to_string())?
         }
+        "--brickmap-mode" => args.brickmap_mode = value()?,
         "--list-scenes" => args.list_scenes = true,
         other => return Err(format!("unknown option '{other}' (try --help)")),
     }
@@ -282,12 +289,14 @@ fn run() -> Result<(), String> {
     let start = Instant::now();
     if args.backend == "brickmap" {
         let debug = DebugView::from_name(&args.debug).expect("validated debug view");
+        let mode = sdf_gpu::BrickmapRenderMode::from_name(&args.brickmap_mode)
+            .expect("validated brickmap mode");
         let ctx = GpuContext::new_metal().map_err(|e| format!("GPU init failed: {e}"))?;
         let config = sdf_gpu::BrickmapConfig {
             brick_grid: args.bricks,
             width: settings.width as u32,
             height: settings.height as u32,
-            exact_refine: true,
+            render_mode: mode,
         };
         let mut renderer = ctx
             .brickmap_renderer(&scene, config)
@@ -312,8 +321,9 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("failed to write '{}': {e}", args.out.display()))?;
         let counters = renderer.read_counters().unwrap_or_default();
         println!(
-            "render (brickmap, grid {}, {}): {}x{}, build {:.1} ms (plan {:.1} ms, bake {:.1} ms), render {:.1} ms, slots {}/{}, tapes {} ({:.1} MiB{}), persistent {:.1} MiB, peak {:.1} MiB",
+            "render (brickmap, grid {}, mode {}, {}): {}x{}, build {:.1} ms (plan {:.1} ms, bake {:.1} ms), render {:.1} ms, slots {}/{}, tapes {} ({:.1} MiB{}), persistent {:.1} MiB, peak {:.1} MiB",
             args.bricks,
+            mode.short(),
             debug.label(),
             settings.width,
             settings.height,
@@ -334,7 +344,7 @@ fn run() -> Result<(), String> {
             stats.peak_bytes as f64 / (1024.0 * 1024.0)
         );
         println!(
-            "trace counters: {:.2} bricks/ray, {:.3} bracket scans/ray, {:.3} near-hit scans/ray, {:.3} coverage scans/ray",
+            "trace counters: {:.2} bricks/ray, {:.3} bracket scans/ray, {:.3} near-hit scans/ray, {:.3} coverage/field scans/ray",
             counters.bricks_per_ray(),
             counters.brackets_per_ray(),
             counters.near_scans_per_ray(),

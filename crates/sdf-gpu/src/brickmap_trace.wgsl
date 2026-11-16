@@ -1,4 +1,5 @@
-// Sparse brickmap traversal with exact tape refinement.
+// Sparse brickmap traversal: exact tape refinement (default) or the field-only
+// lossy hit path (interpolated R8 values, no tape evaluation).
 
 struct TraceParams {
     eye: vec4<f32>,
@@ -188,6 +189,135 @@ struct Hit {
     d: f32,
 };
 
+/// Sub-step placement for the field-only mode.
+///
+/// The trilinear field is a linear guess between two samples, so the point where
+/// it crosses the hit epsilon can be estimated without touching the tape. This is
+/// still "brickmap values only"; it just removes the half-voxel stair-stepping
+/// that taking the raw sample position would leave in depth and silhouettes.
+fn field_crossing(prev_t: f32, prev_d: f32, t: f32, d: f32, epsilon: f32) -> f32 {
+    if (prev_d > epsilon && d < epsilon && t > prev_t) {
+        let span = max(prev_d - d, 1e-12);
+        let f = clamp((prev_d - epsilon) / span, 0.0, 1.0);
+        return prev_t + (t - prev_t) * f;
+    }
+    return t;
+}
+
+/// Normal of the trilinear brick field, analytic in the cell containing `p`.
+///
+/// Taking the gradient of the same trilinear interpolant the ray marched avoids
+/// the high-frequency stipple a finite-difference normal leaves on an R8 field.
+/// The gradient is discontinuous at voxel boundaries, which is the visible
+/// lossy trade; exact mode uses the tape normal instead.
+fn normal_brick(p: vec3<f32>, cell: u32, slot: u32) -> vec3<f32> {
+    let grid = params.grid_info.x;
+    let cell_size = params.grid_extent.x / f32(grid);
+    let h = cell_size / 7.0;
+    let cc = cell_coords(cell);
+    let brick_min = params.grid_min.xyz + vec3<f32>(cc) * cell_size;
+    let local = clamp((p - brick_min) / h, vec3<f32>(0.0), vec3<f32>(7.0));
+    // Base 6 with f = 1 is the same sample as base 7 with f = 0, but it keeps a
+    // full cell for the derivative at the upper brick face.
+    let base = clamp(vec3<i32>(floor(local)), vec3<i32>(0), vec3<i32>(6));
+    let f = clamp(local - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
+    let slice_x = i32(slot % grid);
+    let slice_y = i32((slot / grid) % grid);
+    let slice_z = i32(slot / (grid * grid));
+    let base_atlas = vec3<i32>(slice_x * 8, slice_y * 8, slice_z * 8);
+    let x0 = base.x;
+    let y0 = base.y;
+    let z0 = base.z;
+    let c000 = load_atlas(base_atlas + vec3<i32>(x0, y0, z0));
+    let c100 = load_atlas(base_atlas + vec3<i32>(x0 + 1, y0, z0));
+    let c010 = load_atlas(base_atlas + vec3<i32>(x0, y0 + 1, z0));
+    let c110 = load_atlas(base_atlas + vec3<i32>(x0 + 1, y0 + 1, z0));
+    let c001 = load_atlas(base_atlas + vec3<i32>(x0, y0, z0 + 1));
+    let c101 = load_atlas(base_atlas + vec3<i32>(x0 + 1, y0, z0 + 1));
+    let c011 = load_atlas(base_atlas + vec3<i32>(x0, y0 + 1, z0 + 1));
+    let c111 = load_atlas(base_atlas + vec3<i32>(x0 + 1, y0 + 1, z0 + 1));
+
+    // d/dx, d/dy, d/dz of the trilinear interpolant, in world units.
+    let dx = mix(
+        mix(c100 - c000, c110 - c010, f.y),
+        mix(c101 - c001, c111 - c011, f.y),
+        f.z,
+    ) / h;
+    let dy = mix(
+        mix(c010 - c000, c110 - c100, f.x),
+        mix(c011 - c001, c111 - c101, f.x),
+        f.z,
+    ) / h;
+    let dz = mix(
+        mix(c001 - c000, c101 - c100, f.x),
+        mix(c011 - c010, c111 - c110, f.x),
+        f.y,
+    ) / h;
+
+    let n = vec3<f32>(dx, dy, dz);
+    let len = length(n);
+    if (len > 1e-12) {
+        return n / len;
+    }
+    return vec3<f32>(0.0, 1.0, 0.0);
+}
+
+fn lossy_hit(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    t: f32,
+    steps: u32,
+    cell: u32,
+    slot: u32,
+    m: BrickMeta,
+) -> Hit {
+    let p = ro + rd * t;
+    return Hit(
+        true,
+        t,
+        p,
+        normal_brick(p, cell, slot),
+        steps,
+        sample_brick(p, cell, slot, m.scale),
+    );
+}
+
+/// Field-only coverage scan for the last fraction of a brick.
+///
+/// Exact mode falls back to a tape scan for grazing rays that never see a sign
+/// change. Lossy mode cannot do that, so it scans the interpolated field over
+/// the same bounded interval. This keeps brick-boundary silhouettes closed
+/// without reintroducing tape work.
+fn scan_field_hit(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    lo: f32,
+    hi: f32,
+    step: f32,
+    cell: u32,
+    slot: u32,
+    scale: f32,
+    epsilon: f32,
+) -> f32 {
+    let span = max(hi - lo, 0.0);
+    let count = min(u32(max(ceil(span / max(step, 1e-6)), 1.0)), 64u);
+    var prev_t = lo;
+    var prev_d = sample_brick(ro + rd * lo, cell, slot, scale);
+    if (prev_d < epsilon) {
+        return lo;
+    }
+    for (var i: u32 = 1u; i <= count; i = i + 1u) {
+        let t = lo + span * (f32(i) / f32(count));
+        let d = sample_brick(ro + rd * t, cell, slot, scale);
+        if (d < epsilon) {
+            return field_crossing(prev_t, prev_d, t, d, epsilon);
+        }
+        prev_t = t;
+        prev_d = d;
+    }
+    return -1.0;
+}
+
 /// Find an exact tape bracket inside a bounded brick interval.
 ///
 /// Returns `(lo, hi)` with `tape(lo) > 0` and `tape(hi) <= 0`, or
@@ -312,6 +442,7 @@ fn march_brick(
     counters: ptr<function, vec4<u32>>,
 ) -> Hit {
     let scan = max(params.step_scale.y, 0.0);
+    let exact_refine = params.grid_info.w != 0u;
     var hit = Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), *steps, 0.0);
     let grid = params.grid_info.x;
     let cell_size = params.grid_extent.x / f32(grid);
@@ -330,35 +461,48 @@ fn march_brick(
         let p = ro + rd * t;
         let d = sample_brick(p, cell, slot, m.scale);
         min_grid_d = min(min_grid_d, abs(d));
-        if (abs(d) < params.misc.z || (d < 0.0 && prev_d > 0.0)) {
-            // Prefer the cheap narrow bracket around the grid sample.
-            let narrow_lo = max(t - 2.0 * h, t_entry);
-            let narrow_hi = min(t + 2.0 * h, t_exit);
-            (*counters).y = (*counters).y + 1u;
-            var bracket = scan_exact_bracket(ro, rd, narrow_lo, narrow_hi, h * 0.5, slot);
-            if (bracket.x < 0.0 && !searched_exact) {
-                searched_exact = true;
-                // Brick AABBs are tight. A surface at a shared face can be
-                // just outside the interval, so search a small safety margin
-                // and use a finer sample step for the fallback scan.
-                let search_lo = max(t_entry - scan * h, 0.0);
-                let search_hi = min(t_exit + scan * h, params.misc.w);
+        if (exact_refine) {
+            if (abs(d) < params.misc.z || (d < 0.0 && prev_d > 0.0)) {
+                // Prefer the cheap narrow bracket around the grid sample.
+                let narrow_lo = max(t - 2.0 * h, t_entry);
+                let narrow_hi = min(t + 2.0 * h, t_exit);
                 (*counters).y = (*counters).y + 1u;
-                bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h * 0.5, slot);
-                if (bracket.x < 0.0) {
-                    (*counters).z = (*counters).z + 1u;
-                    let near = scan_near_hit(ro, rd, search_lo, search_hi, h * 0.25, slot);
-                    if (near >= 0.0) {
-                        return exact_hit(ro, rd, near, *steps, normal_h, slot);
+                var bracket = scan_exact_bracket(ro, rd, narrow_lo, narrow_hi, h * 0.5, slot);
+                if (bracket.x < 0.0 && !searched_exact) {
+                    searched_exact = true;
+                    // Brick AABBs are tight. A surface at a shared face can be
+                    // just outside the interval, so search a small safety margin
+                    // and use a finer sample step for the fallback scan.
+                    let search_lo = max(t_entry - scan * h, 0.0);
+                    let search_hi = min(t_exit + scan * h, params.misc.w);
+                    (*counters).y = (*counters).y + 1u;
+                    bracket = scan_exact_bracket(ro, rd, search_lo, search_hi, h * 0.5, slot);
+                    if (bracket.x < 0.0) {
+                        (*counters).z = (*counters).z + 1u;
+                        let near = scan_near_hit(ro, rd, search_lo, search_hi, h * 0.25, slot);
+                        if (near >= 0.0) {
+                            return exact_hit(ro, rd, near, *steps, normal_h, slot);
+                        }
                     }
                 }
+                if (bracket.x >= 0.0) {
+                    let ht = bisect_hit(ro, rd, bracket.x, bracket.y, slot);
+                    return exact_hit(ro, rd, ht, *steps, normal_h, slot);
+                }
             }
-            if (bracket.x >= 0.0) {
-                let ht = bisect_hit(ro, rd, bracket.x, bracket.y, slot);
-                return exact_hit(ro, rd, ht, *steps, normal_h, slot);
-            }
+        } else if (d < params.misc.z) {
+            // Video-style lossy hit: the interpolated stored distance is the
+            // surface. Place the hit between the previous and current samples,
+            // then shade the field gradient. No tape call on this path.
+            let ht = field_crossing(prev_t, prev_d, t, d, params.misc.z);
+            return lossy_hit(ro, rd, ht, *steps, cell, slot, m);
         }
-        if (d > 0.0) {
+        if (exact_refine) {
+            if (d > 0.0) {
+                prev_t = t;
+                prev_d = d;
+            }
+        } else {
             prev_t = t;
             prev_d = d;
         }
@@ -373,8 +517,31 @@ fn march_brick(
     }
     // A surface brick can still have grid samples that are all comfortably
     // positive or negative because the R8/trilinear field under-resolves a
-    // grazing intersection. Before giving up, scan the exact tape over this
-    // brick interval once; this is bounded by the brick, not by the camera ray.
+    // grazing intersection. Exact mode scans the tape here; lossy mode scans the
+    // same brick interval using only the interpolated field.
+    if (!exact_refine) {
+        if ((m.flags & 1u) != 0u && min_grid_d < h * 2.0) {
+            (*counters).w = (*counters).w + 1u;
+            let search_lo = max(t_entry, 0.0);
+            let search_hi = min(t_exit, params.misc.w);
+            let ht = scan_field_hit(
+                ro,
+                rd,
+                search_lo,
+                search_hi,
+                h * 0.5,
+                cell,
+                slot,
+                m.scale,
+                params.misc.z,
+            );
+            if (ht >= 0.0) {
+                return lossy_hit(ro, rd, ht, *steps, cell, slot, m);
+            }
+        }
+        hit.steps = *steps;
+        return hit;
+    }
     if ((m.flags & 1u) != 0u && min_grid_d < h * 2.0 && !searched_exact) {
         let search_lo = max(t_entry - scan * h, 0.0);
         let search_hi = min(t_exit + scan * h, params.misc.w);

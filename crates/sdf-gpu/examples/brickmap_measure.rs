@@ -6,7 +6,7 @@ use std::fs;
 use std::time::Instant;
 
 use sdf_core::{Camera, RenderSettings, bench_scenes, golden_scenes};
-use sdf_gpu::{BrickmapConfig, DebugView, GpuContext};
+use sdf_gpu::{BrickmapConfig, BrickmapRenderMode, DebugView, GpuContext};
 
 const DEFAULT_OUT: &str = "harness/perf/brickmap_v0.json";
 const DEFAULT_SCENES: [&str; 8] = [
@@ -23,6 +23,7 @@ const DEFAULT_SCENES: [&str; 8] = [
 fn main() -> Result<(), String> {
     // Usage: brickmap_measure [out.json] [scene ...]
     // Scenes are golden names or bench names (thousand_spheres, ...).
+    // SDF_BRICKMAP_MODE=exact|lossy selects the hit mode (default: exact).
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let out_path = if args.first().is_some_and(|a| a.ends_with(".json")) {
         args.remove(0)
@@ -34,6 +35,10 @@ fn main() -> Result<(), String> {
     } else {
         args
     };
+    let mode = std::env::var("SDF_BRICKMAP_MODE")
+        .ok()
+        .and_then(|name| BrickmapRenderMode::from_name(&name))
+        .unwrap_or(BrickmapRenderMode::Exact);
 
     let ctx = GpuContext::new_metal().map_err(|e| format!("Metal context: {e}"))?;
     let settings = RenderSettings {
@@ -50,6 +55,7 @@ fn main() -> Result<(), String> {
     let scenes: Vec<(&'static str, sdf_core::Node)> = golden.into_iter().chain(bench).collect();
     let mut rows = Vec::new();
 
+    println!("brickmap mode: {} ({})", mode.short(), mode.label());
     println!(
         "{:<16} {:>8} {:>9} {:>9} {:>9} {:>8} {:>7} {:>6} {:>6} {:>6} {:>6}",
         "scene",
@@ -75,7 +81,7 @@ fn main() -> Result<(), String> {
             brick_grid: 64,
             width: settings.width as u32,
             height: settings.height as u32,
-            exact_refine: true,
+            render_mode: mode,
         };
         let mut renderer = ctx
             .brickmap_renderer(scene, config)
@@ -138,11 +144,12 @@ fn main() -> Result<(), String> {
     let notes = std::env::var("SDF_PERF_NOTES")
         .unwrap_or_else(|_| "unrecorded; set SDF_PERF_NOTES when capturing".to_string());
     let out = format!(
-        "{{\n  \"version\": 1,\n  \"adapter\": \"{}\",\n  \"backend\": \"{:?}\",\n  \"width\": {},\n  \"height\": {},\n  \"brick_grid\": 64,\n  \"notes\": \"{}\",\n  \"cases\": [\n{}\n  ]\n}}\n",
+        "{{\n  \"version\": 1,\n  \"adapter\": \"{}\",\n  \"backend\": \"{:?}\",\n  \"width\": {},\n  \"height\": {},\n  \"brick_grid\": 64,\n  \"render_mode\": \"{}\",\n  \"notes\": \"{}\",\n  \"cases\": [\n{}\n  ]\n}}\n",
         info.name,
         info.backend,
         settings.width,
         settings.height,
+        mode.short(),
         notes,
         rows.join(",\n")
     );

@@ -12,7 +12,9 @@ pub const MAX_REGS: u32 = 128;
 
 mod brickmap;
 mod dense;
-pub use brickmap::{BrickmapConfig, BrickmapRenderer, BrickmapStats};
+pub use brickmap::{
+    BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, BrickmapStats, TraceCounters,
+};
 pub use dense::DenseRenderer;
 
 /// Pack one tape instruction into two `u32` words for the GPU.
