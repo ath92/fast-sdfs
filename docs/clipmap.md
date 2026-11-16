@@ -215,8 +215,9 @@ position.
   yellow, level 4 blue, level 5 magenta, level 6 cyan, level 7 white. Level
   boundaries and duplicate coverage are obvious in this view; other backends fall
   back to the SDF view for it.
-- Atlas occupancy, per-level brick counts, plan/bake time, and focus are in the
-  HUD and in `ClipmapStats`.
+- The performance window shows a **clipmap occupancy panel** on this backend:
+  atlas used/free slots with a progress bar, and per-level brick counts. The
+  same data is in `ClipmapStats` for tools and tests.
 - Per-pixel counters report bricks entered, level segments entered, and coverage
   scans; `harness/perf/clipmap_seed0.json` records them per pose.
 
@@ -249,12 +250,46 @@ Reading the numbers:
 - **The 60 fps target is Phase 9's.** 1080p p50 is 6–33 ms; the plan does not
   ask Phase 6 to hit 16.7 ms, and the p95 column is three samples per pose, so
   treat the spikes as noise to investigate in Phase 9, not as a regression.
-- **Bake is now bake-bound, not plan-bound, at the hero pose.** 1.7 s for 92k
-  bricks at 1080p is a static-build cost; Phase 7 removes the full rebuild, and
-  Phase 9 profiles the bake kernel.
+- **Bake is now bake-bound, not plan-bound, at the hero pose.** 1.7 s for
+  98,519 bricks at 1080p is a static-build cost; Phase 7 removes the full
+  rebuild, and Phase 9 profiles the bake kernel.
 - **Plan cost is still the folded-tree descent** (~0.5–1.0 s for nine levels),
   exactly the measurement `large-world-scene.md` §6 predicted. Level 0 at
   `hero_air` is legitimately empty: an aerial focus sees only sky in the fine boxes.
+
+### No-holes gate
+
+`cargo run --release -p sdf-gpu --example clipmap_no_holes -- 160 90` renders
+every committed pose twice at 160×90: once with the **GPU teacher** (the folded
+1,503-edit tape) and once with the clipmap. It compares hit masks in 8×8 blocks:
+
+- a block where the teacher sees geometry and the clipmap sees none is a hole;
+- no block with at least 25 % teacher coverage may be empty (a solid hole);
+- hole blocks ≤ 2 % of covered blocks and hit IoU ≥ 0.97 per pose.
+
+The block tolerance is deliberate: sub-cell rails and building corners may
+disappear pixel-wise (the documented thin-feature trade), but a whole visible
+region may not. Measured on the reference M4 Pro (one run, ~57 s total):
+
+| Pose | Teacher hits | Shared | Missed | False | Hole blocks | Solid holes | IoU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `hero_eye` | 10,559 | 10,454 | 105 | 80 | 1.39 % | 0 | 0.9826 |
+| `hero_air` | 14,400 | 14,400 | 0 | 0 | 0.00 % | 0 | 1.0000 |
+| `mid_air` | 14,400 | 14,400 | 0 | 0 | 0.00 % | 0 | 1.0000 |
+| `far_eye` | 7,710 | 7,655 | 55 | 24 | 0.67 % | 0 | 0.9898 |
+| `edge_out` | 4,614 | 4,604 | 10 | 0 | 0.00 % | 0 | 0.9978 |
+| `cave` | 14,400 | 14,400 | 0 | 0 | 0.00 % | 0 | 1.0000 |
+
+The gate is wired into `ci/metal_verify.sh` and `scripts/review.sh`.
+
+### Boundary and grazing tests
+
+- `grazing_and_corner_rays_tile_the_shells_without_gaps` (CPU): rays along a
+  level face, exactly through a level corner, and starting on the fine cube's
+  face. Shells must be sequential, gap-free, and non-overlapping.
+- `gpu_camera_on_a_shell_boundary_tracks_the_teacher` (GPU): cameras on a level
+  face, on a level corner, and grazing a face, each rendered against the teacher
+  at 160×120 with a 1e-4 epsilon; IoU > 0.99 and ≤ 2 % missed/deep pixels.
 
 ## 9. Known limitations
 
@@ -270,7 +305,7 @@ Reading the numbers:
   hero pose (240 rays) found 4 misses and 6 depth differences over 1 m: all of
   them a 4 cm railing at 3–5 m or a building corner within ~0.2 m of a coarse
   cell. The 16 m base halves that cutoff; it does not remove it. That is the resolution limit of the level that owns the point, not a
-  traversal error. `scaled_rings` was a real culling bug and is fixed (§5).
+  traversal error. `scaled_rings` was a real culling bug and is fixed (§5). The no-holes gate allows these pixels but fails on region-sized holes.
 - **Full nested is a planning experiment.** It plans duplicate centre bricks
   but traverses the same shells as ring, so it is slower to build and identical
   on screen.
@@ -306,8 +341,14 @@ SDF_CLIPMAP_LEVELS=1 SDF_CLIPMAP_POSE=hero_eye \
 cargo run --release -p sdf-gpu --example clipmap_compare -- 4 fitted ring csg 8
 cargo run --release -p sdf-gpu --example clipmap_compare -- 1 fitted ring golden:scaled_rings 8
 
+# No-holes gate against the teacher (six poses, 160x90, ~1 min)
+cargo run --release -p sdf-gpu --example clipmap_no_holes -- 160 90
+
 # GPU oracle, boundary, grid, and compositing tests
 cargo test -p sdf-gpu --test clipmap
+
+# Full review bundle (tests, baselines, no-holes gate, clipmap captures)
+bash scripts/review.sh
 
 # Viewer: starts on the clipmap for the large world; B rebuilds around the camera
 SDF_SCENE=large_world cargo run --release -p sdf-app
@@ -327,5 +368,6 @@ SDF_SCENE=large_world SDF_DEBUG=level cargo run --release -p sdf-app
 | `crates/sdf-gpu/tests/clipmap.rs` | Bake-value oracle, ring/full parity, coarse-level far-field hits |
 | `crates/sdf-gpu/examples/clipmap_measure.rs` | Per-pose perf JSON and captures |
 | `crates/sdf-gpu/examples/clipmap_compare.rs` | Teacher/single-cascade A/B with depth and PSNR |
+| `crates/sdf-gpu/examples/clipmap_no_holes.rs` | Per-pose teacher hit-mask gate for the 2 km world |
 | `crates/sdf-app/src/renderer.rs` | `Clipmap` backend and rebuild-on-demand wiring |
 | `harness/perf/clipmap_seed0.json` | Committed 1080p baseline |

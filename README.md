@@ -6,7 +6,7 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 
 ![Viewer on the 2 km clipmap](artifacts/clipmap_viewer.png)
 
-*The viewer on the clipmap backend: nine levels at a 16 m base, 98,519 bricks, 37.6 % atlas occupancy, 92 fps at 1280×720 in this capture. The 1080p60 target is Phase 9.*
+*The viewer on the clipmap backend: nine levels at a 16 m base, 98,519 bricks, 37.6 % atlas occupancy, ~85 fps at 1280×720 in this capture. The 1080p60 target is Phase 9.*
 
 ## What works
 
@@ -27,6 +27,7 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 - **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit, and clipmap level colouring.
 - **Twenty-four golden scenes** used by CPU/GPU parity tests.
 - **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/clipmap/brickmap/dense backends, A/B exact vs lossy brickmap, read live frame times, and **edit the world in place**: click a surface to add or cut a sphere, with undo and clear. The large world opens on the clipmap; `B` rebuilds the stack around the camera (Phase 7 makes that incremental).
+- **Clipmap verification**: a per-pose no-holes gate against the GPU teacher (160×90, block coverage), shell-face/corner/grazing tests, an occupancy panel in the viewer, and clipmap captures in `scripts/review.sh`.
 - **Portability guardrails**: wasm32 check for the core, naga WGSL validation, native-API scan; not a verification tier.
 
 ## Try it
@@ -70,6 +71,9 @@ SDF_SCENE=large_world cargo run --release -p sdf-app
 # Headless clipmap measurement: per-pose plan/bake/render, 1080p by default
 cargo run --release -p sdf-gpu --example clipmap_measure -- \
   harness/perf/clipmap_seed0.json
+
+# Clipmap no-holes gate (six poses, 160x90, ~1 min)
+cargo run --release -p sdf-gpu --example clipmap_no_holes -- 160 90
 
 # Clipmap GPU oracle + ring/full parity tests
 cargo test -p sdf-gpu --test clipmap

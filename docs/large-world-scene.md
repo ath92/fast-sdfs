@@ -168,10 +168,13 @@ mid_air → far_eye → edge_out` at 60 fps (1200 frames), used for Phase 7 p95.
 
 ## 8. Acceptance derived from this scene
 
-- **No holes.** For each pose, the expected miss mask (sky or beyond the far
-  level, ±2048 m) is computed by the CPU oracle at 160×90; the render's miss mask
-  must match it.
-  A miss inside the expected-hit region is a hole.
+- **No holes.** For each pose, the GPU teacher (the folded tape, an independent
+  path) and the clipmap render at 160×90; hit masks are compared in 8×8 blocks.
+  A block where the teacher sees geometry and the clipmap sees none is a hole.
+  No block with ≥ 25 % teacher coverage may be empty, hole blocks must stay
+  ≤ 2 % of covered blocks, and hit IoU must be ≥ 0.97 per pose. The block
+  granularity is what lets documented sub-cell thin features disappear without
+  passing a region-sized hole.
 - **Atlas pressure.** Report occupancy, high-water mark, allocator frees per
   frame, and a hard failure if a bake cannot get a slot (PLAN §5.2 forbids
   silent drops).

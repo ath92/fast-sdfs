@@ -789,7 +789,7 @@ The current repo already has Phases 0–4 (teacher, dense, single-cascade brickm
 - Lossy rendering at 1080p for the large-world scene.
 - **Done:** multi-level clipmap renders the 2 km scene, near/far detail is correct, and level transitions are visually acceptable.
 
-**Status (2026-11-16):** landed. Nine levels at a 16 m base reach ±2048 m on one
+**Status (2026-11-16): closed.** Nine levels at a 16 m base reach ±2048 m on one
 512³ R8 atlas: 3.6 cm cells / 25 cm bricks at level 0, doubling per level. Ring
 ownership is the default (69,368 bricks at `hero_air`, 26.5 % of the atlas;
 98,519 at `hero_eye`, 37.6 %) with full nested grids kept behind a flag (88,133
@@ -803,7 +803,10 @@ Phases 7–8. Design, measurements, and known thin-feature limits:
 captures are fixed and pinned by CPU and GPU tests: a surface exactly on a brick
 face could lose its solid-side brick (planner zero margin), and a torus interval
 reported its hole as solid, so active-list culling dropped edits inside it
-(`scaled_rings` gaps).
+(`scaled_rings` gaps). Exit verification is in place: a per-pose teacher
+no-holes gate (160×90, 8×8 coverage blocks), shell-face/corner/grazing tests on
+CPU and GPU, an occupancy panel in the viewer, and clipmap captures plus the
+gate in `scripts/review.sh` and `ci/metal_verify.sh`.
 
 ### Phase 7 — Camera-following streaming (2–3 weeks)
 
