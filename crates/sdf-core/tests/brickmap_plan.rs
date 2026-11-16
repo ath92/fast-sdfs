@@ -9,7 +9,7 @@ fn sphere_plan_allocates_compact_slots_and_tree() {
     let (plan, tree) = plan_brickmap(&scene, BRICK_GRID).expect("plan");
     let capacity = (BRICK_GRID as usize).pow(3);
 
-    assert_eq!(plan.grid, BRICK_GRID);
+    assert_eq!(plan.grid(), BRICK_GRID);
     assert_eq!(plan.cells.len(), capacity);
     assert_eq!(plan.slots(), plan.brick_cells.len());
     assert!(plan.slots() > 0);
@@ -20,7 +20,7 @@ fn sphere_plan_allocates_compact_slots_and_tree() {
     for (slot, &cell) in plan.brick_cells.iter().enumerate() {
         assert_eq!(plan.cells[cell as usize], slot as u32);
         let (x, y, z) = plan.cell_coords(cell);
-        let round_trip = x + plan.grid * (y + plan.grid * z);
+        let round_trip = x + plan.grid() * (y + plan.grid() * z);
         assert_eq!(round_trip, cell);
     }
 
@@ -102,7 +102,7 @@ fn empty_mask_slots_are_absent() {
                 let lx = bit & 3;
                 let ly = (bit >> 2) & 3;
                 let lz = (bit >> 4) & 3;
-                let cell = base + lx + plan.grid * (ly + plan.grid * lz);
+                let cell = base + lx + plan.grid() * (ly + plan.grid() * lz);
                 recovered[cell as usize] = true;
                 assert_ne!(plan.cells[cell as usize], EMPTY_SLOT);
             }

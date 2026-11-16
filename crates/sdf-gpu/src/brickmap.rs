@@ -272,14 +272,15 @@ impl BrickmapRenderer {
                 config.brick_grid
             ));
         }
-        if plan.grid != config.brick_grid {
+        if plan.grid() != config.brick_grid {
             return Err("brick plan grid does not match config".to_string());
         }
         if tree.nodes.len() != TREE_NODE_COUNT {
             return Err("brick tree has the wrong node count".to_string());
         }
 
-        let atlas_width = plan.grid * 8;
+        let grid = plan.grid();
+        let atlas_width = grid * 8;
         let atlas_bytes = u64::from(atlas_width).pow(3);
 
         let bake_source = format!(
@@ -461,9 +462,9 @@ impl BrickmapRenderer {
         let brick_map = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sdf-brickmap-map"),
             size: wgpu::Extent3d {
-                width: plan.grid,
-                height: plan.grid,
-                depth_or_array_layers: plan.grid,
+                width: plan.grid(),
+                height: plan.grid(),
+                depth_or_array_layers: plan.grid(),
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -485,13 +486,13 @@ impl BrickmapRenderer {
             &map_bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(plan.grid * 4),
-                rows_per_image: Some(plan.grid),
+                bytes_per_row: Some(plan.grid() * 4),
+                rows_per_image: Some(plan.grid()),
             },
             wgpu::Extent3d {
-                width: plan.grid,
-                height: plan.grid,
-                depth_or_array_layers: plan.grid,
+                width: plan.grid(),
+                height: plan.grid(),
+                depth_or_array_layers: plan.grid(),
             },
         );
 
@@ -704,7 +705,7 @@ impl BrickmapRenderer {
             + (gpu_tape_instrs.len() * size_of::<u32>()) as u64
             + (gpu_tape_consts.len() * 4) as u64
             + (gpu_tape_info.len() * size_of::<GpuTapeInfo>()) as u64
-            + u64::from(plan.grid).pow(3) * 4
+            + u64::from(plan.grid()).pow(3) * 4
             + u64::from(config.width) * u64::from(config.height) * 16;
         let stats = BrickmapStats {
             candidates: plan.candidate_count,
@@ -748,7 +749,7 @@ impl BrickmapRenderer {
             _tree: tree,
             width: config.width,
             height: config.height,
-            grid: config.brick_grid,
+            grid,
             atlas_width,
             output_reg: tape.output() as u32,
             render_mode: config.render_mode,
@@ -764,6 +765,15 @@ impl BrickmapRenderer {
 
     pub fn grid(&self) -> u32 {
         self.grid
+    }
+
+    /// Where this brickmap's grid lives: origin, brick size, and cell count.
+    ///
+    /// The renderer does not choose the domain — the caller plans the bricks —
+    /// but exposing it keeps callers from re-deriving origin/extent from loose
+    /// fields, which is exactly the drift the domain type exists to prevent.
+    pub fn domain(&self) -> sdf_core::BrickmapDomain {
+        self.plan.domain
     }
 
     pub fn render_mode(&self) -> BrickmapRenderMode {
@@ -797,7 +807,7 @@ impl BrickmapRenderer {
 
     /// Debug helper: the baked domain `(grid_min, side)`.
     pub fn debug_domain(&self) -> (Vec3, f64) {
-        (self.plan.grid_min, self.plan.side)
+        (self.plan.grid_min(), self.plan.side())
     }
 
     /// Debug helper: the cell assigned to an atlas slot.
@@ -1005,15 +1015,15 @@ impl BrickmapRenderer {
         let start = Instant::now();
         let params = BakeParams {
             grid_min: [
-                self.plan.grid_min.x as f32,
-                self.plan.grid_min.y as f32,
-                self.plan.grid_min.z as f32,
+                self.plan.grid_min().x as f32,
+                self.plan.grid_min().y as f32,
+                self.plan.grid_min().z as f32,
                 1.0,
             ],
             grid_extent: [
-                self.plan.side as f32,
-                self.plan.side as f32,
-                self.plan.side as f32,
+                self.plan.side() as f32,
+                self.plan.side() as f32,
+                self.plan.side() as f32,
                 self.tape_count as f32,
             ],
             grid_info: [
@@ -1117,15 +1127,15 @@ impl BrickmapRenderer {
                 settings.max_distance as f32,
             ],
             grid_min: [
-                self.plan.grid_min.x as f32,
-                self.plan.grid_min.y as f32,
-                self.plan.grid_min.z as f32,
+                self.plan.grid_min().x as f32,
+                self.plan.grid_min().y as f32,
+                self.plan.grid_min().z as f32,
                 1.0,
             ],
             grid_extent: [
-                self.plan.side as f32,
-                self.plan.side as f32,
-                self.plan.side as f32,
+                self.plan.side() as f32,
+                self.plan.side() as f32,
+                self.plan.side() as f32,
                 0.0,
             ],
             grid_info: [
