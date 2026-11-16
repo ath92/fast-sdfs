@@ -28,6 +28,7 @@
 
 use std::collections::HashMap;
 
+use crate::atlas::SlotAllocator;
 use crate::error::CompileError;
 use crate::interval::Interval;
 use crate::math::{Aabb, Transform, Vec3};
@@ -300,9 +301,22 @@ impl BrickTree {
 pub enum BrickmapError {
     UnsupportedGrid(u32),
     InvalidDomain(&'static str),
+    /// The atlas cannot hold the bricks this build needs. Nothing is claimed
+    /// when this is returned, so the caller can free something and retry.
+    AtlasFull {
+        bricks: usize,
+        capacity: usize,
+    },
+    /// A full build assigns slots densely from zero. The pool was holding
+    /// other bricks, so it could not; nothing was claimed and the pool is
+    /// unchanged. Shared, sparse placement arrives with the clipmap.
+    AtlasNotFresh,
     EmptySceneBounds,
     InfiniteSceneBounds,
-    CapacityExceeded { candidates: usize, capacity: usize },
+    CapacityExceeded {
+        candidates: usize,
+        capacity: usize,
+    },
     Compile(CompileError),
 }
 
@@ -317,6 +331,15 @@ impl std::fmt::Display for BrickmapError {
                 )
             }
             Self::InvalidDomain(reason) => write!(f, "invalid brickmap domain: {reason}"),
+            Self::AtlasFull { bricks, capacity } => write!(
+                f,
+                "atlas is full: the build needs {bricks} brick slots, the atlas has {capacity}"
+            ),
+            Self::AtlasNotFresh => write!(
+                f,
+                "atlas pool could not provide a dense slot range: a full build assigns slots \
+                 from zero, so retire and reclaim every slot first"
+            ),
             Self::EmptySceneBounds => write!(f, "scene has empty bake bounds"),
             Self::InfiniteSceneBounds => write!(f, "scene has infinite bake bounds"),
             Self::CapacityExceeded {
@@ -395,6 +418,54 @@ pub fn build_brickmap_in_domain(
     let mut cell_tapes = vec![EMPTY_SLOT; domain.capacity()];
     planner.descend(root, [0, 0, 0], domain.cells(), &mut cell_tapes)?;
     planner.finish(scene, domain, cell_tapes)
+}
+
+/// [`build_brickmap_in_domain`] into an explicit atlas pool.
+///
+/// The pool gates capacity and records occupancy; the plan's slot indices stay
+/// dense from zero, which is what the GPU buffers are sized from. On
+/// [`BrickmapError::AtlasFull`] nothing is claimed, and on
+/// [`BrickmapError::AtlasNotFresh`] the claim is handed back.
+pub fn build_brickmap_in_atlas(
+    scene: &Node,
+    domain: BrickmapDomain,
+    atlas: &mut SlotAllocator,
+) -> Result<BrickmapBuild, BrickmapError> {
+    let build = build_brickmap_in_domain(scene, domain)?;
+    claim_slots(atlas, build.plan.slots())?;
+    Ok(build)
+}
+
+/// [`plan_bricks_in_atlas`]'s building counterpart without tape compilation.
+pub fn plan_bricks_in_atlas(
+    scene: &Node,
+    domain: BrickmapDomain,
+    atlas: &mut SlotAllocator,
+) -> Result<(BrickPlan, BrickTree, usize), BrickmapError> {
+    let (plan, tree, unique) = plan_bricks_in_domain(scene, domain)?;
+    claim_slots(atlas, plan.slots())?;
+    Ok((plan, tree, unique))
+}
+
+fn claim_slots(atlas: &mut SlotAllocator, bricks: usize) -> Result<(), BrickmapError> {
+    let capacity = atlas.capacity();
+    let slots = atlas
+        .allocate_many(bricks)
+        .map_err(|_| BrickmapError::AtlasFull { bricks, capacity })?;
+    // The plan's slots index GPU buffers, so they must be `0..bricks`. A pool
+    // holding other levels' bricks cannot provide that; hand the claim back
+    // rather than returning a plan the renderer would mis-address.
+    if slots
+        .iter()
+        .enumerate()
+        .any(|(index, slot)| *slot as usize != index)
+    {
+        for slot in slots {
+            let _ = atlas.free(slot);
+        }
+        return Err(BrickmapError::AtlasNotFresh);
+    }
+    Ok(())
 }
 
 impl Planner {

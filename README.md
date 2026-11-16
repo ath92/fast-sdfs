@@ -13,6 +13,7 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 - **Portable core** (`sdf-core`): primitives (incl. unbounded slabs), CSG, smooth ops, transforms, distance-preserving scale, finite and periodic (`RepeatMod`) repetition, offset/shell, conservative AABBs, Lipschitz bounds.
 - **SSA tape compiler** with register reuse and a validating f64 evaluator.
 - **Dense-grid v0** (`sdf-gpu`): 3D R32F bake, trilinear traversal, and optional exact tape refine.
+- **Atlas slot pool** (`sdf-core::atlas`): capacity gate, free list, retire list with an epoch delay, and occupancy counters — the mechanism shared levels and dirty rebakes will draw from.
 - **Brickmap** (`sdf-gpu`): exact tape refinement (library/CLI default) or a **field-only lossy mode** that renders straight from the interpolated R8 brick distances, following the Turitzin video. The viewer starts in lossy mode; press **M** to compare with exact.
 - **New product path:** field-only brickmap rendering with multi-level clipmap LOD, shared atlas, dynamic edits, and a 1080p60 / ~2 km target. The teacher, dense grid, and exact brickmap are optional debug/oracle paths, not correctness gates. See [`PLAN.md`](PLAN.md).
 - **G-buffer + metrics harness**: one-pass hit/depth/normal capture plus PSNR, SSIM, hit IoU, depth/normal percentiles, deterministic baselines, and a performance HUD.
@@ -421,7 +422,7 @@ The plan reset is in [`PLAN.md`](PLAN.md) v2. Phases 0–4 are the existing base
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
 | 3 — dense grid v0 | ✅ (now optional small-scene oracle) |
 | 4 — single-cascade brickmap + field-only lossy mode | ✅ baseline |
-| 5 — world-scale foundation: explicit domains, shared atlas, edit BVH, active lists | 🚧 domains, edit list, world generator, flyable crop done; atlas/edit BVH/active lists next |
+| 5 — world-scale foundation: explicit domains, shared atlas, edit BVH, active lists | 🚧 domains, edit list, world, crop view, atlas allocator done; edit BVH/active lists next |
 | 6 — multi-level clipmap LOD core | pending |
 | 7 — camera-following streaming/recenter | pending |
 | 8 — dynamic edits at 60 fps | pending |

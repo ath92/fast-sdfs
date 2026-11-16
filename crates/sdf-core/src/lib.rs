@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod atlas;
 pub mod bench;
 pub mod brickmap;
 pub mod edit;
@@ -28,12 +29,14 @@ pub mod render;
 pub mod scene;
 pub mod tape;
 
+pub use atlas::{AtlasError, AtlasStats, SLOT_BYTES, SlotAllocator, slots_for_atlas_side};
 pub use bench::{bench_scenes, ten_thousand_spheres, thousand_spheres};
 pub use brickmap::{
     BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickTree, BrickTreeNode, BrickmapBuild,
     BrickmapDomain, BrickmapError, DeduplicatedPrunedTapes, EMPTY_SLOT, NODE_LEAF, PRUNE_MARGIN_H,
-    TRACE_SCAN_H, TREE_BRANCH, TREE_NODE_COUNT, build_brickmap, build_brickmap_in_domain,
-    build_tree, plan_brickmap, plan_bricks_in_domain, plan_bricks_only, prune_value_exact,
+    TRACE_SCAN_H, TREE_BRANCH, TREE_NODE_COUNT, build_brickmap, build_brickmap_in_atlas,
+    build_brickmap_in_domain, build_tree, plan_brickmap, plan_bricks_in_atlas,
+    plan_bricks_in_domain, plan_bricks_only, prune_value_exact,
 };
 pub use edit::{Edit, EditError, EditId, EditList, EditOp};
 pub use error::{CompileError, SceneError, TapeError};

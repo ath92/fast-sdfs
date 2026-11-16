@@ -7,6 +7,7 @@ use std::mem::size_of;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
+use sdf_core::SlotAllocator;
 use sdf_core::brickmap::TRACE_SCAN_H;
 use sdf_core::brickmap::{
     BrickPlan, BrickTree, BrickTreeNode, BrickmapBuild, DeduplicatedPrunedTapes, TREE_NODE_COUNT,
@@ -159,6 +160,10 @@ pub struct BrickmapStats {
     pub tape_bytes: u64,
     pub tape_budget_exceeded: bool,
     pub atlas_bytes: u64,
+    /// Slots in the atlas the renderer allocated.
+    pub atlas_capacity: usize,
+    /// Slots holding live bricks (occupancy is `used / capacity`).
+    pub atlas_used: usize,
     pub persistent_bytes: u64,
     pub peak_bytes: u64,
 }
@@ -235,6 +240,9 @@ pub struct BrickmapRenderer {
     depth_texture: wgpu::Texture,
     normal_texture: wgpu::Texture,
     plan: BrickPlan,
+    /// The pool the bricks' slots were claimed from. Nothing frees yet: the
+    /// update path (Phase 8) retires slots here instead of rebuilding.
+    _atlas: SlotAllocator,
     _tree: BrickTree,
     width: u32,
     height: u32,
@@ -707,9 +715,19 @@ impl BrickmapRenderer {
             + (gpu_tape_info.len() * size_of::<GpuTapeInfo>()) as u64
             + u64::from(plan.grid()).pow(3) * 4
             + u64::from(config.width) * u64::from(config.height) * 16;
+        // Claim the plan's slots from the pool the atlas actually represents.
+        // Today the atlas is exactly one grid's worth of bricks, so this cannot
+        // fail; it becomes the capacity gate once levels share the atlas.
+        let mut atlas = SlotAllocator::for_atlas_side(atlas_width);
+        atlas
+            .allocate_many(plan.slots())
+            .map_err(|e| format!("brickmap atlas: {e}"))?;
+
         let stats = BrickmapStats {
             candidates: plan.candidate_count,
             slots: plan.slots(),
+            atlas_capacity: atlas.capacity(),
+            atlas_used: atlas.in_use(),
             capacity,
             plan_ms,
             tape_count: unique_tapes,
@@ -746,6 +764,7 @@ impl BrickmapRenderer {
             depth_texture,
             normal_texture,
             plan,
+            _atlas: atlas,
             _tree: tree,
             width: config.width,
             height: config.height,

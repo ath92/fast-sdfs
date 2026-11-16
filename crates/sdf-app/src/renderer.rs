@@ -237,9 +237,15 @@ impl Renderer {
             Kind::Brickmap(r) => {
                 let stats = r.stats();
                 format!(
-                    "grid {} · {} bricks · {} · plan {:.0} ms · bake {:.0} ms · {:.0} MiB",
+                    "grid {} · {} bricks · atlas {:.1}% · {} · plan {:.0} ms · bake {:.0} ms · \
+                     {:.0} MiB",
                     r.grid(),
                     stats.slots,
+                    if stats.atlas_capacity == 0 {
+                        0.0
+                    } else {
+                        stats.atlas_used as f64 / stats.atlas_capacity as f64 * 100.0
+                    },
                     r.render_mode().label(),
                     stats.plan_ms,
                     stats.bake_ms,

@@ -343,6 +343,27 @@ brick_cells[slot] = cell
 - Capacity is **262,144 slots**.
 - If candidates exceed capacity, **fail the build** with `BrickCapacityExceeded`; do not silently drop bricks. The UI/debug report must show the candidate count and the shortfall.
 
+**Phase 5 update — the pool is a type (`sdf-core::atlas::SlotAllocator`).**
+Phase 4 could treat the atlas as `0..n` because one grid used the whole thing.
+The clipmap changes that: several levels, dirty rebakes and eviction all draw
+slots from one pool, and a rebake must not reuse a slot a frame in flight is
+still sampling. The allocator adds three things the index arithmetic could not
+express:
+
+| Concern | Mechanism |
+|---|---|
+| Capacity gate | `allocate_many(n)` is all-or-nothing and reports `Full { requested, available, retired }`; a failed build claims nothing and the pool is unchanged |
+| Safe reuse | `retire(slot)` parks a slot for `retire_delay` epochs; `advance_epoch()` (once per submitted frame) releases it into the free list |
+| Pressure reporting | `stats()` gives capacity, in-use, free, retired, high-water, allocations and reuses; the renderer surfaces occupancy in the HUD |
+
+Allocation is lowest-slot-first across both never-used and freed slots, so a
+fresh pool still hands out `0..n` and a drained pool starts again at zero. The
+plan's slot indices therefore stay dense, which is what the GPU buffers are
+sized from. `build_brickmap_in_atlas` checks the range it actually got and hands
+the claim back if it is not dense — the case where other levels already hold
+bricks. Sparse, shared placement across levels is Phase 6 work and is the one
+place this dense contract has to change.
+
 ### 6.3 GPU bake
 
 One workgroup per allocated brick.
