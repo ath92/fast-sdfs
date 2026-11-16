@@ -500,6 +500,27 @@ Two follow-ups this exposes:
 - `BrickProgram::prune_cell` returns a cloned tape; an update path will want tape
   indices so it can upload only the new corpus entries.
 
+**Phase 5 update — publishing a dirty update is cheap, and per-brick copying is not.**
+`publish_slots` copies only the dirty 8³ regions; `copy_atlas` copies the whole
+staging buffer. On a 512³ atlas the whole thing is *fast*, and per-brick copying
+loses badly to command overhead (8 `copy_buffer_to_texture` calls per brick):
+
+| dirty | full copy | per-brick publish |
+|---:|---:|---:|
+| 100 | 2.75 ms | 6.66 ms |
+| 1,000 | 2.76 ms | 12.4 ms |
+| 5,000 | 2.51 ms | 2.62 ms (falls back) |
+
+So the end-to-end dirty update is: **prune+compile 0.8–2 ms + bake 1.4–2.6 ms +
+publish 2.75 ms ≈ 5–7 ms for 100–1,000 bricks**, comfortably inside a 16 ms
+frame. The publish is a fixed 2.75 ms, which is the price of the 128 MiB
+staging→texture copy, and at that size it is not worth optimising.
+
+This changes when `publish_slots` earns its place: at a 1024³ atlas (1 GB) the
+full copy would be ~8× that, and *then* partial publishing matters — with sorted
+dirty slots and contiguous runs rather than 8 copies per brick, since command
+overhead is what makes the naive version lose.
+
 **Phase 5 update — the pool is a type (`sdf-core::atlas::SlotAllocator`).**
 Phase 4 could treat the atlas as `0..n` because one grid used the whole thing.
 The clipmap changes that: several levels, dirty rebakes and eviction all draw

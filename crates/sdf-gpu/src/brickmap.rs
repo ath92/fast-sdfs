@@ -1132,6 +1132,71 @@ impl BrickmapRenderer {
         Ok(())
     }
 
+    /// Publish only these bricks from staging to the sampled atlas.
+    ///
+    /// Each brick is an 8³ region, but `copy_buffer_to_texture` addresses one
+    /// image at a time, so a brick costs eight copies (one per z slice). Past a
+    /// few thousand bricks the single full-buffer copy wins, and it is also the
+    /// safer default for a bulk rebuild: this falls back to it.
+    pub fn publish_slots(&mut self, slots: &[u32]) -> Result<(), String> {
+        /// Above this many copy commands, one buffer copy is cheaper.
+        const MAX_PARTIAL_COPIES: usize = 8_192;
+        if slots.len() * 8 > MAX_PARTIAL_COPIES {
+            return self.copy_atlas();
+        }
+        if slots.is_empty() {
+            return Ok(());
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-brickmap-atlas-publish"),
+            });
+        let bricks_per_row = self.atlas_width / 8;
+        let atlas = f64::from(self.atlas_width);
+        for &slot in slots {
+            let slice_x = slot % bricks_per_row;
+            let slice_y = (slot / bricks_per_row) % bricks_per_row;
+            let slice_z = slot / (bricks_per_row * bricks_per_row);
+            let x0 = slice_x * 8;
+            let y0 = slice_y * 8;
+            for z in 0..8u32 {
+                let offset = (f64::from(slice_z * 8 + z) * atlas * atlas
+                    + f64::from(y0) * atlas
+                    + f64::from(x0)) as u64;
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &self.atlas_staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset,
+                            bytes_per_row: Some(self.atlas_width),
+                            rows_per_image: Some(self.atlas_width),
+                        },
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.brick_atlas,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: x0,
+                            y: y0,
+                            z: slice_z * 8 + z,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: 8,
+                        height: 8,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+        self.wait()?;
+        Ok(())
+    }
+
     /// Publish the staging buffer to the sampled atlas texture.
     pub fn copy_atlas(&mut self) -> Result<(), String> {
         let mut encoder = self

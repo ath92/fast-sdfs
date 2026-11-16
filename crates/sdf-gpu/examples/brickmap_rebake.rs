@@ -155,8 +155,29 @@ fn main() -> Result<(), String> {
         );
     }
 
+    // Publish: full atlas copy vs only the dirty bricks.
     println!(
-        "\nFor reference, today's tape path has no partial planner: a dirty update\n\
+        "\n{:>7} {:>16} {:>16} {:>16}",
+        "dirty", "full copy", "dirty publish", "nowhere*"
+    );
+    for dirty in [100usize, 1_000, 5_000] {
+        let slots: Vec<u32> = (0..dirty as u32).collect();
+        let started = Instant::now();
+        tapes.copy_atlas().map_err(|e| e.to_string())?;
+        let full_ms = started.elapsed().as_secs_f64() * 1e3;
+
+        let started = Instant::now();
+        tapes.publish_slots(&slots).map_err(|e| e.to_string())?;
+        let partial_ms = started.elapsed().as_secs_f64() * 1e3;
+
+        println!(
+            "{dirty:>7} {full_ms:>14.2}ms {partial_ms:>14.2}ms {:>14.2}us",
+            partial_ms * 1000.0 / dirty as f64
+        );
+    }
+    println!("* per brick, for the dirty-publish path\n");
+    println!(
+        "For reference, today's tape path has no partial planner: a dirty update\n\
          replans and rebakes the level, {plan_ms:.0} ms plan + full bake."
     );
     Ok(())
