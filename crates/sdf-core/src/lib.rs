@@ -16,6 +16,7 @@ pub mod bake;
 pub mod bench;
 pub mod bounds;
 pub mod brickmap;
+pub mod clipmap;
 pub mod edit;
 pub mod edit_index;
 pub mod error;
@@ -44,6 +45,10 @@ pub use brickmap::{
     PRUNE_MARGIN_H, TRACE_SCAN_H, TREE_BRANCH, TREE_NODE_COUNT, build_brickmap,
     build_brickmap_in_atlas, build_brickmap_in_domain, build_tree, plan_brickmap,
     plan_bricks_in_atlas, plan_bricks_in_domain, plan_bricks_only, prune_value_exact,
+};
+pub use clipmap::{
+    Clipmap, ClipmapConfig, ClipmapError, ClipmapLevel, ClipmapPlan, Coverage, LevelSegment,
+    MAX_LEVELS, atlas_capacity, focus_point,
 };
 pub use edit::{Edit, EditError, EditId, EditList, EditOp};
 pub use edit_index::{EditIndex, EditIndexStats, EditNode};
