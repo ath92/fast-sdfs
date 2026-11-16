@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use sdf_core::{Camera, Node, RenderSettings, Tape, compile};
+use sdf_core::{BrickmapDomain, Camera, Node, RenderSettings, Tape, compile};
 use sdf_gpu::{
     BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, DebugView, DenseRenderer, GpuTeacher,
 };
@@ -82,6 +82,10 @@ pub struct BuildRequest<'a> {
     pub height: u32,
     pub dense_grid: u32,
     pub brickmap_mode: BrickmapRenderMode,
+    /// Plan the brick grid at this origin and extent instead of fitting it to
+    /// the scene AABB. Required for the large world: one 64³ grid fitted to a
+    /// 2 km scene would be 32 m bricks.
+    pub brickmap_domain: Option<BrickmapDomain>,
 }
 
 pub struct Renderer {
@@ -115,6 +119,7 @@ impl Renderer {
             height,
             dense_grid,
             brickmap_mode,
+            brickmap_domain,
         } = request;
         let started = Instant::now();
         let step_scale = 1.0 / scene.lipschitz().max(1.0) as f32;
@@ -125,17 +130,21 @@ impl Renderer {
             )),
             Backend::Brickmap => {
                 let plan_started = Instant::now();
-                let build = sdf_core::build_brickmap(scene, sdf_core::BRICK_GRID)
-                    .map_err(|e| format!("brickmap plan: {e}"))?;
+                let build = match brickmap_domain {
+                    Some(domain) => sdf_core::build_brickmap_in_domain(scene, domain),
+                    None => sdf_core::build_brickmap(scene, sdf_core::BRICK_GRID),
+                }
+                .map_err(|e| format!("brickmap plan: {e}"))?;
                 let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
                 let config = BrickmapConfig {
+                    bake_source: sdf_gpu::BakeSource::PrunedTapes,
                     brick_grid: sdf_core::BRICK_GRID,
                     width,
                     height,
                     render_mode: brickmap_mode,
                 };
                 let mut renderer =
-                    BrickmapRenderer::new(device, queue, tape, build, plan_ms, config)
+                    BrickmapRenderer::new(device, queue, tape, build, plan_ms, config, None)
                         .map_err(|e| format!("brickmap: {e}"))?
                         .with_step_scale(step_scale);
                 renderer
@@ -223,15 +232,41 @@ impl Renderer {
     }
 
     /// One-line acceleration-structure summary for the HUD.
+    /// Ray distance at an output pixel, for picking an edit position.
+    ///
+    /// Reads the G-buffer the last render produced; `None` means the pixel
+    /// missed or the backend has no readback.
+    pub fn depth_at(&self, x: usize, y: usize) -> Option<f32> {
+        let gbuffer = match &self.kind {
+            Kind::Brickmap(renderer) => renderer.read_frame().ok()?.gbuffer,
+            Kind::Dense(renderer) => renderer.read_frame().ok()?.gbuffer,
+            Kind::Teacher(teacher) => teacher.read_gbuffer().ok()?,
+        };
+        if x >= gbuffer.width || y >= gbuffer.height {
+            return None;
+        }
+        let index = y * gbuffer.width + x;
+        if gbuffer.hit.get(index).copied().unwrap_or(0) == 0 {
+            return None;
+        }
+        gbuffer.depth.get(index).copied().filter(|d| *d > 0.0)
+    }
+
     pub fn details(&self) -> String {
         match &self.kind {
             Kind::Teacher(_) => "no acceleration · exact tape".to_string(),
             Kind::Brickmap(r) => {
                 let stats = r.stats();
                 format!(
-                    "grid {} · {} bricks · {} · plan {:.0} ms · bake {:.0} ms · {:.0} MiB",
+                    "grid {} · {} bricks · atlas {:.1}% · {} · plan {:.0} ms · bake {:.0} ms · \
+                     {:.0} MiB",
                     r.grid(),
                     stats.slots,
+                    if stats.atlas_capacity == 0 {
+                        0.0
+                    } else {
+                        stats.atlas_used as f64 / stats.atlas_capacity as f64 * 100.0
+                    },
                     r.render_mode().label(),
                     stats.plan_ms,
                     stats.bake_ms,

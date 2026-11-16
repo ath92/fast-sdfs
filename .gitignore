@@ -2,6 +2,8 @@
 /target
 /.cache
 /.cargo-home
+# A stray CARGO_HOME can appear wherever a command ran from.
+**/.cargo-home/
 
 # OS / editor
 .DS_Store

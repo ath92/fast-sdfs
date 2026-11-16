@@ -106,6 +106,8 @@ Brick samples include both boundaries. Adjacent bricks **duplicate** the shared 
 - The cube domain keeps the traversal math identical to dense v0 and simplifies the first implementation.
 - `G = 64` is the largest power-of-four brick grid that fits one 64³-slot atlas. `G = 74` would give 518³ effective, but needs 405,224 slots, more than the 262,144 available.
 
+**Phase 5 update:** the grid is now an explicit `BrickmapDomain { origin, cells, brick_size }` rather than a constant plus scene-derived fields, so a level can be planned at any origin and extent. `cells` stays pinned at 64 for the reasons above — the fixed 4³ tree, the atlas slicing, and the WGSL traversal all assume it. `tests/brickmap_domain.rs` pins the single-cascade fit byte-for-byte and covers arbitrary domains.
+
 **Memory nuance:** a dense 448³ R8 grid is only ~90 MB. At this resolution the brickmap is not primarily a memory win; the 128 MB atlas is a fixed reservation. Its advantages are **empty-space skipping, tight leaf boxes, local updates in Phase 5, and scaling to cascades in Phase 6**. That is why dense v0 remains the baseline and the brickmap must prove itself on performance, not just bytes.
 
 ### 3.4 Alternatives considered
@@ -340,6 +342,223 @@ brick_cells[slot] = cell
 - Deterministic order makes hashes and baselines stable.
 - Capacity is **262,144 slots**.
 - If candidates exceed capacity, **fail the build** with `BrickCapacityExceeded`; do not silently drop bricks. The UI/debug report must show the candidate count and the shortfall.
+
+**Phase 5 update — the bake path from active edit lists (`sdf-core::bake`).**
+The product bake folds a brick's *active* edits instead of a pruned tape, and the
+active list is chosen by **interval dominance**, not by box overlap.
+
+The difference is not academic. A box test is sound for hard operators: the
+surface of a brick is formed by an edit whose own box contains it. A **smooth**
+operator breaks that, because `smooth_min(a, b, k)` pulls the field down by up to
+`k/4` wherever `|a − b| < k`, and the region where two fields are within `k` of
+each other reaches far outside either box — two lobes 0.3 apart with a 0.22 blend
+still cancel along their midline. Measured on `smooth_blob`:
+
+| Selection | Worst near-surface error |
+|---|---|
+| Box overlap | **182 quantization steps** |
+| Interval dominance | **0.00 steps** (exact) |
+
+So `SlotAllocator`-style policy now lives in `bake.rs`:
+
+```text
+acc = +inf
+for edit in order:
+    drop unless its interval can win:  lower >= acc.hi (+k)   for unions
+                                       lower >= -acc.lo (+k)  for subtracts
+                                       upper <= acc.lo (-k)   for intersects
+    keep:  acc = interval fold(acc, op, edit.interval(brick))
+```
+
+`Node::interval` ([`bounds.rs`](../crates/sdf-core/src/bounds.rs)) supplies the
+bounds, conservatively and therefore soundly: exact for spheres, box-distance
+based for the other primitives, corner-bounding for transforms, and the infinite
+interval for unbounded repetitions. `tests/active_bake.rs` checks every scene
+against the §9.5 acceptance rules per sample and pins both halves of the table
+above, so a regression in either direction fails.
+
+Cost, measured on the world (1,503 edits):
+
+| Policy | Mean active edits, 256 m level | 4096 m level | Query time per level |
+|---|---:|---:|---:|
+| Interval (sound, default) | 13.6 | 70.4 | 67 ms |
+| Box (fast, unsound for blends) | 1.4 | 27.8 | 26 ms |
+
+The bounds are the plain interval fold. Seeding them with one evaluation at the
+brick centre is much tighter (measured 13.6 → 2.2 active edits at 4 m bricks) but
+needs a Lipschitz constant for the accumulated field, and smooth operators push
+that above 1 (`smooth_min`'s `h²k/4` term can add a unit of gradient). That
+tightening needs an `L`-aware fold bound and is the next optimisation, not a
+safe assumption.
+
+**Phase 5 update — the WGSL port, and what the A/B says.**
+The active-list fold is in the bake shader (`bake_tape_eval.wgsl: eval_active_fold`)
+and produces the same atlas as the pruned-tape path to the last R8 bit
+(`tests/bake_source.rs` compares 400 bricks sample by sample). Packing lives in
+`sdf-gpu::edit_bake`: instructions `[refs][per-edit tapes]`, constants
+`[tapes + blend radii]`, info `[per-slot list range][per-edit tape info]`, so the
+shader stays at the eight storage buffers the bake already used.
+
+Bake A/B, `cargo run --release --example brickmap_bake_ab -p sdf-gpu -- 3`,
+generated world, 256 m level, 20,189 bricks:
+
+| | pruned tapes | active edits |
+|---|---:|---:|
+| plan + pruned tapes (CPU) | 85 ms | 86 ms |
+| corpus | 1.14M instructions | 2,446 edit tapes |
+| renderer setup (upload) | 339 ms | **104 ms** |
+| GPU bake | **64 ms** | 492 ms |
+| bake per brick | 3.2 µs | 24.4 µs |
+
+**So the active-list bake is ~8× slower on the GPU, and the interpreter is the
+reason.** The fold itself is cheap (13.6 edits × ~9 instructions per sample); the
+cost is 13 separate interpreter invocations per sample, each with its own loop
+setup, register file, and pointer chasing through `info`/`consts`, versus one
+contiguous loop over a pruned tape. Shrinking the register file to 16 floats —
+edit tapes use at most 12 — changed nothing measurable, which rules out local
+memory as the cause.
+
+That does not make the port wasted, but it moves where the value is:
+
+- **Full builds**: the pruned tape wins on GPU time, and the tape corpus is
+  cached across rebuilds, so its 339 ms setup is a one-off.
+- **Incremental updates** (PLAN §7): a dirty brick needs an active list, not a
+  pruned tape. The CPU pruning pass that produces tapes is what makes per-brick
+  updates expensive; a list is O(1) to build once the edit index exists. This is
+  the case the active-list path should be measured on next, not full builds.
+- **If bake throughput matters**, the fix is not a faster interpreter: it is
+  replacing per-edit tapes with fixed-size edit records evaluated analytically
+  (a switch on primitive kind with no register file), which removes the
+  invocation overhead entirely.
+
+**Phase 5 update — dirty-brick rebake A/B (the update path).**
+`cargo run --release --example brickmap_rebake -p sdf-gpu`, same level-3 plan
+(20,189 bricks), K slots re-baked after an edit dirties them:
+
+| dirty | list CPU | edit GPU | **edit total** | tape CPU | tape GPU | **tape total** |
+|---:|---:|---:|---:|---:|---:|---:|
+| 100 | 0.55 ms | 7.74 ms | 8.30 ms | 0.47 ms | 1.36 ms | **1.83 ms** |
+| 1,000 | 4.85 ms | 35.2 ms | 40.0 ms | 4.71 ms | 2.62 ms | **7.33 ms** |
+| 10,000 | 43.7 ms | 231 ms | 275 ms | 47.1 ms | 16.6 ms | **63.7 ms** |
+
+Two things this settles:
+
+- **The CPU sides are the same.** Building a brick's active list by interval
+  dominance (4.7 µs/brick marginal) costs what pruning and compiling its tape
+  costs (4.7 µs/brick). Both are O(scene) per brick, and neither is free.
+- **The GPU side decides it, and it favours tapes 5–13×.** The interpreter-per-edit
+  fold is the whole difference (see the full-build A/B above), and it does not
+  shrink when the dirty set is small.
+
+So the active-list path loses on *speed* for both full builds and dirty rebakes on
+this GPU. It keeps two real advantages, neither of which is bake throughput:
+
+- **Tape memory.** The pruned corpus is 1.14M instructions for the level (~9 MB);
+  the per-edit corpus is 1,503 tapes (~45k instructions, 0.4 MB). Across eight
+  levels that is tens of MB of atlas budget the list path does not spend.
+- **No per-brick compilation.** A list is data; a tape is compiled code. If a
+  scene's topology changes often enough that tapes cannot be cached, the list
+  path has no analogue of tape compilation.
+
+The decision that follows: keep **pruned tapes as the bake path** for now, and
+keep the edit list as the authoring and dirty-set representation. Revisit when
+either (a) an analytic edit-record evaluator removes the interpreter overhead, or
+(b) atlas memory pressure makes the 9 MB/level tape corpus matter.
+
+**Phase 5 update — incremental tape planning, and the prune cache.**
+The measurement above also showed the real blocker: `plan_bricks_in_domain` has no
+dirty-subset mode, so a tape-path update replanned the whole level (84 ms + a full
+bake, ~148 ms). `BrickProgram` fixes that: lower the scene once, then prune and
+compile one brick at a time.
+
+The first version was **300 µs/brick**, not the 4.5 µs the full plan implies, and
+the reason matters: `descend` prunes the *root* once per top-level octant and
+reuses the pruned child for every brick beneath it, while a single-brick update
+re-prunes the root from scratch — 1,500 child intervals for one brick.
+
+Caching pruned subtrees per `(node, block)` fixes it, which is also what a
+clipmap tree stores per level:
+
+| dirty | prune+compile | GPU rebake | total | per brick |
+|---:|---:|---:|---:|---:|
+| 100 | 0.79 ms | 1.37 ms | **2.16 ms** | 21.6 µs |
+| 1,000 | 1.82 ms | 2.59 ms | **4.41 ms** | 4.4 µs |
+| 10,000 | 20.8 ms | 16.6 ms | **37.4 ms** | 3.7 µs |
+| *today (no partial planner)* | *84 ms* | *64 ms* | *148 ms* | — |
+
+So the tape path with a warm program is the fastest update path measured:
+**2.2 ms for 100 dirty bricks against 8.3 ms for active lists and 148 ms for the
+current full replan.** The first cells in a region pay the ancestor prunes
+(21.6 µs/brick at K=100), and later ones amortise it (3.7 µs at K=10,000).
+
+Both follow-ups are now closed:
+
+- **Warm builds.** `build_brickmap_with_program` returns the `BrickmapBuild` *and*
+  the program, and `BrickProgram::plan` fills the cache while it descends
+  (`descend` routes every prune through `prune_block`). A level-3 build leaves
+  ~30k cached prunes, so the first update starts warm instead of re-deriving
+  ancestors. The build is byte-identical to the plain one — slots, cells, tape
+  indices, tree — which `tests/dirty_plan.rs` checks field by field.
+- **Incremental upload.** The tape instruction and constant buffers are allocated
+  with a quarter headroom (at least 64 KiB) and track their used lengths;
+  `BrickmapRenderer::rebake_cells` prunes the dirty cells, appends their tapes,
+  rewrites each slot's `GpuTapeInfo`, and bakes the affected slots as runs of
+  consecutive slots. It refuses when the headroom is exhausted rather than
+  corrupting the corpus, and only the pruned-tape source supports it.
+
+End to end on the level-3 world (`cargo run --release --example brickmap_rebake
+-p sdf-gpu`), including the atlas publish:
+
+| dirty | `rebake_cells` | publish | total |
+|---:|---:|---:|---:|
+| 100 | 5.30 ms | 2.61 ms | **7.9 ms** |
+| 1,000 | 8.56 ms | 2.62 ms | **11.2 ms** |
+
+Against 148 ms for a full replan, and inside a 16 ms frame. The publish is now
+the largest single component for small dirty sets, which is why the earlier
+section argues partial publishing only matters once the atlas grows.
+
+**Phase 5 update — publishing a dirty update is cheap, and per-brick copying is not.**
+`publish_slots` copies only the dirty 8³ regions; `copy_atlas` copies the whole
+staging buffer. On a 512³ atlas the whole thing is *fast*, and per-brick copying
+loses badly to command overhead (8 `copy_buffer_to_texture` calls per brick):
+
+| dirty | full copy | per-brick publish |
+|---:|---:|---:|
+| 100 | 2.75 ms | 6.66 ms |
+| 1,000 | 2.76 ms | 12.4 ms |
+| 5,000 | 2.51 ms | 2.62 ms (falls back) |
+
+So the end-to-end dirty update is: **prune+compile 0.8–2 ms + bake 1.4–2.6 ms +
+publish 2.75 ms ≈ 5–7 ms for 100–1,000 bricks**, comfortably inside a 16 ms
+frame. The publish is a fixed 2.75 ms, which is the price of the 128 MiB
+staging→texture copy, and at that size it is not worth optimising.
+
+This changes when `publish_slots` earns its place: at a 1024³ atlas (1 GB) the
+full copy would be ~8× that, and *then* partial publishing matters — with sorted
+dirty slots and contiguous runs rather than 8 copies per brick, since command
+overhead is what makes the naive version lose.
+
+**Phase 5 update — the pool is a type (`sdf-core::atlas::SlotAllocator`).**
+Phase 4 could treat the atlas as `0..n` because one grid used the whole thing.
+The clipmap changes that: several levels, dirty rebakes and eviction all draw
+slots from one pool, and a rebake must not reuse a slot a frame in flight is
+still sampling. The allocator adds three things the index arithmetic could not
+express:
+
+| Concern | Mechanism |
+|---|---|
+| Capacity gate | `allocate_many(n)` is all-or-nothing and reports `Full { requested, available, retired }`; a failed build claims nothing and the pool is unchanged |
+| Safe reuse | `retire(slot)` parks a slot for `retire_delay` epochs; `advance_epoch()` (once per submitted frame) releases it into the free list |
+| Pressure reporting | `stats()` gives capacity, in-use, free, retired, high-water, allocations and reuses; the renderer surfaces occupancy in the HUD |
+
+Allocation is lowest-slot-first across both never-used and freed slots, so a
+fresh pool still hands out `0..n` and a drained pool starts again at zero. The
+plan's slot indices therefore stay dense, which is what the GPU buffers are
+sized from. `build_brickmap_in_atlas` checks the range it actually got and hands
+the claim back if it is not dense — the case where other levels already hold
+bricks. Sparse, shared placement across levels is Phase 6 work and is the one
+place this dense contract has to change.
 
 ### 6.3 GPU bake
 

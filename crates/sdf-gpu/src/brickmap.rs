@@ -7,6 +7,7 @@ use std::mem::size_of;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
+use sdf_core::SlotAllocator;
 use sdf_core::brickmap::TRACE_SCAN_H;
 use sdf_core::brickmap::{
     BrickPlan, BrickTree, BrickTreeNode, BrickmapBuild, DeduplicatedPrunedTapes, TREE_NODE_COUNT,
@@ -29,6 +30,8 @@ struct BakeParams {
     grid_min: [f32; 4],
     grid_extent: [f32; 4],
     grid_info: [u32; 4],
+    /// `[source, 0, 0, 0]`; see [`BakeSource`].
+    bake_info: [u32; 4],
 }
 
 #[repr(C)]
@@ -72,12 +75,12 @@ struct GpuBrickNode {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct GpuTapeInfo {
-    instr_offset: u32,
-    instr_count: u32,
-    const_offset: u32,
-    output_reg: u32,
-    registers: u32,
+pub(crate) struct GpuTapeInfo {
+    pub(crate) instr_offset: u32,
+    pub(crate) instr_count: u32,
+    pub(crate) const_offset: u32,
+    pub(crate) output_reg: u32,
+    pub(crate) registers: u32,
 }
 
 /// How a brickmap hit is resolved.
@@ -127,6 +130,28 @@ impl BrickmapRenderMode {
     }
 }
 
+/// Counters for an incremental rebake.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RebakeStats {
+    pub cells: usize,
+    pub new_tapes: u32,
+    pub new_instructions: u64,
+    pub gpu_ms: f64,
+}
+
+/// What the bake evaluates per brick.
+///
+/// `PrunedTapes` is the Phase 4 path: one tape per brick, pruned on the CPU.
+/// `ActiveEdits` is the Phase 5 product path: a shared per-edit tape corpus plus
+/// a per-brick list of edit references, folded in the shader. Exact refinement
+/// needs the pruned tapes, so [`BakeSource::ActiveEdits`] renders field-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BakeSource {
+    #[default]
+    PrunedTapes,
+    ActiveEdits,
+}
+
 /// Configuration for one single-cascade brickmap.
 #[derive(Clone, Copy, Debug)]
 pub struct BrickmapConfig {
@@ -134,6 +159,7 @@ pub struct BrickmapConfig {
     pub width: u32,
     pub height: u32,
     pub render_mode: BrickmapRenderMode,
+    pub bake_source: BakeSource,
 }
 
 impl Default for BrickmapConfig {
@@ -143,6 +169,7 @@ impl Default for BrickmapConfig {
             width: 640,
             height: 480,
             render_mode: BrickmapRenderMode::Exact,
+            bake_source: BakeSource::PrunedTapes,
         }
     }
 }
@@ -159,6 +186,10 @@ pub struct BrickmapStats {
     pub tape_bytes: u64,
     pub tape_budget_exceeded: bool,
     pub atlas_bytes: u64,
+    /// Slots in the atlas the renderer allocated.
+    pub atlas_capacity: usize,
+    /// Slots holding live bricks (occupancy is `used / capacity`).
+    pub atlas_used: usize,
     pub persistent_bytes: u64,
     pub peak_bytes: u64,
 }
@@ -225,9 +256,13 @@ pub struct BrickmapRenderer {
     _brick_cells: wgpu::Buffer,
     brick_meta: wgpu::Buffer,
     _brick_tree: wgpu::Buffer,
-    _tape_instrs: wgpu::Buffer,
-    _tape_consts: wgpu::Buffer,
-    _tape_info: wgpu::Buffer,
+    tape_instrs: wgpu::Buffer,
+    tape_consts: wgpu::Buffer,
+    tape_info: wgpu::Buffer,
+    /// Words of `tape_instrs` and floats of `tape_consts` in use. Buffers are
+    /// allocated with headroom so an update appends instead of rebuilding.
+    tape_instrs_used: u32,
+    tape_consts_used: u32,
     tape_count: u32,
     counters_texture: wgpu::Texture,
     output_texture: wgpu::Texture,
@@ -235,6 +270,9 @@ pub struct BrickmapRenderer {
     depth_texture: wgpu::Texture,
     normal_texture: wgpu::Texture,
     plan: BrickPlan,
+    /// The pool the bricks' slots were claimed from. Nothing frees yet: the
+    /// update path (Phase 8) retires slots here instead of rebuilding.
+    _atlas: SlotAllocator,
     _tree: BrickTree,
     width: u32,
     height: u32,
@@ -243,6 +281,8 @@ pub struct BrickmapRenderer {
     output_reg: u32,
     render_mode: BrickmapRenderMode,
     step_scale: f32,
+    /// 0 = pruned tapes, 1 = active edit lists, 2 = one global tape.
+    bake_source: u32,
     stats: BrickmapStats,
 }
 
@@ -255,6 +295,7 @@ impl BrickmapRenderer {
         build: BrickmapBuild,
         plan_ms: f64,
         config: BrickmapConfig,
+        edits: Option<(&sdf_core::EditList, &sdf_core::EditIndex)>,
     ) -> Result<Self, String> {
         let BrickmapBuild {
             plan,
@@ -272,14 +313,15 @@ impl BrickmapRenderer {
                 config.brick_grid
             ));
         }
-        if plan.grid != config.brick_grid {
+        if plan.grid() != config.brick_grid {
             return Err("brick plan grid does not match config".to_string());
         }
         if tree.nodes.len() != TREE_NODE_COUNT {
             return Err("brick tree has the wrong node count".to_string());
         }
 
-        let atlas_width = plan.grid * 8;
+        let grid = plan.grid();
+        let atlas_width = grid * 8;
         let atlas_bytes = u64::from(atlas_width).pow(3);
 
         let bake_source = format!(
@@ -384,19 +426,29 @@ impl BrickmapRenderer {
         let unique_tapes = pruned
             .as_ref()
             .map_or(0, DeduplicatedPrunedTapes::unique_tapes);
-        let (mut gpu_tape_instrs, mut gpu_tape_consts, base_tape_info, brick_tape_indices) =
-            if let Some(pruned) = &pruned {
+        // Three buffers serve both bake sources: instructions, constants, and a
+        // per-slot info table. `ActiveEdits` appends per-edit tape records after
+        // the per-slot entries, so the buffer count stays at the WebGPU baseline.
+        let (mut gpu_tape_instrs, mut gpu_tape_consts, mut gpu_tape_info, source) = match &pruned {
+            None => (Vec::new(), Vec::new(), Vec::new(), 2u32),
+            Some(_) if config.bake_source == BakeSource::ActiveEdits => {
+                let (list, index) = edits
+                    .ok_or_else(|| "bake source ActiveEdits requires an edit list".to_string())?;
+                let data = crate::edit_bake::EditBake::build(list, index, &plan.domain, &plan)?;
+                (data.instrs, data.consts, data.info, 1u32)
+            }
+            Some(pruned) => {
                 let mut instrs: Vec<u32> = Vec::new();
                 let mut consts: Vec<f32> = Vec::new();
                 let mut infos = Vec::with_capacity(pruned.tapes.len());
                 for tape in &pruned.tapes {
                     let instr_offset = (instrs.len() / 2) as u32;
                     let const_offset = consts.len() as u32;
-                    for i in tape.instrs() {
-                        instrs.extend_from_slice(&pack_instr(i));
+                    for instruction in tape.instrs() {
+                        instrs.extend_from_slice(&pack_instr(instruction));
                     }
-                    for &c in tape.constants() {
-                        consts.push(c as f32);
+                    for &constant in tape.constants() {
+                        consts.push(constant as f32);
                     }
                     infos.push(GpuTapeInfo {
                         instr_offset,
@@ -406,21 +458,20 @@ impl BrickmapRenderer {
                         registers: tape.register_count() as u32,
                     });
                 }
-                (instrs, consts, infos, pruned.brick_tapes.clone())
-            } else {
-                (Vec::new(), Vec::new(), Vec::new(), vec![0u32; plan.slots()])
-            };
+                let mut slot_infos = Vec::with_capacity(plan.slots().max(1));
+                for &index in &pruned.brick_tapes {
+                    if let Some(info) = infos.get(index as usize) {
+                        slot_infos.push(*info);
+                    }
+                }
+                (instrs, consts, slot_infos, 0u32)
+            }
+        };
         if gpu_tape_instrs.is_empty() {
             gpu_tape_instrs.extend_from_slice(&[0, 0]);
         }
         if gpu_tape_consts.is_empty() {
             gpu_tape_consts.push(0.0);
-        }
-        let mut gpu_tape_info = Vec::with_capacity(plan.slots().max(1));
-        for &index in &brick_tape_indices {
-            if let Some(info) = base_tape_info.get(index as usize) {
-                gpu_tape_info.push(*info);
-            }
         }
         if gpu_tape_info.is_empty() {
             gpu_tape_info.push(GpuTapeInfo {
@@ -431,21 +482,25 @@ impl BrickmapRenderer {
                 registers: 1,
             });
         }
-        let tape_count = if pruned.is_some() {
-            plan.slots() as u32
-        } else {
-            0
-        };
+        // Exact refinement reads the pruned tapes, so it is off for edit lists:
+        // the baked field is the surface (lossy) rather than a bracket.
+        let tape_count = if source == 0 { plan.slots() as u32 } else { 0 };
+        // Headroom (a quarter, at least 64 KiB) so dirty-brick updates append
+        // tapes instead of rebuilding the buffers and bind group.
+        let instr_headroom = ((gpu_tape_instrs.len() / 4).max(16 * 1024)) as u64 * 4;
+        let const_headroom = ((gpu_tape_consts.len() / 4).max(16 * 1024)) as u64 * 4;
+        let tape_instrs_used = gpu_tape_instrs.len() as u32;
+        let tape_consts_used = gpu_tape_consts.len() as u32;
         let tape_instrs = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-brickmap-pruned-instrs"),
-            size: (gpu_tape_instrs.len() * size_of::<u32>()) as u64,
+            size: tape_instrs_used as u64 * 4 + instr_headroom,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         queue.write_buffer(&tape_instrs, 0, bytemuck::cast_slice(&gpu_tape_instrs));
         let tape_consts = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-brickmap-pruned-consts"),
-            size: (gpu_tape_consts.len() * 4) as u64,
+            size: tape_consts_used as u64 * 4 + const_headroom,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -461,9 +516,9 @@ impl BrickmapRenderer {
         let brick_map = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sdf-brickmap-map"),
             size: wgpu::Extent3d {
-                width: plan.grid,
-                height: plan.grid,
-                depth_or_array_layers: plan.grid,
+                width: plan.grid(),
+                height: plan.grid(),
+                depth_or_array_layers: plan.grid(),
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -485,13 +540,13 @@ impl BrickmapRenderer {
             &map_bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(plan.grid * 4),
-                rows_per_image: Some(plan.grid),
+                bytes_per_row: Some(plan.grid() * 4),
+                rows_per_image: Some(plan.grid()),
             },
             wgpu::Extent3d {
-                width: plan.grid,
-                height: plan.grid,
-                depth_or_array_layers: plan.grid,
+                width: plan.grid(),
+                height: plan.grid(),
+                depth_or_array_layers: plan.grid(),
             },
         );
 
@@ -704,11 +759,21 @@ impl BrickmapRenderer {
             + (gpu_tape_instrs.len() * size_of::<u32>()) as u64
             + (gpu_tape_consts.len() * 4) as u64
             + (gpu_tape_info.len() * size_of::<GpuTapeInfo>()) as u64
-            + u64::from(plan.grid).pow(3) * 4
+            + u64::from(plan.grid()).pow(3) * 4
             + u64::from(config.width) * u64::from(config.height) * 16;
+        // Claim the plan's slots from the pool the atlas actually represents.
+        // Today the atlas is exactly one grid's worth of bricks, so this cannot
+        // fail; it becomes the capacity gate once levels share the atlas.
+        let mut atlas = SlotAllocator::for_atlas_side(atlas_width);
+        atlas
+            .allocate_many(plan.slots())
+            .map_err(|e| format!("brickmap atlas: {e}"))?;
+
         let stats = BrickmapStats {
             candidates: plan.candidate_count,
             slots: plan.slots(),
+            atlas_capacity: atlas.capacity(),
+            atlas_used: atlas.in_use(),
             capacity,
             plan_ms,
             tape_count: unique_tapes,
@@ -735,9 +800,11 @@ impl BrickmapRenderer {
             _brick_cells: brick_cells,
             brick_meta,
             _brick_tree: brick_tree,
-            _tape_instrs: tape_instrs,
-            _tape_consts: tape_consts,
-            _tape_info: tape_info,
+            tape_instrs,
+            tape_consts,
+            tape_info,
+            tape_instrs_used,
+            tape_consts_used,
             tape_count,
             counters_texture,
             output_texture,
@@ -745,14 +812,16 @@ impl BrickmapRenderer {
             depth_texture,
             normal_texture,
             plan,
+            _atlas: atlas,
             _tree: tree,
             width: config.width,
             height: config.height,
-            grid: config.brick_grid,
+            grid,
             atlas_width,
             output_reg: tape.output() as u32,
             render_mode: config.render_mode,
             step_scale: 1.0,
+            bake_source: source,
             stats,
         })
     }
@@ -764,6 +833,15 @@ impl BrickmapRenderer {
 
     pub fn grid(&self) -> u32 {
         self.grid
+    }
+
+    /// Where this brickmap's grid lives: origin, brick size, and cell count.
+    ///
+    /// The renderer does not choose the domain — the caller plans the bricks —
+    /// but exposing it keeps callers from re-deriving origin/extent from loose
+    /// fields, which is exactly the drift the domain type exists to prevent.
+    pub fn domain(&self) -> sdf_core::BrickmapDomain {
+        self.plan.domain
     }
 
     pub fn render_mode(&self) -> BrickmapRenderMode {
@@ -786,6 +864,124 @@ impl BrickmapRenderer {
         self.height
     }
 
+    /// Re-bake a set of dirty bricks from a warm [`sdf_core::BrickProgram`].
+    ///
+    /// Prunes and compiles only the given bricks, appends their tapes to the
+    /// corpus the shader reads, points each brick's slot at the new tape, and
+    /// bakes just those slots. Publishing is left to the caller
+    /// ([`Self::copy_atlas`] for now; a partial publish only pays off at atlas
+    /// sizes where the full copy does not).
+    ///
+    /// Only the pruned-tape source can do this: the active-list path re-derives
+    /// lists rather than tapes.
+    pub fn rebake_cells(
+        &mut self,
+        program: &mut sdf_core::BrickProgram<'_>,
+        cells: &[u32],
+        stats: &mut RebakeStats,
+    ) -> Result<(), String> {
+        if self.bake_source != 0 {
+            return Err("rebake_cells needs the pruned-tape bake source".to_string());
+        }
+        stats.cells = cells.len();
+        let mut slots: Vec<u32> = Vec::with_capacity(cells.len());
+        let mut instrs: Vec<u32> = Vec::new();
+        let mut consts: Vec<f32> = Vec::new();
+        let mut writes: Vec<(u32, GpuTapeInfo)> = Vec::with_capacity(cells.len());
+
+        for &cell in cells {
+            let Some(&slot) = self.plan.cells.get(cell as usize) else {
+                return Err(format!("cell {cell} is outside the plan"));
+            };
+            if slot == sdf_core::EMPTY_SLOT {
+                continue;
+            }
+            let tape = program
+                .prune_cell(cell)
+                .map_err(|error| format!("prune cell {cell}: {error}"))?;
+            let instr_offset = self.tape_instrs_used + (instrs.len() / 2) as u32;
+            let const_offset = self.tape_consts_used + consts.len() as u32;
+            for instruction in tape.instrs() {
+                instrs.extend_from_slice(&pack_instr(instruction));
+            }
+            for &constant in tape.constants() {
+                consts.push(constant as f32);
+            }
+            writes.push((
+                slot,
+                GpuTapeInfo {
+                    instr_offset,
+                    instr_count: tape.instruction_count() as u32,
+                    const_offset,
+                    output_reg: tape.output() as u32,
+                    registers: tape.register_count() as u32,
+                },
+            ));
+            slots.push(slot);
+            stats.new_instructions += tape.instruction_count() as u64;
+        }
+
+        if !instrs.is_empty() {
+            let (instr_free, const_free) = self.tape_headroom();
+            if instr_free < instrs.len() as u64 || const_free < consts.len() as u64 {
+                return Err(format!(
+                    "tape buffers are full ({instr_free} words, {const_free} constants free); \
+                     rebuild the chart instead"
+                ));
+            }
+            self.queue.write_buffer(
+                &self.tape_instrs,
+                u64::from(self.tape_instrs_used) * 4,
+                bytemuck::cast_slice(&instrs),
+            );
+            self.queue.write_buffer(
+                &self.tape_consts,
+                u64::from(self.tape_consts_used) * 4,
+                bytemuck::cast_slice(&consts),
+            );
+            self.tape_instrs_used += instrs.len() as u32;
+            self.tape_consts_used += consts.len() as u32;
+        }
+
+        for (slot, info) in &writes {
+            self.queue.write_buffer(
+                &self.tape_info,
+                u64::from(*slot) * size_of::<GpuTapeInfo>() as u64,
+                bytemuck::bytes_of(info),
+            );
+            stats.new_tapes += 1;
+        }
+
+        // The indirection turns a cell into its slot, so the bake needs runs of
+        // consecutive slots: dirty sets are contiguous along a row far more
+        // often than they are a single block.
+        slots.sort_unstable();
+        slots.dedup();
+        let started = Instant::now();
+        let mut index = 0;
+        while index < slots.len() {
+            let base = slots[index];
+            let mut count = 1u32;
+            while (index + count as usize) < slots.len()
+                && slots[index + count as usize] == base + count
+            {
+                count += 1;
+            }
+            self.bake_slots(base, count)?;
+            index += count as usize;
+        }
+        stats.gpu_ms = started.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    /// Words of tape instructions the buffers can still accept before an
+    /// update would need to rebuild them.
+    pub fn tape_headroom(&self) -> (u64, u64) {
+        let instr = self.tape_instrs.size() / 4 - u64::from(self.tape_instrs_used);
+        let consts = self.tape_consts.size() / 4 - u64::from(self.tape_consts_used);
+        (instr, consts)
+    }
+
     /// The rendered image, for direct display (e.g. an `egui` texture).
     pub fn texture_view(&self) -> &wgpu::TextureView {
         &self.output_view
@@ -797,7 +993,16 @@ impl BrickmapRenderer {
 
     /// Debug helper: the baked domain `(grid_min, side)`.
     pub fn debug_domain(&self) -> (Vec3, f64) {
-        (self.plan.grid_min, self.plan.side)
+        (self.plan.grid_min(), self.plan.side())
+    }
+
+    /// Debug helper: the slot a cell was assigned, if it was allocated.
+    pub fn debug_slot_for_cell(&self, cell: u32) -> Option<u32> {
+        self.plan
+            .cells
+            .get(cell as usize)
+            .copied()
+            .filter(|slot| *slot != sdf_core::EMPTY_SLOT)
     }
 
     /// Debug helper: the cell assigned to an atlas slot.
@@ -1003,17 +1208,33 @@ impl BrickmapRenderer {
 
     pub fn build(&mut self) -> Result<(), String> {
         let start = Instant::now();
+        self.bake_slots(0, self.plan.slots() as u32)?;
+        self.copy_atlas()?;
+        self.stats.bake_ms = start.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    }
+
+    /// Re-bake slots `[base, base + count)` without copying the atlas.
+    ///
+    /// Dirty-region updates need this: the work is a handful of bricks, and the
+    /// full 128 MiB staging copy would dominate it (PLAN §5.3). The caller
+    /// decides when to publish (`copy_atlas`).
+    pub fn bake_slots(&mut self, base: u32, count: u32) -> Result<(), String> {
+        if count == 0 || base >= self.plan.slots() as u32 {
+            return Ok(());
+        }
+        let count = count.min(self.plan.slots() as u32 - base);
         let params = BakeParams {
             grid_min: [
-                self.plan.grid_min.x as f32,
-                self.plan.grid_min.y as f32,
-                self.plan.grid_min.z as f32,
+                self.plan.grid_min().x as f32,
+                self.plan.grid_min().y as f32,
+                self.plan.grid_min().z as f32,
                 1.0,
             ],
             grid_extent: [
-                self.plan.side as f32,
-                self.plan.side as f32,
-                self.plan.side as f32,
+                self.plan.side() as f32,
+                self.plan.side() as f32,
+                self.plan.side() as f32,
                 self.tape_count as f32,
             ],
             grid_info: [
@@ -1022,11 +1243,12 @@ impl BrickmapRenderer {
                 self.output_reg,
                 self.atlas_width,
             ],
+            bake_info: [self.bake_source, base, 0, 0],
         };
         self.queue
             .write_buffer(&self.bake_params, 0, bytemuck::bytes_of(&params));
 
-        if self.plan.slots() > 0 {
+        if count > 0 {
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1039,15 +1261,83 @@ impl BrickmapRenderer {
                 });
                 pass.set_pipeline(&self.bake_pipeline);
                 pass.set_bind_group(0, &self.bake_bind_group, &[]);
-                let slots = self.plan.slots() as u32;
-                let groups_x = slots.min(65535);
-                let groups_y = slots.div_ceil(65535);
+                let groups_x = count.min(65535);
+                let groups_y = count.div_ceil(65535);
                 pass.dispatch_workgroups(groups_x, groups_y, 1);
             }
             self.queue.submit(Some(encoder.finish()));
             self.wait()?;
         }
+        Ok(())
+    }
 
+    /// Publish only these bricks from staging to the sampled atlas.
+    ///
+    /// Each brick is an 8³ region, but `copy_buffer_to_texture` addresses one
+    /// image at a time, so a brick costs eight copies (one per z slice). Past a
+    /// few thousand bricks the single full-buffer copy wins, and it is also the
+    /// safer default for a bulk rebuild: this falls back to it.
+    pub fn publish_slots(&mut self, slots: &[u32]) -> Result<(), String> {
+        /// Above this many copy commands, one buffer copy is cheaper.
+        const MAX_PARTIAL_COPIES: usize = 8_192;
+        if slots.len() * 8 > MAX_PARTIAL_COPIES {
+            return self.copy_atlas();
+        }
+        if slots.is_empty() {
+            return Ok(());
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-brickmap-atlas-publish"),
+            });
+        let bricks_per_row = self.atlas_width / 8;
+        let atlas = f64::from(self.atlas_width);
+        for &slot in slots {
+            let slice_x = slot % bricks_per_row;
+            let slice_y = (slot / bricks_per_row) % bricks_per_row;
+            let slice_z = slot / (bricks_per_row * bricks_per_row);
+            let x0 = slice_x * 8;
+            let y0 = slice_y * 8;
+            for z in 0..8u32 {
+                let offset = (f64::from(slice_z * 8 + z) * atlas * atlas
+                    + f64::from(y0) * atlas
+                    + f64::from(x0)) as u64;
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &self.atlas_staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset,
+                            bytes_per_row: Some(self.atlas_width),
+                            rows_per_image: Some(self.atlas_width),
+                        },
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.brick_atlas,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: x0,
+                            y: y0,
+                            z: slice_z * 8 + z,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: 8,
+                        height: 8,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        self.queue.submit(Some(encoder.finish()));
+        self.wait()?;
+        Ok(())
+    }
+
+    /// Publish the staging buffer to the sampled atlas texture.
+    pub fn copy_atlas(&mut self) -> Result<(), String> {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1076,7 +1366,6 @@ impl BrickmapRenderer {
         );
         self.queue.submit(Some(encoder.finish()));
         self.wait()?;
-        self.stats.bake_ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
 
@@ -1117,15 +1406,15 @@ impl BrickmapRenderer {
                 settings.max_distance as f32,
             ],
             grid_min: [
-                self.plan.grid_min.x as f32,
-                self.plan.grid_min.y as f32,
-                self.plan.grid_min.z as f32,
+                self.plan.grid_min().x as f32,
+                self.plan.grid_min().y as f32,
+                self.plan.grid_min().z as f32,
                 1.0,
             ],
             grid_extent: [
-                self.plan.side as f32,
-                self.plan.side as f32,
-                self.plan.side as f32,
+                self.plan.side() as f32,
+                self.plan.side() as f32,
+                self.plan.side() as f32,
                 0.0,
             ],
             grid_info: [
@@ -1403,8 +1692,16 @@ impl GpuContext {
         let plan_started = Instant::now();
         let build = build_brickmap(scene, config.brick_grid).map_err(|e| e.to_string())?;
         let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
-        BrickmapRenderer::new(&self.device, &self.queue, &tape, build, plan_ms, config)
-            .map(|renderer| renderer.with_step_scale(1.0 / scene.lipschitz().max(1.0) as f32))
+        BrickmapRenderer::new(
+            &self.device,
+            &self.queue,
+            &tape,
+            build,
+            plan_ms,
+            config,
+            None,
+        )
+        .map(|renderer| renderer.with_step_scale(1.0 / scene.lipschitz().max(1.0) as f32))
     }
 }
 

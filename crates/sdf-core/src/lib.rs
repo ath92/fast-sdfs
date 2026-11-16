@@ -11,13 +11,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod atlas;
+pub mod bake;
 pub mod bench;
+pub mod bounds;
 pub mod brickmap;
+pub mod edit;
+pub mod edit_index;
 pub mod error;
 pub mod examples;
 pub mod gbuffer;
 pub mod golden;
 pub mod interval;
+pub mod large_world;
 pub mod math;
 pub mod ops;
 pub mod presets;
@@ -26,18 +32,27 @@ pub mod render;
 pub mod scene;
 pub mod tape;
 
+pub use atlas::{AtlasError, AtlasStats, SLOT_BYTES, SlotAllocator, slots_for_atlas_side};
+pub use bake::{
+    ActivePolicy, BRICK_EMPTY, BRICK_SURFACE, BRICK_UNCERTAIN, BrickBake, active_edits,
+    active_edits_with, all_edits, bake_brick, bake_level, bake_level_with, dominance_active_edits,
+};
 pub use bench::{bench_scenes, ten_thousand_spheres, thousand_spheres};
 pub use brickmap::{
-    BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickTree, BrickTreeNode, BrickmapBuild,
-    BrickmapError, DeduplicatedPrunedTapes, EMPTY_SLOT, NODE_LEAF, PRUNE_MARGIN_H, TRACE_SCAN_H,
-    TREE_BRANCH, TREE_NODE_COUNT, build_brickmap, build_tree, plan_brickmap, plan_bricks_only,
-    prune_value_exact,
+    BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickProgram, BrickTree, BrickTreeNode,
+    BrickmapBuild, BrickmapDomain, BrickmapError, DeduplicatedPrunedTapes, EMPTY_SLOT, NODE_LEAF,
+    PRUNE_MARGIN_H, TRACE_SCAN_H, TREE_BRANCH, TREE_NODE_COUNT, build_brickmap,
+    build_brickmap_in_atlas, build_brickmap_in_domain, build_tree, plan_brickmap,
+    plan_bricks_in_atlas, plan_bricks_in_domain, plan_bricks_only, prune_value_exact,
 };
+pub use edit::{Edit, EditError, EditId, EditList, EditOp};
+pub use edit_index::{EditIndex, EditIndexStats, EditNode};
 pub use error::{CompileError, SceneError, TapeError};
 pub use examples::{example_scenes, menger_mod};
 pub use gbuffer::GBuffer;
 pub use golden::{GOLDEN_COUNT, golden_scenes, menger_sponge};
 pub use interval::Interval;
+pub use large_world::{BandCounts, CameraPose, LargeWorld, LargeWorldParams, default_poses};
 pub use math::{Aabb, Mat4, Quat, Ray, Transform, Vec3};
 pub use presets::Preset;
 pub use primitive::Primitive;

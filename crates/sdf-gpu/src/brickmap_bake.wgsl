@@ -6,6 +6,10 @@ struct BakeParams {
     grid_extent: vec4<f32>,
     // grid, slot count, output register, atlas width
     grid_info: vec4<u32>,
+    // bake source: 0 = pruned tapes, 1 = active edit lists, 2 = global tape, 0, 0
+    // bake source: 0 = pruned tapes, 1 = active edit lists, 2 = global tape;
+    // then the first slot to bake, for dirty-region updates.
+    bake_info: vec4<u32>,
 };
 
 struct BrickMeta {
@@ -21,8 +25,11 @@ struct BrickMeta {
 @group(0) @binding(5) var<storage, read_write> atlas: array<u32>;
 
 fn eval_brick_tape(p: vec3<f32>, slot: u32) -> f32 {
-    if (params.grid_extent.w == 0.0) {
+    if (params.bake_info.x == 2u) {
         return eval_tape(p, params.grid_info.z);
+    }
+    if (params.bake_info.x == 1u) {
+        return eval_active_fold(p, slot, params.grid_info.y);
     }
     return eval_pruned_tape(p, slot);
 }
@@ -39,7 +46,7 @@ fn main(
     @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let slot = wid.x + wid.y * 65535u;
+    let slot = params.bake_info.y + wid.x + wid.y * 65535u;
     if (slot >= params.grid_info.y) {
         return;
     }

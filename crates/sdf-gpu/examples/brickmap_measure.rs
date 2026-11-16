@@ -78,6 +78,7 @@ fn main() -> Result<(), String> {
             .map(|(_, scene)| scene)
             .unwrap_or_else(|| panic!("missing scene {name}"));
         let config = BrickmapConfig {
+            bake_source: sdf_gpu::BakeSource::PrunedTapes,
             brick_grid: 64,
             width: settings.width as u32,
             height: settings.height as u32,

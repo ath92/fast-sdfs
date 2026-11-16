@@ -28,7 +28,8 @@ use camera::OrbitCamera;
 use egui_wgpu::ScreenDescriptor;
 use renderer::{Backend, BuildRequest, OutputSize, Renderer};
 use scenes::{SceneEntry, SceneId};
-use sdf_core::{Node, Preset, RenderSettings, Tape};
+use sdf_core::brickmap::BRICK_GRID;
+use sdf_core::{BrickmapDomain, Node, Preset, RenderSettings, Tape, Vec3};
 use sdf_gpu::{BrickmapRenderMode, DebugView};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -38,6 +39,58 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 const DENSE_GRIDS: [u32; 4] = [64, 128, 256, 384];
+
+/// What a click in the viewport does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditTool {
+    Off,
+    /// Add a sphere where the click ray hits a surface.
+    Union,
+    /// Cut a sphere out of the surface under the click.
+    Difference,
+}
+
+impl EditTool {
+    const ALL: [Self; 3] = [Self::Off, Self::Union, Self::Difference];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Union => "Add sphere",
+            Self::Difference => "Cut sphere",
+        }
+    }
+}
+
+/// One user edit: a sphere in world space, added or subtracted in order.
+#[derive(Clone, Debug)]
+struct SceneEdit {
+    subtract: bool,
+    centre: Vec3,
+    radius: f64,
+    node: Node,
+}
+
+/// Fold the ordered edits onto the loaded scene.
+///
+/// The order is the point: a later cut removes from earlier additions, which is
+/// what "digging into what I just built" has to mean.
+fn compose_scene(base: &Node, edits: &[SceneEdit]) -> Node {
+    let mut node = base.clone();
+    for edit in edits {
+        node = if edit.subtract {
+            Node::difference(node, edit.node.clone())
+        } else {
+            Node::union(vec![node, edit.node.clone()])
+        };
+    }
+    node
+}
+/// Height the world crop is centred on. All `large_world_2km` geometry lives in
+/// roughly y in [-60, 60] (ground slab, hills, towers), so centring the crop on
+/// the camera's height would drop the ground out of the box whenever the camera
+/// flies high.
+const WORLD_SURFACE_Y: f64 = 0.0;
 const HISTORY_LEN: usize = 120;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -126,6 +179,15 @@ impl ApplicationHandler for App {
                 }
                 KeyCode::KeyM => {
                     state.toggle_brickmap_mode();
+                    return;
+                }
+                KeyCode::KeyB => {
+                    state.needs_rebuild = true;
+                    state.window.request_redraw();
+                    return;
+                }
+                KeyCode::KeyZ => {
+                    state.undo_edit();
                     return;
                 }
                 _ => {}
@@ -234,6 +296,12 @@ struct State {
     catalog: Vec<SceneEntry>,
     scene_id: SceneId,
     scene: Node,
+    /// The scene as loaded, before any user edits.
+    base_scene: Node,
+    edits: Vec<SceneEdit>,
+    tool: EditTool,
+    /// Radius of the sphere an edit places, in world units.
+    brush: f64,
     tape: Tape,
 
     camera: OrbitCamera,
@@ -243,6 +311,12 @@ struct State {
     dense_grid: u32,
     debug: DebugView,
 
+    /// Brick-grid crop of the large world: world-space side of the baked box.
+    /// One 64³ grid cannot cover 2 km at useful detail, so the viewer bakes a
+    /// crop around the camera and rebakes when the camera leaves it.
+    world_crop: f64,
+    /// Domain the current brickmap was planned in, if it is a world crop.
+    world_domain: Option<BrickmapDomain>,
     renderer: Option<Renderer>,
     texture_id: Option<egui::TextureId>,
     /// Texture ids freed after the current frame's egui pass is submitted.
@@ -363,7 +437,26 @@ impl State {
         let tape = renderer::compile_tape(&scene, scene_id)?;
 
         let mut camera = OrbitCamera::default();
-        camera.frame(scene.aabb());
+        if scene_id == SceneId::LargeWorld {
+            // Same rule as `load_scene`: the world is 2 km across, so its AABB
+            // is the wrong thing to frame. Start at the committed hero pose.
+            let pose = world_pose();
+            camera.look_from(pose.eye, pose.target);
+        } else {
+            camera.frame(scene.aabb());
+        }
+
+        // Debug view is selectable headlessly so captures can show depth,
+        // normals, or step counts without clicking.
+        let debug = std::env::var("SDF_DEBUG")
+            .ok()
+            .and_then(|name| {
+                DebugView::ALL
+                    .iter()
+                    .copied()
+                    .find(|view| view.label().eq_ignore_ascii_case(&name))
+            })
+            .unwrap_or(DebugView::Shaded);
 
         let backend = std::env::var("SDF_BACKEND")
             .ok()
@@ -374,7 +467,7 @@ impl State {
             .and_then(|name| BrickmapRenderMode::from_name(&name))
             .unwrap_or(BrickmapRenderMode::Lossy);
 
-        let state = Self {
+        let mut state = Self {
             window,
             surface,
             device,
@@ -385,14 +478,24 @@ impl State {
             egui_renderer,
             catalog,
             scene_id,
-            scene,
+            scene: scene.clone(),
+            base_scene: scene,
+            edits: Vec::new(),
+            tool: EditTool::Off,
+            brush: 0.5,
             tape,
             camera,
             backend,
             brickmap_mode,
             output: OutputSize::W720p,
             dense_grid: 256,
-            debug: DebugView::Shaded,
+            debug,
+            world_crop: std::env::var("SDF_WORLD_CROP")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|extent| *extent >= 64.0)
+                .unwrap_or(512.0),
+            world_domain: None,
             renderer: None,
             texture_id: None,
             retired_textures: Vec::new(),
@@ -414,6 +517,10 @@ impl State {
                 .filter(|limit| *limit > 0),
         };
         state.set_title();
+        // Scripted edits, applied through the same path a click takes.
+        for (subtract, centre, radius) in Self::edits_from_env() {
+            state.apply_edit(subtract, centre, radius);
+        }
         Ok(state)
     }
 
@@ -466,9 +573,20 @@ impl State {
             Ok(scene) => match renderer::compile_tape(&scene, id) {
                 Ok(tape) => {
                     self.scene_id = id;
+                    self.brush = Self::default_brush(&scene);
+                    self.base_scene = scene.clone();
+                    self.edits.clear();
                     self.scene = scene;
                     self.tape = tape;
-                    self.camera.frame(self.scene.aabb());
+                    self.world_domain = None;
+                    if id == SceneId::LargeWorld {
+                        // The world is 2 km across; framing its AABB would put
+                        // the camera 2 km out. Use the committed hero pose.
+                        let pose = world_pose();
+                        self.camera.look_from(pose.eye, pose.target);
+                    } else {
+                        self.camera.frame(self.scene.aabb());
+                    }
                     self.history.clear();
                     self.needs_rebuild = true;
                     self.render_needed = true;
@@ -483,14 +601,137 @@ impl State {
     }
 
     fn frame_scene(&mut self) {
-        self.camera.frame(self.scene.aabb());
+        let bounds = match self.world_domain {
+            Some(domain) => domain.aabb(),
+            None => self.scene.aabb(),
+        };
+        self.camera.frame(bounds);
         self.camera_dirty = true;
         self.render_needed = true;
         self.window.request_redraw();
     }
 
+    /// `SDF_EDITS="add:x,y,z,r;cut:x,y,z,r"` applies edits at startup.
+    ///
+    /// The click path is awkward to drive from a script, so this is how an edit
+    /// sequence gets captured or smoke-tested headlessly. It goes through the
+    /// same [`Self::apply_edit`] the tool uses.
+    fn edits_from_env() -> Vec<(bool, Vec3, f64)> {
+        let Ok(spec) = std::env::var("SDF_EDITS") else {
+            return Vec::new();
+        };
+        let mut edits = Vec::new();
+        for entry in spec.split(';').filter(|entry| !entry.trim().is_empty()) {
+            let Some((kind, rest)) = entry.split_once(':') else {
+                continue;
+            };
+            let numbers: Vec<f64> = rest
+                .split(',')
+                .filter_map(|value| value.trim().parse().ok())
+                .collect();
+            if numbers.len() != 4 {
+                continue;
+            }
+            edits.push((
+                kind.trim().eq_ignore_ascii_case("cut"),
+                Vec3::new(numbers[0], numbers[1], numbers[2]),
+                numbers[3],
+            ));
+        }
+        edits
+    }
+
+    /// A brush that reads on this scene: 0.5% of its extent.
+    fn default_brush(scene: &Node) -> f64 {
+        let extent = scene.aabb().size().max_element();
+        (extent * 0.005).clamp(0.02, 20.0)
+    }
+
+    /// Place a sphere at `centre` and rebuild.
+    fn apply_edit(&mut self, subtract: bool, centre: Vec3, radius: f64) {
+        let node = Node::translate(centre, Node::sphere(radius));
+        self.edits.push(SceneEdit {
+            subtract,
+            centre,
+            radius,
+            node,
+        });
+        self.recompose();
+    }
+
+    /// Rebuild the scene from the loaded scene plus the edit list.
+    fn recompose(&mut self) {
+        let started = Instant::now();
+        self.scene = compose_scene(&self.base_scene, &self.edits);
+        match renderer::compile_tape(&self.scene, self.scene_id) {
+            Ok(tape) => {
+                self.tape = tape;
+                self.needs_rebuild = true;
+                self.render_needed = true;
+                let adds = self.edits.iter().filter(|edit| !edit.subtract).count();
+                self.status = format!(
+                    "{} edits ({} add, {} cut) · recomposing in {} ms",
+                    self.edits.len(),
+                    adds,
+                    self.edits.len() - adds,
+                    started.elapsed().as_millis()
+                );
+            }
+            Err(error) => {
+                self.edits.pop();
+                self.scene = compose_scene(&self.base_scene, &self.edits);
+                self.status = format!("edit rejected: {error}");
+            }
+        }
+    }
+
+    fn undo_edit(&mut self) {
+        if self.edits.pop().is_some() {
+            self.recompose();
+            self.window.request_redraw();
+        }
+    }
+
+    /// The brick crop to bake, or `None` when the scene is not a world crop.
+    ///
+    /// The crop is snapped to whole bricks around the camera so that a rebake
+    /// after moving reuses the same brick lattice.
+    fn world_crop_domain(&self) -> Option<BrickmapDomain> {
+        if self.scene_id != SceneId::LargeWorld || self.backend != Backend::Brickmap {
+            return None;
+        }
+        let brick = self.world_crop / f64::from(BRICK_GRID);
+        let lattice = BrickmapDomain::new(Vec3::ZERO, BRICK_GRID, brick).ok()?;
+        let eye = self.camera.eye();
+        let focus = Vec3::new(eye.x, WORLD_SURFACE_Y, eye.z);
+        let origin = lattice.snap_origin(focus);
+        BrickmapDomain::new(origin, BRICK_GRID, brick).ok()
+    }
+
+    /// Rebake when the camera leaves the middle of the baked crop.
+    ///
+    /// This is a full rebake of one cascade — the streaming clipmap is Phase 7.
+    /// The threshold is therefore generous: rebake when the eye reaches 18% of
+    /// the crop from its edge, not on every step.
+    fn maybe_recenter_world(&mut self) {
+        let Some(domain) = self.world_domain else {
+            return;
+        };
+        // Horizontal only: the crop is pinned to the world's surface band, so
+        // flying up must not trigger a rebake.
+        let centre = domain.aabb().center();
+        let eye = self.camera.eye();
+        let limit = domain.side() * 0.32;
+        if (eye.x - centre.x).abs() > limit || (eye.z - centre.z).abs() > limit {
+            self.needs_rebuild = true;
+            self.status = format!("rebaking {:.0} m crop around the camera…", self.world_crop);
+        }
+    }
+
     fn rebuild_renderer(&mut self) {
         let (width, height) = self.output.dims();
+        let domain = self.world_crop_domain();
+        self.world_domain = domain;
         match Renderer::create(
             &self.device,
             &self.queue,
@@ -502,6 +743,7 @@ impl State {
                 height,
                 dense_grid: self.dense_grid,
                 brickmap_mode: self.brickmap_mode,
+                brickmap_domain: domain,
             },
         ) {
             Ok(renderer) => {
@@ -513,12 +755,24 @@ impl State {
                     renderer.texture_view(),
                     wgpu::FilterMode::Linear,
                 ));
-                self.status = format!(
-                    "{} · {} built in {:.0} ms",
-                    renderer.backend().label(),
-                    self.output.label(),
-                    renderer.build_ms()
-                );
+                self.status = match domain {
+                    Some(domain) => format!(
+                        "{} · {} built in {:.0} ms · {:.0} m crop at ({:.0}, {:.0}, {:.0})",
+                        renderer.backend().label(),
+                        self.output.label(),
+                        renderer.build_ms(),
+                        domain.side(),
+                        domain.origin().x,
+                        domain.origin().y,
+                        domain.origin().z,
+                    ),
+                    None => format!(
+                        "{} · {} built in {:.0} ms",
+                        renderer.backend().label(),
+                        self.output.label(),
+                        renderer.build_ms()
+                    ),
+                };
                 self.renderer = Some(renderer);
                 self.history.clear();
             }
@@ -602,6 +856,31 @@ impl State {
                         }
                     });
 
+                if self.scene_id == SceneId::LargeWorld {
+                    ui.separator();
+                    ui.label("Crop");
+                    let mut extent = self.world_crop;
+                    egui::ComboBox::from_id_salt("world-crop")
+                        .width(88.0)
+                        .selected_text(format!("{extent:.0} m"))
+                        .show_ui(ui, |ui| {
+                            for option in [384.0, 512.0, 1024.0, 2048.0] {
+                                ui.selectable_value(&mut extent, option, format!("{option:.0} m"));
+                            }
+                        });
+                    if extent != self.world_crop {
+                        self.world_crop = extent;
+                        self.needs_rebuild = true;
+                    }
+                    if ui
+                        .button("Rebake")
+                        .on_hover_text("Rebake the crop around the camera (B)")
+                        .clicked()
+                    {
+                        self.needs_rebuild = true;
+                    }
+                }
+
                 ui.separator();
                 egui::ComboBox::from_id_salt("backend")
                     .width(210.0)
@@ -673,6 +952,36 @@ impl State {
                 }
 
                 ui.separator();
+                ui.label("Edit");
+                egui::ComboBox::from_id_salt("edit-tool")
+                    .width(120.0)
+                    .selected_text(self.tool.label())
+                    .show_ui(ui, |ui| {
+                        for tool in EditTool::ALL {
+                            ui.selectable_value(&mut self.tool, tool, tool.label());
+                        }
+                    });
+                ui.add(
+                    egui::DragValue::new(&mut self.brush)
+                        .speed(0.02)
+                        .range(0.01..=100.0)
+                        .prefix("r ")
+                        .suffix(" m"),
+                )
+                .on_hover_text("Radius of the sphere a click places");
+                if ui
+                    .button("Undo edit")
+                    .on_hover_text("Remove the last edit (Z)")
+                    .clicked()
+                {
+                    self.undo_edit();
+                }
+                if !self.edits.is_empty() && ui.button("Clear edits").clicked() {
+                    self.edits.clear();
+                    self.recompose();
+                }
+
+                ui.separator();
                 ui.checkbox(&mut self.live, "Live");
                 if ui.button("Rebuild").clicked() {
                     self.needs_rebuild = true;
@@ -707,7 +1016,8 @@ impl State {
                 ui.separator();
                 ui.small(
                     "Drag: orbit · right/shift-drag: pan · wheel: zoom · WASD: fly · QE: down/up · \
-                     shift: fast · F: frame · R: reset · space: pause · M: brickmap mode · P: snapshot · esc: quit",
+                     shift: fast · F: frame · R: reset · B: rebake crop · Z: undo edit · \
+                     space: pause · M: brickmap mode · P: snapshot · esc: quit",
                 );
             });
 
@@ -752,6 +1062,39 @@ impl State {
                 let dt = ctx.input(|i| i.stable_dt as f64).clamp(1.0 / 240.0, 0.1);
                 if camera::apply_input(&mut self.camera, ctx, &response, dt) {
                     self.camera_dirty = true;
+                    self.maybe_recenter_world();
+                }
+
+                // Click to place an edit sphere at the surface under the cursor.
+                if self.tool != EditTool::Off {
+                    if let (true, Some(pos)) = (response.clicked(), response.interact_pointer_pos())
+                    {
+                        let u = ((pos.x - rect.min.x) / rect.width()) as f64;
+                        let v = ((pos.y - rect.min.y) / rect.height()) as f64;
+                        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                            let px = ((u * width as f64) as usize).min(width as usize - 1);
+                            let py = ((v * height as f64) as usize).min(height as usize - 1);
+                            if let Some(depth) =
+                                self.renderer.as_ref().and_then(|r| r.depth_at(px, py))
+                            {
+                                let camera = self.camera.to_camera();
+                                let ray = camera.ray(
+                                    (px as f64 + 0.5) / width as f64,
+                                    (py as f64 + 0.5) / height as f64,
+                                    width as f64 / height as f64,
+                                );
+                                let centre = ray.at(f64::from(depth));
+                                self.apply_edit(
+                                    self.tool == EditTool::Difference,
+                                    centre,
+                                    self.brush,
+                                );
+                                self.window.request_redraw();
+                            } else {
+                                self.status = "edit: the click ray missed".to_string();
+                            }
+                        }
+                    }
                 }
             });
     }
@@ -795,6 +1138,17 @@ impl State {
                     self.history.len()
                 ));
                 ui.monospace(format!("build {:>8.2} ms", build_ms));
+                if let Some(last) = self.edits.last() {
+                    ui.monospace(format!(
+                        "edits {} (last {} r={:.2} at {:.1}, {:.1}, {:.1})",
+                        self.edits.len(),
+                        if last.subtract { "cut" } else { "add" },
+                        last.radius,
+                        last.centre.x,
+                        last.centre.y,
+                        last.centre.z
+                    ));
+                }
                 ui.monospace(format!(
                     "{} primitives · {} nodes · L {:.2}",
                     self.scene.primitive_count(),
@@ -1102,6 +1456,9 @@ fn scene_id_from_env(name: &str) -> Option<SceneId> {
     if let Some(preset) = Preset::from_name(name) {
         return Some(SceneId::Preset(preset));
     }
+    if matches!(name, "large_world" | "large_world_2km" | "world") {
+        return Some(SceneId::LargeWorld);
+    }
     if let Some(example) = name.strip_prefix("example:") {
         return scenes::example_names()
             .into_iter()
@@ -1119,6 +1476,19 @@ fn scene_id_from_env(name: &str) -> Option<SceneId> {
                 .find(|candidate| *candidate == name)
                 .map(SceneId::Golden)
         })
+}
+
+/// Committed camera pose for the large world (`SDF_WORLD_POSE=0..5`).
+///
+/// The scene spec ships fixed poses so captures and perf runs are comparable;
+/// indexing them from the environment keeps headless captures scriptable.
+fn world_pose() -> sdf_core::large_world::CameraPose {
+    let index = std::env::var("SDF_WORLD_POSE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let poses = scenes::large_world().poses;
+    poses[index.min(poses.len() - 1)]
 }
 
 fn backend_from_env(name: &str) -> Option<Backend> {
@@ -1189,5 +1559,65 @@ mod tests {
             readback_to_rgb(1, 2, 256, true, &data),
             vec![7, 8, 9, 4, 5, 6]
         );
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::{SceneEdit, compose_scene};
+    use sdf_core::{Node, Vec3};
+
+    fn sphere_edit(subtract: bool, centre: Vec3, radius: f64) -> SceneEdit {
+        SceneEdit {
+            subtract,
+            centre,
+            radius,
+            node: Node::translate(centre, Node::sphere(radius)),
+        }
+    }
+
+    #[test]
+    fn edits_compose_in_order() {
+        let base = Node::sphere(1.0);
+        // Add a lobe outside the base sphere, and cut a chunk out of its left side.
+        let add = sphere_edit(false, Vec3::new(1.6, 0.0, 0.0), 0.6);
+        let cut = sphere_edit(true, Vec3::new(-0.9, 0.0, 0.0), 0.6);
+
+        let scene = compose_scene(&base, &[add, cut]);
+        // The lobe is solid just outside the base.
+        assert!(scene.eval(Vec3::new(1.9, 0.0, 0.0)) < 0.0);
+        // The cut removed material that was inside the base.
+        assert!(scene.eval(Vec3::new(-0.9, 0.0, 0.0)) > 0.0);
+        // Untouched surface is still there.
+        assert!(scene.eval(Vec3::new(0.0, 1.0, 0.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn edit_order_is_respected() {
+        // Cutting and then filling the same spot leaves it solid; filling and
+        // then cutting leaves it empty. Both are the same two edits.
+        let base = Node::sphere(1.0);
+        let filler = sphere_edit(false, Vec3::new(-0.9, 0.0, 0.0), 0.4);
+        let cut = sphere_edit(true, Vec3::new(-0.9, 0.0, 0.0), 0.6);
+        let probe = Vec3::new(-0.9, 0.0, 0.0);
+
+        let filled_last = compose_scene(&base, &[cut.clone(), filler.clone()]);
+        assert!(filled_last.eval(probe) < 0.0, "the filler should win");
+
+        let cut_last = compose_scene(&base, &[filler, cut]);
+        assert!(cut_last.eval(probe) > 0.0, "the cut should win");
+    }
+
+    #[test]
+    fn no_edits_preserve_the_scene() {
+        let base = Node::sphere(1.0);
+        let scene = compose_scene(&base, &[]);
+        for p in [
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.5, 0.0),
+        ] {
+            assert_eq!(scene.eval(p), base.eval(p));
+        }
     }
 }

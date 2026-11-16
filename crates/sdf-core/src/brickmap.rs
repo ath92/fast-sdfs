@@ -28,6 +28,7 @@
 
 use std::collections::HashMap;
 
+use crate::atlas::SlotAllocator;
 use crate::error::CompileError;
 use crate::interval::Interval;
 use crate::math::{Aabb, Transform, Vec3};
@@ -73,14 +74,138 @@ pub const PRUNE_MARGIN_H: f64 = TRACE_SCAN_H + 1.0;
 /// pruned. `BrickPlan::tape_budget_exceeded` records that this happened.
 pub const MAX_TAPE_INSTRUCTIONS: usize = 6 * 1024 * 1024;
 
+/// Where one brickmap grid lives in the world.
+///
+/// The grid is cubic: `cells`³ bricks, each `brick_size` metres on a side, with
+/// brick `(0, 0, 0)`'s minimum corner at `origin`. The single-cascade planner
+/// used to carry these three numbers as loose fields seeded from the scene AABB;
+/// naming them makes the grid an argument rather than an ambient constant, which
+/// is what a clipmap level needs.
+///
+/// `cells` is still restricted to [`BRICK_GRID`]: the fixed 4³ tree layout, the
+/// atlas slicing, and the WGSL traversal all assume 64³. Lifting that is Phase 6
+/// work (generic tree build plus a level-count-aware shader).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrickmapDomain {
+    origin: Vec3,
+    cells: u32,
+    brick_size: f64,
+}
+
+impl BrickmapDomain {
+    /// A domain of `cells`³ bricks of `brick_size` metres.
+    pub fn new(origin: Vec3, cells: u32, brick_size: f64) -> Result<Self, BrickmapError> {
+        if cells != BRICK_GRID {
+            return Err(BrickmapError::UnsupportedGrid(cells));
+        }
+        if !origin.is_finite() {
+            return Err(BrickmapError::InvalidDomain("origin is not finite"));
+        }
+        if !(brick_size.is_finite() && brick_size > 0.0) {
+            return Err(BrickmapError::InvalidDomain("brick size is not finite"));
+        }
+        Ok(Self {
+            origin,
+            cells,
+            brick_size,
+        })
+    }
+
+    /// Fit a cubic domain around `bounds`, the way the single-cascade planner
+    /// always has: 5% padding on the largest axis, centred on the bounds.
+    pub fn from_bounds(bounds: &Aabb, cells: u32) -> Result<Self, BrickmapError> {
+        if bounds.is_empty() {
+            return Err(BrickmapError::EmptySceneBounds);
+        }
+        if !bounds.is_finite() {
+            return Err(BrickmapError::InfiniteSceneBounds);
+        }
+        let side = bounds.size().max_element() * 1.05;
+        if !(side.is_finite() && side > 0.0) {
+            return Err(BrickmapError::EmptySceneBounds);
+        }
+        Self::new(
+            bounds.center() - Vec3::splat(side * 0.5),
+            cells,
+            side / f64::from(cells),
+        )
+    }
+
+    pub fn origin(&self) -> Vec3 {
+        self.origin
+    }
+
+    pub fn cells(&self) -> u32 {
+        self.cells
+    }
+
+    pub fn brick_size(&self) -> f64 {
+        self.brick_size
+    }
+
+    /// World-space side of the whole domain (`cells * brick_size`).
+    pub fn side(&self) -> f64 {
+        f64::from(self.cells) * self.brick_size
+    }
+
+    /// Voxel size inside a brick.
+    pub fn h(&self) -> f64 {
+        self.brick_size / f64::from(BRICK_CELLS)
+    }
+
+    /// Number of bricks in the domain.
+    pub fn capacity(&self) -> usize {
+        (self.cells as usize).pow(3)
+    }
+
+    /// The whole domain box.
+    pub fn aabb(&self) -> Aabb {
+        Aabb::new(self.origin, self.origin + Vec3::splat(self.side()))
+    }
+
+    pub fn contains_point(&self, point: Vec3) -> bool {
+        self.aabb().contains(point)
+    }
+
+    /// Brick coordinates of a linear cell index.
+    pub fn coords(&self, cell: u32) -> (u32, u32, u32) {
+        let g = self.cells;
+        (cell % g, (cell / g) % g, cell / (g * g))
+    }
+
+    /// Linear cell index of brick coordinates.
+    pub fn index(&self, x: u32, y: u32, z: u32) -> u32 {
+        x + self.cells * (y + self.cells * z)
+    }
+
+    pub fn brick_origin(&self, cell: u32) -> Vec3 {
+        let (x, y, z) = self.coords(cell);
+        self.origin + Vec3::new(x as f64, y as f64, z as f64) * self.brick_size
+    }
+
+    pub fn brick_aabb(&self, cell: u32) -> Aabb {
+        let origin = self.brick_origin(cell);
+        Aabb::new(origin, origin + Vec3::splat(self.brick_size))
+    }
+
+    /// Snap a world position to the nearest domain origin, keeping the grid
+    /// axis-aligned. Camera-following levels move their origin in whole bricks
+    /// so that bricks already baked stay valid.
+    pub fn snap_origin(&self, focus: Vec3) -> Vec3 {
+        let half = Vec3::splat(self.side() * 0.5);
+        let min = focus - half;
+        Vec3::new(
+            (min.x / self.brick_size).round() * self.brick_size,
+            (min.y / self.brick_size).round() * self.brick_size,
+            (min.z / self.brick_size).round() * self.brick_size,
+        )
+    }
+}
+
 /// A conservative brickmap plan with compact slot allocation.
 #[derive(Clone, Debug)]
 pub struct BrickPlan {
-    pub grid: u32,
-    pub grid_min: Vec3,
-    pub side: f64,
-    /// World-space size of one top-level cell (7h).
-    pub cell_size: f64,
+    pub domain: BrickmapDomain,
     /// cell index -> slot, or EMPTY_SLOT.
     pub cells: Vec<u32>,
     /// slot -> cell index.
@@ -94,30 +219,47 @@ pub struct BrickPlan {
 
 impl BrickPlan {
     pub fn capacity(&self) -> usize {
-        (self.grid as usize).pow(3)
+        self.domain.capacity()
     }
 
     pub fn slots(&self) -> usize {
         self.brick_cells.len()
     }
 
+    /// Number of bricks per axis (== `domain.cells()`).
+    pub fn grid(&self) -> u32 {
+        self.domain.cells()
+    }
+
+    /// Minimum corner of brick `(0, 0, 0)`.
+    pub fn grid_min(&self) -> Vec3 {
+        self.domain.origin()
+    }
+
+    /// World-space side of the whole grid.
+    pub fn side(&self) -> f64 {
+        self.domain.side()
+    }
+
+    /// World-space size of one top-level cell (7h).
+    pub fn brick_size(&self) -> f64 {
+        self.domain.brick_size()
+    }
+
     pub fn h(&self) -> f64 {
-        self.cell_size / BRICK_CELLS as f64
+        self.domain.h()
     }
 
     pub fn cell_coords(&self, cell: u32) -> (u32, u32, u32) {
-        let g = self.grid;
-        (cell % g, (cell / g) % g, cell / (g * g))
+        self.domain.coords(cell)
     }
 
     pub fn cell_origin(&self, cell: u32) -> Vec3 {
-        let (x, y, z) = self.cell_coords(cell);
-        self.grid_min + Vec3::new(x as f64, y as f64, z as f64) * self.cell_size
+        self.domain.brick_origin(cell)
     }
 
     pub fn brick_aabb(&self, cell: u32) -> Aabb {
-        let origin = self.cell_origin(cell);
-        Aabb::new(origin, origin + Vec3::splat(self.cell_size))
+        self.domain.brick_aabb(cell)
     }
 
     /// World-space pruning margin (`PRUNE_MARGIN_H` voxels).
@@ -158,9 +300,23 @@ impl BrickTree {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BrickmapError {
     UnsupportedGrid(u32),
+    InvalidDomain(&'static str),
+    /// The atlas cannot hold the bricks this build needs. Nothing is claimed
+    /// when this is returned, so the caller can free something and retry.
+    AtlasFull {
+        bricks: usize,
+        capacity: usize,
+    },
+    /// A full build assigns slots densely from zero. The pool was holding
+    /// other bricks, so it could not; nothing was claimed and the pool is
+    /// unchanged. Shared, sparse placement arrives with the clipmap.
+    AtlasNotFresh,
     EmptySceneBounds,
     InfiniteSceneBounds,
-    CapacityExceeded { candidates: usize, capacity: usize },
+    CapacityExceeded {
+        candidates: usize,
+        capacity: usize,
+    },
     Compile(CompileError),
 }
 
@@ -168,8 +324,22 @@ impl std::fmt::Display for BrickmapError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnsupportedGrid(grid) => {
-                write!(f, "brick grid must be {BRICK_GRID}, got {grid}")
+                write!(
+                    f,
+                    "brickmap cells must be {BRICK_GRID}, got {grid}; other grid sizes need the \
+                     generic tree that Phase 6 adds with the clipmap stack"
+                )
             }
+            Self::InvalidDomain(reason) => write!(f, "invalid brickmap domain: {reason}"),
+            Self::AtlasFull { bricks, capacity } => write!(
+                f,
+                "atlas is full: the build needs {bricks} brick slots, the atlas has {capacity}"
+            ),
+            Self::AtlasNotFresh => write!(
+                f,
+                "atlas pool could not provide a dense slot range: a full build assigns slots \
+                 from zero, so retire and reclaim every slot first"
+            ),
             Self::EmptySceneBounds => write!(f, "scene has empty bake bounds"),
             Self::InfiniteSceneBounds => write!(f, "scene has infinite bake bounds"),
             Self::CapacityExceeded {
@@ -223,35 +393,92 @@ pub struct BrickmapBuild {
 }
 
 /// Plan a brickmap and compile its per-brick pruned tapes.
+///
+/// The domain is fitted around the scene AABB with [`BRICK_GRID`]³ bricks, which
+/// is what every existing caller wants. Use [`build_brickmap_in_domain`] to plan
+/// a grid at a chosen origin and extent instead.
 pub fn build_brickmap(scene: &Node, grid: u32) -> Result<BrickmapBuild, BrickmapError> {
-    if grid != BRICK_GRID {
+    if grid != BRICK_GRID || !grid.is_power_of_two() {
         return Err(BrickmapError::UnsupportedGrid(grid));
     }
-    if grid == 0 || !grid.is_power_of_two() {
-        return Err(BrickmapError::UnsupportedGrid(grid));
-    }
+    let domain = BrickmapDomain::from_bounds(&scene.aabb(), grid)?;
+    build_brickmap_in_domain(scene, domain)
+}
 
-    let bounds = scene.aabb();
-    if bounds.is_empty() {
-        return Err(BrickmapError::EmptySceneBounds);
-    }
-    if !bounds.is_finite() {
-        return Err(BrickmapError::InfiniteSceneBounds);
-    }
-
-    let size = bounds.size();
-    let side = size.max_element() * 1.05;
-    if !(side.is_finite() && side > 0.0) {
-        return Err(BrickmapError::EmptySceneBounds);
-    }
-    let grid_min = bounds.center() - Vec3::splat(side * 0.5);
-    let cell_size = side / grid as f64;
-
-    let mut planner = Planner::new(grid_min, cell_size, grid);
+/// Plan a brickmap inside an explicit domain and compile its pruned tapes.
+///
+/// Bricks whose interval does not enclose zero stay empty, so a domain much
+/// larger than the geometry costs memory but no bake work.
+pub fn build_brickmap_in_domain(
+    scene: &Node,
+    domain: BrickmapDomain,
+) -> Result<BrickmapBuild, BrickmapError> {
+    let mut planner = Planner::new(domain);
     let root = planner.intern_scene(scene)?;
-    let mut cell_tapes = vec![EMPTY_SLOT; (grid as usize).pow(3)];
-    planner.descend(root, [0, 0, 0], grid, &mut cell_tapes)?;
-    planner.finish(scene, grid_min, side, cell_size, cell_tapes)
+    let mut cell_tapes = vec![EMPTY_SLOT; domain.capacity()];
+    planner.descend(root, [0, 0, 0], domain.cells(), &mut cell_tapes)?;
+    planner.finish(scene, domain, cell_tapes)
+}
+
+/// Build a brickmap together with the program that produced it.
+///
+/// Same result as [`build_brickmap_in_domain`], but the returned [`BrickProgram`]
+/// has every ancestor prune cached, so dirty-brick updates start warm.
+pub fn build_brickmap_with_program(
+    scene: &Node,
+    domain: BrickmapDomain,
+) -> Result<(BrickmapBuild, BrickProgram<'_>), BrickmapError> {
+    let mut program = BrickProgram::new(scene, domain)?;
+    let build = program.plan()?;
+    Ok((build, program))
+}
+
+/// [`build_brickmap_in_domain`] into an explicit atlas pool.
+///
+/// The pool gates capacity and records occupancy; the plan's slot indices stay
+/// dense from zero, which is what the GPU buffers are sized from. On
+/// [`BrickmapError::AtlasFull`] nothing is claimed, and on
+/// [`BrickmapError::AtlasNotFresh`] the claim is handed back.
+pub fn build_brickmap_in_atlas(
+    scene: &Node,
+    domain: BrickmapDomain,
+    atlas: &mut SlotAllocator,
+) -> Result<BrickmapBuild, BrickmapError> {
+    let build = build_brickmap_in_domain(scene, domain)?;
+    claim_slots(atlas, build.plan.slots())?;
+    Ok(build)
+}
+
+/// [`plan_bricks_in_atlas`]'s building counterpart without tape compilation.
+pub fn plan_bricks_in_atlas(
+    scene: &Node,
+    domain: BrickmapDomain,
+    atlas: &mut SlotAllocator,
+) -> Result<(BrickPlan, BrickTree, usize), BrickmapError> {
+    let (plan, tree, unique) = plan_bricks_in_domain(scene, domain)?;
+    claim_slots(atlas, plan.slots())?;
+    Ok((plan, tree, unique))
+}
+
+fn claim_slots(atlas: &mut SlotAllocator, bricks: usize) -> Result<(), BrickmapError> {
+    let capacity = atlas.capacity();
+    let slots = atlas
+        .allocate_many(bricks)
+        .map_err(|_| BrickmapError::AtlasFull { bricks, capacity })?;
+    // The plan's slots index GPU buffers, so they must be `0..bricks`. A pool
+    // holding other levels' bricks cannot provide that; hand the claim back
+    // rather than returning a plan the renderer would mis-address.
+    if slots
+        .iter()
+        .enumerate()
+        .any(|(index, slot)| *slot as usize != index)
+    {
+        for slot in slots {
+            let _ = atlas.free(slot);
+        }
+        return Err(BrickmapError::AtlasNotFresh);
+    }
+    Ok(())
 }
 
 impl Planner {
@@ -259,18 +486,14 @@ impl Planner {
     fn finish(
         self,
         scene: &Node,
-        grid_min: Vec3,
-        side: f64,
-        cell_size: f64,
+        domain: BrickmapDomain,
         cell_tapes: Vec<u32>,
     ) -> Result<BrickmapBuild, BrickmapError> {
-        let grid = self.grid;
-
         let candidate_count = cell_tapes
             .iter()
             .filter(|index| **index != EMPTY_SLOT)
             .count();
-        let capacity = (grid as usize).pow(3);
+        let capacity = domain.capacity();
         if candidate_count > capacity {
             return Err(BrickmapError::CapacityExceeded {
                 candidates: candidate_count,
@@ -294,10 +517,7 @@ impl Planner {
         let total_instructions: usize = self.tapes.iter().map(Tape::instruction_count).sum();
         let tape_budget_exceeded = total_instructions > MAX_TAPE_INSTRUCTIONS;
         let mut plan = BrickPlan {
-            grid,
-            grid_min,
-            side,
-            cell_size,
+            domain,
             cells,
             brick_cells,
             candidate_count,
@@ -332,23 +552,20 @@ pub fn plan_bricks_only(
     if grid != BRICK_GRID || !grid.is_power_of_two() {
         return Err(BrickmapError::UnsupportedGrid(grid));
     }
-    let bounds = scene.aabb();
-    if bounds.is_empty() {
-        return Err(BrickmapError::EmptySceneBounds);
-    }
-    if !bounds.is_finite() {
-        return Err(BrickmapError::InfiniteSceneBounds);
-    }
-    let size = bounds.size();
-    let side = size.max_element() * 1.05;
-    let grid_min = bounds.center() - Vec3::splat(side * 0.5);
-    let cell_size = side / grid as f64;
+    let domain = BrickmapDomain::from_bounds(&scene.aabb(), grid)?;
+    plan_bricks_in_domain(scene, domain)
+}
 
-    let mut planner = Planner::new(grid_min, cell_size, grid);
+/// [`plan_bricks_only`] inside an explicit domain.
+pub fn plan_bricks_in_domain(
+    scene: &Node,
+    domain: BrickmapDomain,
+) -> Result<(BrickPlan, BrickTree, usize), BrickmapError> {
+    let mut planner = Planner::new(domain);
     planner.compile_tapes = false;
     let root = planner.intern_scene(scene)?;
-    let mut cell_tapes = vec![EMPTY_SLOT; (grid as usize).pow(3)];
-    planner.descend(root, [0, 0, 0], grid, &mut cell_tapes)?;
+    let mut cell_tapes = vec![EMPTY_SLOT; domain.capacity()];
+    planner.descend(root, [0, 0, 0], domain.cells(), &mut cell_tapes)?;
 
     // Distinct pruned nodes are what would each need a tape.
     let mut pruned: Vec<u32> = cell_tapes
@@ -360,7 +577,7 @@ pub fn plan_bricks_only(
     pruned.dedup();
     let unique = pruned.len();
 
-    let build = planner.finish(scene, grid_min, side, cell_size, cell_tapes)?;
+    let build = planner.finish(scene, domain, cell_tapes)?;
     Ok((build.plan, build.tree, unique))
 }
 
@@ -372,13 +589,268 @@ pub fn plan_brickmap(scene: &Node, grid: u32) -> Result<(BrickPlan, BrickTree), 
     build_brickmap(scene, grid).map(|build| (build.plan, build.tree))
 }
 
+/// A scene lowered once, pruned per brick on demand.
+///
+/// [`plan_bricks_in_domain`] lowers the scene and then walks every cell, which is
+/// the right shape for a full build. A dirty-brick update wants the opposite:
+/// pay the lowering cost once, then compile only the bricks that changed. This
+/// keeps the lowered arena (and the leaf tapes interned with it) alive between
+/// calls, so a cell costs one prune plus one tape compile.
+///
+/// [`tapes`](Self::tapes) also reports the corpus built so far, which is what a
+/// renderer needs to upload.
+pub struct BrickProgram<'a> {
+    planner: Planner,
+    root: usize,
+    /// Pruned subtree per `(node, block)`, so an update reuses the ancestors a
+    /// full build already computed. Without it, every brick re-prunes the whole
+    /// scene at the top level: ~300 us instead of ~5 us.
+    cache: HashMap<(u64, u64), usize>,
+    _scene: &'a Node,
+}
+
+impl<'a> BrickProgram<'a> {
+    /// Lower `scene` for bricks in `domain`. This is the fixed cost of an
+    /// update, paid once.
+    pub fn new(scene: &'a Node, domain: BrickmapDomain) -> Result<Self, BrickmapError> {
+        let mut planner = Planner::new(domain);
+        let root = planner.intern_scene(scene)?;
+        Ok(Self {
+            planner,
+            root,
+            cache: HashMap::new(),
+            _scene: scene,
+        })
+    }
+
+    /// Plan every brick, leaving the cache warm for later updates.
+    ///
+    /// [`plan_bricks_in_domain`] does the same work with a planner it then drops,
+    /// so the first dirty update has to re-derive every ancestor prune. Keeping
+    /// the program around means a subsequent update costs its own bricks and
+    /// nothing else.
+    pub fn plan(&mut self) -> Result<BrickmapBuild, BrickmapError> {
+        let domain = self.planner.grid_domain;
+        let mut cell_tapes = vec![EMPTY_SLOT; domain.capacity()];
+        self.descend(self.root, [0, 0, 0], domain.cells(), &mut cell_tapes)?;
+        self.assemble(domain, cell_tapes)
+    }
+
+    /// Assemble a build from a per-cell tape table, borrowing the corpus so the
+    /// program stays usable.
+    fn assemble(
+        &mut self,
+        domain: BrickmapDomain,
+        cell_tapes: Vec<u32>,
+    ) -> Result<BrickmapBuild, BrickmapError> {
+        let candidate_count = cell_tapes
+            .iter()
+            .filter(|index| **index != EMPTY_SLOT)
+            .count();
+        let capacity = domain.capacity();
+        if candidate_count > capacity {
+            return Err(BrickmapError::CapacityExceeded {
+                candidates: candidate_count,
+                capacity,
+            });
+        }
+
+        let mut cells = vec![EMPTY_SLOT; capacity];
+        let mut brick_cells = Vec::with_capacity(candidate_count);
+        let mut brick_tapes = Vec::with_capacity(candidate_count);
+        for (cell, tape_index) in cell_tapes.iter().enumerate() {
+            if *tape_index == EMPTY_SLOT {
+                continue;
+            }
+            let slot = brick_cells.len() as u32;
+            cells[cell] = slot;
+            brick_cells.push(cell as u32);
+            brick_tapes.push(*tape_index);
+        }
+
+        let total_instructions: usize =
+            self.planner.tapes.iter().map(Tape::instruction_count).sum();
+        let tape_budget_exceeded = total_instructions > MAX_TAPE_INSTRUCTIONS;
+        let mut plan = BrickPlan {
+            domain,
+            cells,
+            brick_cells,
+            candidate_count,
+            tape_budget_exceeded,
+        };
+        let mut tapes = DeduplicatedPrunedTapes {
+            tapes: self.planner.tapes.clone(),
+            brick_tapes,
+            total_instructions,
+        };
+        if tape_budget_exceeded {
+            let global = compile(self._scene)?;
+            plan.tape_budget_exceeded = true;
+            tapes.total_instructions = global.instruction_count();
+            tapes.tapes = vec![global];
+            tapes.brick_tapes = vec![0; plan.slots()];
+        }
+        let tree = build_tree(&plan);
+        Ok(BrickmapBuild { plan, tree, tapes })
+    }
+
+    /// The domain the bricks are planned in.
+    pub fn domain(&self) -> BrickmapDomain {
+        self.planner.grid_domain
+    }
+
+    /// Compile the pruned tape for one brick.
+    ///
+    /// The tape is value-exact over the brick plus [`PRUNE_MARGIN_H`] voxels,
+    /// the same window [`plan_bricks_in_domain`] gives every brick.
+    ///
+    /// This follows the octant path from the root, pruning one level at a time,
+    /// rather than pruning the full tree at brick size. That is the difference
+    /// between a few microseconds and a few hundred: pruning the whole tree per
+    /// brick re-evaluates intervals for every edit.
+    pub fn prune_cell(&mut self, cell: u32) -> Result<Tape, CompileError> {
+        let index = self.prune_path(cell)?;
+        let tape = self.planner.tape_of(index)?;
+        Ok(self.planner.tapes[tape].clone())
+    }
+
+    /// `Planner::descend`, but every prune goes through the cache.
+    fn descend(
+        &mut self,
+        index: usize,
+        min: [u32; 3],
+        size: u32,
+        cell_tapes: &mut [u32],
+    ) -> Result<(), CompileError> {
+        let margin = self.planner.grid_domain.h() * PRUNE_MARGIN_H;
+        if size == 1 {
+            let domain = self.planner.block_aabb(min, 1).expand(margin);
+            let pruned = self.prune_block(index, min, 1, &domain)?;
+            let tape = self.planner.tape_of(pruned)?;
+            let linear = self.planner.linear(min);
+            cell_tapes[linear] = tape as u32;
+            return Ok(());
+        }
+
+        let half = size / 2;
+        for dz in 0..2 {
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let child = [min[0] + dx * half, min[1] + dy * half, min[2] + dz * half];
+                    let block = self.planner.block_aabb(child, half);
+                    if !self.planner.interval(index, &block)?.contains_zero() {
+                        continue;
+                    }
+                    let domain = block.expand(margin);
+                    let pruned = self.prune_block(index, child, half, &domain)?;
+                    self.descend(pruned, child, half, cell_tapes)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Prune one block, reusing a previous answer for the same `(node, block)`.
+    fn prune_block(
+        &mut self,
+        index: usize,
+        min: [u32; 3],
+        size: u32,
+        domain: &Aabb,
+    ) -> Result<usize, CompileError> {
+        let key = (index as u64, block_key(size, min));
+        if let Some(&pruned) = self.cache.get(&key) {
+            return Ok(pruned);
+        }
+        let pruned = self.planner.prune(index, domain)?;
+        self.cache.insert(key, pruned);
+        Ok(pruned)
+    }
+
+    /// Walk the octant path for `cell`, pruning as it descends, and return the
+    /// pruned node for that brick.
+    fn prune_path(&mut self, cell: u32) -> Result<usize, CompileError> {
+        let (x, y, z) = self.planner.grid_domain.coords(cell);
+        let margin = self.planner.grid_domain.h() * PRUNE_MARGIN_H;
+        let mut index = self.root;
+        let mut min = [0u32; 3];
+        let mut size = self.planner.grid_domain.cells();
+
+        while size > 1 {
+            let half = size / 2;
+            let child = [
+                if x >= min[0] + half {
+                    min[0] + half
+                } else {
+                    min[0]
+                },
+                if y >= min[1] + half {
+                    min[1] + half
+                } else {
+                    min[1]
+                },
+                if z >= min[2] + half {
+                    min[2] + half
+                } else {
+                    min[2]
+                },
+            ];
+            let domain = self.planner.block_aabb(child, half).expand(margin);
+            let key = (index as u64, block_key(size, child));
+            index = match self.cache.get(&key) {
+                Some(&pruned) => pruned,
+                None => {
+                    let pruned = self.planner.prune(index, &domain)?;
+                    self.cache.insert(key, pruned);
+                    pruned
+                }
+            };
+            min = child;
+            size = half;
+        }
+
+        let domain = self.planner.block_aabb(min, 1).expand(margin);
+        self.prune_block(index, min, 1, &domain)
+    }
+
+    /// Number of cached pruned subtrees.
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    /// The deduplicated tapes compiled so far.
+    pub fn tapes(&self) -> &[Tape] {
+        &self.planner.tapes
+    }
+
+    /// Tape indices for `cells`, in the same order, deduplicated against the
+    /// corpus built so far.
+    pub fn prune_cells(&mut self, cells: &[u32]) -> Result<Vec<u32>, CompileError> {
+        let mut indices = Vec::with_capacity(cells.len());
+        for &cell in cells {
+            let pruned = self.prune_path(cell)?;
+            indices.push(self.planner.tape_of(pruned)? as u32);
+        }
+        Ok(indices)
+    }
+}
+
+/// Pack a block's level and coordinates into a cache key.
+fn block_key(level: u32, min: [u32; 3]) -> u64 {
+    u64::from(level) << 48 | u64::from(min[0]) << 32 | u64::from(min[1]) << 16 | u64::from(min[2])
+}
+
 /// Rewrite `scene` into a value-exact form over `domain`.
 ///
 /// The returned node evaluates to exactly the same distance as the input for
 /// every point in `domain`. Equivalently: every `min`/`max` operand that was
 /// removed could never have been selected in that box.
 pub fn prune_value_exact(scene: &Node, domain: Aabb) -> Result<Node, CompileError> {
-    let mut planner = Planner::new(Vec3::ZERO, 1.0, 1);
+    // This path only interns and prunes; it never descends into a grid, so the
+    // domain is a placeholder that only has to be valid.
+    let grid_domain = BrickmapDomain::new(Vec3::ZERO, BRICK_GRID, 1.0)
+        .expect("a unit brick grid is always a valid domain");
+    let mut planner = Planner::new(grid_domain);
     let root = planner.intern_scene(scene)?;
     let idx = planner.prune(root, &domain)?;
     Ok(planner.to_node(idx))
@@ -449,13 +921,13 @@ struct Planner {
     /// When false, `tape_of` records the node index instead of compiling a tape.
     /// Used by [`plan_bricks_only`] to measure the descent on its own.
     compile_tapes: bool,
-    grid_min: Vec3,
-    cell_size: f64,
-    grid: u32,
+    /// Where the brick grid lives. Distinct from `domain`, which is the pruning
+    /// box of the subtree currently being interned.
+    grid_domain: BrickmapDomain,
 }
 
 impl Planner {
-    fn new(grid_min: Vec3, cell_size: f64, grid: u32) -> Self {
+    fn new(grid_domain: BrickmapDomain) -> Self {
         Self {
             nodes: Vec::new(),
             keys: HashMap::new(),
@@ -467,9 +939,7 @@ impl Planner {
             domain: None,
             regs: Vec::new(),
             compile_tapes: true,
-            grid_min,
-            cell_size,
-            grid,
+            grid_domain,
         }
     }
 
@@ -848,7 +1318,7 @@ impl Planner {
         size: u32,
         cell_tapes: &mut [u32],
     ) -> Result<(), CompileError> {
-        let margin = self.cell_size / BRICK_CELLS as f64 * PRUNE_MARGIN_H;
+        let margin = self.grid_domain.brick_size() / f64::from(BRICK_CELLS) * PRUNE_MARGIN_H;
         if size == 1 {
             let domain = self.block_aabb(min, 1).expand(margin);
             let pruned = self.prune(index, &domain)?;
@@ -880,21 +1350,24 @@ impl Planner {
     }
 
     fn linear(&self, min: [u32; 3]) -> usize {
-        let grid = self.grid as usize;
-        min[0] as usize + grid * (min[1] as usize + grid * min[2] as usize)
+        self.grid_domain.index(min[0], min[1], min[2]) as usize
     }
 
     fn block_aabb(&self, min: [u32; 3], size: u32) -> Aabb {
-        let origin =
-            self.grid_min + Vec3::new(min[0] as f64, min[1] as f64, min[2] as f64) * self.cell_size;
-        Aabb::new(origin, origin + Vec3::splat(size as f64 * self.cell_size))
+        let origin = self.grid_domain.origin()
+            + Vec3::new(min[0] as f64, min[1] as f64, min[2] as f64)
+                * self.grid_domain.brick_size();
+        Aabb::new(
+            origin,
+            origin + Vec3::splat(size as f64 * self.grid_domain.brick_size()),
+        )
     }
 }
 
 /// Build the fixed tree from a plan. Full brick AABBs are used for internal
 /// nodes; tight leaf AABBs are added by the GPU bake metadata.
 pub fn build_tree(plan: &BrickPlan) -> BrickTree {
-    let g = plan.grid as usize;
+    let g = plan.grid() as usize;
     let mut nodes = vec![
         BrickTreeNode {
             aabb: Aabb::empty(),

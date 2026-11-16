@@ -74,6 +74,16 @@ impl Aabb {
         }
     }
 
+    /// Overlap test. Empty boxes never intersect anything.
+    pub fn intersects(&self, other: &Self) -> bool {
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+            && self.min.z <= other.max.z
+            && self.max.z >= other.min.z
+    }
+
     pub fn contains(&self, p: Vec3) -> bool {
         p.x >= self.min.x
             && p.y >= self.min.y
