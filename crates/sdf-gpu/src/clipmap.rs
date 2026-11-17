@@ -211,6 +211,9 @@ pub struct ClipmapRenderer {
     edit_opk: Vec<u32>,
     /// Offset of the per-edit tape info in `_info` (the full build's slot count).
     info_slots: usize,
+    /// Forward focus bias as a fraction of level 0's extent. `0` centres the
+    /// stack on the eye.
+    focus_bias: f64,
     /// Set for a renderer built by [`Self::new_streaming`].
     stream: Option<ClipmapStream>,
     /// Edit list/index kept for the streaming planner.
@@ -690,6 +693,7 @@ impl ClipmapRenderer {
             info_slots: bake.slots,
             stream: None,
             stream_edits: None,
+            focus_bias: 0.0,
             plan,
             atlas_side: atlas_width,
             width: config.width,
@@ -724,6 +728,14 @@ impl ClipmapRenderer {
         Ok(renderer)
     }
 
+    /// Shift the stream's focus forward by a fraction of level 0's extent.
+    ///
+    /// This is the experiment knob for spending more fine-level coverage in the
+    /// gaze direction. Keep it small: rotating the camera moves the focus too.
+    pub fn set_focus_bias(&mut self, bias: f64) {
+        self.focus_bias = bias.clamp(0.0, 0.75);
+    }
+
     pub fn stream(&self) -> Option<&ClipmapStream> {
         self.stream.as_ref()
     }
@@ -754,7 +766,7 @@ impl ClipmapRenderer {
     pub fn stream_step(
         &mut self,
         scene: &Node,
-        focus: Vec3,
+        eye: Vec3,
         forward: Vec3,
         fov_y: f64,
         max_bricks: usize,
@@ -762,6 +774,14 @@ impl ClipmapRenderer {
         if self.stream.is_none() {
             return Err("clipmap renderer is not streaming".to_string());
         }
+        let forward = forward.normalize_or_zero();
+        let base_extent = self
+            .plan
+            .clipmap
+            .level(0)
+            .map(|level| level.extent())
+            .unwrap_or(sdf_core::clipmap::DEFAULT_BASE_EXTENT);
+        let focus = eye + forward * (self.focus_bias * base_extent);
         let recenter_started = Instant::now();
         let skipped_before = self.stream.as_ref().expect("checked above").stats().skipped;
         let started = self
@@ -809,12 +829,7 @@ impl ClipmapRenderer {
                     scene,
                     list,
                     index,
-                    StreamView::new(
-                        focus,
-                        forward,
-                        fov_y,
-                        self.width as f64 / self.height as f64,
-                    ),
+                    StreamView::new(eye, forward, fov_y, self.width as f64 / self.height as f64),
                     chunk,
                 )
                 .map_err(|error| format!("clipmap edge plan: {error}"))?;

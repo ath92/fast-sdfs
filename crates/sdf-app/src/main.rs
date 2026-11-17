@@ -333,6 +333,8 @@ struct State {
     stream_budget: usize,
     /// Metres per second for WASD flight; `None` scales with orbit distance.
     fly_speed: Option<f64>,
+    /// Forward focus bias as a fraction of the world's level-0 extent.
+    focus_bias: f64,
     /// Entering-band cap for the streaming update.
     stream_max_edge: usize,
     /// Last skipped-recenter count seen, for the "fast flight" status.
@@ -521,6 +523,12 @@ impl State {
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|speed| *speed > 0.0);
+        let focus_bias = std::env::var("SDF_FOCUS_BIAS")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|bias| *bias >= 0.0)
+            .unwrap_or(0.0)
+            .clamp(0.0, 0.75);
         let stream_max_edge = std::env::var("SDF_STREAM_MAX_EDGE")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -559,6 +567,7 @@ impl State {
             clipmap_streaming,
             stream_budget,
             fly_speed,
+            focus_bias,
             stream_max_edge,
             last_stream_skipped: 0,
             still_frames: 0,
@@ -822,6 +831,13 @@ impl State {
         let (width, height) = self.output.dims();
         let domain = self.world_crop_domain();
         self.world_domain = domain;
+        let eye = self.camera.eye();
+        let forward = (self.camera.target - eye).normalize_or_zero();
+        let clipmap_focus = if self.scene_id == SceneId::LargeWorld && self.focus_bias > 0.0 {
+            eye + forward * (self.focus_bias * sdf_core::clipmap::DEFAULT_BASE_EXTENT)
+        } else {
+            eye
+        };
         match Renderer::create(
             &self.device,
             &self.queue,
@@ -834,12 +850,13 @@ impl State {
                 dense_grid: self.dense_grid,
                 brickmap_mode: self.brickmap_mode,
                 brickmap_domain: domain,
-                clipmap_focus: self.camera.eye(),
+                clipmap_focus,
                 clipmap_streaming: self.clipmap_streaming,
             },
         ) {
             Ok(mut renderer) => {
                 renderer.set_stream_max_edge(self.stream_max_edge);
+                renderer.set_focus_bias(self.focus_bias);
                 self.last_stream_skipped = 0;
                 if let Some(old) = self.texture_id.take() {
                     self.retired_textures.push(old);
@@ -1326,8 +1343,12 @@ impl State {
                         .and_then(|renderer| renderer.clipmap_stream_stats())
                     {
                         ui.monospace(format!(
-                            "stream  {} recenters · {} baked · {} retired · {pending} pending · {} skipped",
-                            stream.updates, stream.baked, stream.retired, stream.skipped
+                            "stream  {} recenters · {} baked · {} retired · {pending} pending · {} skipped · bias {:.2}",
+                            stream.updates,
+                            stream.baked,
+                            stream.retired,
+                            stream.skipped,
+                            self.focus_bias
                         ));
                     } else {
                         ui.monospace(

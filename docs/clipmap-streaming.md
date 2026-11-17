@@ -120,8 +120,16 @@ SDF_SCENE=large_world cargo run --release -p sdf-app
 #   SDF_FLY_SPEED=8 sets metres per second (Shift = 4x)
 #   SDF_STREAM_BUDGET=8192 sets the per-frame brick budget
 #   SDF_STREAM_MAX_EDGE=60000 sets the entering-band cap
+#   SDF_FOCUS_BIAS=0.25 shifts the stack forward by 25% of level 0 (4 m)
 #   B = full rebuild at the current camera
 ```
+
+**Forward focus bias.** `SDF_FOCUS_BIAS` is a fraction of level 0's extent
+(16 m for the world): `0.25` puts the fine cubes 4 m ahead of the eye. The
+initial build and every streaming step use the same biased focus. Keep it small:
+rotating the camera rotates the bias direction, so a large value can trigger
+several metres of recenter churn. The HUD prints the current bias. `0` is the
+default and restores eye-centred placement.
 
 A headless autopilot drives the same update path:
 

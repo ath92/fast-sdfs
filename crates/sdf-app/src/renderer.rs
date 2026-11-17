@@ -275,6 +275,13 @@ impl Renderer {
         }
     }
 
+    /// Forward focus bias for the streaming clipmap, as a fraction of level 0.
+    pub fn set_focus_bias(&mut self, bias: f64) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_focus_bias(bias);
+        }
+    }
+
     /// Change the live stream's entering-band cap.
     pub fn set_stream_max_edge(&mut self, max_edge: usize) {
         if let Kind::Clipmap(renderer) = &mut self.kind {

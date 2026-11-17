@@ -814,6 +814,8 @@ gate in `scripts/review.sh` and `ci/metal_verify.sh`.
 - Edge-band dirty detection and budgeted bake.
 - Reuse/remap existing bricks; retire old slots.
 - Frustum-aware update priority; optional forward focus bias.
+  - **Status:** frustum-aware priority is in; `SDF_FOCUS_BIAS` drives forward
+    bias through the viewer and the initial stream build.
 - **Done:** a scripted 60 fps camera flythrough shows no holes or frame spikes above p95 budget.
 
 **Status (2026-11-16): implemented on `feature/clipmap-streaming`.** A recenter
