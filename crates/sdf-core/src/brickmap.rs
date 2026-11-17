@@ -619,10 +619,23 @@ pub struct CellPlanner {
     planner: Planner,
     root: usize,
     domain: BrickmapDomain,
-    /// Pruned subtree per `(node, block)`, so adjacent edge cells share their
-    /// ancestors instead of re-pruning the whole scene per cell.
-    cache: HashMap<(u64, u64), usize>,
+    /// World bounds of the lowered scene, for an empty-level early-out.
+    scene_bounds: Aabb,
+    /// Pruned subtree per `(node, block)`, keyed in **world** brick units so an
+    /// entry survives the window shift that a recenter applies. Window-local
+    /// keys would be invalidated by every 0.25 m move even though the world
+    /// block and its prune are unchanged.
+    cache: HashMap<WorldBlockKey, usize>,
 }
+
+/// World-space identity of a pruned block: `(node, block size in cells,
+/// brick size bits, min corner in brick units)`.
+///
+/// A clipmap level's origin is snapped to whole bricks, so the same world block
+/// has the same key in every window; only its window-local cell index changes.
+/// The brick size is part of the key because one planner can serve several
+/// levels (different brick sizes) in a full build.
+type WorldBlockKey = (usize, u32, u64, [i64; 3]);
 
 impl CellPlanner {
     pub fn new(scene: &Node, domain: BrickmapDomain) -> Result<Self, BrickmapError> {
@@ -635,12 +648,76 @@ impl CellPlanner {
             planner,
             root,
             domain,
+            scene_bounds: scene.aabb(),
             cache: HashMap::new(),
         })
     }
 
+    /// Move this planner to a new window without re-lowering the scene.
+    ///
+    /// The interned CSG arena is independent of the grid origin; only the
+    /// block coordinates change. The prune cache is world-keyed, so it stays
+    /// valid across the move. This is what makes a recenter cost one box
+    /// descent instead of a full `CellPlanner::new` (4.2 ms on the 2 km world).
+    pub fn reseat(&mut self, domain: BrickmapDomain) -> Result<(), BrickmapError> {
+        if domain.cells() != BRICK_GRID {
+            return Err(BrickmapError::UnsupportedGrid(domain.cells()));
+        }
+        if self.domain == domain {
+            return Ok(());
+        }
+        self.planner.grid_domain = domain;
+        self.domain = domain;
+        // The interval memo is keyed by node and invalidated by its own domain
+        // check, so it needs no reset here.
+        if self.cache.len() > 1 << 20 {
+            // A long flight can visit far more world blocks than a static build.
+            // Drop the oldest-by-insertion entries wholesale rather than grow
+            // without bound; the arena itself deduplicates pruned structures.
+            self.cache.clear();
+        }
+        Ok(())
+    }
+
     pub fn domain(&self) -> BrickmapDomain {
         self.domain
+    }
+
+    /// Plan every occupied brick of the current window, without building the
+    /// fixed `BrickTree` or the deduplicated-tape table that only the
+    /// single-cascade renderer consumes.
+    ///
+    /// This is the clipmap's full-build path: one interned scene serves every
+    /// level (each level only re-seats the grid), and the box descent prunes
+    /// empty blocks exactly as the incremental path does.
+    pub fn plan_all(&mut self) -> Result<BrickPlan, BrickmapError> {
+        let capacity = self.domain.capacity();
+        if !self.scene_bounds.intersects(&self.domain.aabb()) {
+            return Ok(BrickPlan {
+                domain: self.domain,
+                cells: vec![EMPTY_SLOT; capacity],
+                brick_cells: Vec::new(),
+                candidate_count: 0,
+                tape_budget_exceeded: false,
+            });
+        }
+        let high = self.domain.cells() - 1;
+        let occupied = self.occupied_in_box([0, 0, 0], [high, high, high])?;
+        let mut cells = vec![EMPTY_SLOT; capacity];
+        let mut brick_cells = Vec::with_capacity(occupied.len());
+        for cell in occupied {
+            let slot = brick_cells.len() as u32;
+            cells[cell as usize] = slot;
+            brick_cells.push(cell);
+        }
+        let candidate_count = brick_cells.len();
+        Ok(BrickPlan {
+            domain: self.domain,
+            cells,
+            brick_cells,
+            candidate_count,
+            tape_budget_exceeded: false,
+        })
     }
 
     /// Which of `cells` contain a surface, in the same order.
@@ -674,6 +751,101 @@ impl CellPlanner {
             &mut out,
         )?;
         Ok(out)
+    }
+
+    /// Every occupied cell in the inclusive cell box `[min, max]`, found by
+    /// descending the scene octree over the box instead of querying each cell.
+    ///
+    /// This is the band-shaped counterpart to [`Self::occupied`]. A clipmap
+    /// window shift enters through one to three thin slabs; a hierarchical
+    /// descent prunes an empty part of a slab with one interval test, while the
+    /// per-cell path has to visit every cell in it. The returned cell indices
+    /// are in the planner's current window coordinates.
+    pub fn occupied_in_box(
+        &mut self,
+        min: [u32; 3],
+        max: [u32; 3],
+    ) -> Result<Vec<u32>, BrickmapError> {
+        if min.iter().zip(max.iter()).any(|(lo, hi)| lo > hi) {
+            return Err(BrickmapError::InvalidDomain("empty cell box"));
+        }
+        if min
+            .iter()
+            .chain(max.iter())
+            .any(|value| *value >= self.domain.cells())
+        {
+            return Err(BrickmapError::InvalidDomain(
+                "cell box is outside the domain",
+            ));
+        }
+        let mut out = Vec::new();
+        self.descend_box(
+            self.root,
+            [0, 0, 0],
+            self.domain.cells(),
+            min,
+            max,
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn descend_box(
+        &mut self,
+        index: usize,
+        block_min: [u32; 3],
+        size: u32,
+        target_min: [u32; 3],
+        target_max: [u32; 3],
+        out: &mut Vec<u32>,
+    ) -> Result<(), BrickmapError> {
+        for axis in 0..3 {
+            if block_min[axis] > target_max[axis] || block_min[axis] + size <= target_min[axis] {
+                return Ok(());
+            }
+        }
+        if size == 1 {
+            out.push(self.domain.index(block_min[0], block_min[1], block_min[2]));
+            return Ok(());
+        }
+
+        let margin = self.domain.h() * PRUNE_MARGIN_H;
+        let h = self.domain.h();
+        let brick_size = self.domain.brick_size();
+        let half = size / 2;
+        for dz in 0..2 {
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let child = [
+                        block_min[0] + dx * half,
+                        block_min[1] + dy * half,
+                        block_min[2] + dz * half,
+                    ];
+                    if (0..3).any(|axis| {
+                        child[axis] > target_max[axis] || child[axis] + half <= target_min[axis]
+                    }) {
+                        continue;
+                    }
+                    let block = self.planner.block_aabb(child, half);
+                    let interval = self.planner.interval(index, &block)?;
+                    if !interval_touches_zero(&interval, h) {
+                        continue;
+                    }
+                    let key = world_block_key(index, half, &block, brick_size);
+                    let pruned = match self.cache.get(&key) {
+                        Some(&pruned) => pruned,
+                        None => {
+                            let pruned = self.planner.prune(index, &block.expand(margin))?;
+                            self.cache.insert(key, pruned);
+                            pruned
+                        }
+                    };
+                    self.descend_box(pruned, child, half, target_min, target_max, out)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `Planner::descend` restricted to the blocks that contain a target cell.
@@ -724,7 +896,7 @@ impl CellPlanner {
                     if !interval_touches_zero(&interval, h) {
                         continue;
                     }
-                    let key = (index as u64, block_key(half, child));
+                    let key = world_block_key(index, half, &block, self.domain.brick_size());
                     let pruned = match self.cache.get(&key) {
                         Some(&pruned) => pruned,
                         None => {
@@ -999,6 +1171,25 @@ impl<'a> BrickProgram<'a> {
 /// Pack a block's level and coordinates into a cache key.
 fn block_key(level: u32, min: [u32; 3]) -> u64 {
     u64::from(level) << 48 | u64::from(min[0]) << 32 | u64::from(min[1]) << 16 | u64::from(min[2])
+}
+
+/// World-space key for a pruned block: the node, the block size in cells, and
+/// the block minimum in brick units.
+///
+/// Clipmap origins are snapped to whole bricks, so a world block has the same
+/// key before and after a recenter even though its window-local coordinates
+/// change. `block.min / brick_size` is an exact integer for a snapped origin.
+fn world_block_key(node: usize, size: u32, block: &Aabb, brick_size: f64) -> WorldBlockKey {
+    (
+        node,
+        size,
+        brick_size.to_bits(),
+        [
+            (block.min.x / brick_size).round() as i64,
+            (block.min.y / brick_size).round() as i64,
+            (block.min.z / brick_size).round() as i64,
+        ],
+    )
 }
 
 /// Rewrite `scene` into a value-exact form over `domain`.

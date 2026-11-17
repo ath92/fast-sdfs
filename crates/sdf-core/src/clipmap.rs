@@ -25,7 +25,7 @@
 
 use crate::atlas::slots_for_atlas_side;
 use crate::brickmap::{
-    BRICK_GRID, BrickPlan, BrickmapDomain, BrickmapError, EMPTY_SLOT, plan_bricks_in_domain,
+    BRICK_GRID, BrickPlan, BrickmapDomain, BrickmapError, CellPlanner, EMPTY_SLOT,
 };
 use crate::math::{Aabb, Vec3};
 use crate::scene::Node;
@@ -598,9 +598,19 @@ impl ClipmapPlan {
         let mut slot_base = Vec::with_capacity(clipmap.levels.len());
         let mut total = 0usize;
 
+        // One interned scene serves every level. Re-lowering per level used to
+        // cost 4.2 ms each and the old `plan_bricks_in_domain` also built a
+        // `BrickTree` and a deduplicated-tape table this renderer never uses.
+        let first = clipmap
+            .level(0)
+            .ok_or(ClipmapError::InvalidConfig("clipmap has no level 0"))?
+            .domain()?;
+        let mut planner = CellPlanner::new(scene, first)?;
+
         for (index, level) in clipmap.levels.iter().enumerate() {
             let domain = level.domain()?;
-            let (plan, _tree, _unique) = plan_bricks_in_domain(scene, domain)?;
+            planner.reseat(domain)?;
+            let plan = planner.plan_all()?;
             let plan = if clipmap.config.coverage == Coverage::Ring && index > 0 {
                 let inner = clipmap.levels[index - 1].aabb();
                 restrict_to_shell(plan, &inner)

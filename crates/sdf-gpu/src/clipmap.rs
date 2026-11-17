@@ -30,6 +30,8 @@ use crate::{DebugView, GpuFrame, create_gbuffer_texture, create_texture};
 
 const ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
+/// Bricks per axis in one occupancy-summary cell.
+const OCCUPANCY_BLOCK: usize = 4;
 const TRACE_WORKGROUP: (u32, u32) = (8, 8);
 /// Bricks a streaming bake submits in one dispatch. The job buffer is sized for
 /// this; larger frames split at a level boundary.
@@ -203,6 +205,8 @@ pub struct ClipmapRenderer {
     atlas: wgpu::Texture,
     atlas_staging: wgpu::Buffer,
     _maps: wgpu::Texture,
+    /// 4³-block occupancy summary per level, used by the tracer's DDA.
+    occupancy: wgpu::Texture,
     counters_texture: wgpu::Texture,
     output_texture: wgpu::Texture,
     output_view: wgpu::TextureView,
@@ -311,6 +315,7 @@ impl ClipmapRenderer {
                 storage_texture_entry_2d(6, wgpu::TextureFormat::Rgba32Float),
                 storage_texture_entry_2d(7, wgpu::TextureFormat::Rgba32Float),
                 storage_texture_entry_2d(8, wgpu::TextureFormat::Rgba32Uint),
+                sampled_texture_entry_3d_uint(9),
             ],
         });
         let bake_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -365,6 +370,7 @@ impl ClipmapRenderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
 
         // One pointer grid per level, stacked along z. Cell -> global slot.
         let grid = plan.clipmap.level(0).expect("level 0").grid();
@@ -411,6 +417,49 @@ impl ClipmapRenderer {
                 width: grid,
                 height: grid,
                 depth_or_array_layers: grid * level_count,
+            },
+        );
+
+        // A 16³ occupancy summary per level: one word per 4³ block of bricks,
+        // set when any cell in the block is occupied. The DDA uses it to skip an
+        // empty 4³ block (up to 64 pointer-grid loads) with one texture load.
+        let blocks = grid / OCCUPANCY_BLOCK as u32;
+        let mut occupancy_words =
+            Vec::with_capacity((blocks * blocks * blocks * level_count) as usize);
+        for level_plan in &plan.levels {
+            occupancy_words.extend(occupancy_of(&level_plan.cells, grid as usize));
+        }
+        let occupancy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sdf-clipmap-occupancy"),
+            size: wgpu::Extent3d {
+                width: blocks,
+                height: blocks,
+                depth_or_array_layers: blocks * level_count,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &occupancy,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&occupancy_words),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(blocks * 4),
+                rows_per_image: Some(blocks),
+            },
+            wgpu::Extent3d {
+                width: blocks,
+                height: blocks,
+                depth_or_array_layers: blocks * level_count,
             },
         );
 
@@ -597,7 +646,7 @@ impl ClipmapRenderer {
         });
         let counters_view = counters_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let maps_view = maps.create_view(&wgpu::TextureViewDescriptor::default());
-        let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+        let occupancy_view = occupancy.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let normal_view = normal_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let trace_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -639,6 +688,10 @@ impl ClipmapRenderer {
                 wgpu::BindGroupEntry {
                     binding: 8,
                     resource: wgpu::BindingResource::TextureView(&counters_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&occupancy_view),
                 },
             ],
         });
@@ -688,6 +741,7 @@ impl ClipmapRenderer {
             atlas,
             atlas_staging,
             _maps: maps,
+            occupancy,
             counters_texture,
             output_texture,
             output_view,
@@ -830,7 +884,10 @@ impl ClipmapRenderer {
             .ok_or_else(|| "streaming renderer has no edit list".to_string())?;
         let mut remaining = max_bricks;
         while remaining > 0 && Instant::now() < deadline {
-            let chunk = remaining.min(512);
+            // `plan_pending` splits its own boxes to the budget, so a 4k-cell
+            // chunk keeps a whole entering slab together instead of scattering
+            // it over 512-cell pieces.
+            let chunk = remaining.min(4096);
             let before = self
                 .stream
                 .as_ref()
@@ -996,6 +1053,8 @@ impl ClipmapRenderer {
 
                 // One submit per chunk: the job/ref buffers are reused by the
                 // next chunk, so the writes and this dispatch must be ordered.
+                // Only the dirty 8³ brick regions are copied into the atlas;
+                // a full 128 MiB blit costs ~1.5× more per update.
                 let mut encoder =
                     self.device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1011,41 +1070,41 @@ impl ClipmapRenderer {
                     let count = chunk.len() as u32;
                     pass.dispatch_workgroups(count.min(65535), count.div_ceil(65535), 1);
                 }
+                let per_axis = self.atlas_side / 8;
+                let side = self.atlas_side;
+                for job in chunk {
+                    let x = (job.slot % per_axis) * 8;
+                    let y = ((job.slot / per_axis) % per_axis) * 8;
+                    let z = (job.slot / (per_axis * per_axis)) * 8;
+                    encoder.copy_buffer_to_texture(
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &self.atlas_staging,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: u64::from(x)
+                                    + u64::from(side)
+                                        * (u64::from(y) + u64::from(side) * u64::from(z)),
+                                bytes_per_row: Some(side),
+                                rows_per_image: Some(side),
+                            },
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.atlas,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x, y, z },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: 8,
+                            height: 8,
+                            depth_or_array_layers: 8,
+                        },
+                    );
+                }
 
                 self.queue.submit(Some(encoder.finish()));
             }
         }
 
-        // One full staging→atlas copy per update. The earlier per-brick 8³
-        // copies were thousands of commands per frame; a 128 MiB blit is far
-        // cheaper than the driver overhead and keeps all reused bricks intact.
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("sdf-clipmap-stream-atlas"),
-            });
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.atlas_staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.atlas_side),
-                    rows_per_image: Some(self.atlas_side),
-                },
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.atlas,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: self.atlas_side,
-                height: self.atlas_side,
-                depth_or_array_layers: self.atlas_side,
-            },
-        );
-        self.queue.submit(Some(encoder.finish()));
         self.stats.bake_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
@@ -1093,6 +1152,32 @@ impl ClipmapRenderer {
                         width: grid,
                         height: grid,
                         depth_or_array_layers: grid,
+                    },
+                );
+                // Refresh this level's 4³-block occupancy summary too.
+                let blocks = grid / OCCUPANCY_BLOCK as u32;
+                let words = occupancy_of(cells, grid as usize);
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.occupancy,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: level * blocks,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    bytemuck::cast_slice(&words),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(blocks * 4),
+                        rows_per_image: Some(blocks),
+                    },
+                    wgpu::Extent3d {
+                        width: blocks,
+                        height: blocks,
+                        depth_or_array_layers: blocks,
                     },
                 );
             }
@@ -1229,36 +1314,6 @@ impl ClipmapRenderer {
         );
         self.queue.submit(Some(encoder.finish()));
         self.wait()?;
-        // One full staging→atlas copy per update. The earlier per-brick 8³
-        // copies were thousands of commands per frame; a 128 MiB blit is far
-        // cheaper than the driver overhead and keeps all reused bricks intact.
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("sdf-clipmap-stream-atlas"),
-            });
-        encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.atlas_staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.atlas_side),
-                    rows_per_image: Some(self.atlas_side),
-                },
-            },
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.atlas,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            wgpu::Extent3d {
-                width: self.atlas_side,
-                height: self.atlas_side,
-                depth_or_array_layers: self.atlas_side,
-            },
-        );
-        self.queue.submit(Some(encoder.finish()));
         self.stats.bake_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
@@ -1741,6 +1796,29 @@ impl ClipmapRenderer {
             .map(|_| ())
             .map_err(|e| format!("clipmap poll failed: {e:?}"))
     }
+}
+
+/// One word per 4³ block of bricks: 1 when any cell in the block is occupied.
+///
+/// The tracer uses this to skip an empty block with one texture load instead of
+/// walking up to 64 pointer-grid cells.
+fn occupancy_of(cells: &[u32], grid: usize) -> Vec<u32> {
+    let blocks = grid / OCCUPANCY_BLOCK;
+    let mut words = vec![0u32; blocks * blocks * blocks];
+    for z in 0..grid {
+        for y in 0..grid {
+            let row = grid * (y + grid * z);
+            for x in 0..grid {
+                if cells[row + x] == EMPTY_SLOT {
+                    continue;
+                }
+                let block = (x / OCCUPANCY_BLOCK)
+                    + blocks * ((y / OCCUPANCY_BLOCK) + blocks * (z / OCCUPANCY_BLOCK));
+                words[block] = 1;
+            }
+        }
+    }
+    words
 }
 
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {

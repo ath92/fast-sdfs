@@ -53,12 +53,17 @@ struct Hit {
 @group(0) @binding(0) var<uniform> params: TraceParams;
 @group(0) @binding(1) var<storage, read> levels: array<LevelDesc>;
 @group(0) @binding(2) var brick_maps: texture_3d<u32>;
+// Packed R8 atlas: four x-samples in one R32Uint word, so the texture's x
+// extent is the atlas width / 4. `load_atlas` takes an unpacked (x,y,z) atlas
+// coordinate and extracts the byte.
 @group(0) @binding(3) var atlas: texture_3d<f32>;
 @group(0) @binding(4) var<storage, read> brick_meta: array<BrickMeta>;
 @group(0) @binding(5) var output: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(6) var depth_hit: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(7) var normal_out: texture_storage_2d<rgba32float, write>;
 @group(0) @binding(8) var counters_out: texture_storage_2d<rgba32uint, write>;
+// One word per 4³ block of bricks per level; 0 means the block is empty.
+@group(0) @binding(9) var occupancy: texture_3d<u32>;
 
 const EMPTY: u32 = 0xffffffffu;
 
@@ -116,8 +121,24 @@ fn sample_brick(p: vec3<f32>, desc: LevelDesc, cell: vec3<u32>, slot: u32, scale
     return (q - 0.5) * scale;
 }
 
-/// Analytic gradient of the trilinear brick field (the lossy normal).
-fn normal_brick(p: vec3<f32>, desc: LevelDesc, cell: vec3<u32>, slot: u32) -> vec3<f32> {
+struct FieldSample {
+    d: f32,
+    normal: vec3<f32>,
+};
+
+/// Trilinear value and its analytic gradient from one 2×2×2 corner fetch.
+///
+/// The hit path used to sample the field and then call a separate normal
+/// function, loading the same eight texels twice. This fetches them once and
+/// returns both, which is the lossy normal and the signed distance the hit
+/// reports.
+fn sample_normal_brick(
+    p: vec3<f32>,
+    desc: LevelDesc,
+    cell: vec3<u32>,
+    slot: u32,
+    scale: f32,
+) -> FieldSample {
     let h = desc.cell.y;
     let local = clamp((p - brick_min(desc, cell)) / h, vec3<f32>(0.0), vec3<f32>(7.0));
     // Base 6 with f = 1 is the same sample as base 7 with f = 0, and keeps a
@@ -153,10 +174,15 @@ fn normal_brick(p: vec3<f32>, desc: LevelDesc, cell: vec3<u32>, slot: u32) -> ve
     ) / h;
     let n = vec3<f32>(dx, dy, dz);
     let len = length(n);
-    if (len > 1e-12) {
-        return n / len;
-    }
-    return vec3<f32>(0.0, 1.0, 0.0);
+    let normal = select(n / len, vec3<f32>(0.0, 1.0, 0.0), len <= 1e-12);
+    // The value uses the same corners; the gradient's base-6 clamp still
+    // spans the full cell at the upper face.
+    let q = mix(
+        mix(mix(c000, c100, f.x), mix(c010, c110, f.x), f.y),
+        mix(mix(c001, c101, f.x), mix(c011, c111, f.x), f.y),
+        f.z,
+    );
+    return FieldSample((q - 0.5) * scale, normal);
 }
 
 fn field_crossing(prev_t: f32, prev_d: f32, t: f32, d: f32, epsilon: f32) -> f32 {
@@ -212,15 +238,8 @@ fn lossy_hit(
     m: BrickMeta,
 ) -> Hit {
     let p = ro + rd * t;
-    return Hit(
-        true,
-        t,
-        p,
-        normal_brick(p, desc, cell, slot),
-        steps,
-        sample_brick(p, desc, cell, slot, m.scale),
-        desc.info.y,
-    );
+    let field = sample_normal_brick(p, desc, cell, slot, m.scale);
+    return Hit(true, t, p, field.normal, steps, field.d, desc.info.y);
 }
 
 fn miss(steps: u32) -> Hit {
@@ -326,6 +345,41 @@ fn trace_level(
             cell.x >= grid || cell.y >= grid || cell.z >= grid) {
             break;
         }
+
+        // Skip an empty 4³ block outright on the coarse levels. On levels 0–1
+        // the ground fills most traversed blocks, so the extra load costs more
+        // than the skip saves; the far levels are where empty space dominates.
+        if (level_index >= 2u) {
+            let block = cell / 4;
+            let blocks = grid / 4;
+            let occ_z = i32(desc.info.y) * blocks + block.z;
+            if (textureLoad(occupancy, vec3<i32>(block.x, block.y, occ_z), 0).r == 0u) {
+                let block_min = bmin + vec3<f32>(block) * (4.0 * cell_size);
+                let block_max = block_min + vec3<f32>(4.0 * cell_size);
+                let bb = intersect_aabb(ro, rd, block_min, block_max);
+                let jump = min(bb.y, t_exit);
+                // If the block exit is behind the current parameter (floating
+                // point at a boundary), fall through and let the normal DDA take
+                // one cell; never break here, or the rest of the ray is lost.
+                if (jump > t) {
+                    t = min(jump + cell_size * 1e-4, t_exit);
+                    if (t >= t_exit) {
+                        break;
+                    }
+                    let start = ro + rd * t;
+                    cell = clamp(
+                        vec3<i32>(floor((start - bmin) / cell_size)),
+                        vec3<i32>(0),
+                        vec3<i32>(grid - 1),
+                    );
+                    let next_boundary = bmin + vec3<f32>(cell + max(step, vec3<i32>(0))) * cell_size;
+                    tmax = select((next_boundary - ro) / rd, vec3<f32>(1e30), safe);
+                    *steps = *steps + 1u;
+                    continue;
+                }
+            }
+        }
+
         let map_z = i32(desc.info.x + u32(cell.z));
         let slot = textureLoad(brick_maps, vec3<i32>(cell.x, cell.y, map_z), 0).r;
         if (slot != EMPTY) {

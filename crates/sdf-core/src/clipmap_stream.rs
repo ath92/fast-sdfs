@@ -6,23 +6,25 @@
 //! been planned and baked. That is what lets a move drop or add edge bricks
 //! without ever exposing a hole.
 //!
-//! Bricks are identified by their **world lattice coordinate** (brick index on
-//! their level's own lattice), not by a window-local cell. A recenter shifts
-//! the window but leaves a reused brick on the same atlas slot and the same
-//! world AABB; only its cell index changes. Slots come from the shared
-//! [`SlotAllocator`], so a brick that leaves a window is retired rather than
-//! silently overwritten while a frame can still reference it.
+//! The window is a dense 64³ grid, so the stream stores it as one `Vec<u32>` per
+//! level. A recenter is a strided copy: an old cell `c` becomes new cell
+//! `c − delta`, and only the cells that fall outside the copy (the entering
+//! slabs, plus ring-ownership changes) need planning. Planning those slabs is a
+//! **box descent** over the scene octree, not a per-cell query, so empty space
+//! is pruned in blocks instead of visited cell by cell.
+//!
+//! Bricks keep their atlas slot across a recenter; a brick that leaves the
+//! window or loses ring ownership is retired through the shared
+//! [`SlotAllocator`], whose two-epoch delay covers frames still in flight.
 //!
 //! The stream is deliberately GPU-free: planning, ownership, retirement, and
 //! budget accounting are unit-testable against [`ClipmapPlan`] and the planner
 //! without an adapter.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use crate::atlas::SlotAllocator;
 use crate::bake::{ActivePolicy, active_edits_with};
 use crate::brickmap::{BRICK_GRID, CellPlanner, EMPTY_SLOT};
-use crate::clipmap::{Clipmap, ClipmapError, ClipmapLevel, ClipmapPlan};
+use crate::clipmap::{Clipmap, ClipmapError, ClipmapLevel, ClipmapPlan, Coverage};
 use crate::edit::EditList;
 use crate::edit_index::EditIndex;
 use crate::math::Vec3;
@@ -32,7 +34,7 @@ use crate::scene::Node;
 /// meaningful well outside the ±2 km world.
 pub type BrickLattice = [i64; 3];
 
-/// The camera used to order edge work. Priority is coarse-to-fine by level,
+/// The camera used to order edge work. Priority is fine-to-coarse by level,
 /// then in-frustum before offscreen, then nearest first.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamView {
@@ -85,7 +87,7 @@ impl Frustum {
         }
     }
 
-    /// Conservative sphere/frustum test; `radius` covers the brick's corners.
+    /// Conservative sphere/frustum test; `radius` covers the box's corners.
     fn contains(&self, centre: Vec3, radius: f64) -> bool {
         let to = centre - self.eye;
         let depth = to.dot(self.forward);
@@ -161,14 +163,56 @@ impl PublishStats {
     }
 }
 
+/// An inclusive box of window-local cells.
+///
+/// The entering band of a window shift is one to three thin slabs; ring
+/// ownership can split a slab into up to six boxes. Keeping this explicit is
+/// what lets planning stay a box descent instead of a cell list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CellBox {
+    min: [u32; 3],
+    max: [u32; 3],
+}
+
+impl CellBox {
+    fn new(min: [u32; 3], max: [u32; 3]) -> Option<Self> {
+        if min.iter().zip(max.iter()).any(|(lo, hi)| lo > hi) {
+            return None;
+        }
+        Some(Self { min, max })
+    }
+
+    fn volume(&self) -> usize {
+        (0..3)
+            .map(|axis| (self.max[axis] - self.min[axis] + 1) as usize)
+            .product()
+    }
+
+    fn centre(&self) -> Vec3 {
+        Vec3::new(
+            (f64::from(self.min[0]) + f64::from(self.max[0]) + 1.0) * 0.5,
+            (f64::from(self.min[1]) + f64::from(self.max[1]) + 1.0) * 0.5,
+            (f64::from(self.min[2]) + f64::from(self.max[2]) + 1.0) * 0.5,
+        )
+    }
+
+    fn radius(&self) -> f64 {
+        let half = Vec3::new(
+            f64::from(self.max[0] - self.min[0] + 1) * 0.5,
+            f64::from(self.max[1] - self.min[1] + 1) * 0.5,
+            f64::from(self.max[2] - self.min[2] + 1) * 0.5,
+        );
+        half.length()
+    }
+}
+
 struct LevelState {
     /// Published window origin on this level's brick lattice.
     published_origin: BrickLattice,
     /// Published cell -> global slot.
     published_cells: Vec<u32>,
-    /// Bricks resident in the current (published or in-flight) window, keyed by
-    /// world lattice coordinate. A brick keeps its slot across recenters.
-    resident: BTreeMap<BrickLattice, u32>,
+    /// Cached count of non-empty cells in `published_cells`.
+    published_count: usize,
 }
 
 struct PendingLevel {
@@ -177,8 +221,12 @@ struct PendingLevel {
     /// Next cell -> global slot. `None` when this level's window and ring
     /// ownership are unchanged, in which case the published grid stays valid.
     cells: Option<Vec<u32>>,
-    /// Edge bricks still to plan, keyed by world lattice coordinate.
-    pending: BTreeSet<BrickLattice>,
+    /// Slots that left the window or lost ring ownership; retired at publish.
+    leaving: Vec<u32>,
+    /// Unplanned boxes of the new window, in window-local cell coordinates.
+    /// They are disjoint and cover exactly the entering band plus ownership
+    /// changes, so the sum of their volumes is the work left.
+    boxes: Vec<CellBox>,
 }
 
 struct PendingUpdate {
@@ -193,17 +241,17 @@ pub struct ClipmapStream {
     published: Clipmap,
     levels: Vec<LevelState>,
     pending: Option<PendingUpdate>,
-    /// One interned planner per level, rebuilt only when that level's window
-    /// moves. Edge planning then costs one octant path per brick, not one scene
-    /// lowering per frame.
+    /// One interned planner per level, re-seated to the new window on every
+    /// recenter. The CSG arena is independent of the grid origin and the prune
+    /// cache is world-keyed, so a move costs a box descent, not a scene
+    /// lowering.
     planners: Vec<Option<CellPlanner>>,
     allocator: SlotAllocator,
     /// Largest entering band a recenter may plan. A faster camera keeps the
     /// published stack instead of starting an update that cannot finish.
     max_edge: usize,
     /// Consecutive skipped recenters after which one oversized catch-up update
-    /// is allowed; without it a fast camera can stay skipped forever. Half a
-    /// second at 60 fps is short enough to feel responsive.
+    /// is allowed; without it a fast camera can stay skipped forever.
     force_after_skips: u64,
     /// Largest focus move one recenter may chase. A fast camera then publishes
     /// several small windows instead of one multi-second window.
@@ -249,20 +297,19 @@ impl ClipmapStream {
                     "plan has more levels than its clipmap",
                 ))?;
             let mut cells = vec![EMPTY_SLOT; cells_per_level];
-            let mut resident = BTreeMap::new();
             let base = plan.slot_base[index];
+            let mut count = 0usize;
             for (cell, &local) in level_plan.cells.iter().enumerate() {
                 if local == EMPTY_SLOT {
                     continue;
                 }
-                let slot = base + local;
-                cells[cell] = slot;
-                resident.insert(cell_lattice(level, cell as u32), slot);
+                cells[cell] = base + local;
+                count += 1;
             }
             levels.push(LevelState {
                 published_origin: origin_lattice(level),
                 published_cells: cells,
-                resident,
+                published_count: count,
             });
         }
 
@@ -307,12 +354,12 @@ impl ClipmapStream {
     pub fn resident_count(&self, level: usize) -> usize {
         self.levels
             .get(level)
-            .map(|state| state.resident.len())
+            .map(|state| state.published_count)
             .unwrap_or(0)
     }
 
     pub fn resident_total(&self) -> usize {
-        self.levels.iter().map(|state| state.resident.len()).sum()
+        self.levels.iter().map(|state| state.published_count).sum()
     }
 
     pub fn stats(&self) -> StreamStats {
@@ -332,18 +379,21 @@ impl ClipmapStream {
         self.pending.is_some()
     }
 
-    /// Edge bricks still waiting for planning or baking.
+    /// Edge cells still waiting for planning, summed over the pending boxes.
     pub fn pending_bricks(&self) -> usize {
         self.pending
             .as_ref()
-            .map(|update| update.levels.iter().map(|level| level.pending.len()).sum())
+            .map(|update| {
+                update
+                    .levels
+                    .iter()
+                    .flat_map(|level| &level.boxes)
+                    .map(CellBox::volume)
+                    .sum()
+            })
             .unwrap_or(0)
     }
 
-    /// Hysteresis: start a new recenter only after the focus has moved this far
-    /// from the published focus. One fine brick is enough to make a whole-brick
-    /// shift worth its edge band, and it stops a jittering camera from
-    /// restarting the same recenter every frame.
     /// Override the entering-band cap (mostly for tests and tuning).
     pub fn with_max_edge(mut self, max_edge: usize) -> Self {
         self.max_edge = max_edge.max(1);
@@ -410,19 +460,26 @@ impl ClipmapStream {
 
         let grid = self.published.level(0)?.grid() as usize;
         let cells_per_level = grid.pow(3);
+        let mut origins = Vec::with_capacity(self.levels.len());
+        for index in 0..self.levels.len() {
+            origins.push(origin_lattice(next.level(index as u32)?));
+        }
+        let deltas: Vec<BrickLattice> = (0..self.levels.len())
+            .map(|index| {
+                [
+                    origins[index][0] - self.levels[index].published_origin[0],
+                    origins[index][1] - self.levels[index].published_origin[1],
+                    origins[index][2] - self.levels[index].published_origin[2],
+                ]
+            })
+            .collect();
 
         // A fast flight can make the entering band larger than the whole stack.
         // Cap it: the published stack keeps covering the view with coarser
         // levels until the camera slows, instead of spending a frame rebuilding
         // windows that will be stale before they publish.
         let mut estimate = 0usize;
-        for index in 0..self.levels.len() {
-            let level = next.level(index as u32)?;
-            let delta = [
-                origin_lattice(level)[0] - self.levels[index].published_origin[0],
-                origin_lattice(level)[1] - self.levels[index].published_origin[1],
-                origin_lattice(level)[2] - self.levels[index].published_origin[2],
-            ];
+        for delta in &deltas {
             let overlap = delta
                 .iter()
                 .map(|d| (grid as i64 - d.unsigned_abs().min(grid as u64) as i64).max(0) as usize)
@@ -441,27 +498,27 @@ impl ClipmapStream {
             self.skipped_run = 0;
         }
 
+        let ring = next.coverage() == Coverage::Ring;
         let mut levels = Vec::with_capacity(self.levels.len());
         let mut stats = RecenterStats::default();
 
         for index in 0..self.levels.len() {
             let level = next.level(index as u32)?;
-            let origin = origin_lattice(level);
+            let origin = origins[index];
+            let delta = deltas[index];
             let state = &self.levels[index];
-            let moved = origin != state.published_origin;
+            let moved = delta != [0, 0, 0];
             // Ownership of level `index` also changes when the next finer level
             // moves, because ring coverage subtracts that level's cube.
-            let finer_moved = index > 0
-                && next.level(index as u32 - 1).is_some_and(|finer| {
-                    origin_lattice(finer) != self.levels[index - 1].published_origin
-                });
+            let finer_moved = index > 0 && deltas[index - 1] != [0, 0, 0];
 
             if !moved && !finer_moved {
-                stats.reused += state.resident.len() as u64;
+                stats.reused += state.published_count as u64;
                 levels.push(PendingLevel {
                     origin,
                     cells: None,
-                    pending: BTreeSet::new(),
+                    leaving: Vec::new(),
+                    boxes: Vec::new(),
                 });
                 continue;
             }
@@ -470,65 +527,80 @@ impl ClipmapStream {
                 stats.level_moves += 1;
             }
 
-            let unowned = unowned_box(level, index, &next);
-            let old_origin = state.published_origin;
-            let old_unowned =
-                unowned_box(self.published.level(index as u32)?, index, &self.published);
+            let unowned = ring.then(|| unowned_box(level, index, &next)).flatten();
+            let old_unowned = if ring {
+                unowned_box(self.published.level(index as u32)?, index, &self.published)
+            } else {
+                None
+            };
 
-            // Reuse every brick whose lattice coordinate is still in the new
-            // window and still owned by this level. A brick that left either
-            // stays resident until publish because the published grid can still
-            // reference it.
+            // Reuse every brick whose world lattice is still in the new window
+            // and still owned. This is the strided shift; anything that falls
+            // outside is collected for retirement at publish.
             let mut cells = vec![EMPTY_SLOT; cells_per_level];
-            let mut pending = BTreeSet::new();
-            for (&lattice, &slot) in &state.resident {
-                let [x, y, z] = offset_in_window(lattice, origin);
-                if in_unowned_box([x, y, z], unowned) {
-                    continue;
-                }
-                if let Some(cell) = cell_in_window(lattice, origin, grid) {
-                    cells[cell as usize] = slot;
+            let mut leaving = Vec::new();
+            let mut reused = 0u64;
+            let old_cells = &state.published_cells;
+            let mut cell = 0usize;
+            for z in 0..grid {
+                for y in 0..grid {
+                    for x in 0..grid {
+                        let slot = old_cells[cell];
+                        cell += 1;
+                        if slot == EMPTY_SLOT {
+                            continue;
+                        }
+                        let target = [
+                            x as i64 - delta[0],
+                            y as i64 - delta[1],
+                            z as i64 - delta[2],
+                        ];
+                        if target
+                            .iter()
+                            .any(|value| *value < 0 || *value >= grid as i64)
+                            || in_unowned_box(target, unowned)
+                        {
+                            leaving.push(slot);
+                            continue;
+                        }
+                        let target = [target[0] as usize, target[1] as usize, target[2] as usize];
+                        cells[grid_index(target[0], target[1], target[2], grid)] = slot;
+                        reused += 1;
+                    }
                 }
             }
 
-            // The entering band is the new window minus the overlap with the
-            // published one. Only those cells (plus ownership changes) need a
-            // plan; every vacant overlap cell is already known to be empty.
-            let delta = [
-                origin[0] - old_origin[0],
-                origin[1] - old_origin[1],
-                origin[2] - old_origin[2],
-            ];
-            for_each_entering(grid, delta, |x, y, z| {
-                if in_unowned_box([x as i64, y as i64, z as i64], unowned) {
-                    return;
-                }
-                let lattice = lattice_in_window([x as i64, y as i64, z as i64], origin);
-                pending.insert(lattice);
-            });
+            // The entering band in the new window, minus whatever the finer
+            // level owns. These boxes are outside the old window, so none of
+            // their cells were copied above.
+            let mut boxes = Vec::new();
+            for slab in entering_boxes(delta, grid) {
+                boxes.extend(subtract_box(
+                    slab,
+                    unowned.map(|b| clamp_box(b, grid)).flatten(),
+                ));
+            }
 
             // A moving finer cube changes which shell cells this level owns.
-            // Only the symmetric difference of the two unowned boxes can change
-            // state, so scan their union rather than the whole window.
-            if finer_moved {
-                for_each_ownership_change(grid, delta, old_unowned, unowned, |x, y, z| {
-                    let new_owned = !in_unowned_box([x as i64, y as i64, z as i64], unowned);
-                    if !new_owned {
-                        return;
-                    }
-                    let lattice = lattice_in_window([x as i64, y as i64, z as i64], origin);
-                    if !state.resident.contains_key(&lattice) {
-                        pending.insert(lattice);
-                    }
-                });
+            // Only old-unowned minus new-unowned can become newly owned; the
+            // reverse is already handled by the copy above.
+            if finer_moved && ring {
+                let old_shifted =
+                    old_unowned.and_then(|bounds| shift_clamp_box(bounds, delta, grid));
+                if let Some(old_shifted) = old_shifted {
+                    let cut = unowned.and_then(|b| clamp_box(b, grid));
+                    boxes.extend(subtract_box(old_shifted, cut));
+                }
             }
 
-            stats.reused += cells.iter().filter(|slot| **slot != EMPTY_SLOT).count() as u64;
-            stats.edge += pending.len() as u64;
+            let edge: u64 = boxes.iter().map(|b| b.volume() as u64).sum();
+            stats.reused += reused;
+            stats.edge += edge;
             levels.push(PendingLevel {
                 origin,
                 cells: Some(cells),
-                pending,
+                leaving,
+                boxes,
             });
         }
 
@@ -544,12 +616,17 @@ impl ClipmapStream {
         Some(stats)
     }
 
-    /// Plan and return at most `budget` edge bricks, finest level first and
-    /// front-facing before behind-camera work.
+    /// Plan at most `budget` edge cells, finest level first.
     ///
-    /// Occupied bricks are added to the resident set and get a slot; empty
-    /// bricks never allocate one. The returned jobs are ready for the GPU bake;
-    /// callers must bake them before calling [`Self::publish`].
+    /// Each level's pending work is a list of disjoint boxes. A box that is
+    /// larger than the remaining budget is split; the rest goes back on the
+    /// level's queue. The chosen piece is planned with one hierarchical box
+    /// descent, so empty parts of the entering slab are pruned in blocks rather
+    /// than visited as individual cells.
+    ///
+    /// Occupied cells get a slot and become bake jobs; empty cells consume
+    /// budget but never allocate. The returned jobs are ready for the GPU bake;
+    /// callers must bake them before [`Self::publish`].
     pub fn plan_pending(
         &mut self,
         scene: &Node,
@@ -561,103 +638,93 @@ impl ClipmapStream {
         if budget == 0 {
             return Ok(Vec::new());
         }
-        let Some(update) = self.pending.as_mut() else {
+        let frustum = Frustum::new(view);
+        let Self {
+            pending,
+            planners,
+            allocator,
+            stats,
+            ..
+        } = self;
+        let Some(update) = pending.as_mut() else {
             return Ok(Vec::new());
         };
 
-        // Take a bounded sample from each level, finest first, and sort only
-        // that sample. A fast flight can leave >100k edge bricks queued; sorting
-        // all of them every frame is the difference between a frame budget and
-        // a stall. Unchosen bricks stay queued for the next call.
-        let frustum = Frustum::new(view);
-        let mut candidates: Vec<(u32, BrickLattice)> = Vec::with_capacity(budget);
-        for (level_index, level) in update.levels.iter().enumerate() {
-            let remaining = budget.saturating_sub(candidates.len());
+        let mut remaining = budget;
+        let mut jobs = Vec::new();
+        for level_index in 0..update.levels.len() {
             if remaining == 0 {
                 break;
             }
-            let sample = level.pending.len().min(remaining.saturating_mul(4));
-            let mut scored: Vec<(bool, f64, BrickLattice)> = level
-                .pending
-                .iter()
-                .take(sample)
-                .map(|&lattice| {
-                    let (_, offscreen, distance) =
-                        priority_key(&update.clipmap, level_index as u32, lattice, frustum);
-                    (offscreen, distance, lattice)
-                })
-                .collect();
-            scored.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-            for (_, _, lattice) in scored.into_iter().take(remaining) {
-                candidates.push((level_index as u32, lattice));
+            if update.levels[level_index].boxes.is_empty() {
+                continue;
             }
-        }
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Group the chosen bricks by level so each level pays one descent setup.
-        let mut by_level: BTreeMap<u32, Vec<BrickLattice>> = BTreeMap::new();
-        for (level, lattice) in candidates {
-            by_level.entry(level).or_default().push(lattice);
-        }
-
-        let mut jobs = Vec::new();
-        for (level_index, lattices) in by_level {
             let level = update
                 .clipmap
-                .level(level_index)
+                .level(level_index as u32)
                 .ok_or(ClipmapError::InvalidConfig("bad level index"))?;
             let domain = level.domain()?;
-            let pending_origin = update.levels[level_index as usize].origin;
-            let planner_slot = &mut self.planners[level_index as usize];
-            let stale = match planner_slot {
-                Some(planner) => planner.domain() != domain,
-                None => true,
-            };
-            if stale {
-                *planner_slot = Some(CellPlanner::new(scene, domain)?);
+            let shifted = update.levels[level_index].origin != origin_lattice(level);
+            debug_assert!(!shifted, "pending level origin disagrees with clipmap");
+            let planner_slot = &mut planners[level_index];
+            match planner_slot {
+                Some(planner) => planner.reseat(domain)?,
+                None => *planner_slot = Some(CellPlanner::new(scene, domain)?),
             }
-            for chunk in lattices.chunks(512) {
-                let mut cells = Vec::with_capacity(chunk.len());
-                for &lattice in chunk {
-                    let [x, y, z] = offset_in_window(lattice, pending_origin);
-                    cells
-                        .push((x + i64::from(BRICK_GRID) * (y + i64::from(BRICK_GRID) * z)) as u32);
-                }
-                let occupied = planner_slot
-                    .as_mut()
-                    .expect("planner was just installed")
-                    .occupied(&cells)?;
+            let planner = planner_slot.as_mut().expect("planner was just installed");
 
-                for (position, (lattice, cell)) in chunk.iter().zip(&cells).enumerate() {
-                    update.levels[level_index as usize].pending.remove(lattice);
-                    if !occupied[position] {
-                        self.stats.empty += 1;
+            // Prefer front-facing/near boxes, but keep the work box-shaped. The
+            // old code sorted individual cells, which scattered each 512-cell
+            // batch and defeated the shared descent.
+            let size = level.brick_size();
+            let level_origin = level.origin();
+            update.levels[level_index].boxes.sort_unstable_by(|a, b| {
+                let a = box_priority(a, level_origin, size, frustum);
+                let b = box_priority(b, level_origin, size, frustum);
+                // Descending, so `pop` takes the nearest front-facing box.
+                b.0.cmp(&a.0).then(b.1.total_cmp(&a.1))
+            });
+
+            while remaining > 0 {
+                let Some(queued) = update.levels[level_index].boxes.pop() else {
+                    break;
+                };
+                let Some((piece, rest)) = take_prefix(queued, remaining) else {
+                    break;
+                };
+                update.levels[level_index].boxes.extend(rest);
+                let volume = piece.volume();
+                remaining = remaining.saturating_sub(volume);
+                let occupied = planner.occupied_in_box(piece.min, piece.max)?;
+                let Some(next_cells) = update.levels[level_index].cells.as_mut() else {
+                    stats.empty += volume as u64;
+                    continue;
+                };
+                let mut allocated = 0usize;
+                for cell in occupied {
+                    let slot = next_cells[cell as usize];
+                    if slot != EMPTY_SLOT {
+                        // Only entering cells are planned, so a hit here means
+                        // two boxes overlapped. Never bake a slot twice.
                         continue;
                     }
-                    let slot = self
-                        .allocator
-                        .allocate()
-                        .ok_or(ClipmapError::AtlasCapacity {
-                            needed: self.allocator.in_use() + 1,
-                            capacity: self.allocator.capacity(),
-                        })?;
-                    if let Some(next_cells) = update.levels[level_index as usize].cells.as_mut() {
-                        next_cells[*cell as usize] = slot;
-                    }
-                    self.levels[level_index as usize]
-                        .resident
-                        .insert(*lattice, slot);
+                    let slot = allocator.allocate().ok_or(ClipmapError::AtlasCapacity {
+                        needed: allocator.in_use() + 1,
+                        capacity: allocator.capacity(),
+                    })?;
+                    next_cells[cell as usize] = slot;
                     let active =
-                        active_edits_with(list, index, &domain, *cell, ActivePolicy::Interval);
-                    self.stats.baked += 1;
+                        active_edits_with(list, index, &domain, cell, ActivePolicy::Interval);
+                    stats.baked += 1;
+                    allocated += 1;
                     jobs.push(StreamJob {
-                        level: level_index,
-                        cell: *cell,
+                        level: level_index as u32,
+                        cell,
                         slot,
                         active,
                     });
                 }
+                stats.empty += volume.saturating_sub(allocated) as u64;
             }
         }
         Ok(jobs)
@@ -667,7 +734,7 @@ impl ClipmapStream {
     pub fn ready_to_publish(&self) -> bool {
         self.pending
             .as_ref()
-            .is_some_and(|update| update.levels.iter().all(|level| level.pending.is_empty()))
+            .is_some_and(|update| update.levels.iter().all(|level| level.boxes.is_empty()))
     }
 
     /// Swap the in-flight window in and return the levels whose pointer grids
@@ -684,11 +751,6 @@ impl ClipmapStream {
             clipmap: next_clipmap,
             levels: next_levels,
         } = update;
-        let grid = self
-            .published
-            .level(0)
-            .ok_or(ClipmapError::InvalidConfig("clipmap has no level 0"))?
-            .grid() as usize;
         let mut stats = PublishStats::default();
         let mut dirty = Vec::new();
         let mut leaving = Vec::new();
@@ -697,27 +759,19 @@ impl ClipmapStream {
             let state = &mut self.levels[index];
             let moved = state.published_origin != pending.origin;
             if let Some(next_cells) = pending.cells {
-                // Resident bricks that the new grid does not reference left the
-                // window (or lost ring ownership).
-                let leaving_level: Vec<u32> = state
-                    .resident
-                    .iter()
-                    .filter(|(lattice, slot)| {
-                        let lattice = **lattice;
-                        let slot = **slot;
-                        cell_in_window(lattice, pending.origin, grid)
-                            .is_none_or(|cell| next_cells[cell as usize] != slot)
-                    })
-                    .map(|(_, &slot)| slot)
-                    .collect();
-                if !leaving_level.is_empty() {
-                    let leaving_set: std::collections::BTreeSet<u32> =
-                        leaving_level.iter().copied().collect();
-                    state.resident.retain(|_, slot| !leaving_set.contains(slot));
-                    leaving.extend(leaving_level);
+                if !pending.boxes.is_empty() {
+                    return Err(ClipmapError::InvalidConfig(
+                        "publishing a recenter with edge cells unplanned",
+                    ));
                 }
-                dirty.push(index as u32);
+                let count = next_cells
+                    .iter()
+                    .filter(|slot| **slot != EMPTY_SLOT)
+                    .count();
                 state.published_cells = next_cells;
+                state.published_count = count;
+                dirty.push(index as u32);
+                leaving.extend(pending.leaving);
             } else if moved {
                 // A level cannot move without a new grid.
                 return Err(ClipmapError::InvalidConfig(
@@ -741,104 +795,205 @@ impl ClipmapStream {
     }
 }
 
-/// Visit every cell of the new window that was not in the published window.
-fn for_each_entering<F: FnMut(usize, usize, usize)>(grid: usize, delta: [i64; 3], mut visit: F) {
+/// The raw slabs of the new window that were not in the published window.
+///
+/// `delta` is `new_origin − old_origin` in bricks. In new coordinates the old
+/// window covers `[−delta, grid − delta)`, so the complement is the three
+/// standard slabs below.
+fn entering_boxes(delta: BrickLattice, grid: usize) -> Vec<CellBox> {
     let g = grid as i64;
-    let lo = |d: i64| (-d).clamp(0, g) as usize;
-    let hi = |d: i64| (g - d).clamp(0, g) as usize;
+    let lo = |d: i64| (-d).clamp(0, g) as u32;
+    let hi = |d: i64| (g - d).clamp(0, g) as u32;
     let (xl, xh) = (lo(delta[0]), hi(delta[0]));
     let (yl, yh) = (lo(delta[1]), hi(delta[1]));
     let (zl, zh) = (lo(delta[2]), hi(delta[2]));
-    // Cells outside the old window on x, then on y with x inside, then on z
-    // with x and y inside. The three slabs do not overlap.
-    for x in (0..xl).chain(xh..grid) {
-        for y in 0..grid {
-            for z in 0..grid {
-                visit(x, y, z);
-            }
+    let high = grid as u32 - 1;
+    let mut out = Vec::new();
+    let mut push = |min: [u32; 3], max: [u32; 3]| {
+        if let Some(b) = CellBox::new(min, max) {
+            out.push(b);
+        }
+    };
+    // x outside, y/z full.
+    for (from, to) in [(0, xl), (xh, grid as u32)] {
+        if from < to {
+            push([from, 0, 0], [to - 1, high, high]);
         }
     }
-    for x in xl..xh {
-        for y in (0..yl).chain(yh..grid) {
-            for z in 0..grid {
-                visit(x, y, z);
-            }
+    // x inside, y outside, z full.
+    for (from, to) in [(0, yl), (yh, grid as u32)] {
+        if from < to && xl < xh {
+            push([xl, from, 0], [xh - 1, to - 1, high]);
         }
     }
-    for x in xl..xh {
-        for y in yl..yh {
-            for z in (0..zl).chain(zh..grid) {
-                visit(x, y, z);
-            }
+    // x/y inside, z outside.
+    for (from, to) in [(0, zl), (zh, grid as u32)] {
+        if from < to && xl < xh && yl < yh {
+            push([xl, yl, from], [xh - 1, yh - 1, to - 1]);
         }
     }
+    out
 }
 
-/// Visit the overlap cells whose ring ownership differs between the published
-/// and pending windows.
-fn for_each_ownership_change<F: FnMut(usize, usize, usize)>(
+/// Remove `cut` from `b`, returning up to six disjoint boxes.
+fn subtract_box(b: CellBox, cut: Option<CellBox>) -> Vec<CellBox> {
+    let Some(cut) = cut else {
+        return vec![b];
+    };
+    let inter_min = [
+        b.min[0].max(cut.min[0]),
+        b.min[1].max(cut.min[1]),
+        b.min[2].max(cut.min[2]),
+    ];
+    let inter_max = [
+        b.max[0].min(cut.max[0]),
+        b.max[1].min(cut.max[1]),
+        b.max[2].min(cut.max[2]),
+    ];
+    if inter_min
+        .iter()
+        .zip(inter_max.iter())
+        .any(|(lo, hi)| lo > hi)
+    {
+        return vec![b];
+    }
+    let mut out = Vec::new();
+    let mut push = |min: [u32; 3], max: [u32; 3]| {
+        if let Some(b) = CellBox::new(min, max) {
+            out.push(b);
+        }
+    };
+    // Slabs on the x faces.
+    if b.min[0] < inter_min[0] {
+        push(
+            [b.min[0], b.min[1], b.min[2]],
+            [inter_min[0] - 1, b.max[1], b.max[2]],
+        );
+    }
+    if inter_max[0] < b.max[0] {
+        push(
+            [inter_max[0] + 1, b.min[1], b.min[2]],
+            [b.max[0], b.max[1], b.max[2]],
+        );
+    }
+    // Slabs on the y faces within the x range.
+    if b.min[1] < inter_min[1] {
+        push(
+            [inter_min[0], b.min[1], b.min[2]],
+            [inter_max[0], inter_min[1] - 1, b.max[2]],
+        );
+    }
+    if inter_max[1] < b.max[1] {
+        push(
+            [inter_min[0], inter_max[1] + 1, b.min[2]],
+            [inter_max[0], b.max[1], b.max[2]],
+        );
+    }
+    // Slabs on the z faces within the x/y range.
+    if b.min[2] < inter_min[2] {
+        push(
+            [inter_min[0], inter_min[1], b.min[2]],
+            [inter_max[0], inter_max[1], inter_min[2] - 1],
+        );
+    }
+    if inter_max[2] < b.max[2] {
+        push(
+            [inter_min[0], inter_min[1], inter_max[2] + 1],
+            [inter_max[0], inter_max[1], b.max[2]],
+        );
+    }
+    out
+}
+
+/// Clamp an inclusive lattice box to the window, or `None` if it misses.
+fn clamp_box(bounds: ([i64; 3], [i64; 3]), grid: usize) -> Option<CellBox> {
+    let high = grid as i64 - 1;
+    let min = [
+        bounds.0[0].max(0).min(high),
+        bounds.0[1].max(0).min(high),
+        bounds.0[2].max(0).min(high),
+    ];
+    let max = [
+        bounds.1[0].max(0).min(high),
+        bounds.1[1].max(0).min(high),
+        bounds.1[2].max(0).min(high),
+    ];
+    if bounds.1[0] < 0
+        || bounds.1[1] < 0
+        || bounds.1[2] < 0
+        || bounds.0[0] > high
+        || bounds.0[1] > high
+        || bounds.0[2] > high
+    {
+        return None;
+    }
+    CellBox::new(
+        [min[0] as u32, min[1] as u32, min[2] as u32],
+        [max[0] as u32, max[1] as u32, max[2] as u32],
+    )
+}
+
+/// Shift a cell box from old-window coordinates to new-window coordinates by
+/// `−delta`, intersect with the window, and clamp.
+fn shift_clamp_box(
+    bounds: ([i64; 3], [i64; 3]),
+    delta: BrickLattice,
     grid: usize,
-    delta: [i64; 3],
-    old: Option<([i64; 3], [i64; 3])>,
-    new: Option<([i64; 3], [i64; 3])>,
-    mut visit: F,
-) {
-    let g = grid as i64;
-    let mut lo = [g; 3];
-    let mut hi = [-1i64; 3];
-    let mut add = |bounds: ([i64; 3], [i64; 3]), shift: [i64; 3]| {
-        for axis in 0..3 {
-            lo[axis] = lo[axis].min(bounds.0[axis] - shift[axis]);
-            hi[axis] = hi[axis].max(bounds.1[axis] - shift[axis]);
-        }
-    };
-    if let Some(bounds) = old {
-        add(bounds, delta);
-    }
-    if let Some(bounds) = new {
-        add(bounds, [0, 0, 0]);
-    }
-    if hi[0] < lo[0] || hi[1] < lo[1] || hi[2] < lo[2] {
-        return;
-    }
-    for z in lo[2].max(0)..=hi[2].min(g - 1) {
-        for y in lo[1].max(0)..=hi[1].min(g - 1) {
-            for x in lo[0].max(0)..=hi[0].min(g - 1) {
-                // Entering cells are handled by `for_each_entering`; only the
-                // overlap can change ownership without being re-planned.
-                let old_cell = [x + delta[0], y + delta[1], z + delta[2]];
-                if old_cell.iter().any(|value| *value < 0 || *value >= g) {
-                    continue;
-                }
-                let old_owned = !in_unowned_box(old_cell, old);
-                let new_owned = !in_unowned_box([x, y, z], new);
-                if old_owned != new_owned {
-                    visit(x as usize, y as usize, z as usize);
-                }
-            }
-        }
-    }
+) -> Option<CellBox> {
+    clamp_box(
+        (
+            [
+                bounds.0[0] - delta[0],
+                bounds.0[1] - delta[1],
+                bounds.0[2] - delta[2],
+            ],
+            [
+                bounds.1[0] - delta[0],
+                bounds.1[1] - delta[1],
+                bounds.1[2] - delta[2],
+            ],
+        ),
+        grid,
+    )
 }
 
-fn priority_key(
-    clipmap: &Clipmap,
-    level: u32,
-    lattice: BrickLattice,
-    frustum: Frustum,
-) -> (u32, bool, f64) {
-    let Some(level_desc) = clipmap.level(level) else {
-        return (level, false, f64::INFINITY);
-    };
-    let size = level_desc.brick_size();
-    let centre = Vec3::new(
-        (lattice[0] as f64 + 0.5) * size,
-        (lattice[1] as f64 + 0.5) * size,
-        (lattice[2] as f64 + 0.5) * size,
+/// Split `b` into a prefix of at most `max_cells` cells and the remainder.
+///
+/// The prefix is chosen by binary-splitting along the longest axis, so it can be
+/// a box rather than a cell list even when the budget is smaller than one slab.
+fn take_prefix(b: CellBox, max_cells: usize) -> Option<(CellBox, Vec<CellBox>)> {
+    if max_cells == 0 {
+        return None;
+    }
+    if b.volume() <= max_cells {
+        return Some((b, Vec::new()));
+    }
+    let axis = (0..3)
+        .max_by_key(|axis| b.max[*axis] - b.min[*axis])
+        .unwrap_or(0);
+    let len = b.max[axis] - b.min[axis] + 1;
+    debug_assert!(
+        len > 1,
+        "a box larger than the budget needs a splittable axis"
     );
-    let to = centre - frustum.eye;
-    let distance = to.length();
-    let radius = size * 0.866_025_403_784_438_6; // half the brick diagonal
-    (level, !frustum.contains(centre, radius), distance)
+    let mid = b.min[axis] + len / 2;
+    let mut first = b;
+    first.max[axis] = mid - 1;
+    let mut second = b;
+    second.min[axis] = mid;
+    let (piece, mut rest) = take_prefix(first, max_cells)?;
+    rest.push(second);
+    Some((piece, rest))
+}
+
+fn grid_index(x: usize, y: usize, z: usize, grid: usize) -> usize {
+    x + grid * (y + grid * z)
+}
+
+fn box_priority(b: &CellBox, level_origin: Vec3, brick_size: f64, frustum: Frustum) -> (bool, f64) {
+    let centre = level_origin + b.centre() * brick_size;
+    let distance = (centre - frustum.eye).length();
+    (!frustum.contains(centre, b.radius() * brick_size), distance)
 }
 
 fn origin_lattice(level: &ClipmapLevel) -> BrickLattice {
@@ -849,40 +1004,6 @@ fn origin_lattice(level: &ClipmapLevel) -> BrickLattice {
         (origin.y / size).round() as i64,
         (origin.z / size).round() as i64,
     ]
-}
-
-fn lattice_in_window(cell: BrickLattice, origin: BrickLattice) -> BrickLattice {
-    [
-        origin[0] + cell[0],
-        origin[1] + cell[1],
-        origin[2] + cell[2],
-    ]
-}
-
-fn offset_in_window(lattice: BrickLattice, origin: BrickLattice) -> BrickLattice {
-    [
-        lattice[0] - origin[0],
-        lattice[1] - origin[1],
-        lattice[2] - origin[2],
-    ]
-}
-
-fn cell_in_window(lattice: BrickLattice, origin: BrickLattice, grid: usize) -> Option<u32> {
-    let [x, y, z] = offset_in_window(lattice, origin);
-    let grid = grid as i64;
-    if x < 0 || y < 0 || z < 0 || x >= grid || y >= grid || z >= grid {
-        return None;
-    }
-    Some((x + grid * (y + grid * z)) as u32)
-}
-
-fn cell_lattice(level: &ClipmapLevel, cell: u32) -> BrickLattice {
-    let grid = level.grid() as i64;
-    let x = i64::from(cell) % grid;
-    let y = (i64::from(cell) / grid) % grid;
-    let z = i64::from(cell) / (grid * grid);
-    let origin = origin_lattice(level);
-    [origin[0] + x, origin[1] + y, origin[2] + z]
 }
 
 /// The inclusive cell box on `level` whose bricks are wholly inside the next

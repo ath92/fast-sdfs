@@ -166,6 +166,14 @@ Edge work is ordered fine-to-coarse, in-frustum before offscreen, then by
 distance; `StreamView` carries the camera basis and half-angle tangents.
 The absolute 60 fps target remains Phase 9.
 
+After the 2026-11-17 update pass (shared planner, box-descent edge planning,
+dense window state, per-brick atlas copies) the same 1080p run performs **29
+recenters and 45,887 edge bricks** at render p50 10.2 ms and frame p50 / p95 /
+p99 10.3 / 24.2 / 32.4 ms. The table above is the pre-pass baseline; the p95
+rise is the cost of actually following the fast path instead of skipping it.
+See [PERF.md](../PERF.md) §7 and the
+[performance review](clipmap-performance-review.md).
+
 Correctness is pinned by three tests:
 
 - `clipmap_stream::a_recenter_reuses_bricks_and_matches_a_fresh_stack` (core):
@@ -192,6 +200,13 @@ Correctness is pinned by three tests:
 - **Plan cost is still per-brick active-list work.** The edge batch shares the
   occupancy descent, but each occupied brick still queries the edit index for
   its active list. That is the Phase 8/9 tuning target.
+
+A measured critique of this update path, with a prioritised fix list and
+acceptance criteria, is in
+[`clipmap-performance-review.md`](clipmap-performance-review.md). It finds that
+a 0.25 m recenter costs ~50 ms of planning plus ~13–19 ms of GPU, and that the
+incremental path is sometimes no cheaper than replanning both moving levels from
+scratch.
 
 ## 8. Reproduce
 

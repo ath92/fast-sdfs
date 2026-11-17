@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "adapter": "Apple M4 Pro",
+  "backend": "Metal",
+  "width": 1280,
+  "height": 720,
+  "coverage": "ring",
+  "base_extent": 16.0,
+  "levels": 9,
+  "atlas_side": 512,
+  "notes": "unrecorded; set SDF_PERF_NOTES when capturing",
+  "cases": [
+    {"pose": "hero_eye", "slots": 98519, "level_slots": [8582, 7513, 7330, 16419, 16570, 12443, 14497, 14967, 198], "plan_ms": 1018.154, "build_ms": 1394.669, "bake_ms": 1394.669, "render_ms": 8.989, "render_p95_ms": 23.429, "atlas_capacity": 262144, "atlas_occupancy": 0.3758, "bricks_per_ray": 7.014, "segments_per_ray": 4.492, "coverage_scans_per_ray": 2.089, "edits": 1503, "referenced_edits": 1503, "atlas_bytes": 134217728, "staging_bytes": 134217728, "persistent_bytes": 317419900}
+  ]
+}

@@ -188,6 +188,58 @@ stay stale and the coarse levels cover the view. The far-camera GPU test
 (camera ~1.3 km from the built focus, no updates) still gets IoU ≥ 0.97 against
 the teacher with no region-sized holes.
 
+### 7. Streaming update pass (2026-11-17)
+
+The update path was the wall: a 0.25 m recenter cost ~44 ms of planning and
+~17 ms of GPU because it re-interned the scene on every domain change, planned
+the entering band cell by cell, tracked a dense 64³ window in `BTreeMap`/
+`BTreeSet`, and copied the whole 128 MiB atlas. The pass (review:
+[`docs/clipmap-performance-review.md`](docs/clipmap-performance-review.md)):
+
+- `CellPlanner::reseat` keeps the interned arena and a **world-keyed** prune
+  cache across recenters (no 4.2 ms/level re-intern).
+- `CellPlanner::occupied_in_box` plans an entering slab with a hierarchical box
+  descent; `plan_pending` splits boxes to the budget instead of sorting cells.
+- The stream window is one dense `Vec<u32>` per level; a recenter is a strided
+  copy, and ring ownership changes are disjoint boxes. No B-tree keys, no
+  262 k-cell scans.
+- The atlas is updated with one 8³ copy per dirty brick; the full-atlas blit is
+  gone (and `build` no longer performs the same full copy twice).
+- `ClipmapPlan::plan` shares one interned planner across levels, skips the
+  discarded `BrickTree`/dedup work, and early-outs levels outside the scene
+  bounds.
+- The tracer has a 4³ occupancy summary (empty blocks are skipped on coarse
+  levels) and fetches the hit value and normal from one 2×2×2 corner set.
+
+Measured on mains, Apple M4 Pro:
+
+| Measurement | Before | After |
+|---|---:|---:|
+| 0.25 m recenter: plan / GPU | 43.7–51 / 16.9–18.7 ms | **11.2–14.7 / 5.7–6.3 ms** |
+| 0.25 m recenter: total | ~60–69 ms | **~18–21 ms** |
+| 20 m streamed audit wall | 10.28 s | 7.45 s |
+| 8 m/s sim, budget 8192: drift / pending | didn't fit 20 ms | **0.5 m / 6,112** |
+| Cold plan / build, hero_eye | 1,046 / 1,554 ms | 943 / 1,395 ms |
+| 720p hero_eye render p50 | 11.4 ms | **9.0 ms** |
+| 1080p flythrough render p50 | 11.4 ms | **10.2 ms** |
+| 1080p flythrough frame p50 / p95 / p99 | 11.4 / 16.5 / 38.3 ms | 10.3 / **24.2** / 32.4 ms |
+| 1080p flythrough recenters / edge baked | 7 / 6,776 | **29 / 45,887** |
+
+The p95 rise is not a slower common frame: the old stream skipped most of the
+fast path, the new one actually follows it (4× the recenters, 7× the edge
+bricks). p99 improved and the common frame is faster. Remaining walls: the cold
+bake (1.4 s) is still the 512-sample active-list kernel, and the coarse-level
+cold plan (L5–L8) is still most of the 943 ms plan.
+
+Raw captures: [`clipmap_flythrough_v2.json`](harness/perf/clipmap_flythrough_v2.json)
+and [`clipmap_seed0_v2.json`](harness/perf/clipmap_seed0_v2.json) (hero_eye,
+1280×720).
+
+**Reverted:** a direct-write packed `r32uint` atlas (four R8 samples per word).
+All GPU gates passed, but the trace paid 32-bit loads for 8-bit samples and the
+render regression was larger than the update-copy saving. The 128 MiB staging
+buffer stays; a compact per-batch staging area is the lower-risk follow-up.
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |

@@ -5,6 +5,7 @@
 //! ```
 
 use std::fs;
+use std::time::Instant;
 
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
 use sdf_core::large_world::{LargeWorld, LargeWorldParams};
@@ -58,6 +59,11 @@ fn main() -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
 
+    let probe = std::env::var_os("SDF_STREAM_PROBE").is_some();
+    let mut recenter_total = 0.0f64;
+    let mut plan_total = 0.0f64;
+    let mut bake_total = 0.0f64;
+    let mut gpu_total = 0.0f64;
     let mut eye = start;
     let mut frames = 0usize;
     while (eye - start).length() < distance && frames < 2000 {
@@ -74,10 +80,23 @@ fn main() -> Result<(), String> {
                     (eye - start).length()
                 );
             }
+            recenter_total += step.recenter_ms;
+            plan_total += step.plan_ms;
+            bake_total += step.bake_ms;
+            if probe && (step.planned > 0 || step.published.is_some()) {
+                let started = Instant::now();
+                ctx.wait().map_err(|error| format!("wait: {error}"))?;
+                gpu_total += started.elapsed().as_secs_f64() * 1e3;
+            }
             if step.pending == 0 {
                 break;
             }
         }
+    }
+    if probe {
+        eprintln!(
+            "stream probe: recenter {recenter_total:.0} ms · plan {plan_total:.0} ms · bake submit {bake_total:.0} ms · gpu wait {gpu_total:.0} ms over {frames} steps"
+        );
     }
     let camera = Camera::new(eye, target, Vec3::Y, 45.0_f64.to_radians());
     renderer
