@@ -5,6 +5,10 @@ Phase 7 slice of [`PLAN.md`](../PLAN.md) §7: whole-brick recentring, edge-band
 dirty detection, slot reuse/retirement, a budgeted incremental bake, and a
 scripted flythrough. Dynamic edits remain Phase 8.
 
+The large-world viewer additionally pins world-anchored fine patches around
+tagged thin features; see [selective detail](selective-detail.md). These share
+the atlas but are excluded from streaming slot reuse.
+
 The renderer still builds the first stack with the proven Phase 6 full bake.
 After that, the published stack follows the camera by replacing only the bricks
 that enter or leave a level window.

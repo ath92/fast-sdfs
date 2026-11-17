@@ -64,6 +64,7 @@ cargo run -p sdf-cli --release -- \
 
 # Large world: nine-level clipmap (Phase 6). B rebuilds around the camera.
 SDF_SCENE=large_world cargo run --release -p sdf-app
+# Fine patches preserve fences through recenters; SDF_SELECTIVE_DETAIL=0 disables them.
 #   SDF_WORLD_POSE=0..5 selects a committed camera pose; SDF_DEBUG=level colours
 #   the hit by owning level. The single-cascade crop is still available from the
 #   backend menu (Phase 5): Crop 384/512/1024/2048 m, auto-rebake at 32 %.
@@ -535,3 +536,5 @@ The camera-level exact fallback stays **removed**: the brickmap resolves hits th
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or the
 [MIT License](LICENSE-MIT), at your option.
+
+Selective thin-feature detail is enabled for the large world. See [design, costs and verification](docs/selective-detail.md).

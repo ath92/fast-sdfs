@@ -852,6 +852,13 @@ impl State {
         } else {
             eye
         };
+        let detail_regions = if self.scene_id == SceneId::LargeWorld
+            && std::env::var("SDF_SELECTIVE_DETAIL").as_deref() != Ok("0")
+        {
+            scenes::large_world().detail_regions
+        } else {
+            Vec::new()
+        };
         match Renderer::create(
             &self.device,
             &self.queue,
@@ -866,6 +873,7 @@ impl State {
                 brickmap_domain: domain,
                 clipmap_focus,
                 clipmap_streaming: self.clipmap_streaming,
+                detail_regions: &detail_regions,
             },
         ) {
             Ok(mut renderer) => {
@@ -1343,6 +1351,9 @@ impl State {
                             .text(format!("atlas {:.1}%", stats.occupancy() * 100.0)),
                     );
                     let mut row = String::new();
+                    if stats.detail_patches > 0 {
+                        ui.label(format!("selective detail  {} pinned patches · {} fine bricks", stats.detail_patches, stats.detail_slots));
+                    }
                     for (level, slots) in stats.level_slots.iter().enumerate() {
                         row.push_str(&format!("L{level} {slots:>6}  "));
                         if level % 3 == 2 {

@@ -22,6 +22,8 @@ struct TraceParams {
     atlas_info: vec4<u32>,
     // 1 / Lipschitz scale factor, 0, 0, 0
     step_scale: vec4<f32>,
+    focus: vec4<f32>,
+    detail: vec4<f32>,
 };
 
 struct LevelDesc {
@@ -53,9 +55,7 @@ struct Hit {
 @group(0) @binding(0) var<uniform> params: TraceParams;
 @group(0) @binding(1) var<storage, read> levels: array<LevelDesc>;
 @group(0) @binding(2) var brick_maps: texture_3d<u32>;
-// Packed R8 atlas: four x-samples in one R32Uint word, so the texture's x
-// extent is the atlas width / 4. `load_atlas` takes an unpacked (x,y,z) atlas
-// coordinate and extracts the byte.
+// Shared R8 atlas for ordinary clipmap bricks and pinned detail bricks.
 @group(0) @binding(3) var atlas: texture_3d<f32>;
 @group(0) @binding(4) var<storage, read> brick_meta: array<BrickMeta>;
 @group(0) @binding(5) var output: texture_storage_2d<rgba8unorm, write>;
@@ -64,6 +64,14 @@ struct Hit {
 @group(0) @binding(8) var counters_out: texture_storage_2d<rgba32uint, write>;
 // One word per 4³ block of bricks per level; 0 means the block is empty.
 @group(0) @binding(9) var occupancy: texture_3d<u32>;
+
+struct DetailNode {
+    bmin: vec3<f32>, escape: u32,
+    bmax: vec3<f32>, map: u32,
+    dims: vec4<u32>,
+};
+@group(0) @binding(10) var<storage, read> detail_tree: array<DetailNode>;
+@group(0) @binding(11) var<storage, read> detail_maps: array<u32>;
 
 const EMPTY: u32 = 0xffffffffu;
 
@@ -390,7 +398,7 @@ fn trace_level(
             let cell_min = brick_min(desc, vec3<u32>(cell));
             let bb = intersect_aabb(ro, rd, cell_min, cell_min + vec3<f32>(desc.cell.z));
             if (bb.x <= bb.y && bb.y >= 0.0) {
-                let bt = max(bb.x, 0.0);
+                let bt = max(bb.x, t_enter);
                 let be = min(bb.y, t_exit);
                 if (bt <= be) {
                     (*counters).x = (*counters).x + 1u;
@@ -429,9 +437,43 @@ fn trace_level(
     }
     return miss(*steps);
 }
+// Fine patches contain the complete CSG result, including known empty cells.
+// Never fall back to coarse samples inside their replacement interval.
+fn trace_detail(ro: vec3<f32>, rd: vec3<f32>, node: DetailNode, lo: f32, hi: f32, counters: ptr<function, vec4<u32>>) -> Hit {
+    let size = params.detail.x;
+    let origin = node.bmin - params.focus.xyz;
+    let dims = vec3<i32>(node.dims.xyz);
+    var desc = LevelDesc(vec4<f32>(origin, 0.0), vec4<f32>(size, params.detail.y, size, 0.0), vec4<u32>(0u));
+    var cell = clamp(vec3<i32>(floor((ro + rd * lo - origin) / size)), vec3<i32>(0), dims - vec3<i32>(1));
+    let step = select(vec3<i32>(1), vec3<i32>(-1), rd < vec3<f32>(0.0));
+    let safe = abs(rd) < vec3<f32>(1e-8);
+    var tmax = select((origin + vec3<f32>(cell + max(step, vec3<i32>(0))) * size - ro) / rd, vec3<f32>(1e30), safe);
+    let delta = select(abs(vec3<f32>(size) / rd), vec3<f32>(1e30), safe);
+    var t = lo;
+    var steps = 0u;
+    // A patch is at most 64 cells on each axis, hence <= 192 DDA steps.
+    for (var i = 0u; i < 196u; i++) {
+        if (t >= hi || any(cell < vec3<i32>(0)) || any(cell >= dims)) { break; }
+        let end = min(hi, min(tmax.x, min(tmax.y, tmax.z)));
+        let index = u32(cell.x) + node.dims.x * (u32(cell.y) + node.dims.y * u32(cell.z));
+        let slot = detail_maps[node.map + index];
+        if (slot != EMPTY && end > t) {
+            (*counters).x++;
+            let hit = march_brick(ro, rd, desc, vec3<u32>(cell), slot, brick_meta[slot], t, end, &steps, counters);
+            if (hit.hit) { return hit; }
+        }
+        if (tmax.x < tmax.y && tmax.x < tmax.z) { cell.x += step.x; t = tmax.x; tmax.x += delta.x; }
+        else if (tmax.y < tmax.z) { cell.y += step.y; t = tmax.y; tmax.y += delta.y; }
+        else { cell.z += step.z; t = tmax.z; tmax.z += delta.z; }
+    }
+    return miss(steps);
+}
 
-fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hit {
-    let max_distance = params.misc.w;
+
+fn trace_range(ro: vec3<f32>, rd: vec3<f32>, lo: f32, hi: f32, counters: ptr<function, vec4<u32>>) -> Hit {
+    let max_distance = min(params.misc.w, hi);
+    var best = miss(0u);
+    best.t = max_distance;
     let level_count = params.atlas_info.z;
     var steps: u32 = 0u;
     for (var level: u32 = 0u; level < level_count; level = level + 1u) {
@@ -439,8 +481,8 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hi
         let bmin = desc.origin_extent.xyz;
         let bmax = bmin + vec3<f32>(desc.origin_extent.w);
         let ab = intersect_aabb(ro, rd, bmin, bmax);
-        let t_enter = max(ab.x, 0.0);
-        let t_exit = min(ab.y, max_distance);
+        let t_enter = max(ab.x, lo);
+        let t_exit = min(ab.y, best.t);
         if (t_enter > t_exit) {
             continue;
         }
@@ -469,8 +511,8 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hi
         (*counters).z = (*counters).z + 1u;
         if (!split) {
             let hit = trace_level(ro, rd, level, t_enter, t_exit, &steps, counters);
-            if (hit.hit) {
-                return hit;
+            if (hit.hit && hit.t <= best.t) {
+                best = hit;
             }
             continue;
         }
@@ -479,19 +521,58 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hi
         // after it.
         if (t_enter < inner_enter) {
             let hit = trace_level(ro, rd, level, t_enter, min(inner_enter, t_exit), &steps, counters);
-            if (hit.hit) {
-                return hit;
+            if (hit.hit && hit.t <= best.t) {
+                best = hit;
             }
         }
         if (inner_exit < t_exit) {
             let hit = trace_level(ro, rd, level, max(inner_exit, t_enter), t_exit, &steps, counters);
-            if (hit.hit) {
-                return hit;
+            if (hit.hit && hit.t <= best.t) {
+                best = hit;
             }
         }
     }
+    best.steps = steps;
+    return best;
+}
+
+fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hit {
+    let count = u32(params.detail.z);
+    if (count == 0u) { return trace_range(ro, rd, 0.0, params.misc.w, counters); }
+    var cursor = 0.0;
+    var steps = 0u;
+    // Each iteration consumes a patch exit, even with overlapping patches.
+    for (var segment = 0u; segment <= count; segment++) {
+        var nearest = params.misc.w;
+        var end = cursor;
+        var chosen = EMPTY;
+        var index = 0u;
+        loop {
+            if (index >= count) { break; }
+            let node = detail_tree[index];
+            let ab = intersect_aabb(ro, rd, node.bmin - params.focus.xyz, node.bmax - params.focus.xyz);
+            let enter = max(ab.x, cursor);
+            let exit = min(ab.y, params.misc.w);
+            if (exit <= enter || enter > nearest) { index = node.escape; continue; }
+            if (node.dims.x == 0u) { index++; continue; }
+            if (enter < nearest || (enter == nearest && exit > end)) { nearest = enter; end = exit; chosen = index; }
+            index = node.escape;
+        }
+        if (nearest > cursor) {
+            let hit = trace_range(ro, rd, cursor, nearest, counters);
+            steps += hit.steps;
+            if (hit.hit) { return hit; }
+        }
+        if (chosen == EMPTY) { break; }
+        let hit = trace_detail(ro, rd, detail_tree[chosen], nearest, end, counters);
+        steps += hit.steps;
+        if (hit.hit) { return hit; }
+        cursor = end;
+        if (cursor >= params.misc.w) { break; }
+    }
     return miss(steps);
 }
+
 
 fn shade(normal: vec3<f32>) -> vec3<f32> {
     let ndl = max(dot(normal, params.light.xyz), 0.0);

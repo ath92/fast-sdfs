@@ -80,6 +80,8 @@ pub struct LargeWorld {
     pub params: LargeWorldParams,
     pub edits: EditList,
     pub counts: BandCounts,
+    /// Author-tagged bounds requiring near-field resolution at every distance.
+    pub detail_regions: Vec<Aabb>,
     pub poses: Vec<CameraPose>,
     /// Cavern the `cave` camera pose sits inside.
     pub cavern: Vec3,
@@ -91,6 +93,7 @@ impl LargeWorld {
             params,
             edits: EditList::default(),
             counts: BandCounts::default(),
+            detail_regions: Vec::new(),
             poses: Vec::new(),
             cavern: Vec3::ZERO,
         };
@@ -111,7 +114,12 @@ impl LargeWorld {
         let caves = world.add_caves(&anchors);
 
         world.add_structures(&anchors, &caves, half);
+        let thin_start = world.edits.len();
         world.add_thin_band(&anchors);
+        world.detail_regions = world.edits.edits()[thin_start..]
+            .iter()
+            .map(|edit| edit.aabb)
+            .collect();
         world.add_rocks(&anchors, &caves, half);
 
         world.poses = poses(&anchors);

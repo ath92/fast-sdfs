@@ -99,6 +99,7 @@ pub struct BuildRequest<'a> {
     /// Follow the camera with the budgeted incremental clipmap update instead of
     /// making `B` the only way to move the stack.
     pub clipmap_streaming: bool,
+    pub detail_regions: &'a [sdf_core::Aabb],
 }
 
 pub struct Renderer {
@@ -136,6 +137,7 @@ impl Renderer {
             brickmap_domain,
             clipmap_focus,
             clipmap_streaming,
+            detail_regions,
         } = request;
         let started = Instant::now();
         let step_scale = 1.0 / scene.lipschitz().max(1.0) as f32;
@@ -190,7 +192,17 @@ impl Renderer {
                     atlas_side: 512,
                     step_scale,
                 };
-                let mut renderer = if clipmap_streaming {
+                let mut renderer = if !detail_regions.is_empty() {
+                    ClipmapRenderer::new_refined(
+                        device,
+                        queue,
+                        scene,
+                        plan,
+                        config,
+                        detail_regions,
+                        clipmap_streaming,
+                    )?
+                } else if clipmap_streaming {
                     ClipmapRenderer::new_streaming(device, queue, scene, plan, config)
                         .map_err(|error| format!("clipmap stream: {error}"))?
                 } else {

@@ -18,6 +18,7 @@ pub mod bounds;
 pub mod brickmap;
 pub mod clipmap;
 pub mod clipmap_stream;
+pub mod detail;
 pub mod edit;
 pub mod edit_index;
 pub mod error;
