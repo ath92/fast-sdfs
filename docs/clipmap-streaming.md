@@ -55,6 +55,10 @@ Three conditions, checked every frame in `maybe_recenter`:
    **published** focus;
 3. the entering band is at most `max_edge` bricks (60,000).
 
+A recenter chases at most `SDF_STREAM_STEP` metres (1 m by default) toward the
+camera. A large lag is therefore published as several small windows instead of
+one multi-second window; the HUD reports “stream catching up” while it closes.
+
 The third condition is why a fast flight can show a stuck recenter counter. At
 the viewer's old distance-scaled fly speed (~63 m/s for the large world) the
 band is far over the cap, so the stack is deliberately held on the coarse
@@ -120,6 +124,7 @@ SDF_SCENE=large_world cargo run --release -p sdf-app
 #   SDF_FLY_SPEED=8 sets metres per second (Shift = 4x)
 #   SDF_STREAM_BUDGET=8192 sets the per-frame brick budget
 #   SDF_STREAM_MAX_EDGE=60000 sets the entering-band cap
+#   SDF_STREAM_STEP=1.0 caps how far one recenter chases (metres)
 #   SDF_FOCUS_BIAS=0.25 shifts the stack forward by 25% of level 0 (4 m)
 #   B = full rebuild at the current camera
 ```

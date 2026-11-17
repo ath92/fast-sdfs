@@ -282,6 +282,13 @@ impl Renderer {
         }
     }
 
+    /// Largest focus chase step for the streaming clipmap, in metres.
+    pub fn set_stream_focus_step(&mut self, step: f64) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_max_focus_step(step);
+        }
+    }
+
     /// Change the live stream's entering-band cap.
     pub fn set_stream_max_edge(&mut self, max_edge: usize) {
         if let Kind::Clipmap(renderer) = &mut self.kind {

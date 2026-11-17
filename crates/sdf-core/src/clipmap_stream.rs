@@ -205,6 +205,9 @@ pub struct ClipmapStream {
     /// is allowed; without it a fast camera can stay skipped forever. Half a
     /// second at 60 fps is short enough to feel responsive.
     force_after_skips: u64,
+    /// Largest focus move one recenter may chase. A fast camera then publishes
+    /// several small windows instead of one multi-second window.
+    max_focus_step: f64,
     skipped_run: u64,
     stats: StreamStats,
 }
@@ -271,6 +274,7 @@ impl ClipmapStream {
             allocator,
             max_edge: 60_000,
             force_after_skips: 30,
+            max_focus_step: 2.0,
             skipped_run: 0,
             stats: StreamStats::default(),
         })
@@ -356,6 +360,17 @@ impl ClipmapStream {
         self.force_after_skips = skips.max(1);
     }
 
+    /// Largest focus move one recenter may chase, in metres.
+    pub fn set_max_focus_step(&mut self, step: f64) {
+        self.max_focus_step = step.max(0.05);
+    }
+
+    /// Builder form of [`Self::set_max_focus_step`].
+    pub fn with_max_focus_step(mut self, step: f64) -> Self {
+        self.set_max_focus_step(step);
+        self
+    }
+
     pub fn max_edge(&self) -> usize {
         self.max_edge
     }
@@ -376,8 +391,17 @@ impl ClipmapStream {
         if (focus - self.published.focus()).length() < self.recenter_threshold() {
             return None;
         }
+        // Chase in bounded steps. A stale camera that is a kilometre behind
+        // would otherwise start a multi-second atomic update; several small
+        // windows publish progressively instead.
+        let delta = focus - self.published.focus();
+        let target = if delta.length() > self.max_focus_step {
+            self.published.focus() + delta * (self.max_focus_step / delta.length())
+        } else {
+            focus
+        };
         let mut next = self.published.clone();
-        if !next.recenter(focus) {
+        if !next.recenter(target) {
             // The snap did not move a level. Keep the published focus: moving it
             // without re-uploading the level descriptors would desynchronise the
             // tracer's focus-relative coordinates.

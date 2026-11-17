@@ -44,8 +44,9 @@ fn main() -> Result<(), String> {
         atlas_capacity(512),
     )
     .map_err(|error| error.to_string())?;
-    let mut stream =
-        ClipmapStream::from_plan(&plan, atlas_capacity(512)).map_err(|error| error.to_string())?;
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512))
+        .map_err(|error| error.to_string())?
+        .with_max_focus_step(1.0);
 
     let frames = (seconds * 60.0).round() as usize;
     let step = speed / 60.0;

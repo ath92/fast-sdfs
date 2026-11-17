@@ -81,7 +81,9 @@ fn drain(
 #[test]
 fn adopting_a_plan_keeps_the_same_windows_and_slots() {
     let plan = stack(Vec3::ZERO, 2);
-    let stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).expect("stream");
+    let stream = ClipmapStream::from_plan(&plan, atlas_capacity(512))
+        .expect("stream")
+        .with_max_focus_step(64.0);
     assert_eq!(stream.level_count(), 2);
     assert_eq!(stream.resident_total(), plan.total_slots);
     assert_eq!(stream.atlas_in_use(), plan.total_slots);
@@ -102,7 +104,9 @@ fn a_recenter_reuses_bricks_and_matches_a_fresh_stack() {
     let list = EditList::from_node(&scene).expect("edit list");
     let index = EditIndex::build(&list);
     let plan = stack(Vec3::ZERO, 2);
-    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).expect("stream");
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512))
+        .expect("stream")
+        .with_max_focus_step(64.0);
 
     let focus = Vec3::new(1.3, 0.4, -0.7);
     let started = stream.maybe_recenter(focus).expect("recenter");
@@ -148,7 +152,9 @@ fn moving_away_and_back_retires_and_reuses_without_slot_collisions() {
     let list = EditList::from_node(&scene).expect("edit list");
     let index = EditIndex::build(&list);
     let plan = stack(Vec3::ZERO, 2);
-    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).expect("stream");
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512))
+        .expect("stream")
+        .with_max_focus_step(64.0);
 
     for focus in [
         Vec3::new(0.6, 0.0, 0.0),
@@ -201,7 +207,9 @@ fn moving_away_and_back_retires_and_reuses_without_slot_collisions() {
 #[test]
 fn hysteresis_and_budget_bound_the_edge_work() {
     let plan = stack(Vec3::ZERO, 2);
-    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).expect("stream");
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512))
+        .expect("stream")
+        .with_max_focus_step(64.0);
     assert!(stream.maybe_recenter(Vec3::new(0.1, 0.0, 0.0)).is_none());
     let started = stream
         .maybe_recenter(Vec3::new(0.6, 0.0, 0.0))
@@ -226,7 +234,9 @@ fn hysteresis_and_budget_bound_the_edge_work() {
 #[test]
 fn a_jump_beyond_the_edge_cap_keeps_the_published_stack() {
     let plan = stack(Vec3::ZERO, 2);
-    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).expect("stream");
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512))
+        .expect("stream")
+        .with_max_focus_step(64.0);
     assert!(stream.maybe_recenter(Vec3::new(500.0, 0.0, 0.0)).is_none());
     assert!(!stream.has_pending_update());
     assert_eq!(stream.clipmap().focus(), Vec3::ZERO);

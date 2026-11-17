@@ -335,6 +335,8 @@ struct State {
     fly_speed: Option<f64>,
     /// Forward focus bias as a fraction of the world's level-0 extent.
     focus_bias: f64,
+    /// Largest focus chase step for streaming, in metres.
+    stream_focus_step: f64,
     /// Entering-band cap for the streaming update.
     stream_max_edge: usize,
     /// Last skipped-recenter count seen, for the "fast flight" status.
@@ -343,6 +345,8 @@ struct State {
     still_frames: u32,
     /// Headless validation autopilot: metres per second along the view.
     autopilot: Option<f64>,
+    /// Stop the autopilot after this many frames.
+    autopilot_stop: Option<u64>,
     renderer: Option<Renderer>,
     texture_id: Option<egui::TextureId>,
     /// Texture ids freed after the current frame's egui pass is submitted.
@@ -523,12 +527,20 @@ impl State {
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|speed| *speed > 0.0);
+        let autopilot_stop = std::env::var("SDF_AUTOPILOT_FRAMES")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok());
         let focus_bias = std::env::var("SDF_FOCUS_BIAS")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|bias| *bias >= 0.0)
             .unwrap_or(0.0)
             .clamp(0.0, 0.75);
+        let stream_focus_step = std::env::var("SDF_STREAM_STEP")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|step| *step > 0.0)
+            .unwrap_or(1.0);
         let stream_max_edge = std::env::var("SDF_STREAM_MAX_EDGE")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -568,10 +580,12 @@ impl State {
             stream_budget,
             fly_speed,
             focus_bias,
+            stream_focus_step,
             stream_max_edge,
             last_stream_skipped: 0,
             still_frames: 0,
             autopilot,
+            autopilot_stop,
             renderer: None,
             texture_id: None,
             retired_textures: Vec::new(),
@@ -857,6 +871,7 @@ impl State {
             Ok(mut renderer) => {
                 renderer.set_stream_max_edge(self.stream_max_edge);
                 renderer.set_focus_bias(self.focus_bias);
+                renderer.set_stream_focus_step(self.stream_focus_step);
                 self.last_stream_skipped = 0;
                 if let Some(old) = self.texture_id.take() {
                     self.retired_textures.push(old);
@@ -1529,9 +1544,14 @@ impl State {
             self.still_frames = self.still_frames.saturating_add(1);
         }
         if let Some(speed) = self.autopilot {
-            self.camera.translate(speed / 60.0, 0.0, 0.0);
-            self.camera_dirty = true;
-            self.still_frames = 0;
+            let moving = self
+                .autopilot_stop
+                .is_none_or(|stop| self.frame_index < stop);
+            if moving {
+                self.camera.translate(speed / 60.0, 0.0, 0.0);
+                self.camera_dirty = true;
+                self.still_frames = 0;
+            }
         }
         if self.backend == Backend::Clipmap {
             // Safety net: if the camera outruns the published stack, rebuild
@@ -1571,6 +1591,12 @@ impl State {
                             self.status = format!(
                                 "fast flight: edge band over the {}k cap · slow down or press B to rebuild",
                                 self.stream_max_edge / 1000
+                            );
+                        } else if step.focus_lag > 4.0 {
+                            self.status = format!(
+                                "stream catching up · {:.0} m behind · {:.0} ms last update",
+                                step.focus_lag,
+                                step.recenter_ms + step.plan_ms + step.bake_ms
                             );
                         }
                         // A camera that outran the update while moving should

@@ -151,6 +151,8 @@ pub struct StreamStep {
     pub recenter_ms: f64,
     pub plan_ms: f64,
     pub bake_ms: f64,
+    /// Distance from the camera eye to the published stack focus after this step.
+    pub focus_lag: f64,
 }
 
 /// Per-frame clipmap traversal counters.
@@ -216,6 +218,8 @@ pub struct ClipmapRenderer {
     focus_bias: f64,
     /// Set for a renderer built by [`Self::new_streaming`].
     stream: Option<ClipmapStream>,
+    /// When the in-flight recenter started, for latency diagnostics.
+    stream_update_started: Option<Instant>,
     /// Edit list/index kept for the streaming planner.
     stream_edits: Option<(EditList, EditIndex)>,
     atlas_side: u32,
@@ -693,6 +697,7 @@ impl ClipmapRenderer {
             info_slots: bake.slots,
             stream: None,
             stream_edits: None,
+            stream_update_started: None,
             focus_bias: 0.0,
             plan,
             atlas_side: atlas_width,
@@ -734,6 +739,13 @@ impl ClipmapRenderer {
     /// gaze direction. Keep it small: rotating the camera moves the focus too.
     pub fn set_focus_bias(&mut self, bias: f64) {
         self.focus_bias = bias.clamp(0.0, 0.75);
+    }
+
+    /// Largest focus move one streaming recenter may chase, in metres.
+    pub fn set_max_focus_step(&mut self, step: f64) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_max_focus_step(step);
+        }
     }
 
     pub fn stream(&self) -> Option<&ClipmapStream> {
@@ -791,6 +803,9 @@ impl ClipmapRenderer {
             .maybe_recenter(focus);
         let recenter_ms = recenter_started.elapsed().as_secs_f64() * 1000.0;
         if std::env::var_os("SDF_STREAM_LOG").is_some() {
+            if started.is_some() {
+                self.stream_update_started = Some(Instant::now());
+            }
             if let Some(started) = started {
                 eprintln!(
                     "stream: recenter at ({:.2}, {:.2}, {:.2}) · {} levels · {} edge",
@@ -853,7 +868,21 @@ impl ClipmapRenderer {
         let bake_ms = bake_started.elapsed().as_secs_f64() * 1000.0;
         let pending = self.stream.as_ref().expect("stream").pending_bricks();
         let published = if self.stream.as_ref().expect("stream").ready_to_publish() {
-            Some(self.publish_stream()?)
+            let published = self.publish_stream()?;
+            let update_ms = self
+                .stream_update_started
+                .take()
+                .map(|started| started.elapsed().as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            if std::env::var_os("SDF_STREAM_LOG").is_some() {
+                eprintln!(
+                    "stream: published {} level grids · {} retired · update {:.0} ms",
+                    published.dirty_count(),
+                    published.retired,
+                    update_ms
+                );
+            }
+            Some(published)
         } else {
             None
         };
@@ -867,6 +896,7 @@ impl ClipmapRenderer {
             recenter_ms,
             plan_ms,
             bake_ms,
+            focus_lag: (eye - self.plan.clipmap.focus()).length(),
         })
     }
 
@@ -982,37 +1012,40 @@ impl ClipmapRenderer {
                     pass.dispatch_workgroups(count.min(65535), count.div_ceil(65535), 1);
                 }
 
-                for job in chunk {
-                    let (x, y, z) = atlas_brick_origin(job.slot, self.atlas_side);
-                    encoder.copy_buffer_to_texture(
-                        wgpu::TexelCopyBufferInfo {
-                            buffer: &self.atlas_staging,
-                            layout: wgpu::TexelCopyBufferLayout {
-                                offset: u64::from(x)
-                                    + u64::from(self.atlas_side)
-                                        * (u64::from(y)
-                                            + u64::from(self.atlas_side) * u64::from(z)),
-                                bytes_per_row: Some(self.atlas_side),
-                                rows_per_image: Some(self.atlas_side),
-                            },
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &self.atlas,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d { x, y, z },
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::Extent3d {
-                            width: 8,
-                            height: 8,
-                            depth_or_array_layers: 8,
-                        },
-                    );
-                }
                 self.queue.submit(Some(encoder.finish()));
             }
         }
 
+        // One full staging→atlas copy per update. The earlier per-brick 8³
+        // copies were thousands of commands per frame; a 128 MiB blit is far
+        // cheaper than the driver overhead and keeps all reused bricks intact.
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-clipmap-stream-atlas"),
+            });
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.atlas_staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.atlas_side),
+                    rows_per_image: Some(self.atlas_side),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.atlas,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.atlas_side,
+                height: self.atlas_side,
+                depth_or_array_layers: self.atlas_side,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
         self.stats.bake_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
@@ -1196,6 +1229,36 @@ impl ClipmapRenderer {
         );
         self.queue.submit(Some(encoder.finish()));
         self.wait()?;
+        // One full staging→atlas copy per update. The earlier per-brick 8³
+        // copies were thousands of commands per frame; a 128 MiB blit is far
+        // cheaper than the driver overhead and keeps all reused bricks intact.
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-clipmap-stream-atlas"),
+            });
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.atlas_staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(self.atlas_side),
+                    rows_per_image: Some(self.atlas_side),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.atlas,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: self.atlas_side,
+                height: self.atlas_side,
+                depth_or_array_layers: self.atlas_side,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
         self.stats.bake_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
@@ -1678,15 +1741,6 @@ impl ClipmapRenderer {
             .map(|_| ())
             .map_err(|e| format!("clipmap poll failed: {e:?}"))
     }
-}
-
-fn atlas_brick_origin(slot: u32, atlas_side: u32) -> (u32, u32, u32) {
-    let per_axis = (atlas_side / 8).max(1);
-    (
-        (slot % per_axis) * 8,
-        ((slot / per_axis) % per_axis) * 8,
-        (slot / (per_axis * per_axis)) * 8,
-    )
 }
 
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
