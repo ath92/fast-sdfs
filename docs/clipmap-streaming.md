@@ -119,8 +119,10 @@ slots are needed.
 
 The large-world viewer streams by default (`SDF_CLIPMAP_STREAM=0` disables it).
 Compact debug scenes keep the static build. `B` remains an explicit full rebuild
-around the current camera. The performance window reports recenters, baked and
-retired bricks, and pending edge work.
+around the current camera. The performance window (**P**, or the **Performance**
+button; hidden by default) reports recenters, baked and retired bricks, and
+pending edge work. **F** toggles the first-person camera, which locks and hides
+the pointer so mouse motion looks around in place; **F** or **Esc** releases it.
 
 ```bash
 SDF_SCENE=large_world cargo run --release -p sdf-app
@@ -212,7 +214,36 @@ a 0.25 m recenter costs ~50 ms of planning plus ~13–19 ms of GPU, and that the
 incremental path is sometimes no cheaper than replanning both moving levels from
 scratch.
 
-## 8. Reproduce
+## 8. Edit revisions (Phase 8)
+
+A recenter and an ordered edit now share one transaction. The stream binds a
+frozen `SceneRevision` (composed scene, dense `EditList`, `EditIndex`, and lint
+position), remaps the retained window, projects the change's old and new
+influence boxes into the **target** window with the prune margin and closed
+faces, and clears every cell an edit may change. Changed bricks copy on write:
+the published slot stays live, a new slot is baked, and the old one retires only
+at publish. Levels whose bricks are unaffected keep their published slots.
+
+The seed is not the whole answer. An edit whose box misses a retained brick can
+still change that brick's stored values — a small sphere can become the nearest
+surface at a brick's far corner — so an interval-dominance proof marks blocks
+outside the seed when the changed operand can win there. Blocks are 4³ bricks,
+and their bounds come from sampling the active fold at the block's centre and
+corners expanded by `L`; using loose primitive intervals instead leaves the
+proof unable to exclude anything. A non-trailing change, a smooth/intersect
+operator, or a queue overflow falls back to conservative whole-stack
+invalidation; if the atlas cannot hold a replacement slot for every resident
+brick, the edit is refused with the published view intact.
+
+Publication requires every planned bake to be acknowledged on the queue.
+`abort` retires the transaction's unpublished slots (after any submissions that
+could reference them) and leaves the published revision rendering. The GPU
+corpus is revision-bound: `EditCorpus` packs the ordered tapes off the render
+thread and the renderer creates new bake bind groups without touching the atlas
+or trace pipeline; compiled tapes are cached by structural node hash so an
+appended brush edit compiles one tape, not the whole world.
+
+## 9. Reproduce
 
 ```bash
 # CPU streaming state tests
@@ -220,6 +251,10 @@ cargo test --release -p sdf-core --test clipmap_stream
 
 # GPU streaming equivalence and far-camera no-holes
 cargo test -p sdf-gpu --test clipmap_stream
+
+# Phase 8 ordered edit transactions (CPU proof + GPU revision publication)
+cargo test -p sdf-core --test clipmap_stream_edits
+cargo test -p sdf-gpu --test clipmap_edits
 
 # Full flythrough (default 1200 frames at 1920x1080; see env in the example)
 cargo run --release -p sdf-gpu --example clipmap_flythrough -- \

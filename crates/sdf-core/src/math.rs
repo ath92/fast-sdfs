@@ -93,6 +93,22 @@ impl Aabb {
             && p.z <= self.max.z
     }
 
+    /// Euclidean distance between two closed boxes; zero when they overlap or
+    /// touch. An empty box is at distance zero from everything so callers that
+    /// do not special-case it stay conservative.
+    pub fn distance_to(&self, other: &Self) -> f64 {
+        if self.is_empty() || other.is_empty() {
+            return 0.0;
+        }
+        let dx = (other.min.x - self.max.x).max(self.min.x - other.max.x);
+        let dy = (other.min.y - self.max.y).max(self.min.y - other.max.y);
+        let dz = (other.min.z - self.max.z).max(self.min.z - other.max.z);
+        let dx = dx.max(0.0);
+        let dy = dy.max(0.0);
+        let dz = dz.max(0.0);
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+
     pub fn center(&self) -> Vec3 {
         (self.min + self.max) * 0.5
     }

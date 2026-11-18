@@ -3,9 +3,16 @@
 //! The camera is a turntable around `target`: the eye direction is derived from
 //! `yaw`/`pitch` and the eye sits `distance` away from the target. WASD movement
 //! translates the target, so the orbit pivot follows the camera instead of being
-//! left behind.
+//! left behind. First-person mode instead holds the eye still and swings the
+//! pivot around it ([`OrbitCamera::look`]), so mouse motion turns the view in
+//! place like a first-person game rather than orbiting the scene.
 
 use sdf_core::{Aabb, Camera, Vec3};
+
+/// Default radians of yaw/pitch per mouse point in first-person look. Slightly
+/// slower than the orbit drag: the eye is fixed, so the whole view moves with
+/// the gesture. `SDF_LOOK_SENSITIVITY` overrides it.
+pub const DEFAULT_LOOK_SENSITIVITY: f64 = 0.0032;
 
 #[derive(Clone, Copy, Debug)]
 pub struct OrbitCamera {
@@ -14,6 +21,8 @@ pub struct OrbitCamera {
     pub pitch: f64,
     pub distance: f64,
     pub fov_y: f64,
+    /// Radians of first-person yaw/pitch per mouse point.
+    pub look_sensitivity: f64,
 }
 
 impl Default for OrbitCamera {
@@ -24,6 +33,7 @@ impl Default for OrbitCamera {
             pitch: 0.32,
             distance: 4.6,
             fov_y: 45.0_f64.to_radians(),
+            look_sensitivity: DEFAULT_LOOK_SENSITIVITY,
         }
     }
 }
@@ -64,6 +74,21 @@ impl OrbitCamera {
         // orbits left); dragging down tips the scene down.
         self.yaw = (self.yaw - dx * sensitivity).rem_euclid(std::f64::consts::TAU);
         self.pitch = (self.pitch + dy * sensitivity).clamp(-1.5533, 1.5533); // ~±89°
+    }
+
+    /// First-person look: `dx`/`dy` are mouse deltas in points.
+    ///
+    /// Unlike [`Self::orbit`], the eye does not move. The pivot swings around
+    /// the fixed eye so mouse motion turns the view in place; that is the
+    /// difference between "the camera is behind the pivot" and a first-person
+    /// camera.
+    pub fn look(&mut self, dx: f64, dy: f64) {
+        let eye = self.eye();
+        let sensitivity = self.look_sensitivity;
+        self.yaw = (self.yaw - dx * sensitivity).rem_euclid(std::f64::consts::TAU);
+        self.pitch = (self.pitch + dy * sensitivity).clamp(-1.5533, 1.5533);
+        // Move the pivot with the eye so the eye ends up exactly where it was.
+        self.target += eye - self.eye();
     }
 
     /// Drag pan: `dx`/`dy` are pixel deltas within `viewport_height` pixels.
@@ -117,41 +142,69 @@ impl OrbitCamera {
     }
 
     pub fn reset(&mut self) {
+        // R resets the pose, not the user's mouse-look preference.
+        let look_sensitivity = self.look_sensitivity;
         *self = Self::default();
+        self.look_sensitivity = look_sensitivity;
     }
 }
 
-/// Apply orbit / pan / zoom / WASD flight from the viewport image response.
+/// Apply orbit / first-person look / pan / zoom / WASD flight from the viewport
+/// image response.
 ///
-/// Returns true when the camera changed, so the viewer knows it must re-render
-/// even when live rendering is paused.
+/// First person is driven by `look_delta`, the raw mouse motion accumulated
+/// since the previous frame (pointer-locked look needs no button held). A
+/// primary drag is only a fallback when the platform could not lock the pointer
+/// (`look_delta` stays zero), so a drag cannot count the same motion twice.
+/// Panning still uses drags, and WASD still flies. Returns true when the camera
+/// changed, so the viewer knows it must re-render even when live rendering is
+/// paused.
 pub fn apply_input(
     camera: &mut OrbitCamera,
     ctx: &egui::Context,
     response: &egui::Response,
     dt: f64,
     fly_speed: Option<f64>,
+    first_person: bool,
+    look_delta: (f64, f64),
 ) -> bool {
     let mut moved = false;
     let drag = response.drag_delta();
     let shift = ctx.input(|i| i.modifiers.shift);
     let viewport_height = response.rect.height() as f64;
 
-    if response.dragged_by(egui::PointerButton::Primary) {
+    let primary_drag = response.dragged_by(egui::PointerButton::Primary);
+    let other_drag = response.dragged_by(egui::PointerButton::Secondary)
+        || response.dragged_by(egui::PointerButton::Middle);
+    // A pan gesture owns the frame: do not also turn the view.
+    let panning = (first_person && primary_drag && shift) || other_drag;
+
+    let raw_look = first_person && !panning && (look_delta.0 != 0.0 || look_delta.1 != 0.0);
+    if raw_look {
+        camera.look(look_delta.0, look_delta.1);
+        moved = true;
+    }
+
+    if primary_drag {
         if shift {
             camera.pan(drag.x as f64, drag.y as f64, viewport_height);
-        } else {
+            moved = true;
+        } else if !first_person {
             camera.orbit(drag.x as f64, drag.y as f64);
+            moved = true;
+        } else if !raw_look {
+            // Pointer lock unavailable: drag still looks in first person.
+            camera.look(drag.x as f64, drag.y as f64);
+            moved = true;
         }
-        moved = true;
-    } else if response.dragged_by(egui::PointerButton::Secondary)
-        || response.dragged_by(egui::PointerButton::Middle)
-    {
+    } else if other_drag {
         camera.pan(drag.x as f64, drag.y as f64, viewport_height);
         moved = true;
     }
 
-    if response.hovered() {
+    // A locked pointer keeps the window-level wheel events; do not require
+    // egui's hover test to have caught up with the freshly centred pointer.
+    if response.hovered() || first_person {
         let (scroll, zoom) = ctx.input(|i| (i.smooth_scroll_delta.y as f64, i.zoom_delta() as f64));
         if scroll != 0.0 {
             camera.zoom(scroll);
@@ -273,13 +326,26 @@ mod tests {
         assert!(camera.distance <= 2000.0);
     }
 
-    /// Drive a real egui drag through `apply_input` so the widget wiring (not
+    #[test]
+    fn reset_keeps_the_look_sensitivity_preference() {
+        let mut camera = OrbitCamera {
+            look_sensitivity: 0.01,
+            ..OrbitCamera::default()
+        };
+        camera.reset();
+        assert_eq!(camera.look_sensitivity, 0.01);
+        assert_eq!(camera.distance, OrbitCamera::default().distance);
+    }
+
+    /// Drive a real egui frame through `apply_input` so the widget wiring (not
     /// just the math) is covered.
     fn run_frame(
         ctx: &egui::Context,
         camera: &mut OrbitCamera,
         screen: egui::Rect,
         events: Vec<egui::Event>,
+        first_person: bool,
+        look_delta: (f64, f64),
     ) -> bool {
         let raw = egui::RawInput {
             screen_rect: Some(screen),
@@ -291,10 +357,58 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let rect = ui.available_rect_before_wrap();
                 let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
-                changed = apply_input(camera, ctx, &response, 1.0 / 60.0, None);
+                changed = apply_input(
+                    camera,
+                    ctx,
+                    &response,
+                    1.0 / 60.0,
+                    None,
+                    first_person,
+                    look_delta,
+                );
             });
         });
         changed
+    }
+
+    #[test]
+    fn first_person_look_keeps_the_eye_fixed() {
+        let mut camera = OrbitCamera {
+            yaw: 0.2,
+            pitch: 0.1,
+            distance: 5.0,
+            ..OrbitCamera::default()
+        };
+        let eye = camera.eye();
+        let forward = camera.forward();
+
+        camera.look(150.0, 40.0);
+
+        assert!(
+            approx((camera.eye() - eye).length(), 0.0, 1e-9),
+            "looking must not translate the eye"
+        );
+        let turned = camera.forward();
+        assert!(
+            turned.dot(forward) < 0.99,
+            "the view direction must change when looking"
+        );
+        // Moving right turns the view right; moving down turns it down.
+        let right = forward.cross(Vec3::Y).normalize();
+        assert!(turned.dot(right) > 0.0, "moving right should look right");
+        assert!(turned.y < forward.y, "moving down should look down");
+    }
+
+    #[test]
+    fn orbit_drag_still_moves_the_eye() {
+        let mut camera = OrbitCamera {
+            yaw: 0.0,
+            pitch: 0.0,
+            ..OrbitCamera::default()
+        };
+        let eye = camera.eye();
+        camera.orbit(100.0, 0.0);
+        assert!((camera.eye() - eye).length() > 0.1);
     }
 
     #[test]
@@ -308,7 +422,14 @@ mod tests {
         let start = Pos2::new(400.0, 300.0);
         // The widget rect is only known to the hit test after one pass, so the
         // press happens on the second frame, exactly as it would in the app.
-        run_frame(&ctx, &mut camera, screen, vec![Event::PointerMoved(start)]);
+        run_frame(
+            &ctx,
+            &mut camera,
+            screen,
+            vec![Event::PointerMoved(start)],
+            false,
+            (0.0, 0.0),
+        );
         let moved_on_press = run_frame(
             &ctx,
             &mut camera,
@@ -319,6 +440,8 @@ mod tests {
                 pressed: true,
                 modifiers: Default::default(),
             }],
+            false,
+            (0.0, 0.0),
         );
         assert!(!moved_on_press, "a press alone must not move the camera");
 
@@ -328,12 +451,94 @@ mod tests {
             &mut camera,
             screen,
             vec![Event::PointerMoved(Pos2::new(520.0, 300.0))],
+            false,
+            (0.0, 0.0),
         );
         assert!(moved, "dragging must report a camera change");
         assert!(
             (camera.yaw - before).abs() > 0.1,
             "dragging 120 px should orbit noticeably (yaw {before} -> {})",
             camera.yaw
+        );
+    }
+
+    #[test]
+    fn first_person_mouse_look_needs_no_drag() {
+        use egui::{Pos2, Rect, Vec2};
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut camera = OrbitCamera {
+            yaw: 0.0,
+            pitch: 0.0,
+            ..OrbitCamera::default()
+        };
+        let eye = camera.eye();
+        let forward = camera.forward();
+
+        // No pointer events at all: raw mouse motion must turn the view.
+        let moved = run_frame(&ctx, &mut camera, screen, Vec::new(), true, (120.0, 40.0));
+
+        assert!(moved, "mouse motion must report a camera change");
+        assert!(
+            (camera.eye() - eye).length() < 1e-9,
+            "mouse look must not orbit the eye"
+        );
+        let turned = camera.forward();
+        let right = forward.cross(Vec3::Y).normalize();
+        assert!(turned.dot(right) > 0.0, "moving right should look right");
+        assert!(turned.y < forward.y, "moving down should look down");
+    }
+
+    #[test]
+    fn first_person_drag_looks_when_pointer_lock_is_unavailable() {
+        use egui::{Event, PointerButton, Pos2, Rect, Vec2};
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut camera = OrbitCamera::default();
+        let start = Pos2::new(400.0, 300.0);
+
+        run_frame(
+            &ctx,
+            &mut camera,
+            screen,
+            vec![Event::PointerMoved(start)],
+            true,
+            (0.0, 0.0),
+        );
+        run_frame(
+            &ctx,
+            &mut camera,
+            screen,
+            vec![Event::PointerButton {
+                pos: start,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            true,
+            (0.0, 0.0),
+        );
+
+        let eye = camera.eye();
+        let before = camera.yaw;
+        let moved = run_frame(
+            &ctx,
+            &mut camera,
+            screen,
+            vec![Event::PointerMoved(Pos2::new(520.0, 300.0))],
+            true,
+            (0.0, 0.0),
+        );
+        assert!(moved, "dragging must report a camera change");
+        assert!(
+            (camera.yaw - before).abs() > 0.05,
+            "dragging 120 px should turn the view"
+        );
+        assert!(
+            (camera.eye() - eye).length() < 1e-9,
+            "first-person drag must not orbit the eye"
         );
     }
 
@@ -349,6 +554,8 @@ mod tests {
             &mut camera,
             screen,
             vec![Event::PointerMoved(Pos2::new(20.0, 20.0))],
+            false,
+            (0.0, 0.0),
         );
 
         let before = camera.target;
@@ -363,6 +570,8 @@ mod tests {
                 repeat: false,
                 modifiers: Default::default(),
             }],
+            false,
+            (0.0, 0.0),
         );
         assert!(moved, "holding W must move the camera");
         // Fly forward along the view direction: the target moves toward the eye ray.

@@ -1,38 +1,56 @@
-//! Camera-following clipmap streaming (Phase 7).
+//! Camera-following clipmap streaming with ordered edit revisions (Phase 8).
 //!
-//! A [`ClipmapStream`] owns the *published* clipmap and a single in-flight
-//! recenter. A recenter is atomic: the renderer keeps tracing the published
-//! origins and pointer grids until every brick that entered the new windows has
-//! been planned and baked. That is what lets a move drop or add edge bricks
-//! without ever exposing a hole.
+//! A [`ClipmapStream`] owns the *published* clipmap and at most one in-flight
+//! transaction. A transaction is atomic: the renderer keeps tracing the
+//! published origins and pointer grids until every brick that entered the new
+//! windows **and** every brick dirtied by an edit has been planned, baked and
+//! acknowledged. That is what lets a move drop or add edge bricks, and an edit
+//! change the field, without ever exposing a hole or two scene revisions.
 //!
-//! The window is a dense 64³ grid, so the stream stores it as one `Vec<u32>` per
-//! level. A recenter is a strided copy: an old cell `c` becomes new cell
-//! `c − delta`, and only the cells that fall outside the copy (the entering
-//! slabs, plus ring-ownership changes) need planning. Planning those slabs is a
-//! **box descent** over the scene octree, not a per-cell query, so empty space
-//! is pruned in blocks instead of visited cell by cell.
+//! The transaction has two independent sources of work:
 //!
-//! Bricks keep their atlas slot across a recenter; a brick that leaves the
-//! window or loses ring ownership is retired through the shared
-//! [`SlotAllocator`], whose two-epoch delay covers frames still in flight.
+//! - **Camera work.** The window is a dense 64³ grid, so a recenter is a
+//!   strided copy. Entering slabs and ring-ownership changes are planned with a
+//!   hierarchical box descent over the scene octree, not a per-cell query.
+//! - **Edit work.** A revision names one local change to the trailing authored
+//!   edit (see [`crate::revision`]). The change's old and new influence boxes
+//!   are projected into the *target* window with the prune margin and closed
+//!   faces; an interval-dominance proof then decides which retained bricks
+//!   outside that seed can still change. A brick that may change is copied on
+//!   write: the published slot stays live and a new slot is baked, so a
+//!   pending grid never points a published slot at new samples.
 //!
-//! The stream is deliberately GPU-free: planning, ownership, retirement, and
-//! budget accounting are unit-testable against [`ClipmapPlan`] and the planner
-//! without an adapter.
+//! Failures never publish. [`ClipmapStream::abort_pending`] retires the
+//! transaction's unpublished allocations (after any submissions that could
+//! reference them) and leaves the published revision rendering. The stream is
+//! deliberately GPU-free: planning, ownership, retirement, budgets, and the
+//! reuse proof are unit-testable without an adapter.
+
+use std::collections::{BTreeSet, VecDeque};
 
 use crate::atlas::SlotAllocator;
-use crate::bake::{ActivePolicy, active_edits_with};
+use crate::bake::{ActivePolicy, active_edits_with, field_bounds};
 use crate::brickmap::{BRICK_GRID, CellPlanner, EMPTY_SLOT};
 use crate::clipmap::{Clipmap, ClipmapError, ClipmapLevel, ClipmapPlan, Coverage};
+use crate::dirty_region::project_dirty_regions;
 use crate::edit::EditList;
 use crate::edit_index::EditIndex;
-use crate::math::Vec3;
+use crate::math::{Aabb, Vec3};
+use crate::revision::{EditChange, RevisionRef, RevisionScope};
 use crate::scene::Node;
 
 /// A brick index on its level's world lattice. `i64` keeps the coordinate
 /// meaningful well outside the ±2 km world.
 pub type BrickLattice = [i64; 3];
+
+/// Bricks per axis in one edit-proof block. Matches the GPU occupancy summary.
+pub const PROOF_BLOCK_BRICKS: usize = 4;
+
+/// Revisions kept while a transaction is in flight. A brush burst can outrun a
+/// slow publish; past this depth the stream drops the oldest revision and forces
+/// one conservative invalidation, because that revision's incremental change
+/// list would otherwise be lost.
+const MAX_QUEUED_REVISIONS: usize = 16;
 
 /// The camera used to order edge work. Priority is fine-to-coarse by level,
 /// then in-frustum before offscreen, then nearest first.
@@ -100,7 +118,7 @@ impl Frustum {
     }
 }
 
-/// One brick that still needs planning or baking for the in-flight recenter.
+/// One brick that still needs baking for the in-flight transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamJob {
     pub level: u32,
@@ -110,6 +128,8 @@ pub struct StreamJob {
     pub slot: u32,
     /// Active edit ids in authoring order.
     pub active: Vec<u32>,
+    /// Revision the active ids and tapes belong to.
+    pub revision: u64,
 }
 
 impl StreamJob {
@@ -121,19 +141,28 @@ impl StreamJob {
 /// Counters for the HUD and perf JSON.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamStats {
-    /// Recenters that moved at least one level.
+    /// Transactions that did any work.
     pub updates: u64,
-    /// Level origins moved by those recenters, summed.
+    /// Transactions that carried an edit revision.
+    pub edits: u64,
+    /// Transactions invalidated conservatively (whole published stack).
+    pub conservative: u64,
+    /// Edits refused before publication because they could not fit.
+    pub rejected: u64,
+    /// Level origins moved by those transactions, summed.
     pub level_moves: u64,
     /// Bricks reused from the published window, summed.
     pub reused: u64,
     /// New edge bricks planned, summed.
     pub edge: u64,
-    /// Edge bricks that turned out empty and therefore got no slot.
+    /// Planned cells that turned out empty and therefore got no slot.
     pub empty: u64,
-    /// Bricks baked (edge bricks with a surface).
+    /// Bricks baked (planned cells with a surface).
     pub baked: u64,
-    /// Bricks retired because they left the window or lost ring ownership.
+    /// Retained bricks rebaked because an edit could change their field.
+    pub rebaked: u64,
+    /// Bricks retired because they left the window, lost ring ownership, or were
+    /// replaced by a copy-on-write slot.
     pub retired: u64,
     /// Recenters refused because the entering band was over `max_edge`.
     pub skipped: u64,
@@ -141,12 +170,18 @@ pub struct StreamStats {
     pub forced: u64,
 }
 
-/// What a started recenter changed.
+/// What a started transaction changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RecenterStats {
     pub level_moves: u32,
     pub reused: u64,
     pub edge: u64,
+    /// Ordered edit changes carried by the transaction.
+    pub edit_changes: u32,
+    /// Cells invalidated by the edit proof, including the geometric seed.
+    pub dirty_edit_cells: u64,
+    /// True when the revision invalidated the whole published stack.
+    pub conservative: bool,
 }
 
 /// What a publish changed.
@@ -155,6 +190,10 @@ pub struct PublishStats {
     /// Levels whose pointer grid must be re-uploaded.
     pub dirty_levels: Vec<u32>,
     pub retired: u64,
+    /// Scene revision now published.
+    pub revision: u64,
+    /// True when an edit revision was published.
+    pub edited: bool,
 }
 
 impl PublishStats {
@@ -164,10 +203,6 @@ impl PublishStats {
 }
 
 /// An inclusive box of window-local cells.
-///
-/// The entering band of a window shift is one to three thin slabs; ring
-/// ownership can split a slab into up to six boxes. Keeping this explicit is
-/// what lets planning stay a box descent instead of a cell list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CellBox {
     min: [u32; 3],
@@ -213,50 +248,95 @@ struct LevelState {
     published_cells: Vec<u32>,
     /// Cached count of non-empty cells in `published_cells`.
     published_count: usize,
+    /// Bounds of the published field over each 4³ block, from resident bricks.
+    /// `None` means the block has no resident brick; infinite bounds mean a
+    /// resident brick's interval is unknown, which the proof treats as dirty.
+    block_bounds: Vec<Option<(f64, f64)>>,
+    /// True once [`ClipmapStream::seed_bounds`] filled this level's intervals.
+    bounds_seeded: bool,
 }
 
 struct PendingLevel {
-    /// Window origin of the in-flight recenter.
+    /// Window origin of the in-flight transaction.
     origin: BrickLattice,
-    /// Next cell -> global slot. `None` when this level's window and ring
-    /// ownership are unchanged, in which case the published grid stays valid.
+    /// Next cell -> global slot. `None` when this level's window, ownership and
+    /// field are unchanged, in which case the published grid stays valid.
     cells: Option<Vec<u32>>,
-    /// Slots that left the window or lost ring ownership; retired at publish.
+    /// Slots that left the window, lost ring ownership, or were replaced by a
+    /// copy-on-write bake; retired at publish.
     leaving: Vec<u32>,
-    /// Unplanned boxes of the new window, in window-local cell coordinates.
-    /// They are disjoint and cover exactly the entering band plus ownership
-    /// changes, so the sum of their volumes is the work left.
+    /// Unplanned camera boxes of the new window, in window-local coordinates.
     boxes: Vec<CellBox>,
+    /// Edit-invalidated boxes. Planned before camera work so a visible edit
+    /// does not wait behind a whole entering slab.
+    edit_boxes: Vec<CellBox>,
+    /// Which next-window cells have already been scheduled. Present whenever
+    /// edit boxes can overlap each other or the entering band.
+    planned: Option<Vec<bool>>,
 }
 
 struct PendingUpdate {
+    /// The scene revision this transaction bakes against. `None` for a
+    /// recenter-only stream that has not adopted a revision yet.
+    revision: Option<RevisionRef>,
     /// The clipmap the stream is moving to. The renderer does not use it until
     /// [`ClipmapStream::publish`].
     clipmap: Clipmap,
     levels: Vec<PendingLevel>,
+    /// Slots allocated by this transaction. Unpublished until commit; retired
+    /// on abort.
+    allocations: Vec<u32>,
+    /// Planned slots whose bake/copy has not been acknowledged yet.
+    outstanding: BTreeSet<u32>,
+    /// Revision number is published only at commit.
+    revision_number: u64,
+    /// True when an edit revision is part of this transaction.
+    edited: bool,
+    /// Effective invalidation scope, including a conservative composite.
+    scope: RevisionScope,
 }
 
-/// A clipmap with an atomic, budgeted recenter.
+/// A composite change set from one or more queued revisions.
+struct Mutation {
+    revision: RevisionRef,
+    changes: Vec<EditChange>,
+    scope: RevisionScope,
+}
+
+/// A clipmap with an atomic, budgeted recenter and edit transaction.
 pub struct ClipmapStream {
     published: Clipmap,
     levels: Vec<LevelState>,
     pending: Option<PendingUpdate>,
     /// One interned planner per level, re-seated to the new window on every
-    /// recenter. The CSG arena is independent of the grid origin and the prune
-    /// cache is world-keyed, so a move costs a box descent, not a scene
-    /// lowering.
+    /// recenter. Reset when the scene revision changes, because the CSG arena
+    /// belongs to the scene that created it.
     planners: Vec<Option<CellPlanner>>,
     allocator: SlotAllocator,
-    /// Largest entering band a recenter may plan. A faster camera keeps the
-    /// published stack instead of starting an update that cannot finish.
+    /// The revision the published stack bakes against.
+    revision: Option<RevisionRef>,
+    /// Edits that arrived while a transaction was in flight, oldest first.
+    queued: VecDeque<RevisionRef>,
+    /// One queued revision was dropped; the next transaction must invalidate
+    /// conservatively so the missing incremental change cannot be missed.
+    force_conservative: bool,
+    /// Conservative interval of the published field per global slot.
+    slot_bounds: Vec<Option<(f64, f64)>>,
+    /// Largest entering band a transaction may plan.
     max_edge: usize,
     /// Consecutive skipped recenters after which one oversized catch-up update
-    /// is allowed; without it a fast camera can stay skipped forever.
+    /// is allowed.
     force_after_skips: u64,
-    /// Largest focus move one recenter may chase. A fast camera then publishes
-    /// several small windows instead of one multi-second window.
+    /// Largest focus move one recenter may chase.
     max_focus_step: f64,
+    /// Minimum free slots kept in reserve after an edit reservation.
+    edit_headroom: usize,
+    /// Largest recenter a transaction may combine with an edit. A bigger one is
+    /// deferred so the edit publishes at the current focus first.
+    combine_edit_limit: usize,
     skipped_run: u64,
+    /// Incremental edit revisions the last transaction could not start.
+    failed: Option<(RevisionRef, String)>,
     stats: StreamStats,
 }
 
@@ -288,6 +368,7 @@ impl ClipmapStream {
             .map(ClipmapLevel::grid)
             .unwrap_or(BRICK_GRID) as usize;
         let cells_per_level = grid.pow(3);
+        let blocks = grid / PROOF_BLOCK_BRICKS;
         let mut levels = Vec::with_capacity(plan.levels.len());
         for (index, level_plan) in plan.levels.iter().enumerate() {
             let level = plan
@@ -310,6 +391,8 @@ impl ClipmapStream {
                 published_origin: origin_lattice(level),
                 published_cells: cells,
                 published_count: count,
+                block_bounds: vec![None; blocks * blocks * blocks],
+                bounds_seeded: false,
             });
         }
 
@@ -319,10 +402,17 @@ impl ClipmapStream {
             levels,
             pending: None,
             allocator,
+            revision: None,
+            queued: VecDeque::new(),
+            force_conservative: false,
+            slot_bounds: vec![None; atlas_capacity],
             max_edge: 60_000,
             force_after_skips: 30,
             max_focus_step: 2.0,
+            edit_headroom: 2048,
+            combine_edit_limit: 4096,
             skipped_run: 0,
+            failed: None,
             stats: StreamStats::default(),
         })
     }
@@ -331,8 +421,8 @@ impl ClipmapStream {
         &self.published
     }
 
-    /// The clipmap the in-flight recenter is moving to, if any. Edge bake jobs
-    /// use its origins; the tracer keeps using [`Self::clipmap`] until publish.
+    /// The clipmap the in-flight transaction is moving to, if any. Bake jobs use
+    /// its origins; the tracer keeps using [`Self::clipmap`] until publish.
     pub fn pending_clipmap(&self) -> Option<&Clipmap> {
         self.pending.as_ref().map(|update| &update.clipmap)
     }
@@ -374,7 +464,12 @@ impl ClipmapStream {
         self.allocator.capacity()
     }
 
-    /// True while a recenter is in flight. The published map stays visible.
+    /// Slot-pool counters: in use, free, retired, high water, allocations.
+    pub fn atlas_stats(&self) -> crate::atlas::AtlasStats {
+        self.allocator.stats()
+    }
+
+    /// True while a transaction is in flight. The published map stays visible.
     pub fn has_pending_update(&self) -> bool {
         self.pending.is_some()
     }
@@ -387,11 +482,173 @@ impl ClipmapStream {
                 update
                     .levels
                     .iter()
-                    .flat_map(|level| &level.boxes)
+                    .flat_map(|level| level.boxes.iter().chain(level.edit_boxes.iter()))
                     .map(CellBox::volume)
                     .sum()
             })
             .unwrap_or(0)
+    }
+
+    /// Published scene revision number.
+    pub fn revision_number(&self) -> u64 {
+        self.revision
+            .as_ref()
+            .map(|revision| revision.number)
+            .unwrap_or(0)
+    }
+
+    pub fn published_revision(&self) -> Option<&RevisionRef> {
+        self.revision.as_ref()
+    }
+
+    /// Bind the revision the published stack bakes against. Ignored while a
+    /// transaction is in flight: the in-flight revision stays frozen.
+    pub fn set_revision(&mut self, revision: RevisionRef) {
+        if self.pending.is_none() {
+            self.revision = Some(revision);
+        }
+    }
+
+    /// Queue a revision prepared by [`crate::revision::EditSession::freeze`].
+    /// Returns false when it is already published.
+    pub fn queue_revision(&mut self, revision: RevisionRef) -> bool {
+        if self.pending.is_none() {
+            if let Some(published) = &self.revision {
+                if published.number == revision.number {
+                    return false;
+                }
+            }
+        }
+        if self
+            .queued
+            .back()
+            .is_some_and(|queued| queued.number == revision.number)
+        {
+            return false;
+        }
+        self.queued.push_back(revision);
+        if self.queued.len() > MAX_QUEUED_REVISIONS {
+            // Keep only the newest scene: the dropped revisions' incremental
+            // changes cannot be replayed, so the next transaction rebuilds the
+            // whole published stack from the newest revision.
+            let newest = self.queued.pop_back().expect("non-empty queue");
+            self.queued.clear();
+            self.queued.push_back(newest);
+            self.force_conservative = true;
+        }
+        true
+    }
+
+    pub fn queued_revisions(&self) -> usize {
+        self.queued.len()
+    }
+
+    /// The next queued revision. A transaction applies exactly this one.
+    pub fn next_queued_revision(&self) -> Option<&RevisionRef> {
+        self.queued.front()
+    }
+
+    /// The revision the next transaction will apply. An overflowing queue keeps
+    /// only its newest revision and rebuilds conservatively from it.
+    pub fn next_transaction_revision(&self) -> Option<&RevisionRef> {
+        if self.force_conservative {
+            self.queued.back()
+        } else {
+            self.queued.front()
+        }
+    }
+
+    /// The newest queued revision.
+    pub fn last_queued_revision(&self) -> Option<&RevisionRef> {
+        self.queued.back()
+    }
+
+    /// The revision the in-flight transaction bakes against, if any.
+    pub fn pending_revision(&self) -> Option<&RevisionRef> {
+        self.pending
+            .as_ref()
+            .and_then(|update| update.revision.as_ref())
+    }
+
+    /// Effective invalidation scope of the in-flight transaction.
+    pub fn pending_scope(&self) -> Option<RevisionScope> {
+        self.pending.as_ref().map(|update| update.scope)
+    }
+
+    /// Shared atlas allocator, so fine patches draw from the same pool.
+    pub fn allocator_mut(&mut self) -> &mut SlotAllocator {
+        &mut self.allocator
+    }
+
+    /// Record slots allocated by a companion (the fine patches) so aborting the
+    /// transaction retires them too.
+    pub fn track_allocations(&mut self, slots: &[u32]) {
+        if let Some(update) = self.pending.as_mut() {
+            update.allocations.extend_from_slice(slots);
+        }
+    }
+
+    /// Retire slots replaced by a published fine-patch map delta. A slot that a
+    /// level grid still references is skipped: publication retires those once.
+    pub fn retire_slots(&mut self, slots: &[u32]) -> usize {
+        let mut published = BTreeSet::new();
+        for state in &self.levels {
+            published.extend(
+                state
+                    .published_cells
+                    .iter()
+                    .copied()
+                    .filter(|slot| *slot != EMPTY_SLOT),
+            );
+        }
+        let mut retired = 0;
+        let mut seen = BTreeSet::new();
+        for &slot in slots {
+            if published.contains(&slot) || !seen.insert(slot) {
+                continue;
+            }
+            if self.allocator.is_in_use(slot) && self.allocator.retire(slot).is_ok() {
+                retired += 1;
+                self.stats.retired += 1;
+            }
+            self.slot_bounds[slot as usize] = None;
+        }
+        retired
+    }
+
+    /// Why the last edit revision could not start, if it failed.
+    pub fn failed_reason(&self) -> Option<&str> {
+        self.failed.as_ref().map(|(_, reason)| reason.as_str())
+    }
+
+    /// Move a failed revision back to the queue.
+    pub fn retry_failed_edit(&mut self) -> bool {
+        let Some((revision, _)) = self.failed.take() else {
+            return false;
+        };
+        self.queued.push_back(revision);
+        true
+    }
+
+    pub fn clear_failed_edit(&mut self) {
+        self.failed = None;
+    }
+
+    /// Conservative interval of the published field for one slot, if known.
+    pub fn slot_interval(&self, slot: u32) -> Option<(f64, f64)> {
+        self.slot_bounds.get(slot as usize).copied().flatten()
+    }
+
+    /// True when every required bake of the in-flight transaction has been
+    /// planned and acknowledged.
+    pub fn ready_to_publish(&self) -> bool {
+        self.pending.as_ref().is_some_and(|update| {
+            update
+                .levels
+                .iter()
+                .all(|level| level.boxes.is_empty() && level.edit_boxes.is_empty())
+                && update.outstanding.is_empty()
+        })
     }
 
     /// Override the entering-band cap (mostly for tests and tuning).
@@ -400,25 +657,31 @@ impl ClipmapStream {
         self
     }
 
-    /// Change the entering-band cap while a renderer is live.
     pub fn set_max_edge(&mut self, max_edge: usize) {
         self.max_edge = max_edge.max(1);
     }
 
-    /// Consecutive skips before one oversized catch-up update.
     pub fn set_force_after_skips(&mut self, skips: u64) {
         self.force_after_skips = skips.max(1);
     }
 
-    /// Largest focus move one recenter may chase, in metres.
     pub fn set_max_focus_step(&mut self, step: f64) {
         self.max_focus_step = step.max(0.05);
     }
 
-    /// Builder form of [`Self::set_max_focus_step`].
     pub fn with_max_focus_step(mut self, step: f64) -> Self {
         self.set_max_focus_step(step);
         self
+    }
+
+    /// Slots kept free after an edit reservation.
+    pub fn set_edit_headroom(&mut self, headroom: usize) {
+        self.edit_headroom = headroom;
+    }
+
+    /// Largest recenter that may share a transaction with an edit.
+    pub fn set_combine_edit_limit(&mut self, limit: usize) {
+        self.combine_edit_limit = limit.max(1);
     }
 
     pub fn max_edge(&self) -> usize {
@@ -432,38 +695,225 @@ impl ClipmapStream {
             .unwrap_or(0.25)
     }
 
-    /// Start a recenter if the focus moved far enough and no update is already
-    /// in flight. Returns the work the update will need.
+    /// Fill the published slots' interval bounds from the current revision.
+    ///
+    /// The edit reuse proof needs a conservative bound of the *published* field
+    /// over each retained brick. A freshly planned stack has the geometry but no
+    /// intervals, so the owner (the renderer, which has the list) seeds them
+    /// once after adopting the plan.
+    pub fn seed_bounds(&mut self) -> Result<(), ClipmapError> {
+        let Some(revision) = self.revision.clone() else {
+            return Ok(());
+        };
+        for index in 0..self.levels.len() {
+            let level = self
+                .published
+                .level(index as u32)
+                .ok_or(ClipmapError::InvalidConfig("bad level index"))?;
+            let domain = level.domain()?;
+            let cells = self.levels[index].published_cells.clone();
+            for (cell, &slot) in cells.iter().enumerate() {
+                if slot == EMPTY_SLOT {
+                    continue;
+                }
+                let active = active_edits_with(
+                    &revision.list,
+                    &revision.index,
+                    &domain,
+                    cell as u32,
+                    ActivePolicy::Interval,
+                );
+                let (lo, hi) = field_bounds(
+                    &revision.list,
+                    &active,
+                    &domain.brick_aabb(cell as u32),
+                    revision.lipschitz,
+                );
+                self.slot_bounds[slot as usize] = Some((lo, hi));
+            }
+            self.levels[index].bounds_seeded = true;
+            self.rebuild_block_bounds(index);
+        }
+        Ok(())
+    }
+
+    /// Advance the allocator epoch so retired slots reclaim with frame progress.
+    /// Call once per submitted frame that did not publish.
+    pub fn tick(&mut self) -> usize {
+        self.allocator.advance_epoch()
+    }
+
+    /// Start a transaction if the focus moved far enough or an edit revision is
+    /// queued. Returns the work the transaction will need.
+    ///
+    /// A queued revision is consumed here, never in the middle of another
+    /// transaction: an in-flight recenter finishes on its original revision and
+    /// the edit starts against the window it published.
     pub fn maybe_recenter(&mut self, focus: Vec3) -> Option<RecenterStats> {
         if self.pending.is_some() {
             return None;
         }
-        if (focus - self.published.focus()).length() < self.recenter_threshold() {
-            return None;
-        }
-        // Chase in bounded steps. A stale camera that is a kilometre behind
-        // would otherwise start a multi-second atomic update; several small
-        // windows publish progressively instead.
-        let delta = focus - self.published.focus();
-        let target = if delta.length() > self.max_focus_step {
-            self.published.focus() + delta * (self.max_focus_step / delta.length())
-        } else {
-            focus
-        };
-        let mut next = self.published.clone();
-        if !next.recenter(target) {
-            // The snap did not move a level. Keep the published focus: moving it
-            // without re-uploading the level descriptors would desynchronise the
-            // tracer's focus-relative coordinates.
+        let mutation = self.take_mutation();
+        let wants_recenter = (focus - self.published.focus()).length() >= self.recenter_threshold();
+        if mutation.is_none() && !wants_recenter {
             return None;
         }
 
-        let grid = self.published.level(0)?.grid() as usize;
-        let cells_per_level = grid.pow(3);
-        let mut origins = Vec::with_capacity(self.levels.len());
-        for index in 0..self.levels.len() {
-            origins.push(origin_lattice(next.level(index as u32)?));
+        let mut next = self.published.clone();
+        let mut recentered = false;
+        if wants_recenter {
+            // Chase in bounded steps. A stale camera that is a kilometre behind
+            // would otherwise start a multi-second atomic update.
+            let delta = focus - self.published.focus();
+            let target = if delta.length() > self.max_focus_step {
+                self.published.focus() + delta * (self.max_focus_step / delta.length())
+            } else {
+                focus
+            };
+            recentered = next.recenter(target);
         }
+        if !recentered {
+            next = self.published.clone();
+        }
+        if !recentered && mutation.is_none() {
+            return None;
+        }
+
+        // A fast flight can make the entering band larger than the whole stack.
+        // When an edit is waiting, prefer publishing it at the current focus and
+        // catching up with a recenter afterwards.
+        let estimate = self.edge_estimate(&next);
+        if recentered && mutation.is_some() && estimate > self.combine_edit_limit {
+            // Publish the edit at the current focus and catch up with a later
+            // recenter: an edit must not wait for a whole entering slab.
+            next = self.published.clone();
+            recentered = false;
+        }
+        if recentered && estimate > self.max_edge {
+            if mutation.is_some() {
+                next = self.published.clone();
+                recentered = false;
+            } else {
+                self.stats.skipped += 1;
+                self.skipped_run += 1;
+                if self.skipped_run < self.force_after_skips {
+                    return None;
+                }
+                // A long skip run means the camera has left the published
+                // window behind. Allow one oversized update rather than
+                // staying stuck.
+                self.stats.forced += 1;
+                self.skipped_run = 0;
+            }
+        }
+        let _ = recentered;
+
+        let mutation_revision = mutation.as_ref().map(|m| m.revision.clone());
+        match self.build_update(next, mutation) {
+            Ok((update, stats)) => {
+                self.skipped_run = 0;
+                self.stats.updates += 1;
+                self.stats.level_moves += u64::from(stats.level_moves);
+                self.stats.reused += stats.reused;
+                self.stats.edge += stats.edge;
+                if update.edited {
+                    self.stats.edits += 1;
+                    if stats.conservative {
+                        self.stats.conservative += 1;
+                    }
+                }
+                self.pending = Some(update);
+                Some(stats)
+            }
+            Err(error) => {
+                let reason = error.to_string();
+                if matches!(error, ClipmapError::EditRejected { .. }) {
+                    self.stats.rejected += 1;
+                }
+                if let Some(revision) = mutation_revision {
+                    self.failed = Some((revision, reason));
+                }
+                None
+            }
+        }
+    }
+
+    /// Take exactly the next command revision.
+    ///
+    /// Frozen batches are applied in order, one per transaction: the plan keeps
+    /// commands that arrive during a frozen batch for the next revision instead
+    /// of composing them. Composition would turn a mixed add/replace/remove
+    /// batch conservative and stall the queue.
+    fn take_mutation(&mut self) -> Option<Mutation> {
+        if self.force_conservative {
+            // A revision was dropped from an overflowing queue; jump to the
+            // newest scene and rebuild everything so the missing incremental
+            // change cannot be skipped.
+            let revision = self.queued.pop_back()?;
+            self.queued.clear();
+            self.force_conservative = false;
+            return Some(Mutation {
+                changes: revision.changes.clone(),
+                scope: RevisionScope::Conservative,
+                revision,
+            });
+        }
+        let revision = self.queued.pop_front()?;
+        Some(Mutation {
+            changes: revision.changes.clone(),
+            scope: revision.scope,
+            revision,
+        })
+    }
+
+    fn edge_estimate(&self, next: &Clipmap) -> usize {
+        let grid = self
+            .published
+            .level(0)
+            .map(ClipmapLevel::grid)
+            .unwrap_or(BRICK_GRID) as usize;
+        let cells_per_level = grid.pow(3);
+        let mut estimate = 0usize;
+        for index in 0..self.levels.len() {
+            let Some(level) = next.level(index as u32) else {
+                continue;
+            };
+            let origin = origin_lattice(level);
+            let published = self.levels[index].published_origin;
+            let delta = [
+                origin[0] - published[0],
+                origin[1] - published[1],
+                origin[2] - published[2],
+            ];
+            let overlap = delta
+                .iter()
+                .map(|d| (grid as i64 - d.unsigned_abs().min(grid as u64) as i64).max(0) as usize)
+                .product::<usize>();
+            estimate += cells_per_level - overlap;
+        }
+        estimate
+    }
+
+    /// Remap the retained window and layer the edit invalidation on it.
+    fn build_update(
+        &mut self,
+        next: Clipmap,
+        mutation: Option<Mutation>,
+    ) -> Result<(PendingUpdate, RecenterStats), ClipmapError> {
+        let grid = self
+            .published
+            .level(0)
+            .ok_or(ClipmapError::InvalidConfig("clipmap has no level 0"))?
+            .grid() as usize;
+        let cells_per_level = grid.pow(3);
+        let ring = next.coverage() == Coverage::Ring;
+        let origins: Vec<BrickLattice> = (0..self.levels.len())
+            .map(|index| {
+                next.level(index as u32)
+                    .map(origin_lattice)
+                    .unwrap_or([0, 0, 0])
+            })
+            .collect();
         let deltas: Vec<BrickLattice> = (0..self.levels.len())
             .map(|index| {
                 [
@@ -473,43 +923,19 @@ impl ClipmapStream {
                 ]
             })
             .collect();
+        let moved_any = deltas.iter().any(|delta| *delta != [0, 0, 0]);
 
-        // A fast flight can make the entering band larger than the whole stack.
-        // Cap it: the published stack keeps covering the view with coarser
-        // levels until the camera slows, instead of spending a frame rebuilding
-        // windows that will be stale before they publish.
-        let mut estimate = 0usize;
-        for delta in &deltas {
-            let overlap = delta
-                .iter()
-                .map(|d| (grid as i64 - d.unsigned_abs().min(grid as u64) as i64).max(0) as usize)
-                .product::<usize>();
-            estimate += cells_per_level - overlap;
-        }
-        if estimate > self.max_edge {
-            self.stats.skipped += 1;
-            self.skipped_run += 1;
-            if self.skipped_run < self.force_after_skips {
-                return None;
-            }
-            // A long skip run means the camera has left the published window
-            // behind. Allow one oversized update rather than staying stuck.
-            self.stats.forced += 1;
-            self.skipped_run = 0;
-        }
-
-        let ring = next.coverage() == Coverage::Ring;
         let mut levels = Vec::with_capacity(self.levels.len());
         let mut stats = RecenterStats::default();
 
         for index in 0..self.levels.len() {
-            let level = next.level(index as u32)?;
+            let level = next
+                .level(index as u32)
+                .ok_or(ClipmapError::InvalidConfig("bad level index"))?;
             let origin = origins[index];
             let delta = deltas[index];
             let state = &self.levels[index];
             let moved = delta != [0, 0, 0];
-            // Ownership of level `index` also changes when the next finer level
-            // moves, because ring coverage subtracts that level's cube.
             let finer_moved = index > 0 && deltas[index - 1] != [0, 0, 0];
 
             if !moved && !finer_moved {
@@ -519,6 +945,8 @@ impl ClipmapStream {
                     cells: None,
                     leaving: Vec::new(),
                     boxes: Vec::new(),
+                    edit_boxes: Vec::new(),
+                    planned: None,
                 });
                 continue;
             }
@@ -529,7 +957,13 @@ impl ClipmapStream {
 
             let unowned = ring.then(|| unowned_box(level, index, &next)).flatten();
             let old_unowned = if ring {
-                unowned_box(self.published.level(index as u32)?, index, &self.published)
+                unowned_box(
+                    self.published
+                        .level(index as u32)
+                        .ok_or(ClipmapError::InvalidConfig("bad level index"))?,
+                    index,
+                    &self.published,
+                )
             } else {
                 None
             };
@@ -575,10 +1009,7 @@ impl ClipmapStream {
             // their cells were copied above.
             let mut boxes = Vec::new();
             for slab in entering_boxes(delta, grid) {
-                boxes.extend(subtract_box(
-                    slab,
-                    unowned.map(|b| clamp_box(b, grid)).flatten(),
-                ));
+                boxes.extend(subtract_box(slab, unowned.and_then(|b| clamp_box(b, grid))));
             }
 
             // A moving finer cube changes which shell cells this level owns.
@@ -601,32 +1032,232 @@ impl ClipmapStream {
                 cells: Some(cells),
                 leaving,
                 boxes,
+                edit_boxes: Vec::new(),
+                planned: None,
             });
         }
 
-        self.skipped_run = 0;
-        self.stats.updates += 1;
-        self.stats.level_moves += u64::from(stats.level_moves);
-        self.stats.reused += stats.reused;
-        self.stats.edge += stats.edge;
-        self.pending = Some(PendingUpdate {
-            clipmap: next,
+        let mut update = PendingUpdate {
+            revision: None,
+            clipmap: next.clone(),
             levels,
-        });
-        Some(stats)
+            allocations: Vec::new(),
+            outstanding: BTreeSet::new(),
+            revision_number: self.revision_number(),
+            edited: false,
+            scope: RevisionScope::Unchanged,
+        };
+
+        if let Some(mutation) = mutation {
+            update.revision_number = mutation.revision.number;
+            update.edited = mutation.scope != RevisionScope::Unchanged;
+            update.scope = mutation.scope;
+            if update.edited {
+                // The cached planners' CSG arenas belong to the previous scene
+                // revision. Even a shape change that leaves the AABB unchanged
+                // needs a fresh arena and prune cache.
+                for planner in &mut self.planners {
+                    *planner = None;
+                }
+                let dirty = self.apply_revision(
+                    &mut update.levels,
+                    &next,
+                    grid,
+                    &mutation.revision,
+                    &mutation.changes,
+                    mutation.scope,
+                )?;
+                stats.edit_changes = mutation.changes.len() as u32;
+                stats.dirty_edit_cells = dirty;
+                stats.conservative = mutation.scope == RevisionScope::Conservative;
+                if mutation.scope == RevisionScope::Conservative {
+                    // A conservative edit needs a replacement slot for every
+                    // resident brick. Refuse before staging work that cannot fit;
+                    // the published stack stays up.
+                    let needed = self.resident_total();
+                    if self.allocator.available() < needed.saturating_add(self.edit_headroom) {
+                        return Err(ClipmapError::EditRejected {
+                            reason: format!(
+                                "conservative edit needs up to {needed} replacement slots, \
+                                 {} are free",
+                                self.allocator.available()
+                            ),
+                        });
+                    }
+                } else {
+                    let needed = dirty as usize;
+                    if self.allocator.available()
+                        < needed.saturating_add(self.edit_headroom.min(needed))
+                    {
+                        return Err(ClipmapError::EditRejected {
+                            reason: format!(
+                                "edit dirties up to {needed} bricks, only {} slots are free",
+                                self.allocator.available()
+                            ),
+                        });
+                    }
+                }
+            }
+            update.revision = Some(mutation.revision);
+        }
+
+        let _ = moved_any;
+        Ok((update, stats))
     }
 
-    /// Plan at most `budget` edge cells, finest level first.
-    ///
-    /// Each level's pending work is a list of disjoint boxes. A box that is
-    /// larger than the remaining budget is split; the rest goes back on the
-    /// level's queue. The chosen piece is planned with one hierarchical box
-    /// descent, so empty parts of the entering slab are pruned in blocks rather
-    /// than visited as individual cells.
+    /// Mark every retained brick an edit may change, and turn those cells into
+    /// unplanned copy-on-write work.
+    #[allow(clippy::needless_range_loop)]
+    fn apply_revision(
+        &self,
+        levels: &mut [PendingLevel],
+        next: &Clipmap,
+        grid: usize,
+        revision: &RevisionRef,
+        changes: &[EditChange],
+        scope: RevisionScope,
+    ) -> Result<u64, ClipmapError> {
+        let cells_per_level = grid.pow(3);
+        let blocks = grid / PROOF_BLOCK_BRICKS;
+        if blocks == 0 || grid % PROOF_BLOCK_BRICKS != 0 {
+            return Err(ClipmapError::InvalidConfig(
+                "clipmap grid must be a multiple of the proof block size",
+            ));
+        }
+        let ring = next.coverage() == Coverage::Ring;
+        let mut dirty_total = 0u64;
+
+        for index in 0..levels.len() {
+            let level = next
+                .level(index as u32)
+                .ok_or(ClipmapError::InvalidConfig("bad level index"))?;
+            let domain = level.domain()?;
+            let unowned = if ring {
+                unowned_box(level, index, next).and_then(|b| clamp_box(b, grid))
+            } else {
+                None
+            };
+            // Bounds of the *published* field per 4³ block in target
+            // coordinates. A moved level needs them recomputed from its remapped
+            // cells; an unchanged one already has them.
+            let moved = levels[index].origin != self.levels[index].published_origin;
+            let bounds_known = moved || self.levels[index].bounds_seeded;
+            let block_bounds: Vec<Option<(f64, f64)>> = if moved {
+                compute_block_bounds(
+                    levels[index].cells.as_deref().unwrap_or(&[]),
+                    &self.slot_bounds,
+                    grid,
+                    blocks,
+                )
+            } else {
+                self.levels[index].block_bounds.clone()
+            };
+
+            // A level that did not move and had no ownership change has no
+            // pending grid yet; copy the published one before clearing cells.
+            let had_pending_grid = levels[index].cells.is_some();
+            if !had_pending_grid {
+                levels[index].cells = Some(self.levels[index].published_cells.clone());
+            }
+            if levels[index].planned.is_some() {
+                // A transaction only seeds a revision once.
+                continue;
+            }
+
+            let mut boxes: Vec<CellBox> = Vec::new();
+            if scope == RevisionScope::Conservative {
+                let full = CellBox::new([0, 0, 0], [grid as u32 - 1; 3])
+                    .ok_or(ClipmapError::InvalidConfig("empty window"))?;
+                boxes.extend(subtract_box(full, unowned));
+            } else {
+                // One local change: project its old/new boxes into this window.
+                if changes.len() != 1 {
+                    return Err(ClipmapError::InvalidConfig(
+                        "local revision must carry exactly one change",
+                    ));
+                }
+                let change = &changes[0];
+                let influences = influence_boxes(change);
+                if influences.is_empty() {
+                    return Err(ClipmapError::InvalidConfig(
+                        "local revision has no influence box",
+                    ));
+                }
+                let projected = project_dirty_regions(&domain, &influences)
+                    .map_err(|_| ClipmapError::InvalidConfig("invalid edit influence bounds"))?;
+                for region in projected {
+                    if let Some(box_) = CellBox::new(region.min, region.max) {
+                        boxes.extend(subtract_box(box_, unowned));
+                    }
+                }
+                // Interval-dominance proof outside the geometric seed.
+                let bounds_for_op = proof_blocks(
+                    level,
+                    grid,
+                    blocks,
+                    &block_bounds,
+                    bounds_known,
+                    &influences,
+                    change.op.is_subtract(),
+                    unowned,
+                );
+                boxes.extend(bounds_for_op);
+            }
+
+            let cells = levels[index]
+                .cells
+                .as_mut()
+                .ok_or(ClipmapError::InvalidConfig("missing pending grid"))?;
+            let mut marked = vec![false; cells_per_level];
+            let mut dirty_here = 0u64;
+            for box_ in &boxes {
+                for z in box_.min[2]..=box_.max[2] {
+                    for y in box_.min[1]..=box_.max[1] {
+                        for x in box_.min[0]..=box_.max[0] {
+                            let cell = grid_index(x as usize, y as usize, z as usize, grid);
+                            if marked[cell] {
+                                continue;
+                            }
+                            marked[cell] = true;
+                            dirty_here += 1;
+                            let slot = cells[cell];
+                            if slot != EMPTY_SLOT {
+                                levels[index].leaving.push(slot);
+                                cells[cell] = EMPTY_SLOT;
+                            }
+                        }
+                    }
+                }
+            }
+            if dirty_here == 0 {
+                // No retained brick can change; leave the published grid alone
+                // unless a recenter already built one for this level.
+                if !had_pending_grid {
+                    levels[index].cells = None;
+                }
+                continue;
+            }
+            dirty_total += dirty_here;
+            if std::env::var_os("SDF_STREAM_DIRT_LOG").is_some() {
+                eprintln!(
+                    "stream: edit dirt level {index} · {dirty_here} cells · {} boxes",
+                    boxes.len()
+                );
+            }
+            levels[index].planned = Some(vec![false; cells_per_level]);
+            levels[index].edit_boxes.extend(boxes);
+        }
+        let _ = revision;
+        Ok(dirty_total)
+    }
+
+    /// Plan at most `budget` dirty cells, finest level first.
     ///
     /// Occupied cells get a slot and become bake jobs; empty cells consume
-    /// budget but never allocate. The returned jobs are ready for the GPU bake;
-    /// callers must bake them before [`Self::publish`].
+    /// budget but never allocate. Slot reservation is all-or-nothing per box.
+    /// Callers must bake and [`Self::acknowledge`] every returned job before
+    /// [`Self::publish`].
+    #[allow(clippy::needless_range_loop)]
     pub fn plan_pending(
         &mut self,
         scene: &Node,
@@ -643,11 +1274,17 @@ impl ClipmapStream {
             pending,
             planners,
             allocator,
+            slot_bounds,
             stats,
             ..
         } = self;
         let Some(update) = pending.as_mut() else {
             return Ok(Vec::new());
+        };
+        let revision = update.revision.clone();
+        let (scene, list, index) = match &revision {
+            Some(rev) => (&rev.scene, &rev.list, &rev.index),
+            None => (scene, list, index),
         };
 
         let mut remaining = budget;
@@ -656,7 +1293,9 @@ impl ClipmapStream {
             if remaining == 0 {
                 break;
             }
-            if update.levels[level_index].boxes.is_empty() {
+            if update.levels[level_index].boxes.is_empty()
+                && update.levels[level_index].edit_boxes.is_empty()
+            {
                 continue;
             }
             let level = update
@@ -664,6 +1303,7 @@ impl ClipmapStream {
                 .level(level_index as u32)
                 .ok_or(ClipmapError::InvalidConfig("bad level index"))?;
             let domain = level.domain()?;
+            let grid = level.grid() as usize;
             let shifted = update.levels[level_index].origin != origin_lattice(level);
             debug_assert!(!shifted, "pending level origin disagrees with clipmap");
             let planner_slot = &mut planners[level_index];
@@ -673,107 +1313,221 @@ impl ClipmapStream {
             }
             let planner = planner_slot.as_mut().expect("planner was just installed");
 
-            // Prefer front-facing/near boxes, but keep the work box-shaped. The
-            // old code sorted individual cells, which scattered each 512-cell
-            // batch and defeated the shared descent.
             let size = level.brick_size();
             let level_origin = level.origin();
-            update.levels[level_index].boxes.sort_unstable_by(|a, b| {
+            let by_priority = |a: &CellBox, b: &CellBox| {
                 let a = box_priority(a, level_origin, size, frustum);
                 let b = box_priority(b, level_origin, size, frustum);
-                // Descending, so `pop` takes the nearest front-facing box.
                 b.0.cmp(&a.0).then(b.1.total_cmp(&a.1))
-            });
+            };
+            update.levels[level_index]
+                .edit_boxes
+                .sort_unstable_by(by_priority);
+            update.levels[level_index]
+                .boxes
+                .sort_unstable_by(by_priority);
 
             while remaining > 0 {
-                let Some(queued) = update.levels[level_index].boxes.pop() else {
-                    break;
+                let from_edit = !update.levels[level_index].edit_boxes.is_empty();
+                let queued = if from_edit {
+                    update.levels[level_index]
+                        .edit_boxes
+                        .pop()
+                        .expect("checked non-empty")
+                } else {
+                    let Some(queued) = update.levels[level_index].boxes.pop() else {
+                        break;
+                    };
+                    queued
                 };
                 let Some((piece, rest)) = take_prefix(queued, remaining) else {
                     break;
                 };
-                update.levels[level_index].boxes.extend(rest);
+                if from_edit {
+                    update.levels[level_index].edit_boxes.extend(rest);
+                } else {
+                    update.levels[level_index].boxes.extend(rest);
+                }
                 let volume = piece.volume();
                 remaining = remaining.saturating_sub(volume);
                 let occupied = planner.occupied_in_box(piece.min, piece.max)?;
-                let Some(next_cells) = update.levels[level_index].cells.as_mut() else {
+
+                let PendingLevel {
+                    cells,
+                    planned,
+                    boxes: _,
+                    ..
+                } = &mut update.levels[level_index];
+                let Some(next_cells) = cells.as_mut() else {
                     stats.empty += volume as u64;
                     continue;
                 };
-                let mut allocated = 0usize;
-                for cell in occupied {
-                    let slot = next_cells[cell as usize];
-                    if slot != EMPTY_SLOT {
-                        // Only entering cells are planned, so a hit here means
-                        // two boxes overlapped. Never bake a slot twice.
-                        continue;
-                    }
-                    let slot = allocator.allocate().ok_or(ClipmapError::AtlasCapacity {
-                        needed: allocator.in_use() + 1,
+                let scheduled = |cell: u32, planned: &Option<Vec<bool>>| {
+                    planned
+                        .as_ref()
+                        .is_some_and(|planned| planned[cell as usize])
+                };
+
+                // Reserve every slot this piece needs before mutating anything.
+                let needed_cells: Vec<u32> = occupied
+                    .into_iter()
+                    .filter(|cell| {
+                        !scheduled(*cell, planned) && next_cells[*cell as usize] == EMPTY_SLOT
+                    })
+                    .collect();
+                let needed = needed_cells.len();
+                if allocator.available() < needed {
+                    return Err(ClipmapError::AtlasCapacity {
+                        needed: allocator.in_use() + needed,
                         capacity: allocator.capacity(),
-                    })?;
+                    });
+                }
+                let slots =
+                    allocator
+                        .allocate_many(needed)
+                        .map_err(|_| ClipmapError::AtlasCapacity {
+                            needed: allocator.in_use() + needed,
+                            capacity: allocator.capacity(),
+                        })?;
+
+                for (cell, slot) in needed_cells.into_iter().zip(slots) {
                     next_cells[cell as usize] = slot;
                     let active =
                         active_edits_with(list, index, &domain, cell, ActivePolicy::Interval);
+                    let lipschitz = revision
+                        .as_ref()
+                        .map(|revision| revision.lipschitz)
+                        .unwrap_or(1.0);
+                    let (lo, hi) = field_bounds(list, &active, &domain.brick_aabb(cell), lipschitz);
+                    slot_bounds[slot as usize] = Some((lo, hi));
+                    update.allocations.push(slot);
+                    update.outstanding.insert(slot);
                     stats.baked += 1;
-                    allocated += 1;
+                    if update.edited {
+                        stats.rebaked += 1;
+                    }
                     jobs.push(StreamJob {
                         level: level_index as u32,
                         cell,
                         slot,
                         active,
+                        revision: update.revision_number,
                     });
                 }
-                stats.empty += volume.saturating_sub(allocated) as u64;
+
+                // An empty cell is still scheduled: a later overlapping box must
+                // not plan it again.
+                if let Some(planned) = planned {
+                    for z in piece.min[2]..=piece.max[2] {
+                        for y in piece.min[1]..=piece.max[1] {
+                            for x in piece.min[0]..=piece.max[0] {
+                                let cell = grid_index(x as usize, y as usize, z as usize, grid);
+                                if !planned[cell] {
+                                    planned[cell] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                stats.empty += volume.saturating_sub(needed) as u64;
             }
         }
         Ok(jobs)
     }
 
-    /// True when every edge brick of the in-flight recenter has been baked.
-    pub fn ready_to_publish(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|update| update.levels.iter().all(|level| level.boxes.is_empty()))
+    /// Mark baked jobs as submitted and ordered ahead of publication.
+    ///
+    /// The GPU renderer calls this after the dispatches and brick copies for
+    /// `jobs` have been submitted on the stream's queue. An unacknowledged job
+    /// keeps [`Self::ready_to_publish`] false, so the pointer grids cannot go
+    /// live before their samples do.
+    pub fn acknowledge(&mut self, jobs: &[StreamJob]) -> Result<(), ClipmapError> {
+        let Some(update) = self.pending.as_mut() else {
+            return Ok(());
+        };
+        for job in jobs {
+            if update.outstanding.remove(&job.slot) {
+                continue;
+            }
+            // A duplicated acknowledgement is harmless; an unknown slot is not.
+            if update.allocations.contains(&job.slot) {
+                return Err(ClipmapError::InvalidConfig(
+                    "job acknowledged twice for the same slot",
+                ));
+            }
+        }
+        Ok(())
     }
 
-    /// Swap the in-flight window in and return the levels whose pointer grids
-    /// the renderer must upload.
-    ///
-    /// Only call this after the edge bricks have been baked. Leaving bricks are
-    /// retired here, after the new map replaces the old one; the allocator's
-    /// two-epoch delay covers frames already in flight.
+    /// Swap the in-flight transaction in and return the levels whose pointer
+    /// grids the renderer must upload.
     pub fn publish(&mut self) -> Result<PublishStats, ClipmapError> {
+        let Some(update) = self.pending.as_ref() else {
+            return Ok(PublishStats::default());
+        };
+        if update
+            .levels
+            .iter()
+            .any(|level| !level.boxes.is_empty() || !level.edit_boxes.is_empty())
+        {
+            return Err(ClipmapError::InvalidConfig(
+                "publishing a transaction with edge cells unplanned",
+            ));
+        }
+        if !update.outstanding.is_empty() {
+            return Err(ClipmapError::InvalidConfig(
+                "publishing before every bake was acknowledged",
+            ));
+        }
         let Some(update) = self.pending.take() else {
             return Ok(PublishStats::default());
         };
         let PendingUpdate {
+            revision,
             clipmap: next_clipmap,
             levels: next_levels,
+            allocations: _,
+            outstanding: _,
+            revision_number,
+            edited,
+            scope: _,
         } = update;
-        let mut stats = PublishStats::default();
+        let grid = next_clipmap
+            .level(0)
+            .ok_or(ClipmapError::InvalidConfig("clipmap has no level 0"))?
+            .grid() as usize;
+        let blocks = grid / PROOF_BLOCK_BRICKS;
+        let mut stats = PublishStats {
+            revision: revision_number,
+            edited,
+            ..Default::default()
+        };
         let mut dirty = Vec::new();
         let mut leaving = Vec::new();
+        let mut published_slots = BTreeSet::new();
 
         for (index, pending) in next_levels.into_iter().enumerate() {
             let state = &mut self.levels[index];
             let moved = state.published_origin != pending.origin;
             if let Some(next_cells) = pending.cells {
-                if !pending.boxes.is_empty() {
-                    return Err(ClipmapError::InvalidConfig(
-                        "publishing a recenter with edge cells unplanned",
-                    ));
-                }
                 let count = next_cells
                     .iter()
                     .filter(|slot| **slot != EMPTY_SLOT)
                     .count();
+                published_slots.extend(
+                    next_cells
+                        .iter()
+                        .copied()
+                        .filter(|slot| *slot != EMPTY_SLOT),
+                );
                 state.published_cells = next_cells;
                 state.published_count = count;
+                state.block_bounds =
+                    compute_block_bounds(&state.published_cells, &self.slot_bounds, grid, blocks);
+                state.bounds_seeded = true;
                 dirty.push(index as u32);
                 leaving.extend(pending.leaving);
             } else if moved {
-                // A level cannot move without a new grid.
                 return Err(ClipmapError::InvalidConfig(
                     "a recentered level has no pointer grid",
                 ));
@@ -781,25 +1535,248 @@ impl ClipmapStream {
             state.published_origin = pending.origin;
         }
 
+        // Retire each slot exactly once, and only when the new published grids
+        // no longer reference it. A slot can appear in `leaving` once per cell,
+        // but a defensive skip keeps a shared reference from being reclaimed.
+        let mut retired = BTreeSet::new();
         for slot in leaving {
-            self.allocator
-                .retire(slot)
-                .map_err(|_| ClipmapError::InvalidConfig("retired an unknown slot"))?;
-            stats.retired += 1;
+            if published_slots.contains(&slot) || !retired.insert(slot) {
+                continue;
+            }
+            if self.allocator.is_in_use(slot) {
+                self.allocator
+                    .retire(slot)
+                    .map_err(|_| ClipmapError::InvalidConfig("retired an unknown slot"))?;
+                stats.retired += 1;
+                self.stats.retired += 1;
+            }
+        }
+        for &slot in &retired {
+            self.slot_bounds[slot as usize] = None;
         }
         self.allocator.advance_epoch();
-        self.stats.retired += stats.retired;
         self.published = next_clipmap;
+        if let Some(revision) = revision {
+            self.revision = Some(revision);
+        }
         stats.dirty_levels = dirty;
         Ok(stats)
     }
+
+    /// Abandon the in-flight transaction and reclaim its unpublished slots.
+    ///
+    /// Retired slots are parked rather than freed: a queued bake may still
+    /// sample them, so reclamation waits for the allocator's normal delay.
+    /// Returns the number of reclaimed slots. The published stack is unchanged
+    /// and still valid; an edit revision that failed is retryable through
+    /// [`Self::retry_failed_edit`].
+    pub fn abort_pending(&mut self, reason: impl Into<String>) -> usize {
+        let Some(update) = self.pending.take() else {
+            return 0;
+        };
+        let mut reclaimed = 0;
+        for slot in update.allocations {
+            if self.allocator.is_in_use(slot) && self.allocator.retire(slot).is_ok() {
+                reclaimed += 1;
+            }
+            self.slot_bounds[slot as usize] = None;
+        }
+        // The planners' arenas belong to the abandoned revision.
+        for planner in &mut self.planners {
+            *planner = None;
+        }
+        if let Some(revision) = update.revision {
+            self.failed = Some((revision, reason.into()));
+        }
+        self.allocator.advance_epoch();
+        reclaimed
+    }
+
+    /// Debug check: every published pointer references a live slot exactly once.
+    pub fn validate_published(&self) -> Result<(), ClipmapError> {
+        let mut seen = BTreeSet::new();
+        for (level, state) in self.levels.iter().enumerate() {
+            let mut count = 0usize;
+            for (cell, &slot) in state.published_cells.iter().enumerate() {
+                if slot == EMPTY_SLOT {
+                    continue;
+                }
+                if !self.allocator.is_in_use(slot) {
+                    return Err(ClipmapError::InvalidConfig(
+                        "published grid references a retired slot",
+                    ));
+                }
+                if !seen.insert(slot) {
+                    return Err(ClipmapError::InvalidConfig(
+                        "published grid references one slot twice",
+                    ));
+                }
+                count += 1;
+                let _ = (level, cell);
+            }
+            if count != state.published_count {
+                return Err(ClipmapError::InvalidConfig(
+                    "published occupancy count disagrees with its grid",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn rebuild_block_bounds(&mut self, level_index: usize) {
+        let grid = self
+            .published
+            .level(0)
+            .map(ClipmapLevel::grid)
+            .unwrap_or(BRICK_GRID) as usize;
+        let blocks = grid / PROOF_BLOCK_BRICKS;
+        let bounds = compute_block_bounds(
+            &self.levels[level_index].published_cells,
+            &self.slot_bounds,
+            grid,
+            blocks,
+        );
+        self.levels[level_index].block_bounds = bounds;
+    }
+}
+
+fn influence_boxes(change: &EditChange) -> Vec<Aabb> {
+    let mut boxes = Vec::with_capacity(2);
+    if let Some(old) = change.old_aabb {
+        boxes.push(old);
+    }
+    if let Some(new) = change.new_aabb {
+        boxes.push(new);
+    }
+    boxes
+}
+
+/// The interval-dominance proof: blocks outside the geometric seed whose field
+/// cannot change.
+#[allow(clippy::too_many_arguments)]
+fn proof_blocks(
+    level: &ClipmapLevel,
+    grid: usize,
+    blocks: usize,
+    block_bounds: &[Option<(f64, f64)>],
+    bounds_known: bool,
+    influences: &[Aabb],
+    subtract: bool,
+    unowned: Option<CellBox>,
+) -> Vec<CellBox> {
+    let brick = level.brick_size();
+    let origin = level.origin();
+    let mut out = Vec::new();
+    for bz in 0..blocks {
+        for by in 0..blocks {
+            for bx in 0..blocks {
+                let cell_min = [
+                    (bx * PROOF_BLOCK_BRICKS) as u32,
+                    (by * PROOF_BLOCK_BRICKS) as u32,
+                    (bz * PROOF_BLOCK_BRICKS) as u32,
+                ];
+                let cell_max = [
+                    cell_min[0] + PROOF_BLOCK_BRICKS as u32 - 1,
+                    cell_min[1] + PROOF_BLOCK_BRICKS as u32 - 1,
+                    cell_min[2] + PROOF_BLOCK_BRICKS as u32 - 1,
+                ];
+                if let Some(unowned) = unowned {
+                    let inside = (0..3).all(|axis| {
+                        cell_min[axis] >= unowned.min[axis] && cell_max[axis] <= unowned.max[axis]
+                    });
+                    if inside {
+                        continue;
+                    }
+                }
+                let world = Aabb::new(
+                    origin
+                        + Vec3::new(
+                            f64::from(cell_min[0]),
+                            f64::from(cell_min[1]),
+                            f64::from(cell_min[2]),
+                        ) * brick,
+                    origin
+                        + Vec3::new(
+                            f64::from(cell_max[0] + 1),
+                            f64::from(cell_max[1] + 1),
+                            f64::from(cell_max[2] + 1),
+                        ) * brick,
+                );
+                let distance = influences
+                    .iter()
+                    .map(|influence| world.distance_to(influence))
+                    .fold(f64::INFINITY, f64::min);
+                let block_index = bx + blocks * (by + blocks * bz);
+                let clean = if !bounds_known {
+                    false
+                } else {
+                    match block_bounds.get(block_index).copied().flatten() {
+                        None => {
+                            // No resident brick: a positive-distance edit cannot
+                            // create a surface in the block, and nothing stored
+                            // needs updating.
+                            distance > 0.0
+                        }
+                        Some((lo, hi)) => {
+                            if subtract {
+                                distance > -lo
+                            } else {
+                                distance > hi
+                            }
+                        }
+                    }
+                };
+                if !clean {
+                    if let Some(piece) = CellBox::new(cell_min, cell_max) {
+                        out.extend(subtract_box(piece, unowned));
+                    }
+                }
+            }
+        }
+    }
+    let _ = grid;
+    out
+}
+
+fn compute_block_bounds(
+    cells: &[u32],
+    slot_bounds: &[Option<(f64, f64)>],
+    grid: usize,
+    blocks: usize,
+) -> Vec<Option<(f64, f64)>> {
+    let mut out = vec![None; blocks * blocks * blocks];
+    if cells.len() != grid * grid * grid {
+        return out;
+    }
+    for z in 0..grid {
+        for y in 0..grid {
+            for x in 0..grid {
+                let slot = cells[grid_index(x, y, z, grid)];
+                if slot == EMPTY_SLOT {
+                    continue;
+                }
+                let block = grid_index(
+                    (x / PROOF_BLOCK_BRICKS).min(blocks - 1),
+                    (y / PROOF_BLOCK_BRICKS).min(blocks - 1),
+                    (z / PROOF_BLOCK_BRICKS).min(blocks - 1),
+                    blocks,
+                );
+                let (lo, hi) = slot_bounds
+                    .get(slot as usize)
+                    .copied()
+                    .flatten()
+                    .unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+                out[block] = Some(match out[block] {
+                    Some((plo, phi)) => (plo.min(lo), phi.max(hi)),
+                    None => (lo, hi),
+                });
+            }
+        }
+    }
+    out
 }
 
 /// The raw slabs of the new window that were not in the published window.
-///
-/// `delta` is `new_origin − old_origin` in bricks. In new coordinates the old
-/// window covers `[−delta, grid − delta)`, so the complement is the three
-/// standard slabs below.
 fn entering_boxes(delta: BrickLattice, grid: usize) -> Vec<CellBox> {
     let g = grid as i64;
     let lo = |d: i64| (-d).clamp(0, g) as u32;
@@ -814,19 +1791,16 @@ fn entering_boxes(delta: BrickLattice, grid: usize) -> Vec<CellBox> {
             out.push(b);
         }
     };
-    // x outside, y/z full.
     for (from, to) in [(0, xl), (xh, grid as u32)] {
         if from < to {
             push([from, 0, 0], [to - 1, high, high]);
         }
     }
-    // x inside, y outside, z full.
     for (from, to) in [(0, yl), (yh, grid as u32)] {
         if from < to && xl < xh {
             push([xl, from, 0], [xh - 1, to - 1, high]);
         }
     }
-    // x/y inside, z outside.
     for (from, to) in [(0, zl), (zh, grid as u32)] {
         if from < to && xl < xh && yl < yh {
             push([xl, yl, from], [xh - 1, yh - 1, to - 1]);
@@ -863,7 +1837,6 @@ fn subtract_box(b: CellBox, cut: Option<CellBox>) -> Vec<CellBox> {
             out.push(b);
         }
     };
-    // Slabs on the x faces.
     if b.min[0] < inter_min[0] {
         push(
             [b.min[0], b.min[1], b.min[2]],
@@ -876,7 +1849,6 @@ fn subtract_box(b: CellBox, cut: Option<CellBox>) -> Vec<CellBox> {
             [b.max[0], b.max[1], b.max[2]],
         );
     }
-    // Slabs on the y faces within the x range.
     if b.min[1] < inter_min[1] {
         push(
             [inter_min[0], b.min[1], b.min[2]],
@@ -889,7 +1861,6 @@ fn subtract_box(b: CellBox, cut: Option<CellBox>) -> Vec<CellBox> {
             [inter_max[0], b.max[1], b.max[2]],
         );
     }
-    // Slabs on the z faces within the x/y range.
     if b.min[2] < inter_min[2] {
         push(
             [inter_min[0], inter_min[1], b.min[2]],
@@ -958,9 +1929,6 @@ fn shift_clamp_box(
 }
 
 /// Split `b` into a prefix of at most `max_cells` cells and the remainder.
-///
-/// The prefix is chosen by binary-splitting along the longest axis, so it can be
-/// a box rather than a cell list even when the budget is smaller than one slab.
 fn take_prefix(b: CellBox, max_cells: usize) -> Option<(CellBox, Vec<CellBox>)> {
     if max_cells == 0 {
         return None;

@@ -1,0 +1,394 @@
+//! Phase 8 stream transactions: ordered edits, copy-on-write, the outside-AABB
+//! proof, acknowledgement gating, and failure rollback.
+//!
+//! The stream does not bake on the CPU, so these tests check the two things it
+//! owns: which bricks were scheduled for a rebake, and that the published
+//! pointer grid matches a fresh full plan of the target revision. A brick whose
+//! exact CPU bake would change but was not scheduled is a proof hole.
+
+use std::sync::Arc;
+
+use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT};
+use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
+use sdf_core::clipmap_stream::{ClipmapStream, StreamJob, StreamView};
+use sdf_core::revision::{EditSession, RevisionRef, RevisionScope, SceneRevision};
+use sdf_core::{
+    BrickBake, BrickmapDomain, EditIndex, EditList, EditOp, Node, Vec3, active_edits, bake_brick,
+};
+
+fn config(levels: u32, base_extent: f64) -> ClipmapConfig {
+    ClipmapConfig {
+        base_extent,
+        levels,
+        grid: BRICK_GRID,
+        focus_bias: 0.0,
+        coverage: Coverage::Ring,
+    }
+}
+
+fn view() -> StreamView {
+    StreamView::new(
+        Vec3::ZERO,
+        Vec3::new(0.0, 0.0, -1.0),
+        45.0_f64.to_radians(),
+        1.0,
+    )
+}
+
+fn initial_revision(scene: &Node) -> RevisionRef {
+    let list = EditList::from_node(scene).expect("flatten");
+    Arc::new(SceneRevision::from_list(0, list))
+}
+
+fn stream_at(scene: &Node, focus: Vec3, levels: u32, base_extent: f64) -> ClipmapStream {
+    let clipmap = Clipmap::around(config(levels, base_extent), focus).expect("clipmap");
+    let plan = ClipmapPlan::plan(scene, clipmap, atlas_capacity(512)).expect("plan");
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512))
+        .expect("stream")
+        .with_max_focus_step(64.0);
+    stream.set_revision(initial_revision(scene));
+    stream.seed_bounds().expect("seed bounds");
+    stream
+}
+
+/// Plan and acknowledge every queued cell; return the jobs.
+fn drain(
+    stream: &mut ClipmapStream,
+    scene: &Node,
+    list: &EditList,
+    index: &EditIndex,
+    budget: usize,
+) -> Vec<StreamJob> {
+    let mut jobs = Vec::new();
+    for _ in 0..100_000 {
+        if stream.pending_bricks() == 0 {
+            return jobs;
+        }
+        let before = stream.pending_bricks();
+        let batch = stream
+            .plan_pending(scene, list, index, view(), budget)
+            .expect("plan pending");
+        stream.acknowledge(&batch).expect("acknowledge");
+        jobs.extend(batch);
+        assert!(
+            stream.pending_bricks() < before,
+            "plan_pending made no progress with {before} cells queued"
+        );
+    }
+    panic!("stream never drained");
+}
+
+fn scheduled(jobs: &[StreamJob]) -> Vec<(u32, u32)> {
+    jobs.iter().map(|job| (job.level, job.cell)).collect()
+}
+
+fn fresh_occupancy(scene: &Node, focus: Vec3, levels: u32, base_extent: f64) -> Vec<Vec<bool>> {
+    let clipmap = Clipmap::around(config(levels, base_extent), focus).expect("clipmap");
+    let plan = ClipmapPlan::plan(scene, clipmap, atlas_capacity(512)).expect("fresh plan");
+    plan.levels
+        .iter()
+        .map(|level| level.cells.iter().map(|slot| *slot != EMPTY_SLOT).collect())
+        .collect()
+}
+
+fn assert_matches_fresh(stream: &ClipmapStream, scene: &Node, levels: u32, base_extent: f64) {
+    let focus = stream.clipmap().focus();
+    let expected = fresh_occupancy(scene, focus, levels, base_extent);
+    for (level, expected_level) in expected.iter().enumerate() {
+        let cells = stream.published_cells(level).expect("cells");
+        for (cell, &occupied) in expected_level.iter().enumerate() {
+            assert_eq!(
+                cells[cell] != EMPTY_SLOT,
+                occupied,
+                "level {level} cell {cell} disagrees with a fresh plan"
+            );
+        }
+    }
+    stream.validate_published().expect("published invariants");
+}
+
+fn cpu_bake(list: &EditList, domain: &BrickmapDomain, cell: u32) -> Option<BrickBake> {
+    let index = EditIndex::build(list);
+    let active = active_edits(list, &index, domain, cell);
+    let baked = bake_brick(list, &active, domain, cell);
+    (!baked.is_empty()).then_some(baked)
+}
+
+/// Start an edit revision on a published stream and publish it. Returns the
+/// level/cell pairs that were scheduled for a rebake.
+fn apply_revision(
+    stream: &mut ClipmapStream,
+    revision: &RevisionRef,
+    budget: usize,
+) -> Vec<(u32, u32)> {
+    assert!(stream.queue_revision(revision.clone()));
+    let focus = stream.clipmap().focus();
+    stream.maybe_recenter(focus).expect("edit transaction");
+    let jobs = drain(
+        stream,
+        &revision.scene,
+        &revision.list,
+        &revision.index,
+        budget,
+    );
+    assert!(stream.ready_to_publish(), "edit transaction not ready");
+    let published = stream.publish().expect("publish edit");
+    assert!(published.edited);
+    scheduled(&jobs)
+}
+
+#[test]
+fn a_local_add_rebakes_only_its_region_and_matches_a_fresh_plan() {
+    let scene = Node::intersection([
+        Node::sphere(12.0),
+        Node::plane(Vec3::new(0.0, 1.0, 0.0), 0.0),
+    ]);
+    let mut stream = stream_at(&scene, Vec3::ZERO, 2, 16.0);
+    let initial_cells: Vec<Vec<u32>> = (0..2)
+        .map(|level| stream.published_cells(level).unwrap().to_vec())
+        .collect();
+
+    let mut session = EditSession::new(scene.clone()).expect("session");
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(1.0, 0.5, 1.0), Node::sphere(0.4)),
+    );
+    let revision = session.freeze();
+    assert_eq!(
+        revision.scope,
+        RevisionScope::Local,
+        "a trailing hard add is a local revision"
+    );
+    let cells = apply_revision(&mut stream, &revision, 512);
+    assert!(!cells.is_empty(), "the add dirtied no brick");
+    assert!(
+        cells.len() < 2 * 262_144 / 4,
+        "a local add scheduled {} cells",
+        cells.len()
+    );
+
+    assert_matches_fresh(&stream, &revision.scene, 2, 16.0);
+    // Unaffected, far-away bricks keep their slots.
+    let far = 20_000usize;
+    if initial_cells[0][far] != EMPTY_SLOT {
+        assert_eq!(
+            stream.published_cells(0).unwrap()[far],
+            initial_cells[0][far],
+            "a far brick was needlessly replaced"
+        );
+    }
+}
+
+#[test]
+fn a_retained_brick_whose_field_changes_outside_the_edit_box_is_rebaked() {
+    // Same fixture as `edit_revision_reference`: the added sphere's box misses
+    // the brick's pruning domain, but it becomes the nearest surface at the
+    // brick's far corner, so the stored R8 scale changes.
+    let base = Node::sphere(0.2);
+    let mut stream = stream_at(&base, Vec3::ZERO, 1, 64.0);
+    let level = *stream.clipmap().level(0).expect("level");
+    let domain = level.domain().expect("domain");
+    let cell = domain.index(32, 32, 32);
+    let before_slot = stream.published_cells(0).unwrap()[cell as usize];
+    assert_ne!(before_slot, EMPTY_SLOT, "fixture brick must be resident");
+    let old_list = EditList::from_node(&base).expect("old list");
+    let before_bake = cpu_bake(&old_list, &domain, cell).expect("initial bake");
+
+    let mut session = EditSession::new(base).expect("session");
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(1.9, 1.0, 1.0), Node::sphere(0.1)),
+    );
+    let revision = session.freeze();
+    assert_eq!(revision.scope, RevisionScope::Local);
+    let after_bake = cpu_bake(&revision.list, &domain, cell).expect("new bake");
+    assert_ne!(
+        before_bake, after_bake,
+        "the fixture must actually change the retained brick"
+    );
+    let scheduled_cells = apply_revision(&mut stream, &revision, 256);
+    assert!(
+        scheduled_cells.contains(&(0, cell)),
+        "the outside-AABB change was not scheduled"
+    );
+    let after_slot = stream.published_cells(0).unwrap()[cell as usize];
+    assert_ne!(
+        after_slot, before_slot,
+        "the changed brick must get a copy-on-write slot"
+    );
+    assert_matches_fresh(&stream, &revision.scene, 1, 64.0);
+}
+
+#[test]
+fn moves_clear_the_old_region_and_undo_restores_it() {
+    let base = Node::sphere(1.0);
+    let mut stream = stream_at(&base, Vec3::ZERO, 2, 8.0);
+    let focus = stream.clipmap().focus();
+    let base_occupancy = fresh_occupancy(&base, focus, 2, 8.0);
+
+    let mut session = EditSession::new(base.clone()).expect("session");
+    let handle = session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(2.0, 0.0, 0.0), Node::sphere(0.5)),
+    );
+    let first = session.freeze();
+    let scheduled_cells = apply_revision(&mut stream, &first, 512);
+    assert!(!scheduled_cells.is_empty());
+    assert_matches_fresh(&stream, &first.scene, 2, 8.0);
+
+    // A cell that only the added sphere reaches.
+    let old_cell = (0..stream.published_cells(0).unwrap().len())
+        .find(|cell| {
+            stream.published_cells(0).unwrap()[*cell] != EMPTY_SLOT && !base_occupancy[0][*cell]
+        })
+        .expect("the add must reach cells the base does not") as u32;
+    let before_move = stream.published_cells(0).unwrap()[old_cell as usize];
+    assert_ne!(before_move, EMPTY_SLOT);
+
+    // Move the added sphere away; the old region must become empty.
+    session.replace(
+        handle,
+        EditOp::Union,
+        Node::translate(Vec3::new(-2.0, 0.0, 0.0), Node::sphere(0.5)),
+    );
+    let moved = session.freeze();
+    apply_revision(&mut stream, &moved, 512);
+    assert_eq!(
+        stream.published_cells(0).unwrap()[old_cell as usize],
+        EMPTY_SLOT,
+        "the vacated region still points at a brick"
+    );
+    assert_matches_fresh(&stream, &moved.scene, 2, 8.0);
+
+    // Undo the move: the original sphere returns, so its cell is occupied again.
+    assert!(session.undo());
+    let undone = session.freeze();
+    apply_revision(&mut stream, &undone, 512);
+    assert_ne!(
+        stream.published_cells(0).unwrap()[old_cell as usize],
+        EMPTY_SLOT,
+        "undo did not restore the removed region"
+    );
+    assert_matches_fresh(&stream, &undone.scene, 2, 8.0);
+}
+
+#[test]
+fn a_cut_into_a_solid_creates_a_surface_and_undo_removes_it() {
+    let base = Node::sphere(1.5);
+    let mut stream = stream_at(&base, Vec3::ZERO, 1, 8.0);
+    let focus = stream.clipmap().focus();
+    let base_occupancy = fresh_occupancy(&base, focus, 1, 8.0);
+
+    let mut session = EditSession::new(base.clone()).expect("session");
+    let handle = session.add(
+        EditOp::Subtract,
+        Node::translate(Vec3::new(1.35, 0.0, 0.0), Node::sphere(0.3)),
+    );
+    let cut = session.freeze();
+    apply_revision(&mut stream, &cut, 512);
+    assert_matches_fresh(&stream, &cut.scene, 1, 8.0);
+    // The cut carves a pocket whose walls are surfaces the base did not have.
+    let cells = stream.published_cells(0).unwrap();
+    let cell = (0..cells.len())
+        .find(|cell| cells[*cell] != EMPTY_SLOT && !base_occupancy[0][*cell])
+        .expect("the cut must create a new surface") as u32;
+    assert_ne!(
+        stream.published_cells(0).unwrap()[cell as usize],
+        EMPTY_SLOT,
+        "the cut did not create the expected surface"
+    );
+
+    assert!(session.remove(handle));
+    let undone = session.freeze();
+    apply_revision(&mut stream, &undone, 512);
+    assert_eq!(
+        stream.published_cells(0).unwrap()[cell as usize],
+        EMPTY_SLOT,
+        "the cut's surface survived the undo"
+    );
+    assert_matches_fresh(&stream, &undone.scene, 1, 8.0);
+}
+
+#[test]
+fn publication_waits_for_acknowledgement_and_abort_keeps_the_old_view() {
+    let scene = Node::sphere(1.0);
+    let mut stream = stream_at(&scene, Vec3::ZERO, 1, 8.0);
+    let before: Vec<u32> = stream.published_cells(0).unwrap().to_vec();
+
+    let mut session = EditSession::new(scene.clone()).expect("session");
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(1.2, 0.0, 0.0), Node::sphere(0.4)),
+    );
+    let revision = session.freeze();
+    stream.queue_revision(revision.clone());
+    let focus = stream.clipmap().focus();
+    stream.maybe_recenter(focus).expect("transaction");
+    let jobs = stream
+        .plan_pending(
+            &revision.scene,
+            &revision.list,
+            &revision.index,
+            view(),
+            512,
+        )
+        .expect("plan");
+    assert!(!jobs.is_empty());
+    assert!(!stream.ready_to_publish());
+    assert!(stream.publish().is_err(), "publish must wait for the bake");
+
+    // Aborting before acknowledgement retires the unpublished slots and keeps
+    // the published grid exactly as it was.
+    let reclaimed = stream.abort_pending("test abort");
+    assert!(reclaimed > 0);
+    assert_eq!(stream.published_cells(0).unwrap(), before.as_slice());
+    stream.validate_published().expect("old view is intact");
+    assert!(stream.failed_reason().is_some());
+    assert!(stream.retry_failed_edit());
+
+    let retry = stream.published_revision().cloned().expect("revision");
+    let _ = retry;
+    let focus = stream.clipmap().focus();
+    stream.maybe_recenter(focus).expect("retry transaction");
+    drain(
+        &mut stream,
+        &revision.scene,
+        &revision.list,
+        &revision.index,
+        512,
+    );
+    assert!(stream.ready_to_publish());
+    stream.publish().expect("retry publish");
+    assert_matches_fresh(&stream, &revision.scene, 1, 8.0);
+}
+
+#[test]
+fn an_undersized_atlas_refuses_the_edit_and_keeps_rendering() {
+    let scene = Node::sphere(1.0);
+    let clipmap = Clipmap::around(config(1, 8.0), Vec3::ZERO).expect("clipmap");
+    let plan = ClipmapPlan::plan(&scene, clipmap, atlas_capacity(512)).expect("plan");
+    // Room for the initial stack only: a copy-on-write edit cannot fit.
+    let mut stream = ClipmapStream::from_plan(&plan, plan.total_slots + 4).expect("stream");
+    stream.set_edit_headroom(1);
+    stream.set_revision(initial_revision(&scene));
+    stream.seed_bounds().expect("seed bounds");
+    let before: Vec<u32> = stream.published_cells(0).unwrap().to_vec();
+
+    let mut session = EditSession::new(scene).expect("session");
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(0.6, 0.0, 0.0), Node::sphere(0.9)),
+    );
+    let revision = session.freeze();
+    stream.queue_revision(revision.clone());
+    let focus = stream.clipmap().focus();
+    assert!(
+        stream.maybe_recenter(focus).is_none(),
+        "the edit should be refused before staging"
+    );
+    assert!(stream.failed_reason().is_some());
+    assert_eq!(stream.published_cells(0).unwrap(), before.as_slice());
+    assert_eq!(stream.revision_number(), 0);
+    stream.validate_published().expect("published view intact");
+    assert_eq!(stream.pending_bricks(), 0);
+}

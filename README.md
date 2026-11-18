@@ -27,7 +27,7 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
 - **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit, and clipmap level colouring.
 - **Twenty-four golden scenes** used by CPU/GPU parity tests.
-- **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/clipmap/brickmap/dense backends, A/B exact vs lossy brickmap, read live frame times, and **edit the world in place**: click a surface to add or cut a sphere, with undo and clear. The large world opens on the clipmap and follows the camera with budgeted edge updates; normal flight is 8 m/s (`SDF_FLY_SPEED`), Shift is 4x, `SDF_FOCUS_BIAS` shifts the stack toward the gaze, `B` is an explicit full rebuild, and `SDF_CLIPMAP_STREAM=0` restores the static build. The HUD shows recenters, pending edge bricks, and recenters skipped because the camera outran the entering-band cap.
+- **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/clipmap/brickmap/dense backends, A/B exact vs lossy brickmap, read live frame times, and **edit the world in place**: click a surface to add or cut a sphere, with undo and clear. Press **F** for a locked-pointer first-person camera where moving the mouse looks around (no drag), **T** to toggle edit mode, and **P** to show the performance panel (hidden by default). The large world opens on the clipmap and follows the camera with budgeted edge updates; normal flight is 8 m/s (`SDF_FLY_SPEED`), Shift is 4x, `SDF_FOCUS_BIAS` shifts the stack toward the gaze, `B` is an explicit full rebuild, and `SDF_CLIPMAP_STREAM=0` restores the static build. The HUD shows recenters, pending edge bricks, and recenters skipped because the camera outran the entering-band cap.
 - **Clipmap verification**: a per-pose no-holes gate against the GPU teacher (160×90, block coverage), shell-face/corner/grazing tests, an occupancy panel in the viewer, and clipmap captures in `scripts/review.sh`; streaming adds core recenter-equivalence, GPU streamed-vs-fresh, and far-camera no-holes tests.
 - **Portability guardrails**: wasm32 check for the core, naga WGSL validation, native-API scan; not a verification tier.
 
@@ -222,7 +222,7 @@ cargo run -p sdf-gpu --example golden_perf -- capture
 cargo run -p sdf-gpu --example golden_perf -- check
 ```
 
-The app shows a live performance HUD (last/avg ms, fps, sample count) in the bottom-right corner.
+The app shows a live performance HUD (last/avg ms, fps, sample count) in the bottom-right corner. It is hidden by default; press **P** or click **Performance** to toggle it.
 
 ### Verification gates
 
@@ -272,26 +272,40 @@ the harness verifies; only the camera controls and HUD are app-local.
 
 | Input | Action |
 |---|---|
-| Left drag | Orbit |
+| Left drag | Orbit (first person: mouse look needs no drag) |
 | Right/middle drag, Shift+left drag | Pan |
 | Wheel / pinch | Zoom |
 | W / A / S / D | Fly forward/left/back/right |
 | Q / E | Down / up |
 | Shift (held during flight) | 4× fly speed |
-| F / R | Frame the scene / reset the camera |
+| F | Toggle first person (hidden, locked pointer; move the mouse to look) |
+| G / R | Frame the scene / reset the camera |
+| T | Toggle edit mode on/off (remembers the last brush) |
+| X | Switch the edit brush between add and cut (enables editing) |
 | Space | Pause or resume live rendering |
 | M | Toggle brickmap exact/lossy mode (no rebake) |
-| P | Save a UI snapshot |
-| Esc | Quit |
+| P | Toggle the performance panel |
+| O | Save a UI snapshot |
+| Esc | Leave first person, or quit |
 
-The HUD reports last and rolling-average frame time (wall clock around submit +
+First person locks and hides the pointer: moving the mouse turns the view in place
+(no button held), exactly like an FPS camera, and the eye never orbits. A centre
+crosshair marks the aim point, so an edit click places the brush there rather than
+under a cursor. **F** or **Esc** releases the pointer and returns to the orbit camera;
+if the platform refuses the pointer lock, the mode falls back to drag-to-look.
+
+The performance panel is hidden by default; **P** or the **Performance** button shows
+it. It reports last and rolling-average frame time (wall clock around submit +
 `poll(Wait)`, so it measures completed GPU work), FPS, renderer build time, scene/tape
 stats, and the acceleration-structure summary (brick count, plan/bake split, dense grid).
 
 Scripted launches use `SDF_SCENE` (preset name or golden name, with or without `golden:`),
 `SDF_BACKEND` (`teacher`, `brickmap`, `dense`), and `SDF_BRICKMAP_MODE`
-(`exact`, `lossy`; brickmap only). `SDF_EXIT_AFTER_FRAMES` renders N frames, prints a
-one-line summary, and exits — useful as a smoke test:
+(`exact`, `lossy`; brickmap only). `SDF_SHOW_PERF=1` starts with the performance panel
+open and `SDF_FIRST_PERSON=1` starts with the first-person camera (both useful for
+snapshots). `SDF_LOOK_SENSITIVITY` sets first-person radians per mouse point (default
+`0.0032`). `SDF_EXIT_AFTER_FRAMES` renders N frames, prints a one-line summary, and
+exits — useful as a smoke test:
 
 ```bash
 SDF_SCENE=smooth_blob SDF_BACKEND=teacher \
@@ -377,22 +391,23 @@ mode the analytic trilinear field gradient, which facets at voxel boundaries.*
 
 ![Viewer in lossy mode](artifacts/app_brickmap_lossy.png)
 
-*The viewer's `Mode` combo and live HUD, on `menger2` in lossy mode at 1280×720. The
-in-app frame time is ~2.9 ms; pressing **M** switches back to exact mode without a
+*The viewer's `Mode` combo and performance panel, on `menger2` in lossy mode at 1280×720.
+The in-app frame time is ~2.9 ms; pressing **M** switches back to exact mode without a
 rebake (exact is ~73 ms for this scene on the same machine).*
 
 ## UI snapshots (documentation only)
 
-Press **P** or click **Snapshot**. The app renders the current egui frame to an offscreen `wgpu` texture, copies it to a mapped readback buffer, converts padded BGRA/RGBA rows to RGB, and writes `artifacts/app_snapshot.ppm`.
+Press **O** or click **Snapshot**. The app renders the current egui frame to an offscreen `wgpu` texture, copies it to a mapped readback buffer, converts padded BGRA/RGBA rows to RGB, and writes `artifacts/app_snapshot.ppm`.
 
 No macOS screen-recording permission is involved. This readback path is native-shell code (`poll(Wait)` + `std::fs`); a future web shell would use async `map_async` and a download/OPFS sink, while `sdf-core` stays untouched.
 
-For automated UI snapshots:
+For automated UI snapshots (`SDF_SHOW_PERF=1` includes the hidden-by-default performance panel):
 
 ```bash
 SDF_SNAPSHOT_ON_START=1 \
 SDF_SNAPSHOT_FRAME=35 \
 SDF_SNAPSHOT_PATH="$PWD/artifacts/app_snapshot.ppm" \
+SDF_SHOW_PERF=1 \
 cargo run -p sdf-app --release
 ```
 
@@ -411,7 +426,7 @@ The UI snapshot is **documentation only**. Verification never compares UI frames
 - `crates/sdf-gpu/` — WGSL tape interpreter, compute-shader teacher, dense-grid v0, headless readback, benchmarks.
 - `crates/sdf-cli/` — headless CPU/GPU/dense renderer and scene presets.
 - `crates/sdf-harness/` — image/G-buffer metrics and deterministic baseline hashes.
-- `crates/sdf-app/` — interactive `wgpu` + `egui` viewer: scene/backend pickers, orbit + fly camera, live perf HUD, UI snapshot readback.
+- `crates/sdf-app/` — interactive `wgpu` + `egui` viewer: scene/backend pickers, orbit/first-person + fly camera, toggleable performance panel, UI snapshot readback.
 - `ci/gate.sh` — CPU smoke gate; `ci/metal_verify.sh` — Metal verification; `scripts/review.sh` — visual review bundle.
 - `PLAN.md` — target architecture and milestones.
 - `WEB_PORTABILITY.md` — Apple/Metal v1 and later web-port contract and decision log.

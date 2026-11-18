@@ -74,7 +74,7 @@ struct GpuBrickNode {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub(crate) struct GpuTapeInfo {
     pub(crate) instr_offset: u32,
     pub(crate) instr_count: u32,

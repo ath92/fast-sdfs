@@ -344,6 +344,54 @@ pub fn all_edits(list: &EditList) -> Vec<EditId> {
     (0..list.len() as EditId).collect()
 }
 
+/// Conservative interval of a brick's active fold over `bounds`.
+///
+/// Used by the Phase 8 edit proof: a retained brick can be reused when a
+/// changed hard edit's box distance dominates this interval over the brick's
+/// own sample box. The active list was selected by interval dominance over the
+/// wider prune domain, so dropping its edits leaves this sub-box unchanged.
+pub fn active_interval(list: &EditList, active: &[EditId], bounds: &Aabb) -> Interval {
+    let edits = list.edits();
+    let mut acc = Interval::infinite();
+    for &id in active {
+        let edit = &edits[id as usize];
+        acc = fold_interval(acc, edit.op, edit.node.interval(bounds));
+    }
+    acc
+}
+
+/// Sound field bounds over `bounds` from a handful of exact evaluations.
+///
+/// The interval fold is conservative but can be very loose for a brick that
+/// sits inside a large primitive: a 60 m ground slab gives a `-30` lower bound
+/// even for a brick one cell below its top face, which makes an edit-reuse
+/// proof useless. Sampling the active fold at the box centre and corners and
+/// expanding by `L * half_diagonal` is exact at the probes and tight between
+/// them for the 1-Lipschitz (or scaled) fields the product path allows.
+pub fn field_bounds(
+    list: &EditList,
+    active: &[EditId],
+    bounds: &Aabb,
+    lipschitz: f64,
+) -> (f64, f64) {
+    let centre = bounds.center();
+    let half = bounds.size() * 0.5;
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for x in [-1.0, 0.0, 1.0] {
+        for y in [-1.0, 0.0, 1.0] {
+            for z in [-1.0, 0.0, 1.0] {
+                let p = centre + Vec3::new(x * half.x, y * half.y, z * half.z);
+                let value = fold_active(list, active, p);
+                lo = lo.min(value);
+                hi = hi.max(value);
+            }
+        }
+    }
+    let radius = half.length() * lipschitz.max(1.0);
+    (lo - radius, hi + radius)
+}
+
 /// Bake a whole level from active lists, for timing and for level-wide tests.
 ///
 /// Uses [`ActivePolicy::Box`]; see [`active_edits_with`] for the exact variant.

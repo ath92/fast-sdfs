@@ -69,6 +69,8 @@ fn drain(
         let batch = stream
             .plan_pending(scene, list, index, view(), budget)
             .expect("plan pending");
+        // Submission on the queue is what makes a bake publishable.
+        stream.acknowledge(&batch).expect("acknowledge");
         jobs.extend(batch);
         assert!(
             stream.pending_bricks() < before,

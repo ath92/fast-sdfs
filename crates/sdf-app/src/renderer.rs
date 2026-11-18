@@ -7,6 +7,7 @@
 use std::time::Instant;
 
 use sdf_core::clipmap::{Clipmap, ClipmapPlan, Coverage, atlas_capacity};
+use sdf_core::revision::RevisionRef;
 use sdf_core::{
     BrickmapDomain, Camera, EditIndex, EditList, Node, RenderSettings, Tape, Vec3, compile,
 };
@@ -100,6 +101,9 @@ pub struct BuildRequest<'a> {
     /// making `B` the only way to move the stack.
     pub clipmap_streaming: bool,
     pub detail_regions: &'a [sdf_core::Aabb],
+    /// The composed ordered edit list when the caller already owns it (the
+    /// viewer's edit session). Using it avoids re-flattening the scene.
+    pub edit_list: Option<&'a EditList>,
 }
 
 pub struct Renderer {
@@ -138,6 +142,7 @@ impl Renderer {
             clipmap_focus,
             clipmap_streaming,
             detail_regions,
+            edit_list,
         } = request;
         let started = Instant::now();
         let step_scale = 1.0 / scene.lipschitz().max(1.0) as f32;
@@ -171,8 +176,11 @@ impl Renderer {
                 Kind::Brickmap(Box::new(renderer))
             }
             Backend::Clipmap => {
-                let list = EditList::from_node(scene)
-                    .map_err(|error| format!("clipmap edit list: {error}"))?;
+                let list = match edit_list {
+                    Some(list) => list.clone(),
+                    None => EditList::from_node(scene)
+                        .map_err(|error| format!("clipmap edit list: {error}"))?,
+                };
                 let index = EditIndex::build(&list);
                 let (clipmap_config, focus) = sdf_core::fitted(
                     &scene.aabb(),
@@ -193,17 +201,18 @@ impl Renderer {
                     step_scale,
                 };
                 let mut renderer = if !detail_regions.is_empty() {
-                    ClipmapRenderer::new_refined(
+                    ClipmapRenderer::new_refined_list(
                         device,
                         queue,
                         scene,
+                        &list,
                         plan,
                         config,
                         detail_regions,
                         clipmap_streaming,
                     )?
                 } else if clipmap_streaming {
-                    ClipmapRenderer::new_streaming(device, queue, scene, plan, config)
+                    ClipmapRenderer::new_streaming_list(device, queue, &list, plan, config)
                         .map_err(|error| format!("clipmap stream: {error}"))?
                 } else {
                     let mut renderer =
@@ -250,6 +259,35 @@ impl Renderer {
 
     pub fn build_ms(&self) -> f64 {
         self.build_ms
+    }
+
+    /// True when this renderer can publish an appended edit without a rebuild.
+    pub fn supports_live_edits(&self) -> bool {
+        matches!(&self.kind, Kind::Clipmap(renderer) if renderer.is_streaming())
+    }
+
+    /// Queue a frozen edit revision for the streaming clipmap.
+    pub fn queue_revision(&mut self, revision: RevisionRef) -> bool {
+        match &mut self.kind {
+            Kind::Clipmap(renderer) => renderer.queue_revision(revision),
+            _ => false,
+        }
+    }
+
+    /// Revision the streaming clipmap now renders.
+    pub fn clipmap_revision(&self) -> Option<u64> {
+        match &self.kind {
+            Kind::Clipmap(renderer) if renderer.is_streaming() => Some(renderer.revision_number()),
+            _ => None,
+        }
+    }
+
+    /// Reason the last live edit could not publish, if it failed.
+    pub fn clipmap_edit_failed(&self) -> Option<&str> {
+        match &self.kind {
+            Kind::Clipmap(renderer) => renderer.failed_reason(),
+            _ => None,
+        }
     }
 
     /// Advance the camera-following clipmap update, if this renderer streams.

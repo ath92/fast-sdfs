@@ -19,6 +19,7 @@ pub mod brickmap;
 pub mod clipmap;
 pub mod clipmap_stream;
 pub mod detail;
+pub mod dirty_region;
 pub mod edit;
 pub mod edit_index;
 pub mod error;
@@ -32,13 +33,15 @@ pub mod ops;
 pub mod presets;
 pub mod primitive;
 pub mod render;
+pub mod revision;
 pub mod scene;
 pub mod tape;
 
 pub use atlas::{AtlasError, AtlasStats, SLOT_BYTES, SlotAllocator, slots_for_atlas_side};
 pub use bake::{
     ActivePolicy, BRICK_EMPTY, BRICK_SURFACE, BRICK_UNCERTAIN, BrickBake, active_edits,
-    active_edits_with, all_edits, bake_brick, bake_level, bake_level_with, dominance_active_edits,
+    active_edits_with, active_interval, all_edits, bake_brick, bake_level, bake_level_with,
+    dominance_active_edits,
 };
 pub use bench::{bench_scenes, ten_thousand_spheres, thousand_spheres};
 pub use brickmap::{
@@ -56,6 +59,10 @@ pub use clipmap::{
 pub use clipmap_stream::{
     BrickLattice, ClipmapStream, PublishStats, RecenterStats, StreamJob, StreamStats, StreamView,
 };
+pub use detail::{
+    DetailBakeJob, DetailDelta, DetailPatch, DetailPatchState, DetailPlan, DetailRuntime,
+    PendingDetail,
+};
 pub use edit::{Edit, EditError, EditId, EditList, EditOp};
 pub use edit_index::{EditIndex, EditIndexStats, EditNode};
 pub use error::{CompileError, SceneError, TapeError};
@@ -70,6 +77,10 @@ pub use primitive::Primitive;
 pub use render::{
     Camera, Hit, Image, RenderFrame, RenderResult, RenderSettings, RenderStats, render,
     render_frame, trace_ray,
+};
+pub use revision::{
+    ChangeKind, EditChange, EditHandle, EditSession, RevisionRef, RevisionScope, SceneRevision,
+    influence,
 };
 pub use scene::Node;
 pub use tape::{Instr, Op, Tape, compile};

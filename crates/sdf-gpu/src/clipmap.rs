@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::mem::size_of;
+use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -22,11 +23,12 @@ use sdf_core::clipmap::{ClipmapPlan, Coverage};
 use sdf_core::clipmap_stream::{
     ClipmapStream, PublishStats, RecenterStats, StreamJob, StreamStats, StreamView,
 };
-use sdf_core::detail::DetailPlan;
+use sdf_core::detail::{DetailBakeJob, DetailPlan, DetailRuntime, PendingDetail};
+use sdf_core::revision::{RevisionRef, RevisionScope, SceneRevision};
 use sdf_core::{Aabb, Camera, EditIndex, EditList, GBuffer, Image, Node, RenderSettings, Vec3};
 
 use crate::brickmap::BakeParams;
-use crate::clipmap_bake::ClipmapBake;
+use crate::clipmap_bake::{ClipmapBake, CorpusCache, EditCorpus, StreamingLimits};
 use crate::{DebugView, GpuFrame, create_gbuffer_texture, create_texture};
 
 const ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
@@ -41,6 +43,31 @@ const STREAM_JOBS: usize = 8192;
 /// per active edit; the worst measured coarse brick has 231 active edits, so a
 /// 8192-brick batch needs under 4 Mi words.
 const STREAM_REFS: usize = 4 << 20;
+/// Fine-patch bakes a streaming frame submits at once.
+const STREAM_DETAIL_JOBS: usize = 4096;
+
+/// A revision-bound streaming bake corpus and its bindings.
+///
+/// The atlas, level descriptors, and trace pipeline are untouched: only the
+/// instruction/constant/info buffers and the bake bind groups change, so a
+/// grown edit corpus does not rebuild the renderer.
+struct StreamBake {
+    instrs: wgpu::Buffer,
+    /// Kept alive with the bind groups that reference them.
+    _consts: wgpu::Buffer,
+    _info: wgpu::Buffer,
+    /// One bind group per clipmap level.
+    bind_groups: Vec<wgpu::BindGroup>,
+    /// Bind group for fine-patch job batches.
+    detail_bind_group: wgpu::BindGroup,
+    /// First instruction word of the reference arena.
+    ref_base_words: usize,
+    /// Per-slot info count before the per-edit records (zero for streaming).
+    info_slots: usize,
+    /// Per-edit fold words, indexed by edit id.
+    opk: Vec<u32>,
+    revision: u64,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -93,26 +120,41 @@ struct DetailNode {
     dims: [u32; 4],
 }
 
-fn detail_buffers(plan: &DetailPlan, slot_base: u32) -> (Vec<DetailNode>, Vec<u32>) {
-    let mut maps = Vec::new();
+fn detail_buffers(
+    plan: &DetailPlan,
+    retained: Option<&[u32]>,
+    slot_base: u32,
+) -> (Vec<DetailNode>, Vec<u32>) {
     let mut leaves = Vec::new();
+    let mut offset = 0usize;
     for patch in &plan.patches {
         let bounds = patch.bounds(plan.brick_size);
         leaves.push(DetailNode {
             min: bounds.min.as_vec3().to_array(),
             max: bounds.max.as_vec3().to_array(),
             escape: 0,
-            map: maps.len() as u32,
+            map: offset as u32,
             dims: [patch.dims[0], patch.dims[1], patch.dims[2], 0],
         });
-        maps.extend(patch.cells.iter().map(|&slot| {
-            if slot == EMPTY_SLOT {
-                slot
-            } else {
-                slot + slot_base
-            }
-        }));
+        offset += patch.dims[0] as usize * patch.dims[1] as usize * patch.dims[2] as usize;
     }
+    let maps: Vec<u32> = match retained {
+        Some(map) => map.to_vec(),
+        None => plan
+            .patches
+            .iter()
+            .flat_map(|patch| {
+                patch.cells.iter().map(|&slot| {
+                    if slot == EMPTY_SLOT {
+                        slot
+                    } else {
+                        slot + slot_base
+                    }
+                })
+            })
+            .collect(),
+    };
+    debug_assert_eq!(maps.len(), offset);
     fn emit(leaves: &mut [DetailNode], nodes: &mut Vec<DetailNode>) {
         if leaves.is_empty() {
             return;
@@ -226,6 +268,15 @@ pub struct StreamStep {
     pub bake_ms: f64,
     /// Distance from the camera eye to the published stack focus after this step.
     pub focus_lag: f64,
+    /// Fine patch bakes submitted by this step and still queued.
+    pub detail_baked: usize,
+    pub detail_remaining: usize,
+    /// Published scene revision after this step.
+    pub revision: u64,
+    /// Revisions waiting behind the in-flight transaction.
+    pub queued_revisions: usize,
+    /// An edit revision was refused; the published stack is still rendering.
+    pub failed: Option<String>,
 }
 
 /// Per-frame clipmap traversal counters.
@@ -260,6 +311,7 @@ pub struct ClipmapRenderer {
     queue: wgpu::Queue,
     bake_pipeline: wgpu::ComputePipeline,
     trace_pipeline: wgpu::ComputePipeline,
+    bake_layout: wgpu::BindGroupLayout,
     bake_bind_groups: Vec<wgpu::BindGroup>,
     trace_bind_group: wgpu::BindGroup,
     bake_params: Vec<wgpu::Buffer>,
@@ -293,10 +345,24 @@ pub struct ClipmapRenderer {
     focus_bias: f64,
     /// Set for a renderer built by [`Self::new_streaming`].
     stream: Option<ClipmapStream>,
+    /// Revision-bound corpus and bind groups; `None` for the static build.
+    stream_bake: Option<StreamBake>,
+    /// Compiled edit tapes reused across revisions.
+    corpus_cache: CorpusCache,
+    /// The revision the published stack bakes against.
+    revision: Option<RevisionRef>,
+    /// Retained fine-patch layout and map state (streaming refined mode).
+    detail: Option<DetailRuntime>,
+    /// Retained fine-patch map buffer, grown in place by edits.
+    detail_map_buffer: wgpu::Buffer,
+    detail_cells: wgpu::Buffer,
+    detail_params: wgpu::Buffer,
+    /// Fine-patch work staged for the in-flight transaction.
+    pending_detail: Option<PendingDetail>,
+    detail_cursor: usize,
+    detail_revision: u64,
     /// When the in-flight recenter started, for latency diagnostics.
     stream_update_started: Option<Instant>,
-    /// Edit list/index kept for the streaming planner.
-    stream_edits: Option<(EditList, EditIndex)>,
     atlas_side: u32,
     width: u32,
     height: u32,
@@ -328,9 +394,11 @@ impl ClipmapRenderer {
             plan,
             config,
             &DetailPlan::default(),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -339,6 +407,7 @@ impl ClipmapRenderer {
         plan: ClipmapPlan,
         config: ClipmapRenderConfig,
         detail: &DetailPlan,
+        detail_map: Option<&[u32]>,
     ) -> Result<Self, String> {
         if config.width == 0 || config.height == 0 {
             return Err("clipmap output size must be non-zero".to_string());
@@ -359,6 +428,24 @@ impl ClipmapRenderer {
         }
 
         let bake = ClipmapBake::build(list, index, &plan)?;
+        let binding_limit = u64::from(device.limits().max_storage_buffer_binding_size);
+        for (name, bytes) in [
+            (
+                "instructions",
+                (bake.instrs.len() * size_of::<u32>()) as u64,
+            ),
+            ("constants", (bake.consts.len() * size_of::<f32>()) as u64),
+            (
+                "tape info",
+                (bake.info.len() * size_of::<crate::GpuTapeInfo>()) as u64,
+            ),
+        ] {
+            if bytes > binding_limit {
+                return Err(format!(
+                    "clipmap {name} buffer needs {bytes} bytes, the device allows {binding_limit}                      per storage binding; reduce the scene or split the corpus"
+                ));
+            }
+        }
         let level_count = plan.levels.len() as u32;
         if level_count == 0 {
             return Err("clipmap must have at least one level".to_string());
@@ -746,8 +833,11 @@ impl ClipmapRenderer {
         let occupancy_view = occupancy.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let normal_view = normal_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let (mut detail_tree, mut detail_maps) =
-            detail_buffers(detail, (config.atlas_capacity() - detail.slots) as u32);
+        let (mut detail_tree, mut detail_maps) = detail_buffers(
+            detail,
+            detail_map,
+            (config.atlas_capacity() - detail.slots) as u32,
+        );
         let detail_nodes = detail_tree.len();
         // Bindings cannot be zero-sized, including for ordinary clipmaps.
         if detail_tree.is_empty() {
@@ -767,6 +857,20 @@ impl ClipmapRenderer {
             label: Some("detail-maps"),
             size: (detail_maps.len() * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // Fine-patch jobs reuse the streaming bake shader with their own job
+        // buffer and parameters, so they never overwrite a level's batch.
+        let detail_cells = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("detail-job-cells"),
+            size: (STREAM_DETAIL_JOBS * 4 * size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let detail_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("detail-job-params"),
+            size: size_of::<BakeParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         queue.write_buffer(&detail_tree_buffer, 0, bytemuck::cast_slice(&detail_tree));
@@ -860,6 +964,7 @@ impl ClipmapRenderer {
             queue: queue.clone(),
             bake_pipeline,
             trace_pipeline,
+            bake_layout: bake_layout.clone(),
             bake_bind_groups,
             trace_bind_group,
             bake_params,
@@ -883,7 +988,16 @@ impl ClipmapRenderer {
             edit_opk: bake.opk.clone(),
             info_slots: bake.slots,
             stream: None,
-            stream_edits: None,
+            stream_bake: None,
+            corpus_cache: CorpusCache::default(),
+            revision: None,
+            detail: None,
+            detail_map_buffer,
+            detail_cells,
+            detail_params,
+            pending_detail: None,
+            detail_cursor: 0,
+            detail_revision: 0,
             stream_update_started: None,
             focus_bias: 0.0,
             plan,
@@ -900,7 +1014,7 @@ impl ClipmapRenderer {
     }
 
     /// Build a renderer whose initial state comes from a full plan, then keep
-    /// that stack following the camera with budgeted edge bakes.
+    /// that stack following the camera with budgeted edge bakes and edits.
     ///
     /// The initial atlas and pointer grids are the proven Phase 6 build; the
     /// stream adopts the plan's slots and only replaces bricks that enter or
@@ -914,19 +1028,50 @@ impl ClipmapRenderer {
     ) -> Result<Self, String> {
         let list =
             EditList::from_node(scene).map_err(|error| format!("clipmap edit list: {error}"))?;
-        let index = EditIndex::build(&list);
+        Self::new_streaming_list(device, queue, &list, plan, config)
+    }
+
+    /// [`Self::new_streaming`] from an already flattened ordered base.
+    pub fn new_streaming_list(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        list: &EditList,
+        plan: ClipmapPlan,
+        config: ClipmapRenderConfig,
+    ) -> Result<Self, String> {
+        let index = EditIndex::build(list);
+        let revision = Arc::new(SceneRevision::from_list(0, list.clone()));
         let stream = ClipmapStream::from_plan(&plan, config.atlas_capacity())
             .map_err(|error| format!("clipmap stream: {error}"))?;
-        let mut renderer = Self::new(device, queue, &list, &index, plan, config)?;
+        let mut renderer = Self::new(device, queue, list, &index, plan, config)?;
         renderer.build()?;
-        renderer.stream = Some(stream);
-        renderer.stream_edits = Some((list, index));
+        renderer.install_stream(stream, revision)?;
         Ok(renderer)
     }
 
+    /// Adopt a stream and its published revision: bind the revision, pack its
+    /// corpus, and seed the edit reuse proof.
+    fn install_stream(
+        &mut self,
+        mut stream: ClipmapStream,
+        revision: RevisionRef,
+    ) -> Result<(), String> {
+        stream.set_revision(revision.clone());
+        self.prepare_stream_corpus(&revision)?;
+        stream
+            .seed_bounds()
+            .map_err(|error| format!("clipmap seed bounds: {error}"))?;
+        self.stream = Some(stream);
+        self.revision = Some(revision.clone());
+        self.detail_revision = revision.number;
+        Ok(())
+    }
+
     /// Build pinned world-space detail and optionally enable clipmap streaming.
-    /// Fine patches share the atlas; their tail slots are excluded from the
-    /// stream allocator. Rebuild this renderer after scene edits.
+    ///
+    /// Fine patches share the atlas and the one slot allocator with the levels:
+    /// the allocator hands them the dense prefix immediately after the initial
+    /// clipmap slots, and runtime edits copy on write from the remaining pool.
     pub fn new_refined(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -937,9 +1082,28 @@ impl ClipmapRenderer {
         streaming: bool,
     ) -> Result<Self, String> {
         let list = EditList::from_node(scene).map_err(|e| e.to_string())?;
-        let index = EditIndex::build(&list);
-        // Leave at least 32k slots for entering bands/retirement in addition to
-        // the current clipmap. No silent partial refinement on overflow.
+        Self::new_refined_list(
+            device, queue, scene, &list, plan, config, regions, streaming,
+        )
+    }
+
+    /// [`Self::new_refined`] from an already flattened ordered base. `scene` is
+    /// the same field as `list`, used to plan the fine patches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_refined_list(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Node,
+        list: &EditList,
+        plan: ClipmapPlan,
+        config: ClipmapRenderConfig,
+        regions: &[Aabb],
+        streaming: bool,
+    ) -> Result<Self, String> {
+        let index = EditIndex::build(list);
+        // Leave at least 32k slots for entering bands, replacement, and
+        // retirement in addition to the current clipmap. No silent partial
+        // refinement on overflow.
         let budget = config
             .atlas_capacity()
             .saturating_sub(plan.total_slots + 32768)
@@ -950,17 +1114,45 @@ impl ClipmapRenderer {
             .map(|level| level.brick_size())
             .unwrap_or(0.25)
             .min(0.25);
-        let detail = DetailPlan::plan(scene, regions, brick, budget)?;
-        let capacity = config.atlas_capacity() - detail.slots;
-        let stream = if streaming {
-            Some(ClipmapStream::from_plan(&plan, capacity).map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
-        let mut renderer = Self::new_inner(device, queue, &list, &index, plan, config, &detail)?;
+        let detail_plan = DetailPlan::plan(scene, regions, brick, budget)?;
         let bake_started = Instant::now();
+        if streaming {
+            let revision = Arc::new(SceneRevision::from_list(0, list.clone()));
+            let stream = ClipmapStream::from_plan(&plan, config.atlas_capacity())
+                .map_err(|e| e.to_string())?;
+            let mut stream = stream;
+            let detail = DetailRuntime::from_plan(&detail_plan, stream.allocator_mut())?;
+            let mut renderer = Self::new_inner(
+                device,
+                queue,
+                list,
+                &index,
+                plan,
+                config,
+                &detail_plan,
+                Some(detail.map()),
+            )?;
+            renderer.build()?;
+            renderer.install_stream(stream, revision.clone())?;
+            renderer.detail = Some(detail);
+            renderer.bake_startup_detail(&revision)?;
+            renderer.stats.bake_ms = bake_started.elapsed().as_secs_f64() * 1000.0;
+            return Ok(renderer);
+        }
+
+        let capacity = config.atlas_capacity() - detail_plan.slots;
+        let mut renderer = Self::new_inner(
+            device,
+            queue,
+            list,
+            &index,
+            plan,
+            config,
+            &detail_plan,
+            None,
+        )?;
         renderer.build()?;
-        for batch in &detail.batches {
+        for batch in &detail_plan.batches {
             let jobs: Vec<StreamJob> = batch
                 .cells
                 .iter()
@@ -969,12 +1161,13 @@ impl ClipmapRenderer {
                     cell,
                     slot: capacity as u32 + slot,
                     active: sdf_core::active_edits_with(
-                        &list,
+                        list,
                         &index,
                         &batch.domain,
                         cell,
                         sdf_core::ActivePolicy::Interval,
                     ),
+                    revision: 0,
                 })
                 .collect();
             let refs: Vec<_> = jobs.iter().collect();
@@ -988,11 +1181,26 @@ impl ClipmapRenderer {
         }
         renderer.wait()?;
         renderer.stats.bake_ms = bake_started.elapsed().as_secs_f64() * 1000.0;
-        renderer.stream = stream;
-        if streaming {
-            renderer.stream_edits = Some((list, index));
-        }
         Ok(renderer)
+    }
+
+    /// Bake the retained fine-patch layout with the revision's active lists.
+    fn bake_startup_detail(&mut self, revision: &RevisionRef) -> Result<(), String> {
+        let Some(detail) = self.detail.as_ref() else {
+            return Ok(());
+        };
+        let jobs = detail.startup_jobs(&revision.list, &revision.index, revision.number)?;
+        let tile_side = detail.tile_side();
+        let mut by_tile: BTreeMap<[i64; 3], Vec<DetailBakeJob>> = BTreeMap::new();
+        for job in jobs {
+            by_tile.entry(job.tile).or_default().push(job);
+        }
+        for (tile, jobs) in by_tile {
+            for chunk in jobs.chunks(STREAM_DETAIL_JOBS) {
+                self.bake_detail_batch(tile, tile_side, chunk)?;
+            }
+        }
+        self.wait()
     }
 
     /// Shift the stream's focus forward by a fraction of level 0's extent.
@@ -1012,6 +1220,95 @@ impl ClipmapRenderer {
 
     pub fn stream(&self) -> Option<&ClipmapStream> {
         self.stream.as_ref()
+    }
+
+    /// Queue a frozen edit revision. The next [`Self::stream_step`] packs its
+    /// corpus and starts one combined edit/recenter transaction.
+    pub fn queue_revision(&mut self, revision: RevisionRef) -> bool {
+        match self.stream.as_mut() {
+            Some(stream) => stream.queue_revision(revision),
+            None => false,
+        }
+    }
+
+    /// Number of the revision the published stack bakes against.
+    pub fn revision_number(&self) -> u64 {
+        self.stream
+            .as_ref()
+            .map(|stream| stream.revision_number())
+            .unwrap_or(0)
+    }
+
+    pub fn published_revision(&self) -> Option<&RevisionRef> {
+        self.stream
+            .as_ref()
+            .and_then(|stream| stream.published_revision())
+    }
+
+    /// Why the last edit revision could not start, if it failed.
+    pub fn failed_reason(&self) -> Option<&str> {
+        self.stream
+            .as_ref()
+            .and_then(|stream| stream.failed_reason())
+    }
+
+    /// Re-queue a failed edit revision after its cause clears.
+    pub fn retry_failed_edit(&mut self) -> bool {
+        match self.stream.as_mut() {
+            Some(stream) => stream.retry_failed_edit(),
+            None => false,
+        }
+    }
+
+    /// Authoritative fine-patch map entries retained on the CPU.
+    pub fn detail_map(&self) -> Option<&[u32]> {
+        self.detail.as_ref().map(|detail| detail.map())
+    }
+
+    /// Largest focus move one streaming recenter may chase, in metres.
+    pub fn set_stream_focus_step(&mut self, step: f64) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_max_focus_step(step);
+        }
+    }
+
+    /// Largest recenter that may share a transaction with an edit.
+    pub fn set_combine_edit_limit(&mut self, limit: usize) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_combine_edit_limit(limit);
+        }
+    }
+
+    /// Reserve this many free slots after a conservative edit reservation; a
+    /// large value makes a deliberate failure testable.
+    pub fn set_edit_headroom(&mut self, headroom: usize) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_edit_headroom(headroom);
+        }
+    }
+
+    /// Shared slot-pool counters, or `None` for a static renderer.
+    pub fn atlas_stats(&self) -> Option<sdf_core::AtlasStats> {
+        self.stream.as_ref().map(|stream| stream.atlas_stats())
+    }
+
+    /// Debug check of the published pointer grids: every reference is live and
+    /// no slot is referenced twice.
+    pub fn validate_stream(&self) -> Result<(), String> {
+        match self.stream.as_ref() {
+            Some(stream) => stream
+                .validate_published()
+                .map_err(|error| error.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// Live slots in the shared atlas pool.
+    pub fn atlas_in_use(&self) -> usize {
+        self.stream
+            .as_ref()
+            .map(|stream| stream.atlas_in_use())
+            .unwrap_or(self.stats.total_slots)
     }
 
     pub fn is_streaming(&self) -> bool {
@@ -1037,9 +1334,399 @@ impl ClipmapRenderer {
     ///
     /// The published stack keeps rendering until every edge brick of the new
     /// window is baked; only then are the pointer grids and origins swapped.
+    /// The revision the next transaction will bake against: the in-flight one,
+    /// else the newest queued edit, else the published revision.
+    fn target_revision(&self) -> Option<RevisionRef> {
+        let stream = self.stream.as_ref()?;
+        if stream.has_pending_update() {
+            // A recenter-only transaction keeps baking the published revision
+            // while the next edit waits in the queue.
+            return stream
+                .pending_revision()
+                .cloned()
+                .or_else(|| stream.published_revision().cloned())
+                .or_else(|| self.revision.clone());
+        }
+        if let Some(rev) = stream.next_transaction_revision() {
+            return Some(rev.clone());
+        }
+        stream
+            .published_revision()
+            .cloned()
+            .or_else(|| self.revision.clone())
+    }
+
+    /// Pack a revision's edit corpus and rebind the bake pipelines.
+    ///
+    /// Only the instruction/constant/info buffers and the bake bind groups are
+    /// recreated; the atlas, level descriptors, and trace pipeline stay put.
+    fn prepare_stream_corpus(&mut self, revision: &RevisionRef) -> Result<(), String> {
+        if self
+            .stream_bake
+            .as_ref()
+            .is_some_and(|bake| bake.revision == revision.number)
+        {
+            return Ok(());
+        }
+        let corpus = EditCorpus::pack_cached(&revision.list, &mut self.corpus_cache)?;
+        let capacity_words = corpus.instrs.len() + STREAM_REFS;
+        let bytes = (capacity_words * size_of::<u32>()) as u64;
+        let max_binding = u64::from(self.device.limits().max_storage_buffer_binding_size);
+        for (name, size) in [
+            ("instructions", bytes),
+            ("constants", (corpus.consts.len() * size_of::<f32>()) as u64),
+            (
+                "tape info",
+                (corpus.info.len() * size_of::<crate::GpuTapeInfo>()) as u64,
+            ),
+        ] {
+            if size > max_binding {
+                return Err(format!(
+                    "revision corpus {name} needs {size} bytes, the device allows {max_binding}                      per storage binding"
+                ));
+            }
+        }
+        let limits = StreamingLimits {
+            max_jobs: STREAM_JOBS,
+            max_ref_words: STREAM_REFS,
+            max_instr_words: capacity_words,
+        };
+        corpus.validate_streaming(0, 0, limits)?;
+
+        let instrs = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-clipmap-revision-instrs"),
+            size: bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&instrs, 0, bytemuck::cast_slice(&corpus.instrs));
+        let consts = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-clipmap-revision-consts"),
+            size: (corpus.consts.len() * size_of::<f32>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&consts, 0, bytemuck::cast_slice(&corpus.consts));
+        let info = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-clipmap-revision-info"),
+            size: (corpus.info.len() * size_of::<crate::GpuTapeInfo>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue
+            .write_buffer(&info, 0, bytemuck::cast_slice(&corpus.info));
+
+        let mut bind_groups = Vec::with_capacity(self.bake_params.len());
+        for level in 0..self.bake_params.len() {
+            bind_groups.push(self.create_bake_bind_group(
+                &instrs,
+                &consts,
+                &info,
+                &self.bake_params[level],
+                &self._cells[level],
+            ));
+        }
+        let detail_bind_group = self.create_bake_bind_group(
+            &instrs,
+            &consts,
+            &info,
+            &self.detail_params,
+            &self.detail_cells,
+        );
+        if std::env::var_os("SDF_STREAM_LOG").is_some() {
+            eprintln!(
+                "stream: packed corpus revision {} · {} edits · {} tape compiles total",
+                revision.number, corpus.edits, self.corpus_cache.compiles
+            );
+        }
+        self.stream_bake = Some(StreamBake {
+            instrs,
+            _consts: consts,
+            _info: info,
+            bind_groups,
+            detail_bind_group,
+            ref_base_words: corpus.instrs.len(),
+            info_slots: 0,
+            opk: corpus.opk.clone(),
+            revision: revision.number,
+        });
+        Ok(())
+    }
+
+    fn create_bake_bind_group(
+        &self,
+        instrs: &wgpu::Buffer,
+        consts: &wgpu::Buffer,
+        info: &wgpu::Buffer,
+        params: &wgpu::Buffer,
+        cells: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sdf-clipmap-revision-bake-bindings"),
+            layout: &self.bake_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: instrs.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: consts.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: cells.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.meta.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.atlas_staging.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: instrs.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: consts.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: info.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    /// Plan the in-flight revision's fine-patch work once. Returns a failure
+    /// reason; the caller abandons the whole transaction in that case.
+    fn prepare_pending_detail(&mut self) -> Option<String> {
+        if self.detail.is_none() || self.pending_detail.is_some() {
+            return None;
+        }
+        let (revision, scope) = {
+            let stream = self.stream.as_ref()?;
+            let revision = stream.pending_revision()?.clone();
+            let scope = stream.pending_scope()?;
+            (revision, scope)
+        };
+        if scope == RevisionScope::Unchanged {
+            return None;
+        }
+        let runtime = self.detail.as_ref()?;
+        let conservative = scope == RevisionScope::Conservative;
+        let allocator = self.stream.as_mut()?.allocator_mut();
+        match runtime.plan_changes(
+            &revision.scene,
+            &revision.list,
+            &revision.index,
+            &revision.changes,
+            conservative,
+            revision.number,
+            allocator,
+        ) {
+            Ok(pending) => {
+                let allocations = pending.allocations.clone();
+                if let Some(stream) = self.stream.as_mut() {
+                    stream.track_allocations(&allocations);
+                }
+                self.pending_detail = Some(pending);
+                self.detail_cursor = 0;
+                None
+            }
+            Err(error) => Some(error),
+        }
+    }
+
+    fn detail_ready(&self) -> bool {
+        self.pending_detail
+            .as_ref()
+            .is_none_or(|pending| self.detail_cursor >= pending.jobs.len())
+    }
+
+    /// Submit at most `budget` fine-patch bakes from the staged revision.
+    fn bake_pending_detail(&mut self, budget: usize) -> Result<usize, String> {
+        let Some(pending) = self.pending_detail.as_ref() else {
+            return Ok(0);
+        };
+        let total = pending.jobs.len();
+        if self.detail_cursor >= total {
+            return Ok(0);
+        }
+        let end = (self.detail_cursor + budget.clamp(1, STREAM_DETAIL_JOBS)).min(total);
+        let jobs: Vec<DetailBakeJob> = pending.jobs[self.detail_cursor..end].to_vec();
+        let tile_side = self
+            .detail
+            .as_ref()
+            .ok_or_else(|| "detail jobs without a patch runtime".to_string())?
+            .tile_side();
+        let mut start = 0usize;
+        while start < jobs.len() {
+            let tile = jobs[start].tile;
+            let mut stop = start + 1;
+            while stop < jobs.len() && jobs[stop].tile == tile {
+                stop += 1;
+            }
+            self.bake_detail_batch(tile, tile_side, &jobs[start..stop])?;
+            start = stop;
+        }
+        let baked = end - self.detail_cursor;
+        self.detail_cursor = end;
+        Ok(baked)
+    }
+
+    /// One dispatch and 8³ atlas copy per fine brick.
+    fn bake_detail_batch(
+        &mut self,
+        tile: [i64; 3],
+        tile_side: f64,
+        jobs: &[DetailBakeJob],
+    ) -> Result<(), String> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        for chunk in jobs.chunks(STREAM_DETAIL_JOBS) {
+            let bind_group = self
+                .stream_bake
+                .as_ref()
+                .ok_or_else(|| "detail bake without a revision corpus".to_string())?
+                .detail_bind_group
+                .clone();
+            let instrs = self.stream_bake.as_ref().expect("checked").instrs.clone();
+            let ref_base = self.stream_bake.as_ref().expect("checked").ref_base_words / 2;
+            let (opk_table, corpus_revision, corpus_edits) = {
+                let bake = self
+                    .stream_bake
+                    .as_ref()
+                    .ok_or_else(|| "detail bake without a revision corpus".to_string())?;
+                (bake.opk.clone(), bake.revision, bake.opk.len())
+            };
+            if let Some(job) = chunk.first() {
+                if job.revision != corpus_revision {
+                    return Err(format!(
+                        "detail job revision {} is baked with the revision {} corpus",
+                        job.revision, corpus_revision
+                    ));
+                }
+            }
+            let mut job_words: Vec<u32> = Vec::with_capacity(chunk.len() * 4);
+            let mut refs: Vec<u32> = Vec::new();
+            for job in chunk {
+                let first = (ref_base + refs.len() / 2) as u32;
+                for &id in &job.active {
+                    let opk = opk_table
+                        .get(id as usize)
+                        .copied()
+                        .ok_or_else(|| {
+                            format!(
+                                "edit {id} is outside the revision {corpus_revision} corpus                                  ({corpus_edits} edits)"
+                            )
+                        })?;
+                    refs.push(id);
+                    refs.push(opk);
+                }
+                job_words.push(job.slot);
+                job_words.push(job.cell);
+                job_words.push(first);
+                job_words.push(job.active.len() as u32);
+            }
+            if refs.len() > STREAM_REFS {
+                return Err(format!(
+                    "detail bake needs {} reference words, the buffer holds {STREAM_REFS}",
+                    refs.len()
+                ));
+            }
+            self.queue
+                .write_buffer(&self.detail_cells, 0, bytemuck::cast_slice(&job_words));
+            self.queue.write_buffer(
+                &instrs,
+                (ref_base * 2 * size_of::<u32>()) as u64,
+                bytemuck::cast_slice(&refs),
+            );
+            let origin = sdf_core::Vec3::new(
+                tile[0] as f64 * tile_side,
+                tile[1] as f64 * tile_side,
+                tile[2] as f64 * tile_side,
+            );
+            let params = BakeParams {
+                grid_min: [origin.x as f32, origin.y as f32, origin.z as f32, 1.0],
+                grid_extent: [tile_side as f32, tile_side as f32, tile_side as f32, 0.0],
+                grid_info: [sdf_core::detail::DETAIL_TILE_CELLS, 0, 0, self.atlas_side],
+                bake_info: [3, 0, chunk.len() as u32, 0],
+            };
+            self.queue
+                .write_buffer(&self.detail_params, 0, bytemuck::bytes_of(&params));
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sdf-clipmap-detail-bake"),
+                });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sdf-clipmap-detail-bake-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.bake_pipeline);
+                pass.set_bind_group(0, &bind_group, &[]);
+                let count = chunk.len() as u32;
+                pass.dispatch_workgroups(count.min(65535), count.div_ceil(65535), 1);
+            }
+            self.copy_bricks(&mut encoder, chunk.iter().map(|job| job.slot));
+            self.queue.submit(Some(encoder.finish()));
+        }
+        Ok(())
+    }
+
+    /// Copy each baked brick's 8³ staging region into its atlas slot.
+    fn copy_bricks(&self, encoder: &mut wgpu::CommandEncoder, slots: impl Iterator<Item = u32>) {
+        let per_axis = self.atlas_side / 8;
+        let side = self.atlas_side;
+        for slot in slots {
+            let x = (slot % per_axis) * 8;
+            let y = ((slot / per_axis) % per_axis) * 8;
+            let z = (slot / (per_axis * per_axis)) * 8;
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.atlas_staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: u64::from(x)
+                            + u64::from(side) * (u64::from(y) + u64::from(side) * u64::from(z)),
+                        bytes_per_row: Some(side),
+                        rows_per_image: Some(side),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atlas,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 8,
+                },
+            );
+        }
+    }
+
+    /// Advance the camera-following update and any pending edit revision.
+    ///
+    /// The published stack keeps rendering until every level brick and fine
+    /// patch of the frozen revision has been baked and submitted; only then are
+    /// the pointer grids and the patch map published together.
     pub fn stream_step(
         &mut self,
-        scene: &Node,
+        _scene: &Node,
         eye: Vec3,
         forward: Vec3,
         fov_y: f64,
@@ -1048,6 +1735,8 @@ impl ClipmapRenderer {
         if self.stream.is_none() {
             return Err("clipmap renderer is not streaming".to_string());
         }
+        let profile = std::env::var_os("SDF_STREAM_PROFILE").is_some();
+        let profile_start = Instant::now();
         let forward = forward.normalize_or_zero();
         let base_extent = self
             .plan
@@ -1056,7 +1745,20 @@ impl ClipmapRenderer {
             .map(|level| level.extent())
             .unwrap_or(sdf_core::clipmap::DEFAULT_BASE_EXTENT);
         let focus = eye + forward * (self.focus_bias * base_extent);
+
+        // Pack the corpus for the revision the next transaction will use before
+        // any job can be planned against it.
+        if let Some(target) = self.target_revision() {
+            self.prepare_stream_corpus(&target)?;
+        }
+
+        let profile_corpus = profile_start.elapsed().as_secs_f64() * 1000.0;
         let recenter_started = Instant::now();
+        let queued_before = self
+            .stream
+            .as_ref()
+            .expect("checked above")
+            .queued_revisions();
         let skipped_before = self.stream.as_ref().expect("checked above").stats().skipped;
         let started = self
             .stream
@@ -1070,8 +1772,14 @@ impl ClipmapRenderer {
             }
             if let Some(started) = started {
                 eprintln!(
-                    "stream: recenter at ({:.2}, {:.2}, {:.2}) · {} levels · {} edge",
-                    focus.x, focus.y, focus.z, started.level_moves, started.edge
+                    "stream: transaction at ({:.2}, {:.2}, {:.2}) · {} levels · {} edge · {} \
+                     edit changes",
+                    focus.x,
+                    focus.y,
+                    focus.z,
+                    started.level_moves,
+                    started.edge,
+                    started.edit_changes
                 );
             } else if self.stream.as_ref().expect("stream").stats().skipped > skipped_before {
                 eprintln!(
@@ -1083,85 +1791,178 @@ impl ClipmapRenderer {
                 );
             }
         }
-        let plan_started = Instant::now();
-        let deadline = plan_started + std::time::Duration::from_millis(20);
-        let mut jobs = Vec::new();
-        let (list, index) = self
-            .stream_edits
-            .as_ref()
-            .ok_or_else(|| "streaming renderer has no edit list".to_string())?;
-        let mut remaining = max_bricks;
-        while remaining > 0 && Instant::now() < deadline {
-            // `plan_pending` splits its own boxes to the budget, so a 4k-cell
-            // chunk keeps a whole entering slab together instead of scattering
-            // it over 512-cell pieces.
-            let chunk = remaining.min(4096);
-            let before = self
-                .stream
+
+        let profile_maybe = profile_start.elapsed().as_secs_f64() * 1000.0;
+        let mut failed: Option<String> = if queued_before > 0 && started.is_none() {
+            // The queue was consumed but no transaction started: the stream
+            // refused the revision before staging and kept the published stack.
+            self.stream
                 .as_ref()
-                .expect("checked above")
-                .pending_bricks();
-            let batch = self
-                .stream
-                .as_mut()
-                .expect("checked above")
-                .plan_pending(
-                    scene,
-                    list,
-                    index,
-                    StreamView::new(eye, forward, fov_y, self.width as f64 / self.height as f64),
-                    chunk,
-                )
-                .map_err(|error| format!("clipmap edge plan: {error}"))?;
-            let after = self
-                .stream
-                .as_ref()
-                .expect("checked above")
-                .pending_bricks();
-            remaining = remaining.saturating_sub(chunk);
-            jobs.extend(batch);
-            if after == before {
-                break;
+                .expect("stream")
+                .failed_reason()
+                .map(str::to_string)
+        } else {
+            None
+        };
+        if self.stream.as_ref().expect("stream").has_pending_update() {
+            failed = self.prepare_pending_detail();
+        }
+        let mut detail_baked = 0usize;
+        if failed.is_none() && self.stream.as_ref().expect("stream").has_pending_update() {
+            match self.bake_pending_detail(max_bricks.min(STREAM_DETAIL_JOBS)) {
+                Ok(count) => detail_baked = count,
+                Err(error) => failed = Some(error),
             }
         }
-        let planned = jobs.len();
-        let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
-        let bake_started = Instant::now();
-        if planned > 0 {
-            self.bake_stream_jobs(&jobs)?;
+
+        let plan_started = Instant::now();
+        let deadline = plan_started + std::time::Duration::from_millis(20);
+        let mut jobs: Vec<StreamJob> = Vec::new();
+        if failed.is_none() && self.stream.as_ref().expect("stream").has_pending_update() {
+            let revision = self
+                .stream
+                .as_ref()
+                .expect("stream")
+                .pending_revision()
+                .cloned()
+                .or_else(|| self.revision.clone())
+                .ok_or_else(|| "streaming renderer has no scene revision".to_string())?;
+            let mut remaining = max_bricks;
+            while remaining > 0 && Instant::now() < deadline {
+                let chunk = remaining.min(4096);
+                let before = self
+                    .stream
+                    .as_ref()
+                    .expect("checked above")
+                    .pending_bricks();
+                let planned = {
+                    let stream = self.stream.as_mut().expect("checked above");
+                    let view = StreamView::new(
+                        eye,
+                        forward,
+                        fov_y,
+                        self.width as f64 / self.height as f64,
+                    );
+                    stream.plan_pending(
+                        &revision.scene,
+                        &revision.list,
+                        &revision.index,
+                        view,
+                        chunk,
+                    )
+                };
+                let batch = match planned {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        failed = Some(format!("clipmap edge plan: {error}"));
+                        break;
+                    }
+                };
+                let after = self
+                    .stream
+                    .as_ref()
+                    .expect("checked above")
+                    .pending_bricks();
+                remaining = remaining.saturating_sub(chunk);
+                jobs.extend(batch);
+                if after == before {
+                    break;
+                }
+            }
+            if failed.is_none() && !jobs.is_empty() {
+                match self.bake_stream_jobs(&jobs) {
+                    Ok(()) => {
+                        if let Some(stream) = self.stream.as_mut() {
+                            if let Err(error) = stream.acknowledge(&jobs) {
+                                failed = Some(format!("clipmap acknowledge: {error}"));
+                            }
+                        }
+                    }
+                    Err(error) => failed = Some(error),
+                }
+            }
         }
-        let bake_ms = bake_started.elapsed().as_secs_f64() * 1000.0;
+        let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
+        let profile_plan = profile_start.elapsed().as_secs_f64() * 1000.0;
+
+        if let Some(reason) = &failed {
+            // Abandon the whole transaction: level allocations and the tracked
+            // fine-patch allocations are retired together, and the published
+            // stack keeps rendering unchanged.
+            self.pending_detail = None;
+            self.detail_cursor = 0;
+            if let Some(stream) = self.stream.as_mut() {
+                stream.abort_pending(reason.clone());
+            }
+        }
+
         let pending = self.stream.as_ref().expect("stream").pending_bricks();
-        let published = if self.stream.as_ref().expect("stream").ready_to_publish() {
-            let published = self.publish_stream()?;
-            let update_ms = self
-                .stream_update_started
-                .take()
-                .map(|started| started.elapsed().as_secs_f64() * 1000.0)
-                .unwrap_or(0.0);
+        let ready = failed.is_none()
+            && self.stream.as_ref().expect("stream").ready_to_publish()
+            && self.detail_ready();
+        let published = if ready {
+            match self.publish_stream() {
+                Ok(published) => Some(published),
+                Err(error) => {
+                    failed = Some(error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if published.is_none() && failed.is_none() {
+            // Reclaim retired slots with frame/submission progress.
+            self.stream.as_mut().expect("stream").tick();
+        }
+        if let Some(published) = &published {
             if std::env::var_os("SDF_STREAM_LOG").is_some() {
+                let update_ms = self
+                    .stream_update_started
+                    .take()
+                    .map(|started| started.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
                 eprintln!(
-                    "stream: published {} level grids · {} retired · update {:.0} ms",
+                    "stream: published revision {} · {} level grids · {} retired · update {:.0} ms",
+                    published.revision,
                     published.dirty_count(),
                     published.retired,
                     update_ms
                 );
             }
-            Some(published)
-        } else {
-            None
-        };
+        }
+        if profile {
+            let total = profile_start.elapsed().as_secs_f64() * 1000.0;
+            let bake = self.stats.bake_ms;
+            if total > 2.0 {
+                eprintln!(
+                    "profile: corpus {profile_corpus:.1} · maybe {profile_maybe:.1} · plan \
+                     {profile_plan:.1} · bake {bake:.1} · publish+ {:.1} · total {total:.1} ms",
+                    total - profile_plan
+                );
+            }
+        }
+        let detail_remaining = self
+            .pending_detail
+            .as_ref()
+            .map(|pending| pending.jobs.len().saturating_sub(self.detail_cursor))
+            .unwrap_or(0);
         Ok(StreamStep {
             started,
-            planned,
-            baked: planned,
+            planned: jobs.len(),
+            baked: jobs.len() + detail_baked,
             published,
             pending,
             stream: self.stream.as_ref().expect("stream").stats(),
             recenter_ms,
             plan_ms,
-            bake_ms,
+            bake_ms: self.stats.bake_ms,
             focus_lag: (eye - self.plan.clipmap.focus()).length(),
+            detail_baked,
+            detail_remaining,
+            revision: self.stream.as_ref().expect("stream").revision_number(),
+            queued_revisions: self.stream.as_ref().expect("stream").queued_revisions(),
+            failed,
         })
     }
 
@@ -1169,7 +1970,7 @@ impl ClipmapRenderer {
     ///
     /// One dispatch per level batch, then an 8³ buffer-to-texture copy per
     /// brick. The copy is what lets reused bricks stay put: only the entering
-    /// band touches the atlas.
+    /// band and edited bricks touch the atlas.
     fn bake_stream_jobs(&mut self, jobs: &[StreamJob]) -> Result<(), String> {
         let pending_origins: Vec<Vec3> = {
             let clipmap = self
@@ -1188,7 +1989,6 @@ impl ClipmapRenderer {
         for job in jobs {
             by_level.entry(job.level).or_default().push(job);
         }
-
         for (level_index, level_jobs) in by_level {
             let level = self
                 .plan
@@ -1200,10 +2000,8 @@ impl ClipmapRenderer {
                 .get(level_index as usize)
                 .copied()
                 .ok_or_else(|| format!("clipmap has no pending level {level_index}"))?;
-
             self.bake_jobs_in_domain(level_index, origin, level.extent(), grid, &level_jobs)?;
         }
-
         self.stats.bake_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
@@ -1217,18 +2015,41 @@ impl ClipmapRenderer {
         level_jobs: &[&StreamJob],
     ) -> Result<(), String> {
         self.bake_cells_repurposed |= !level_jobs.is_empty();
+        // The revision corpus owns the instruction arena and bind group when the
+        // renderer streams; the startup corpus serves the static build.
+        let (instrs, ref_base, info_slots, bind_group, opk_table) = match &self.stream_bake {
+            Some(bake) => {
+                if let Some(job) = level_jobs.first() {
+                    if job.revision != bake.revision {
+                        return Err(format!(
+                            "job revision {} is baked with the revision {} corpus",
+                            job.revision, bake.revision
+                        ));
+                    }
+                }
+                (
+                    bake.instrs.clone(),
+                    bake.ref_base_words / 2,
+                    bake.info_slots,
+                    bake.bind_groups[level_index as usize].clone(),
+                    bake.opk.clone(),
+                )
+            }
+            None => (
+                self._instrs.clone(),
+                self.stream_ref_base / 2,
+                self.info_slots,
+                self.bake_bind_groups[level_index as usize].clone(),
+                self.edit_opk.clone(),
+            ),
+        };
         for chunk in level_jobs.chunks(STREAM_JOBS) {
-            // Four words per job in the level's cell buffer, and the
-            // references in the instruction arena past the edit tapes.
             let mut job_words: Vec<u32> = Vec::with_capacity(chunk.len() * 4);
             let mut refs: Vec<u32> = Vec::new();
             for job in chunk {
-                // `stream_ref_base` is a word offset; the shader indexes
-                // references, two words each.
-                let first = (self.stream_ref_base / 2 + refs.len() / 2) as u32;
+                let first = (ref_base + refs.len() / 2) as u32;
                 for &id in &job.active {
-                    let opk = self
-                        .edit_opk
+                    let opk = opk_table
                         .get(id as usize)
                         .copied()
                         .ok_or_else(|| format!("edit {id} is outside the clipmap corpus"))?;
@@ -1252,18 +2073,18 @@ impl ClipmapRenderer {
                 bytemuck::cast_slice(&job_words),
             );
             self.queue.write_buffer(
-                &self._instrs,
-                (self.stream_ref_base * size_of::<u32>()) as u64,
+                &instrs,
+                (ref_base * 2 * size_of::<u32>()) as u64,
                 bytemuck::cast_slice(&refs),
             );
 
             let params = BakeParams {
                 grid_min: [origin.x as f32, origin.y as f32, origin.z as f32, 1.0],
                 grid_extent: [extent as f32, extent as f32, extent as f32, 0.0],
-                grid_info: [grid, self.info_slots as u32, 0, self.atlas_side],
+                grid_info: [grid, info_slots as u32, 0, self.atlas_side],
                 // 3 = streaming jobs; [first, end) is the job range and
-                // `.w` is the edit-info offset in `_info`.
-                bake_info: [3, 0, chunk.len() as u32, self.info_slots as u32],
+                // `.w` is the edit-info offset in the info buffer.
+                bake_info: [3, 0, chunk.len() as u32, info_slots as u32],
             };
             self.queue.write_buffer(
                 &self.bake_params[level_index as usize],
@@ -1271,10 +2092,6 @@ impl ClipmapRenderer {
                 bytemuck::bytes_of(&params),
             );
 
-            // One submit per chunk: the job/ref buffers are reused by the
-            // next chunk, so the writes and this dispatch must be ordered.
-            // Only the dirty 8³ brick regions are copied into the atlas;
-            // a full 128 MiB blit costs ~1.5× more per update.
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1286,48 +2103,34 @@ impl ClipmapRenderer {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.bake_pipeline);
-                pass.set_bind_group(0, &self.bake_bind_groups[level_index as usize], &[]);
+                pass.set_bind_group(0, &bind_group, &[]);
                 let count = chunk.len() as u32;
                 pass.dispatch_workgroups(count.min(65535), count.div_ceil(65535), 1);
             }
-            let per_axis = self.atlas_side / 8;
-            let side = self.atlas_side;
-            for job in chunk {
-                let x = (job.slot % per_axis) * 8;
-                let y = ((job.slot / per_axis) % per_axis) * 8;
-                let z = (job.slot / (per_axis * per_axis)) * 8;
-                encoder.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &self.atlas_staging,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: u64::from(x)
-                                + u64::from(side) * (u64::from(y) + u64::from(side) * u64::from(z)),
-                            bytes_per_row: Some(side),
-                            rows_per_image: Some(side),
-                        },
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.atlas,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x, y, z },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d {
-                        width: 8,
-                        height: 8,
-                        depth_or_array_layers: 8,
-                    },
-                );
-            }
-
+            self.copy_bricks(&mut encoder, chunk.iter().map(|job| job.slot));
+            // One submit per chunk: the job/ref buffers are reused by the next
+            // chunk, so the writes and this dispatch must be ordered.
             self.queue.submit(Some(encoder.finish()));
         }
         Ok(())
     }
 
-    /// Swap the stream's pending window in, upload its pointer grids, and update
-    /// the focus-relative level descriptors the tracer reads.
+    /// Swap the stream's pending revision in, upload its pointer grids, and
+    /// publish the fine-patch deltas in the same queue submission.
     fn publish_stream(&mut self) -> Result<PublishStats, String> {
+        // Validate the staged patch spans before committing anything.
+        if let Some(pending) = self.pending_detail.as_ref() {
+            let map_len = self.detail.as_ref().map_or(0, |detail| detail.map_len());
+            for delta in &pending.deltas {
+                if delta.map_offset + delta.cells.len() > map_len {
+                    return Err(format!(
+                        "detail delta [{}, {}) exceeds the {map_len}-entry map",
+                        delta.map_offset,
+                        delta.map_offset + delta.cells.len()
+                    ));
+                }
+            }
+        }
         let published = self
             .stream
             .as_mut()
@@ -1399,7 +2202,48 @@ impl ClipmapRenderer {
             }
         }
 
+        // Fine-patch map deltas go out before the next trace, so a cut crossing
+        // a patch boundary cannot render two scene revisions.
+        if let Some(pending) = self.pending_detail.take() {
+            let leaving = pending.leaving.clone();
+            let deltas = match self.detail.as_mut() {
+                Some(detail) => detail.commit(pending),
+                None => Vec::new(),
+            };
+            for delta in &deltas {
+                self.queue.write_buffer(
+                    &self.detail_map_buffer,
+                    (delta.map_offset * size_of::<u32>()) as u64,
+                    bytemuck::cast_slice(&delta.cells),
+                );
+            }
+            if let Some(stream) = self.stream.as_mut() {
+                stream.retire_slots(&leaving);
+            }
+            self.detail_cursor = 0;
+        }
+        self.detail_revision = published.revision;
+        if std::env::var_os("SDF_STREAM_LOG").is_some() {
+            eprintln!(
+                "stream: publish revision {} · corpus {} · detail revision {}",
+                published.revision,
+                self.stream_bake
+                    .as_ref()
+                    .map(|bake| bake.revision)
+                    .unwrap_or(0),
+                self.detail_revision
+            );
+        }
+
         self.plan.clipmap = self.stream.as_ref().expect("stream").clipmap().clone();
+        if let Some(revision) = self.stream.as_ref().expect("stream").published_revision() {
+            self.step_scale = (1.0 / revision.lipschitz.max(1.0)) as f32;
+            self.stats.edits = revision.list.len();
+            if let Some(bake) = self.stream_bake.as_mut() {
+                bake.revision = revision.number;
+            }
+            self.revision = Some(revision.clone());
+        }
         self.upload_level_descs()?;
         self.refresh_stream_stats();
         Ok(published)

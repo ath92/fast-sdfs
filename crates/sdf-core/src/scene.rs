@@ -86,6 +86,152 @@ pub enum Node {
 }
 
 impl Node {
+    /// Stable structural hash of this subtree's geometry and operators.
+    ///
+    /// Unlike [`crate::edit::EditList::fingerprint`] this hashes primitive
+    /// parameters and transforms, so two edits with the same AABB but different
+    /// geometry hash differently. The GPU corpus cache uses it to reuse a
+    /// compiled tape across revisions.
+    pub fn content_hash(&self) -> (u64, u64) {
+        fn eat(hash: &mut u64, bytes: &[u8]) {
+            for byte in bytes {
+                *hash ^= u64::from(*byte);
+                *hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+        fn f(hash: &mut [u64; 2], value: f64) {
+            eat(&mut hash[0], &value.to_bits().to_le_bytes());
+            eat(&mut hash[1], &(!value.to_bits()).to_le_bytes());
+        }
+        fn v3(hash: &mut [u64; 2], value: Vec3) {
+            f(hash, value.x);
+            f(hash, value.y);
+            f(hash, value.z);
+        }
+        fn tag(hash: &mut [u64; 2], value: u64) {
+            eat(&mut hash[0], &value.to_le_bytes());
+            eat(&mut hash[1], &value.to_be_bytes());
+        }
+        fn walk(hash: &mut [u64; 2], node: &Node) {
+            match node {
+                Node::Primitive(primitive) => match *primitive {
+                    Primitive::Sphere { radius } => {
+                        tag(hash, 1);
+                        f(hash, radius);
+                    }
+                    Primitive::RoundedBox {
+                        half_extents,
+                        rounding,
+                    } => {
+                        tag(hash, 2);
+                        v3(hash, half_extents);
+                        f(hash, rounding);
+                    }
+                    Primitive::Cylinder {
+                        radius,
+                        half_height,
+                    } => {
+                        tag(hash, 3);
+                        f(hash, radius);
+                        f(hash, half_height);
+                    }
+                    Primitive::Torus { major, minor } => {
+                        tag(hash, 4);
+                        f(hash, major);
+                        f(hash, minor);
+                    }
+                    Primitive::Plane { normal, offset } => {
+                        tag(hash, 5);
+                        v3(hash, normal);
+                        f(hash, offset);
+                    }
+                    Primitive::Slab { axis, half_width } => {
+                        tag(hash, 6);
+                        tag(hash, u64::from(axis));
+                        f(hash, half_width);
+                    }
+                },
+                Node::Transform { transform, child } => {
+                    tag(hash, 7);
+                    v3(hash, transform.translation);
+                    for value in transform.rotation.to_array() {
+                        f(hash, value);
+                    }
+                    v3(hash, transform.scale);
+                    walk(hash, child);
+                }
+                Node::Union(children) => {
+                    tag(hash, 8);
+                    tag(hash, children.len() as u64);
+                    for child in children {
+                        walk(hash, child);
+                    }
+                }
+                Node::Intersection(children) => {
+                    tag(hash, 9);
+                    tag(hash, children.len() as u64);
+                    for child in children {
+                        walk(hash, child);
+                    }
+                }
+                Node::Difference { a, b } => {
+                    tag(hash, 10);
+                    walk(hash, a);
+                    walk(hash, b);
+                }
+                Node::SmoothUnion { a, b, k } => {
+                    tag(hash, 11);
+                    f(hash, *k);
+                    walk(hash, a);
+                    walk(hash, b);
+                }
+                Node::SmoothIntersection { a, b, k } => {
+                    tag(hash, 12);
+                    f(hash, *k);
+                    walk(hash, a);
+                    walk(hash, b);
+                }
+                Node::SmoothDifference { a, b, k } => {
+                    tag(hash, 13);
+                    f(hash, *k);
+                    walk(hash, a);
+                    walk(hash, b);
+                }
+                Node::Offset { child, distance } => {
+                    tag(hash, 14);
+                    f(hash, *distance);
+                    walk(hash, child);
+                }
+                Node::Shell { child, thickness } => {
+                    tag(hash, 15);
+                    f(hash, *thickness);
+                    walk(hash, child);
+                }
+                Node::ScaleExact { scale, child } => {
+                    tag(hash, 16);
+                    f(hash, *scale);
+                    walk(hash, child);
+                }
+                Node::Repeat { cell, count, child } => {
+                    tag(hash, 17);
+                    v3(hash, *cell);
+                    for value in count {
+                        tag(hash, u64::from(*value));
+                    }
+                    walk(hash, child);
+                }
+                Node::RepeatMod { cell, child } => {
+                    tag(hash, 18);
+                    v3(hash, *cell);
+                    walk(hash, child);
+                }
+            }
+        }
+        let mut hash = [0xcbf29ce484222325u64, 0x9e3779b97f4a7c15u64];
+        walk(&mut hash, self);
+        (hash[0], hash[1])
+    }
+
     pub fn sphere(radius: f64) -> Self {
         Self::Primitive(Primitive::sphere(radius))
     }

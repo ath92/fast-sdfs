@@ -96,12 +96,17 @@ fn primitive_interval(primitive: &Primitive, domain: &Aabb, centre: Vec3) -> Int
             // distance to that box minus how deep the shape reaches inside it.
             // That is sound for the convex primitives handled here.
             let box_to_shape = box_distance(domain, &primitive.aabb());
-            let low = box_to_shape - inradius(primitive);
-            // Upper bound by 1-Lipschitzness from the primitive's own value at
-            // its centre. For convex primitives this is the old
-            // `farthest - inradius`; it stays correct for any shape.
-            let centre_value = primitive.eval(centre);
-            let high = centre_value + farthest_corner(domain, centre);
+            let inradius_low = box_to_shape - inradius(primitive);
+            // Both bounds use 1-Lipschitzness from the primitive's own value at
+            // the domain centre. The inradius bound is tight far outside a
+            // small shape; the centre bound is tight when the domain sits
+            // inside a large primitive (a brick just below a 60 m ground slab
+            // is 0.8 m below its top face, not 30 m below its centre).
+            let probe = domain.center();
+            let centre_value = primitive.eval(probe);
+            let reach = farthest_corner(domain, probe);
+            let low = inradius_low.max(centre_value - reach);
+            let high = centre_value + reach;
             Interval::new(low, high.max(low))
         }
     }
@@ -143,10 +148,17 @@ impl Node {
                 .interval(domain)
                 .abs()
                 .sub(Interval::point(*thickness)),
-            Self::Union(children) => children.iter().fold(Interval::infinite(), |acc, child| {
-                let child = child.interval(domain);
-                Interval::new(acc.lo.min(child.lo), acc.hi.min(child.hi))
-            }),
+            // The identity of `min` is `+inf`, not the whole line: starting the
+            // fold at `Interval::infinite()` would leave every union with a
+            // `-inf` lower bound and defeat active-list dominance entirely.
+            Self::Union(children) => {
+                children
+                    .iter()
+                    .fold(Interval::new(f64::INFINITY, f64::INFINITY), |acc, child| {
+                        let child = child.interval(domain);
+                        Interval::new(acc.lo.min(child.lo), acc.hi.min(child.hi))
+                    })
+            }
             Self::Intersection(children) => children.iter().fold(
                 Interval::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
                 |acc, child| {

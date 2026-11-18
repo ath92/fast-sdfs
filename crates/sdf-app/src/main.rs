@@ -4,13 +4,16 @@
 //!
 //! Controls
 //! --------
-//! - Left drag: orbit · Right/middle drag (or Shift+left): pan · Wheel/pinch: zoom
+//! - Left drag: orbit · right/middle drag (or Shift+left): pan · Wheel/pinch: zoom
+//! - F: first person (pointer hidden and locked; move the mouse to look) · G: frame
+//!   the scene · R: reset the camera · Space: pause rendering
 //! - W/A/S/D: fly forward/left/back/right · Q/E: down/up · Shift: 4× speed
-//! - F: frame the scene · R: reset the camera · Space: pause live rendering
+//! - T: toggle edit mode · X: switch the brush between add and cut
 //! - M: toggle brickmap exact/lossy mode (no rebake)
-//! - P: save a UI snapshot of the current frame · Esc: quit
+//! - P: toggle the performance panel · O: save a UI snapshot
+//! - B: rebuild · Z: undo edit · Esc: leave first person, or quit
 //!
-//! `P` saves the egui frame for documentation. It is NOT a verification capture:
+//! `O` saves the egui frame for documentation. It is NOT a verification capture:
 //! verification renders raw scene/G-buffer output with no UI, via `sdf-cli` /
 //! `sdf-gpu`'s harness, never this path.
 
@@ -22,21 +25,22 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use camera::OrbitCamera;
 use egui_wgpu::ScreenDescriptor;
 use renderer::{Backend, BuildRequest, OutputSize, Renderer};
 use scenes::{SceneEntry, SceneId};
 use sdf_core::brickmap::BRICK_GRID;
-use sdf_core::{BrickmapDomain, Node, Preset, RenderSettings, Tape, Vec3};
+use sdf_core::revision::EditSession;
+use sdf_core::{BrickmapDomain, EditOp, Node, Preset, RenderSettings, Tape, Vec3};
 use sdf_gpu::{BrickmapRenderMode, DebugView};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 const DENSE_GRIDS: [u32; 4] = [64, 128, 256, 384];
 
@@ -60,32 +64,30 @@ impl EditTool {
             Self::Difference => "Cut sphere",
         }
     }
+
+    /// Toggle editing on or off; turning it back on restores `last`.
+    fn toggled(self, last: Self) -> Self {
+        if self == Self::Off { last } else { Self::Off }
+    }
+
+    /// The other paint tool: Add ↔ Cut. `Off` selects Cut so X also starts
+    /// editing.
+    fn swapped(self) -> Self {
+        match self {
+            Self::Difference => Self::Union,
+            _ => Self::Difference,
+        }
+    }
 }
 
-/// One user edit: a sphere in world space, added or subtracted in order.
-#[derive(Clone, Debug)]
-struct SceneEdit {
+/// A brush placement kept for the HUD.
+#[derive(Clone, Copy, Debug)]
+struct LastEdit {
     subtract: bool,
     centre: Vec3,
     radius: f64,
-    node: Node,
 }
 
-/// Fold the ordered edits onto the loaded scene.
-///
-/// The order is the point: a later cut removes from earlier additions, which is
-/// what "digging into what I just built" has to mean.
-fn compose_scene(base: &Node, edits: &[SceneEdit]) -> Node {
-    let mut node = base.clone();
-    for edit in edits {
-        node = if edit.subtract {
-            Node::difference(node, edit.node.clone())
-        } else {
-            Node::union(vec![node, edit.node.clone()])
-        };
-    }
-    node
-}
 /// Height the world crop is centred on. All `large_world_2km` geometry lives in
 /// roughly y in [-60, 60] (ground slab, hills, towers), so centring the crop on
 /// the camera's height would drop the ground out of the box whenever the camera
@@ -150,10 +152,25 @@ impl ApplicationHandler for App {
             return;
         }
 
+        // A grabbed pointer must be released when another window takes focus,
+        // or the cursor stays locked outside the viewer.
+        if let WindowEvent::Focused(focused) = &event {
+            if *focused {
+                state.has_been_focused = true;
+            } else if state.has_been_focused && state.mouse_look {
+                state.set_first_person(false);
+            }
+        }
+
         if let Some(code) = pressed_key(&event) {
             match code {
                 KeyCode::Escape => {
-                    event_loop.exit();
+                    if state.first_person {
+                        // Esc is the reliable way out of a hidden-cursor mode.
+                        state.set_first_person(false);
+                    } else {
+                        event_loop.exit();
+                    }
                     return;
                 }
                 KeyCode::Space => {
@@ -163,6 +180,10 @@ impl ApplicationHandler for App {
                     return;
                 }
                 KeyCode::KeyF => {
+                    state.set_first_person(!state.first_person);
+                    return;
+                }
+                KeyCode::KeyG => {
                     state.frame_scene();
                     return;
                 }
@@ -173,8 +194,21 @@ impl ApplicationHandler for App {
                     return;
                 }
                 KeyCode::KeyP => {
+                    state.show_perf = !state.show_perf;
+                    state.window.request_redraw();
+                    return;
+                }
+                KeyCode::KeyO => {
                     state.capture_requested = true;
                     state.window.request_redraw();
+                    return;
+                }
+                KeyCode::KeyT => {
+                    state.toggle_edit_tool();
+                    return;
+                }
+                KeyCode::KeyX => {
+                    state.swap_edit_tool();
                     return;
                 }
                 KeyCode::KeyM => {
@@ -228,6 +262,37 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        let DeviceEvent::MouseMotion { delta: (dx, dy) } = event else {
+            return;
+        };
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        if !state.first_person || !state.mouse_look {
+            return;
+        }
+        // Warping/locking the pointer generates a burst of motion events; drop
+        // them so entering first person does not spin the view.
+        if Instant::now() < state.look_suppress_until {
+            return;
+        }
+        // The first relative event after the lock reports the cursor's jump,
+        // not real mouse movement.
+        if state.motion_events_to_ignore > 0 {
+            state.motion_events_to_ignore -= 1;
+            return;
+        }
+        state.raw_look.0 += dx;
+        state.raw_look.1 += dy;
+        state.window.request_redraw();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(state) = &self.state else {
             return;
@@ -273,6 +338,14 @@ impl ApplicationHandler for App {
             state.window.request_redraw();
         }
     }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Never leave a first-person session with a locked or hidden cursor.
+        if let Some(state) = &self.state {
+            let _ = state.window.set_cursor_grab(CursorGrabMode::None);
+            state.window.set_cursor_visible(true);
+        }
+    }
 }
 
 /// The key code of a non-repeat physical key press, if this event is one.
@@ -308,13 +381,43 @@ struct State {
     scene: Node,
     /// The scene as loaded, before any user edits.
     base_scene: Node,
-    edits: Vec<SceneEdit>,
+    /// Ordered, handle-addressed edit state shared by live edits and rebuilds.
+    session: EditSession,
+    /// Most recent brush placement, for the HUD.
+    last_edit: Option<LastEdit>,
+    /// The composed scene is stale until `ensure_scene` runs.
+    scene_dirty: bool,
+    /// `SDF_EDIT_AT` defers the scripted edits to a live frame.
+    scripted_edits: Vec<(bool, Vec3, f64)>,
+    scripted_frame: Option<u64>,
+    undo_frame: Option<u64>,
     tool: EditTool,
+    /// Last add/cut tool, restored when T turns editing back on.
+    last_tool: EditTool,
     /// Radius of the sphere an edit places, in world units.
     brush: f64,
     tape: Tape,
 
     camera: OrbitCamera,
+    /// First-person camera: the cursor is hidden and the view turns in place
+    /// instead of orbiting around the pivot.
+    first_person: bool,
+    /// The pointer is grabbed for relative mouse look (first person only).
+    mouse_look: bool,
+    /// Whether the window has ever been focused; a spurious startup focus-loss
+    /// event must not cancel first person.
+    has_been_focused: bool,
+    /// Raw mouse motion accumulated since the last frame, in points.
+    raw_look: (f64, f64),
+    /// Ignore raw motion until this time; warping/locking the pointer emits a
+    /// burst of synthetic motion that must not turn the view.
+    look_suppress_until: Instant,
+    /// Further raw motion events to drop after the time window. The first
+    /// relative event after a pointer lock reports the jump from the cursor's
+    /// old position, not real mouse movement.
+    motion_events_to_ignore: u32,
+    /// Camera pose that produced the G-buffer the current pick reads.
+    last_camera: sdf_core::Camera,
     backend: Backend,
     brickmap_mode: BrickmapRenderMode,
     output: OutputSize,
@@ -352,8 +455,15 @@ struct State {
     /// Texture ids freed after the current frame's egui pass is submitted.
     retired_textures: Vec<egui::TextureId>,
     needs_rebuild: bool,
+    /// A live edit transaction still has queued work; keep pumping frames even
+    /// in on-demand mode.
+    stream_working: bool,
+    /// Last live-edit failure, kept for the HUD.
+    edit_failed: Option<String>,
 
     live: bool,
+    /// Performance panel visibility; hidden by default (P).
+    show_perf: bool,
     camera_dirty: bool,
     render_needed: bool,
     frame_index: u64,
@@ -467,6 +577,13 @@ impl State {
         let tape = renderer::compile_tape(&scene, scene_id)?;
 
         let mut camera = OrbitCamera::default();
+        if let Some(sensitivity) = std::env::var("SDF_LOOK_SENSITIVITY")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|sensitivity| *sensitivity > 0.0)
+        {
+            camera.look_sensitivity = sensitivity;
+        }
         if scene_id == SceneId::LargeWorld {
             // Same rule as `load_scene`: the world is 2 km across, so its AABB
             // is the wrong thing to frame. Start at the committed hero pose.
@@ -547,6 +664,20 @@ impl State {
             .filter(|edge| *edge > 0)
             .unwrap_or(60_000);
 
+        let scripted = Self::edits_from_env();
+        let scripted_frame = std::env::var("SDF_EDIT_AT")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok());
+        let undo_frame = std::env::var("SDF_UNDO_AT")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok());
+        // Keep the large world's flat ordered list as the session base: the
+        // viewer's product representation, not a re-flattened composed node.
+        let session = if scene_id == SceneId::LargeWorld {
+            EditSession::from_edit_list(scenes::large_world_edit_list().clone())
+        } else {
+            EditSession::new(scene.clone()).map_err(|error| format!("edit session: {error}"))?
+        };
         let mut state = Self {
             window,
             surface,
@@ -560,11 +691,30 @@ impl State {
             scene_id,
             scene: scene.clone(),
             base_scene: scene,
-            edits: Vec::new(),
+            session,
+            last_edit: None,
+            scene_dirty: false,
+            scripted_edits: if scripted_frame.is_some() {
+                scripted.clone()
+            } else {
+                Vec::new()
+            },
+            scripted_frame,
+            undo_frame,
             tool: EditTool::Off,
+            last_tool: EditTool::Union,
             brush: 0.5,
             tape,
+            last_camera: camera.to_camera(),
             camera,
+            first_person: std::env::var("SDF_FIRST_PERSON")
+                .ok()
+                .is_some_and(|value| value != "0"),
+            mouse_look: false,
+            has_been_focused: false,
+            raw_look: (0.0, 0.0),
+            look_suppress_until: Instant::now(),
+            motion_events_to_ignore: 0,
             backend,
             brickmap_mode,
             output: OutputSize::W720p,
@@ -590,7 +740,12 @@ impl State {
             texture_id: None,
             retired_textures: Vec::new(),
             needs_rebuild: true,
+            stream_working: false,
+            edit_failed: None,
             live: true,
+            show_perf: std::env::var("SDF_SHOW_PERF")
+                .ok()
+                .is_some_and(|value| value != "0"),
             camera_dirty: true,
             render_needed: true,
             frame_index: 0,
@@ -607,9 +762,18 @@ impl State {
                 .filter(|limit| *limit > 0),
         };
         state.set_title();
-        // Scripted edits, applied through the same path a click takes.
-        for (subtract, centre, radius) in Self::edits_from_env() {
-            state.apply_edit(subtract, centre, radius);
+        if state.first_person {
+            // `SDF_FIRST_PERSON=1` starts with the first-person presentation
+            // for snapshots; the pointer grab only happens on an explicit F.
+            state.window.set_cursor_visible(false);
+        }
+        // Scripted edits, applied through the same path a click takes. When
+        // `SDF_EDIT_AT` is set they wait for a live frame, which exercises the
+        // streaming edit path rather than the startup build.
+        if scripted_frame.is_none() {
+            for (subtract, centre, radius) in scripted {
+                state.apply_edit(subtract, centre, radius);
+            }
         }
         Ok(state)
     }
@@ -655,6 +819,86 @@ impl State {
         self.window.request_redraw();
     }
 
+    /// Enter or leave first-person mode.
+    ///
+    /// First person locks and hides the pointer, switches the view to mouse
+    /// look, and preserves the current eye and view direction so the camera
+    /// does not jump when toggling.
+    fn set_first_person(&mut self, enabled: bool) {
+        if self.first_person == enabled {
+            return;
+        }
+        self.first_person = enabled;
+        self.raw_look = (0.0, 0.0);
+        self.motion_events_to_ignore = 0;
+        if enabled {
+            // Entering first person is itself proof the window had focus.
+            self.has_been_focused = true;
+            // Warp and lock before hiding: `set_cursor_position` re-associates
+            // the pointer with the mouse on macOS, so it must run first.
+            self.look_suppress_until = Instant::now() + Duration::from_millis(100);
+            self.centre_pointer();
+            self.mouse_look = self.window.set_cursor_grab(CursorGrabMode::Locked).is_ok();
+            self.window.set_cursor_visible(false);
+            if self.mouse_look {
+                self.motion_events_to_ignore = 1;
+            }
+        } else {
+            if self.mouse_look {
+                let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            }
+            self.mouse_look = false;
+            self.window.set_cursor_visible(true);
+        }
+        self.status = if !enabled {
+            "orbit camera · drag to orbit · Shift+drag to pan".to_string()
+        } else if self.mouse_look {
+            "first person · move the mouse to look · F/esc releases the pointer · T edit · P performance".to_string()
+        } else {
+            "first person · pointer lock unavailable · drag to look · F/esc to exit".to_string()
+        };
+        self.window.request_redraw();
+    }
+
+    /// Move the (hidden) pointer to the middle of the window.
+    ///
+    /// Used when entering first person so the locked pointer (and therefore an
+    /// edit click) starts in the viewport, even if the toggle was clicked in the
+    /// top panel.
+    fn centre_pointer(&self) {
+        let size = self.window.inner_size();
+        if size.width > 0 && size.height > 0 {
+            let _ = self
+                .window
+                .set_cursor_position(winit::dpi::PhysicalPosition::new(
+                    size.width / 2,
+                    size.height / 2,
+                ));
+        }
+    }
+
+    /// Toggle edit mode off and back to the last add/cut tool.
+    fn toggle_edit_tool(&mut self) {
+        self.tool = self.tool.toggled(self.last_tool);
+        if self.tool != EditTool::Off {
+            self.last_tool = self.tool;
+        }
+        self.status = match self.tool {
+            EditTool::Off => "edit mode: off".to_string(),
+            tool => format!("edit mode: {} · click a surface", tool.label()),
+        };
+        self.window.request_redraw();
+    }
+
+    /// Switch the edit brush between add and cut, turning editing on if needed.
+    fn swap_edit_tool(&mut self) {
+        let tool = self.last_tool.swapped();
+        self.last_tool = tool;
+        self.tool = tool;
+        self.status = format!("edit mode: {} · click a surface", tool.label());
+        self.window.request_redraw();
+    }
+
     fn load_scene(&mut self, id: SceneId) {
         if id == self.scene_id {
             return;
@@ -665,7 +909,21 @@ impl State {
                     self.scene_id = id;
                     self.brush = Self::default_brush(&scene);
                     self.base_scene = scene.clone();
-                    self.edits.clear();
+                    self.session = if id == SceneId::LargeWorld {
+                        EditSession::from_edit_list(scenes::large_world_edit_list().clone())
+                    } else {
+                        match EditSession::new(scene.clone()) {
+                            Ok(session) => session,
+                            Err(error) => {
+                                self.status = format!("edit session: {error}");
+                                return;
+                            }
+                        }
+                    };
+                    self.last_edit = None;
+                    self.scene_dirty = false;
+                    self.stream_working = false;
+                    self.edit_failed = None;
                     self.scene = scene;
                     self.tape = tape;
                     self.world_domain = None;
@@ -714,6 +972,9 @@ impl State {
     }
 
     fn frame_scene(&mut self) {
+        if !self.ensure_scene() {
+            return;
+        }
         let bounds = match self.world_domain {
             Some(domain) => domain.aabb(),
             None => self.scene.aabb(),
@@ -760,49 +1021,128 @@ impl State {
         (extent * 0.005).clamp(0.02, 20.0)
     }
 
-    /// Place a sphere at `centre` and rebuild.
+    /// Compose the session scene and recompile its tape if an edit made it
+    /// stale. Returns false when the composed scene cannot compile.
+    fn ensure_scene(&mut self) -> bool {
+        if !self.scene_dirty {
+            return true;
+        }
+        let started = Instant::now();
+        let scene = self.session.scene();
+        match renderer::compile_tape(&scene, self.scene_id) {
+            Ok(tape) => {
+                self.scene = scene;
+                self.tape = tape;
+                self.scene_dirty = false;
+                log::debug!("recomposed scene in {} ms", started.elapsed().as_millis());
+                true
+            }
+            Err(error) => {
+                self.status = format!("edit rejected: {error}");
+                false
+            }
+        }
+    }
+
+    /// Place a sphere at `centre` through the ordered edit session.
+    ///
+    /// A streaming clipmap publishes the new revision in place. Every other
+    /// backend keeps the Phase 7 behavior and rebuilds.
     fn apply_edit(&mut self, subtract: bool, centre: Vec3, radius: f64) {
+        let op = if subtract {
+            EditOp::Subtract
+        } else {
+            EditOp::Union
+        };
         let node = Node::translate(centre, Node::sphere(radius));
-        self.edits.push(SceneEdit {
+        self.session.add(op, node);
+        self.last_edit = Some(LastEdit {
             subtract,
             centre,
             radius,
-            node,
         });
-        self.recompose();
+        self.after_edit();
     }
 
-    /// Rebuild the scene from the loaded scene plus the edit list.
-    fn recompose(&mut self) {
-        let started = Instant::now();
-        self.scene = compose_scene(&self.base_scene, &self.edits);
-        match renderer::compile_tape(&self.scene, self.scene_id) {
-            Ok(tape) => {
-                self.tape = tape;
-                self.needs_rebuild = true;
-                self.render_needed = true;
-                let adds = self.edits.iter().filter(|edit| !edit.subtract).count();
-                self.status = format!(
-                    "{} edits ({} add, {} cut) · recomposing in {} ms",
-                    self.edits.len(),
-                    adds,
-                    self.edits.len() - adds,
-                    started.elapsed().as_millis()
-                );
-            }
-            Err(error) => {
-                self.edits.pop();
-                self.scene = compose_scene(&self.base_scene, &self.edits);
-                self.status = format!("edit rejected: {error}");
-            }
-        }
-    }
-
+    /// Undo the most recent edit command (which may be an add, cut, move, or a
+    /// parameter change) by applying its inverse.
     fn undo_edit(&mut self) {
-        if self.edits.pop().is_some() {
-            self.recompose();
+        if self.session.undo() {
+            self.last_edit = None;
+            self.after_edit();
             self.window.request_redraw();
         }
+    }
+
+    /// Reset the session to the loaded scene.
+    fn clear_edits(&mut self) {
+        let session = if self.scene_id == SceneId::LargeWorld {
+            Ok(EditSession::from_edit_list(
+                scenes::large_world_edit_list().clone(),
+            ))
+        } else {
+            EditSession::new(self.base_scene.clone()).map_err(|error| error.to_string())
+        };
+        match session {
+            Ok(session) => {
+                self.session = session;
+                self.last_edit = None;
+                self.edit_failed = None;
+                self.scene_dirty = true;
+                if !self.ensure_scene() {
+                    return;
+                }
+                self.needs_rebuild = true;
+                self.render_needed = true;
+                self.stream_working = false;
+                self.window.request_redraw();
+            }
+            Err(error) => self.status = format!("clear edits: {error}"),
+        }
+    }
+
+    /// Route a command to the live stream when possible, otherwise to a rebuild.
+    fn after_edit(&mut self) {
+        self.scene_dirty = true;
+        let live = !self.needs_rebuild
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.supports_live_edits());
+        if live {
+            let revision = self.session.freeze();
+            let queued = self
+                .renderer
+                .as_mut()
+                .is_some_and(|renderer| renderer.queue_revision(revision.clone()));
+            if queued {
+                self.edit_failed = None;
+                self.status = format!(
+                    "edit queued · revision {} · {} commands · streaming",
+                    revision.number,
+                    self.session.len()
+                );
+                self.stream_working = true;
+                self.render_needed = true;
+                self.egui_ctx.request_repaint();
+                self.window.request_redraw();
+                return;
+            }
+        }
+        if !self.ensure_scene() {
+            return;
+        }
+        self.needs_rebuild = true;
+        self.render_needed = true;
+        self.status = if self.session.is_empty() {
+            "rebuilding the loaded scene".to_string()
+        } else {
+            format!(
+                "{} edits · rebuilding (static backend or live edit unsupported)",
+                self.session.len()
+            )
+        };
+        self.window.request_redraw();
     }
 
     /// The brick crop to bake, or `None` when the scene is not a world crop.
@@ -842,6 +1182,10 @@ impl State {
     }
 
     fn rebuild_renderer(&mut self) {
+        if !self.ensure_scene() {
+            self.status = format!("{} · keeping the published renderer", self.status);
+            return;
+        }
         let (width, height) = self.output.dims();
         let domain = self.world_crop_domain();
         self.world_domain = domain;
@@ -855,10 +1199,13 @@ impl State {
         let detail_regions = if self.scene_id == SceneId::LargeWorld
             && std::env::var("SDF_SELECTIVE_DETAIL").as_deref() != Ok("0")
         {
-            scenes::large_world().detail_regions
+            scenes::large_world().detail_regions.clone()
         } else {
             Vec::new()
         };
+        // Pass the composed ordered list so a clipmap build never re-flattens
+        // the scene (and so the flat large-world base keeps its edit ids).
+        let composed = self.session.composed_list();
         match Renderer::create(
             &self.device,
             &self.queue,
@@ -874,6 +1221,7 @@ impl State {
                 clipmap_focus,
                 clipmap_streaming: self.clipmap_streaming,
                 detail_regions: &detail_regions,
+                edit_list: Some(&composed),
             },
         ) {
             Ok(mut renderer) => {
@@ -926,11 +1274,19 @@ impl State {
                 };
                 self.renderer = Some(renderer);
                 self.history.clear();
+                self.edit_failed = None;
+                self.stream_working = false;
+                self.last_camera = self.camera.to_camera();
             }
             Err(e) => {
-                self.renderer = None;
-                self.texture_id = None;
-                self.status = format!("renderer failed: {e}");
+                // Keep the previous publication rendering rather than dropping
+                // the texture: a failed deliberate rebuild must not blank the
+                // view.
+                self.status = if self.renderer.is_some() {
+                    format!("rebuild failed: {e} · keeping the published view")
+                } else {
+                    format!("renderer failed: {e}")
+                };
                 log::error!("renderer failed: {e}");
             }
         }
@@ -959,8 +1315,10 @@ impl State {
             max_distance,
         };
         let started = Instant::now();
-        let result = renderer.render(&self.camera.to_camera(), &settings, self.debug);
+        let camera = self.camera.to_camera();
+        let result = renderer.render(&camera, &settings, self.debug);
         if result.is_ok() {
+            self.last_camera = camera;
             if let Err(e) = self.device.poll(wgpu::PollType::Wait) {
                 self.status = format!("GPU poll failed: {e:?}");
             }
@@ -1132,6 +1490,10 @@ impl State {
                             ui.selectable_value(&mut self.tool, tool, tool.label());
                         }
                     });
+                // Remember the paint tool so T can turn editing back on.
+                if self.tool != EditTool::Off {
+                    self.last_tool = self.tool;
+                }
                 ui.add(
                     egui::DragValue::new(&mut self.brush)
                         .speed(0.02)
@@ -1147,9 +1509,8 @@ impl State {
                 {
                     self.undo_edit();
                 }
-                if !self.edits.is_empty() && ui.button("Clear edits").clicked() {
-                    self.edits.clear();
-                    self.recompose();
+                if !self.session.is_empty() && ui.button("Clear edits").clicked() {
+                    self.clear_edits();
                 }
 
                 ui.separator();
@@ -1185,10 +1546,20 @@ impl State {
                         }
                     });
                 ui.separator();
+                ui.toggle_value(&mut self.show_perf, "Performance")
+                    .on_hover_text("Show the live frame-time panel (P)");
+                let mut first_person = self.first_person;
+                if ui
+                    .toggle_value(&mut first_person, "First person")
+                    .on_hover_text("Hide and lock the pointer; move the mouse to look (F)")
+                    .changed()
+                {
+                    self.set_first_person(first_person);
+                }
+                ui.separator();
                 ui.small(
-                    "Drag: orbit · right/shift-drag: pan · wheel: zoom · WASD: fly · QE: down/up · \
-                     shift: fast · F: frame · R: reset · B: rebake crop · Z: undo edit · \
-                     space: pause · M: brickmap mode · P: snapshot · esc: quit",
+                    "Drag: orbit · shift-drag: pan · F: first person (mouse look) · WASD: fly · \
+                     G: frame · T: edit · X: add/cut · P: perf · O: snapshot · R: reset · esc: quit",
                 );
             });
 
@@ -1201,6 +1572,8 @@ impl State {
             .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(8, 10, 14)))
             .show(ctx, |ui| {
                 let Some(id) = self.texture_id else {
+                    // No image to steer yet; do not bank mouse motion for later.
+                    self.raw_look = (0.0, 0.0);
                     ui.centered_and_justified(|ui| {
                         ui.label(if self.renderer.is_none() {
                             "Building renderer…"
@@ -1229,41 +1602,63 @@ impl State {
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
+                if self.first_person {
+                    // The cursor is hidden; aim and click from the centre.
+                    paint_crosshair(ui.painter(), rect.center());
+                }
 
                 let dt = ctx.input(|i| i.stable_dt as f64).clamp(1.0 / 240.0, 0.1);
-                if camera::apply_input(&mut self.camera, ctx, &response, dt, self.fly_speed) {
+                let look_delta = std::mem::take(&mut self.raw_look);
+                if camera::apply_input(
+                    &mut self.camera,
+                    ctx,
+                    &response,
+                    dt,
+                    self.fly_speed,
+                    self.first_person,
+                    look_delta,
+                ) {
                     self.camera_dirty = true;
                     self.maybe_recenter_world();
                 }
+                if self.first_person && !self.mouse_look && response.drag_stopped() {
+                    // Pointer lock is unavailable; keep the invisible pointer in
+                    // the viewport for the next drag or edit click.
+                    self.centre_pointer();
+                }
 
                 // Click to place an edit sphere at the surface under the cursor.
-                if self.tool != EditTool::Off {
-                    if let (true, Some(pos)) = (response.clicked(), response.interact_pointer_pos())
-                    {
-                        let u = ((pos.x - rect.min.x) / rect.width()) as f64;
-                        let v = ((pos.y - rect.min.y) / rect.height()) as f64;
-                        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-                            let px = ((u * width as f64) as usize).min(width as usize - 1);
-                            let py = ((v * height as f64) as usize).min(height as usize - 1);
-                            if let Some(depth) =
-                                self.renderer.as_ref().and_then(|r| r.depth_at(px, py))
-                            {
-                                let camera = self.camera.to_camera();
-                                let ray = camera.ray(
-                                    (px as f64 + 0.5) / width as f64,
-                                    (py as f64 + 0.5) / height as f64,
-                                    width as f64 / height as f64,
-                                );
-                                let centre = ray.at(f64::from(depth));
-                                self.apply_edit(
-                                    self.tool == EditTool::Difference,
-                                    centre,
-                                    self.brush,
-                                );
-                                self.window.request_redraw();
-                            } else {
-                                self.status = "edit: the click ray missed".to_string();
-                            }
+                // In first person the hidden cursor is not a useful aim point,
+                // so the crosshair at the viewport centre is.
+                if self.tool != EditTool::Off && response.clicked() {
+                    let aim = if self.first_person {
+                        Some((width as usize / 2, height as usize / 2))
+                    } else {
+                        response.interact_pointer_pos().and_then(|pos| {
+                            let u = ((pos.x - rect.min.x) / rect.width()) as f64;
+                            let v = ((pos.y - rect.min.y) / rect.height()) as f64;
+                            ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then(|| {
+                                (
+                                    ((u * width as f64) as usize).min(width as usize - 1),
+                                    ((v * height as f64) as usize).min(height as usize - 1),
+                                )
+                            })
+                        })
+                    };
+                    if let Some((px, py)) = aim {
+                        if let Some(depth) = self.renderer.as_ref().and_then(|r| r.depth_at(px, py))
+                        {
+                            let camera = self.last_camera;
+                            let ray = camera.ray(
+                                (px as f64 + 0.5) / width as f64,
+                                (py as f64 + 0.5) / height as f64,
+                                width as f64 / height as f64,
+                            );
+                            let centre = ray.at(f64::from(depth));
+                            self.apply_edit(self.tool == EditTool::Difference, centre, self.brush);
+                            self.window.request_redraw();
+                        } else {
+                            self.status = "edit: the click ray missed".to_string();
                         }
                     }
                 }
@@ -1309,16 +1704,37 @@ impl State {
                     self.history.len()
                 ));
                 ui.monospace(format!("build {:>8.2} ms", build_ms));
-                if let Some(last) = self.edits.last() {
+                if let Some(last) = self.last_edit {
                     ui.monospace(format!(
                         "edits {} (last {} r={:.2} at {:.1}, {:.1}, {:.1})",
-                        self.edits.len(),
+                        self.session.len(),
                         if last.subtract { "cut" } else { "add" },
                         last.radius,
                         last.centre.x,
                         last.centre.y,
                         last.centre.z
                     ));
+                } else if !self.session.is_empty() {
+                    ui.monospace(format!("edits {} (no brush yet)", self.session.len()));
+                }
+                if let Some(revision) = self
+                    .renderer
+                    .as_ref()
+                    .and_then(|renderer| renderer.clipmap_revision())
+                {
+                    ui.monospace(format!("live revision {revision}"));
+                }
+                let failure = self.edit_failed.clone().or_else(|| {
+                    self.renderer
+                        .as_ref()
+                        .and_then(|renderer| renderer.clipmap_edit_failed())
+                        .map(str::to_string)
+                });
+                if let Some(error) = failure {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(235, 160, 90),
+                        format!("live edit failed: {error}"),
+                    );
                 }
                 ui.monospace(format!(
                     "{} primitives · {} nodes · L {:.2}",
@@ -1392,7 +1808,9 @@ impl State {
     fn ui(&mut self, ctx: &egui::Context) {
         self.top_panel(ctx);
         self.viewport(ctx);
-        self.hud(ctx);
+        if self.show_perf {
+            self.hud(ctx);
+        }
     }
 
     fn begin_capture(
@@ -1544,6 +1962,16 @@ impl State {
     }
 
     fn render_frame(&mut self) -> Result<(), wgpu::SurfaceError> {
+        // Live scripted edits: the same `apply_edit` path a viewport click uses,
+        // but at a frame after the renderer has been built.
+        if self.scripted_frame == Some(self.frame_index) {
+            for (subtract, centre, radius) in std::mem::take(&mut self.scripted_edits) {
+                self.apply_edit(subtract, centre, radius);
+            }
+        }
+        if self.undo_frame == Some(self.frame_index) {
+            self.undo_edit();
+        }
         let raw_input = self.egui_state.take_egui_input(self.window.as_ref());
         // Clone the context handle so the UI closure can borrow `self` mutably.
         let egui_ctx = self.egui_ctx.clone();
@@ -1595,10 +2023,19 @@ impl State {
                     budget,
                 ) {
                     Some(Ok(step)) => {
-                        if step.planned > 0 || step.published.is_some() {
+                        if step.planned > 0 || step.detail_baked > 0 || step.published.is_some() {
                             self.render_needed = true;
                         }
-                        if step.stream.skipped > self.last_stream_skipped {
+                        if let Some(reason) = &step.failed {
+                            // The stream kept the published revision. Rebuild
+                            // from the composed scene so the session and the
+                            // renderer agree again; a failed rebuild keeps the
+                            // old publication up.
+                            self.edit_failed = Some(reason.clone());
+                            self.status = format!("live edit failed: {reason} · resyncing");
+                            self.needs_rebuild = true;
+                            self.stream_working = false;
+                        } else if step.stream.skipped > self.last_stream_skipped {
                             self.status = format!(
                                 "fast flight: edge band over the {}k cap · slow down or press B to rebuild",
                                 self.stream_max_edge / 1000
@@ -1629,21 +2066,37 @@ impl State {
                         if let Some(published) = &step.published {
                             let stream = step.stream;
                             self.status = format!(
-                                "streaming · {} edge baked · {} reused · {} retired · {} pending · {} levels",
-                                stream.baked,
+                                "streaming · revision {} · {} rebaked · {} reused · {} retired · {} pending · {} levels",
+                                published.revision,
+                                stream.rebaked,
                                 stream.reused,
                                 stream.retired,
                                 step.pending,
                                 published.dirty_count(),
                             );
                         }
+                        // Keep pumping even in on-demand mode while any edit or
+                        // recenter work is still queued.
+                        let working = step.pending > 0
+                            || step.queued_revisions > 0
+                            || step.detail_remaining > 0;
+                        if working {
+                            self.stream_working = true;
+                            self.render_needed = true;
+                            self.egui_ctx.request_repaint();
+                        } else {
+                            self.stream_working = false;
+                        }
                     }
-                    Some(Err(error)) => self.status = format!("stream: {error}"),
-                    None => {}
+                    Some(Err(error)) => {
+                        self.status = format!("stream: {error}");
+                        self.stream_working = false;
+                    }
+                    None => self.stream_working = false,
                 }
             }
         }
-        if self.live || self.render_needed || self.camera_dirty {
+        if self.live || self.render_needed || self.camera_dirty || self.stream_working {
             self.render_scene();
             self.render_needed = false;
             self.camera_dirty = false;
@@ -1757,6 +2210,23 @@ impl State {
     }
 }
 
+/// Small high-contrast crosshair at the centre of the first-person view.
+fn paint_crosshair(painter: &egui::Painter, centre: egui::Pos2) {
+    const ARM: f32 = 9.0;
+    const GAP: f32 = 3.0;
+    let shadow = egui::Stroke::new(3.0, egui::Color32::from_black_alpha(160));
+    let line = egui::Stroke::new(1.5, egui::Color32::from_white_alpha(230));
+    for (a, b) in [
+        (centre - egui::vec2(ARM, 0.0), centre - egui::vec2(GAP, 0.0)),
+        (centre + egui::vec2(GAP, 0.0), centre + egui::vec2(ARM, 0.0)),
+        (centre - egui::vec2(0.0, ARM), centre - egui::vec2(0.0, GAP)),
+        (centre + egui::vec2(0.0, GAP), centre + egui::vec2(0.0, ARM)),
+    ] {
+        painter.line_segment([a, b], shadow);
+        painter.line_segment([a, b], line);
+    }
+}
+
 fn scene_id_from_env(name: &str) -> Option<SceneId> {
     if let Some(golden) = name.strip_prefix("golden:") {
         return scenes::golden_names()
@@ -1798,7 +2268,7 @@ fn world_pose() -> sdf_core::large_world::CameraPose {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
-    let poses = scenes::large_world().poses;
+    let poses = &scenes::large_world().poses;
     poses[index.min(poses.len() - 1)]
 }
 
@@ -1875,27 +2345,68 @@ mod tests {
 }
 
 #[cfg(test)]
-mod edit_tests {
-    use super::{SceneEdit, compose_scene};
-    use sdf_core::{Node, Vec3};
+mod edit_tool_tests {
+    use super::EditTool;
 
-    fn sphere_edit(subtract: bool, centre: Vec3, radius: f64) -> SceneEdit {
-        SceneEdit {
-            subtract,
-            centre,
-            radius,
-            node: Node::translate(centre, Node::sphere(radius)),
+    #[test]
+    fn edit_tool_toggles_off_and_restores_last_tool() {
+        let mut tool = EditTool::Off;
+        let mut last = EditTool::Difference;
+
+        tool = tool.toggled(last);
+        assert_eq!(tool, EditTool::Difference, "T turns the remembered tool on");
+        last = tool;
+
+        tool = tool.toggled(last);
+        assert_eq!(tool, EditTool::Off, "T turns editing off");
+
+        tool = tool.toggled(last);
+        assert_eq!(
+            tool,
+            EditTool::Difference,
+            "turning back on restores the paint tool"
+        );
+    }
+
+    #[test]
+    fn swap_switches_add_and_cut() {
+        assert_eq!(EditTool::Union.swapped(), EditTool::Difference);
+        assert_eq!(EditTool::Difference.swapped(), EditTool::Union);
+        // X with editing off starts in cut mode rather than doing nothing.
+        assert_eq!(EditTool::Off.swapped(), EditTool::Difference);
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use sdf_core::revision::EditSession;
+    use sdf_core::{EditOp, Node, Vec3};
+
+    fn session_with(base: &Node, edits: &[(bool, Vec3, f64)]) -> EditSession {
+        let mut session = EditSession::new(base.clone()).expect("session");
+        for &(subtract, centre, radius) in edits {
+            let op = if subtract {
+                EditOp::Subtract
+            } else {
+                EditOp::Union
+            };
+            session.add(op, Node::translate(centre, Node::sphere(radius)));
         }
+        session
     }
 
     #[test]
     fn edits_compose_in_order() {
         let base = Node::sphere(1.0);
         // Add a lobe outside the base sphere, and cut a chunk out of its left side.
-        let add = sphere_edit(false, Vec3::new(1.6, 0.0, 0.0), 0.6);
-        let cut = sphere_edit(true, Vec3::new(-0.9, 0.0, 0.0), 0.6);
-
-        let scene = compose_scene(&base, &[add, cut]);
+        let session = session_with(
+            &base,
+            &[
+                (false, Vec3::new(1.6, 0.0, 0.0), 0.6),
+                (true, Vec3::new(-0.9, 0.0, 0.0), 0.6),
+            ],
+        );
+        let scene = session.scene();
         // The lobe is solid just outside the base.
         assert!(scene.eval(Vec3::new(1.9, 0.0, 0.0)) < 0.0);
         // The cut removed material that was inside the base.
@@ -1909,21 +2420,24 @@ mod edit_tests {
         // Cutting and then filling the same spot leaves it solid; filling and
         // then cutting leaves it empty. Both are the same two edits.
         let base = Node::sphere(1.0);
-        let filler = sphere_edit(false, Vec3::new(-0.9, 0.0, 0.0), 0.4);
-        let cut = sphere_edit(true, Vec3::new(-0.9, 0.0, 0.0), 0.6);
+        let filler = (false, Vec3::new(-0.9, 0.0, 0.0), 0.4);
+        let cut = (true, Vec3::new(-0.9, 0.0, 0.0), 0.6);
         let probe = Vec3::new(-0.9, 0.0, 0.0);
 
-        let filled_last = compose_scene(&base, &[cut.clone(), filler.clone()]);
-        assert!(filled_last.eval(probe) < 0.0, "the filler should win");
+        let filled_last = session_with(&base, &[cut, filler]);
+        assert!(
+            filled_last.scene().eval(probe) < 0.0,
+            "the filler should win"
+        );
 
-        let cut_last = compose_scene(&base, &[filler, cut]);
-        assert!(cut_last.eval(probe) > 0.0, "the cut should win");
+        let cut_last = session_with(&base, &[filler, cut]);
+        assert!(cut_last.scene().eval(probe) > 0.0, "the cut should win");
     }
 
     #[test]
     fn no_edits_preserve_the_scene() {
         let base = Node::sphere(1.0);
-        let scene = compose_scene(&base, &[]);
+        let scene = session_with(&base, &[]).scene();
         for p in [
             Vec3::ZERO,
             Vec3::new(1.0, 0.0, 0.0),
@@ -1931,5 +2445,20 @@ mod edit_tests {
         ] {
             assert_eq!(scene.eval(p), base.eval(p));
         }
+    }
+
+    #[test]
+    fn undo_and_clear_return_to_the_loaded_scene() {
+        let base = Node::sphere(1.0);
+        let mut session = session_with(&base, &[(false, Vec3::new(2.0, 0.0, 0.0), 0.5)]);
+        let edited = session.freeze();
+        assert_eq!(edited.list.len(), 2);
+        assert!(session.undo());
+        let undone = session.freeze();
+        assert_eq!(undone.list.len(), 1);
+        assert_eq!(
+            undone.scene.eval(Vec3::new(2.0, 0.0, 0.0)),
+            base.eval(Vec3::new(2.0, 0.0, 0.0))
+        );
     }
 }

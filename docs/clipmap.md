@@ -217,9 +217,9 @@ position.
   yellow, level 4 blue, level 5 magenta, level 6 cyan, level 7 white. Level
   boundaries and duplicate coverage are obvious in this view; other backends fall
   back to the SDF view for it.
-- The performance window shows a **clipmap occupancy panel** on this backend:
-  atlas used/free slots with a progress bar, and per-level brick counts. The
-  same data is in `ClipmapStats` for tools and tests.
+- The performance window (**P**; hidden by default) shows a **clipmap occupancy
+  panel** on this backend: atlas used/free slots with a progress bar, and per-level
+  brick counts. The same data is in `ClipmapStats` for tools and tests.
 - Per-pixel counters report bricks entered, level segments entered, and coverage
   scans; `harness/perf/clipmap_seed0.json` records them per pose.
 

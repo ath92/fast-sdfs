@@ -231,6 +231,10 @@ pub enum ClipmapError {
         capacity: usize,
     },
     Brickmap(BrickmapError),
+    /// An edit transaction was refused. The published stack is untouched.
+    EditRejected {
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ClipmapError {
@@ -242,6 +246,7 @@ impl std::fmt::Display for ClipmapError {
                 "clipmap needs {needed} atlas slots, the atlas holds {capacity}"
             ),
             Self::Brickmap(error) => write!(f, "clipmap brickmap plan failed: {error}"),
+            Self::EditRejected { reason } => write!(f, "edit rejected: {reason}"),
         }
     }
 }

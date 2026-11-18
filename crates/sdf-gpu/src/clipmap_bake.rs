@@ -17,6 +17,8 @@
 //! A reference is `[edit id, op | k_index << 8]`. [`ClipmapBake::eval`] is a CPU
 //! interpreter over this layout, used as the oracle in tests.
 
+use std::collections::HashMap;
+
 use sdf_core::bake::{ActivePolicy, active_edits_with};
 use sdf_core::clipmap::ClipmapPlan;
 use sdf_core::{EditIndex, EditList, Tape, compile};
@@ -26,6 +28,299 @@ use crate::pack_instr;
 
 /// Words per reference: `[edit id, op | k_index << 8]`.
 const REF_WORDS: usize = 2;
+
+/// Per-edit tape, constants, info, and fold-word packing.
+///
+/// This is the immutable part of a bake corpus: one compiled tape per ordered
+/// edit, laid out so the shader's `[refs][tapes]` instruction arena addresses it
+/// at a revision-dependent base. It carries no per-brick reference range, so an
+/// edit revision can repack it without touching the atlas or trace pipeline.
+#[derive(Clone, Debug, Default)]
+pub struct EditCorpus {
+    /// Two words per instruction; no reference region.
+    pub instrs: Vec<u32>,
+    pub consts: Vec<f32>,
+    /// Per-edit tape info, indexed by edit id.
+    pub info: Vec<GpuTapeInfo>,
+    /// Per-edit fold word `op | k_index << 8`.
+    pub opk: Vec<u32>,
+    pub edits: usize,
+}
+
+/// One compiled edit tape, reusable while its edit content is unchanged.
+#[derive(Clone, Debug)]
+struct CachedTape {
+    instrs: Vec<u32>,
+    consts: Vec<f32>,
+    info: GpuTapeInfo,
+}
+
+/// Per-node compiled-tape cache for revision corpora.
+///
+/// A brush appends one edit to a base with thousands; recompiling every tape on
+/// each revision costs milliseconds. The key is the node's structural content
+/// hash (not the edit-list fingerprint, which omits geometry).
+#[derive(Default)]
+pub struct CorpusCache {
+    tapes: HashMap<(u64, u64), CachedTape>,
+    /// Tapes compiled since the cache was created.
+    pub compiles: u64,
+}
+
+/// A job's reference range, relative to the reference arena the caller binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefRange {
+    /// First reference index (not word) in the arena.
+    pub first: u32,
+    pub count: u32,
+}
+
+/// Buffer limits a streaming corpus and its jobs must fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamingLimits {
+    pub max_jobs: usize,
+    pub max_ref_words: usize,
+    pub max_instr_words: usize,
+}
+
+impl EditCorpus {
+    /// Compile every edit's subtree once, in ordered-edit order.
+    pub fn pack(list: &EditList) -> Result<Self, String> {
+        let mut cache = CorpusCache::default();
+        Self::pack_cached(list, &mut cache)
+    }
+
+    /// [`Self::pack`] reusing tapes whose edit content did not change.
+    pub fn pack_cached(list: &EditList, cache: &mut CorpusCache) -> Result<Self, String> {
+        let mut instrs: Vec<u32> = Vec::new();
+        let mut consts: Vec<f32> = Vec::new();
+        let mut info: Vec<GpuTapeInfo> = Vec::with_capacity(list.len());
+        let mut opk: Vec<u32> = Vec::with_capacity(list.len());
+        for edit in list.edits() {
+            let key = edit.node.content_hash();
+            if let std::collections::hash_map::Entry::Vacant(entry) = cache.tapes.entry(key) {
+                let tape: Tape =
+                    compile(&edit.node).map_err(|error| format!("edit {}: {error}", edit.id))?;
+                let mut tape_instrs = Vec::with_capacity(tape.instrs().len() * REF_WORDS);
+                for instruction in tape.instrs() {
+                    tape_instrs.extend_from_slice(&pack_instr(instruction));
+                }
+                let tape_consts: Vec<f32> = tape
+                    .constants()
+                    .iter()
+                    .map(|constant| *constant as f32)
+                    .collect();
+                let info = GpuTapeInfo {
+                    instr_offset: 0,
+                    instr_count: tape.instruction_count() as u32,
+                    const_offset: 0,
+                    output_reg: tape.output() as u32,
+                    registers: tape.register_count() as u32,
+                };
+                cache.compiles += 1;
+                entry.insert(CachedTape {
+                    instrs: tape_instrs,
+                    consts: tape_consts,
+                    info,
+                });
+            }
+            let cached = cache
+                .tapes
+                .get(&key)
+                .ok_or_else(|| format!("edit {} vanished from the tape cache", edit.id))?;
+            let instr_offset = (instrs.len() / REF_WORDS) as u32;
+            let const_offset = consts.len() as u32;
+            instrs.extend_from_slice(&cached.instrs);
+            consts.extend_from_slice(&cached.consts);
+            let k = consts.len() as u32;
+            opk.push(u32::from(edit.op.kind()) | (k << 8));
+            consts.push(edit.op.blend() as f32);
+            info.push(GpuTapeInfo {
+                instr_offset,
+                instr_count: cached.info.instr_count,
+                const_offset,
+                output_reg: cached.info.output_reg,
+                registers: cached.info.registers,
+            });
+        }
+        // Core objects have no zero-sized GPU buffers, and the reference arena
+        // must start on a two-word boundary.
+        if instrs.is_empty() {
+            instrs.push(0);
+        }
+        if instrs.len() % REF_WORDS != 0 {
+            instrs.push(0);
+        }
+        if consts.is_empty() {
+            consts.push(0.0);
+        }
+        if info.is_empty() {
+            info.push(GpuTapeInfo {
+                instr_offset: 0,
+                instr_count: 0,
+                const_offset: 0,
+                output_reg: 0,
+                registers: 1,
+            });
+        }
+        let corpus = Self {
+            instrs,
+            consts,
+            info,
+            opk,
+            edits: list.len(),
+        };
+        corpus.validate()?;
+        Ok(corpus)
+    }
+
+    /// Check every tape's instruction and constant ranges against the buffers.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.info.len() < self.edits {
+            return Err(format!(
+                "corpus has {} edit infos for {} edits",
+                self.info.len(),
+                self.edits
+            ));
+        }
+        for (id, info) in self.info.iter().take(self.edits).enumerate() {
+            let start = info.instr_offset as usize * REF_WORDS;
+            let end = start + info.instr_count as usize * REF_WORDS;
+            if end > self.instrs.len() {
+                return Err(format!(
+                    "edit {id} tape [{start}, {end}) exceeds {} instruction words",
+                    self.instrs.len()
+                ));
+            }
+            if info.const_offset as usize >= self.consts.len() {
+                return Err(format!(
+                    "edit {id} constant offset {} exceeds {} constants",
+                    info.const_offset,
+                    self.consts.len()
+                ));
+            }
+            if info.output_reg >= info.registers {
+                return Err(format!(
+                    "edit {id} output register {} is outside {} registers",
+                    info.output_reg, info.registers
+                ));
+            }
+            if self.opk.get(id).is_none() {
+                return Err(format!("edit {id} has no fold word"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Append one job's references and return its range.
+    ///
+    /// `first` is relative to the reference arena; the caller adds the arena's
+    /// base index. An id outside the corpus is an error rather than a stale
+    /// read: a job must never fold a tape from another revision.
+    pub fn append_refs(&self, active: &[u32], refs: &mut Vec<u32>) -> Result<RefRange, String> {
+        if refs.len() % REF_WORDS != 0 {
+            return Err("reference arena is not two-word aligned".into());
+        }
+        let first = (refs.len() / REF_WORDS) as u32;
+        for &id in active {
+            let opk = *self
+                .opk
+                .get(id as usize)
+                .ok_or_else(|| format!("edit {id} is outside this corpus"))?;
+            refs.push(id);
+            refs.push(opk);
+        }
+        Ok(RefRange {
+            first,
+            count: active.len() as u32,
+        })
+    }
+
+    /// Check a submission against buffer and dispatch limits before staging.
+    pub fn validate_streaming(
+        &self,
+        jobs: usize,
+        ref_words: usize,
+        limits: StreamingLimits,
+    ) -> Result<(), String> {
+        if jobs > limits.max_jobs {
+            return Err(format!(
+                "streaming bake has {jobs} jobs, the buffer holds {}",
+                limits.max_jobs
+            ));
+        }
+        if refs_not_aligned(ref_words) {
+            return Err("streaming references are not two-word aligned".into());
+        }
+        if ref_words > limits.max_ref_words {
+            return Err(format!(
+                "streaming bake needs {ref_words} reference words, the buffer holds {}",
+                limits.max_ref_words
+            ));
+        }
+        let total = self.instrs.len() + ref_words;
+        if total > limits.max_instr_words {
+            return Err(format!(
+                "streaming corpus needs {total} instruction words, the buffer holds {}",
+                limits.max_instr_words
+            ));
+        }
+        Ok(())
+    }
+
+    /// CPU interpreter for one edit tape, used by packing tests.
+    #[allow(dead_code)]
+    pub fn eval_edit(&self, id: usize, p: sdf_core::Vec3) -> Result<f32, String> {
+        let info = *self
+            .info
+            .get(id)
+            .ok_or_else(|| format!("edit {id} is outside this corpus"))?;
+        let mut regs = [0.0f32; 128];
+        let first = info.instr_offset as usize;
+        for i in first..first + info.instr_count as usize {
+            let word = self.instrs[i * 2];
+            let imm = self.instrs[i * 2 + 1] as usize;
+            let op = (word & 0xFF) as u8;
+            let dst = ((word >> 8) & 0xFF) as usize;
+            let a = ((word >> 16) & 0xFF) as usize;
+            let b = ((word >> 24) & 0xFF) as usize;
+            regs[dst] = match op {
+                0 => p.x as f32,
+                1 => p.y as f32,
+                2 => p.z as f32,
+                3 => self.consts[info.const_offset as usize + imm],
+                4 => regs[a] + regs[b],
+                5 => regs[a] - regs[b],
+                6 => regs[a] * regs[b],
+                7 => regs[a] / regs[b],
+                8 => -regs[a],
+                9 => regs[a].abs(),
+                10 => regs[a].max(0.0).sqrt(),
+                11 => regs[a] * regs[a],
+                12 => regs[a].min(regs[b]),
+                13 => regs[a].max(regs[b]),
+                14 => smooth_min(
+                    regs[a],
+                    regs[b],
+                    self.consts[info.const_offset as usize + imm],
+                ),
+                15 => smooth_max(
+                    regs[a],
+                    regs[b],
+                    self.consts[info.const_offset as usize + imm],
+                ),
+                16 => regs[a],
+                17 => regs[a].floor(),
+                _ => 0.0,
+            };
+        }
+        Ok(regs[info.output_reg as usize])
+    }
+}
+
+fn refs_not_aligned(ref_words: usize) -> bool {
+    ref_words % REF_WORDS != 0
+}
 
 /// The clipmap's whole bake input.
 #[derive(Clone, Debug, Default)]
@@ -53,38 +348,9 @@ impl ClipmapBake {
     /// Pack every level of `plan` against one shared edit corpus.
     pub fn build(list: &EditList, index: &EditIndex, plan: &ClipmapPlan) -> Result<Self, String> {
         let edits = list.edits();
+        let corpus = EditCorpus::pack(list)?;
 
-        // 1. Compile every edit's subtree once.
-        let mut tape_instrs: Vec<u32> = Vec::new();
-        let mut consts: Vec<f32> = Vec::new();
-        let mut edit_info: Vec<GpuTapeInfo> = Vec::with_capacity(edits.len());
-        let mut k_index: Vec<u32> = Vec::with_capacity(edits.len());
-        let mut opk: Vec<u32> = Vec::with_capacity(edits.len());
-        for edit in edits {
-            let tape: Tape =
-                compile(&edit.node).map_err(|error| format!("edit {}: {error}", edit.id))?;
-            let instr_offset = (tape_instrs.len() / REF_WORDS) as u32;
-            let const_offset = consts.len() as u32;
-            for instruction in tape.instrs() {
-                tape_instrs.extend_from_slice(&pack_instr(instruction));
-            }
-            for &constant in tape.constants() {
-                consts.push(constant as f32);
-            }
-            let k = consts.len() as u32;
-            k_index.push(k);
-            opk.push(u32::from(edit.op.kind()) | (k << 8));
-            consts.push(edit.op.blend() as f32);
-            edit_info.push(GpuTapeInfo {
-                instr_offset,
-                instr_count: tape.instruction_count() as u32,
-                const_offset,
-                output_reg: tape.output() as u32,
-                registers: tape.register_count() as u32,
-            });
-        }
-
-        // 2. Per-brick active lists, level-major, so global slot = range index.
+        // 1. Per-brick active lists, level-major, so global slot = range index.
         let mut refs: Vec<u32> = Vec::new();
         let mut ranges: Vec<GpuTapeInfo> = Vec::with_capacity(plan.total_slots);
         let mut referenced = vec![false; edits.len()];
@@ -97,16 +363,13 @@ impl ClipmapBake {
                 .map_err(|error| error.to_string())?;
             for &cell in &level_plan.brick_cells {
                 let active = active_edits_with(list, index, &domain, cell, ActivePolicy::Interval);
-                let first = (refs.len() / REF_WORDS) as u32;
+                let range = corpus.append_refs(&active, &mut refs)?;
                 for id in &active {
-                    let edit = &edits[*id as usize];
-                    refs.push(*id);
-                    refs.push(u32::from(edit.op.kind()) | (k_index[*id as usize] << 8));
                     referenced[*id as usize] = true;
                 }
                 ranges.push(GpuTapeInfo {
-                    instr_offset: first,
-                    instr_count: active.len() as u32,
+                    instr_offset: range.first,
+                    instr_count: range.count,
                     const_offset: 0,
                     output_reg: 0,
                     registers: 0,
@@ -115,43 +378,28 @@ impl ClipmapBake {
         }
         debug_assert_eq!(ranges.len(), plan.total_slots);
 
-        // 3. Lay the reference region in front of the tapes and shift offsets.
+        // 2. Lay the reference region in front of the tape corpus and shift the
+        // per-edit instruction offsets by the reference region's size.
         let ref_words = refs.len();
         let mut instrs = refs;
-        instrs.extend_from_slice(&tape_instrs);
+        instrs.extend_from_slice(&corpus.instrs);
         let shift = (ref_words / REF_WORDS) as u32;
+        let mut edit_info = corpus.info.clone();
         for info in &mut edit_info {
             info.instr_offset += shift;
         }
         let mut info = ranges;
         info.extend_from_slice(&edit_info);
 
-        // Core objects have no zero-sized GPU buffers.
-        if instrs.is_empty() {
-            instrs.push(0);
-        }
-        if consts.is_empty() {
-            consts.push(0.0);
-        }
-        if info.is_empty() {
-            info.push(GpuTapeInfo {
-                instr_offset: 0,
-                instr_count: 0,
-                const_offset: 0,
-                output_reg: 0,
-                registers: 1,
-            });
-        }
-
         Ok(Self {
             instrs,
-            consts,
+            consts: corpus.consts.clone(),
             info,
             slots: plan.total_slots,
             edits: edits.len(),
             ref_words,
             referenced: referenced.iter().filter(|used| **used).count(),
-            opk,
+            opk: corpus.opk.clone(),
         })
     }
 
@@ -333,5 +581,164 @@ mod tests {
         }
         assert_eq!(total * REF_WORDS, bake.ref_words);
         assert!(bake.referenced > 0 && bake.referenced <= bake.edits);
+    }
+}
+
+#[cfg(test)]
+mod corpus_tests {
+    use super::*;
+    use sdf_core::{EditOp, Node, Vec3};
+
+    fn sphere(at: Vec3, r: f64) -> Node {
+        Node::translate(at, Node::sphere(r))
+    }
+
+    fn check_against_oracle(corpus: &EditCorpus, list: &EditList) {
+        corpus.validate().expect("corpus offsets");
+        assert_eq!(corpus.edits, list.len());
+        let mut state = 0x1234u64;
+        let mut next = |lo: f64, hi: f64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            lo + (hi - lo) * ((state >> 11) as f64 / (1u64 << 53) as f64)
+        };
+        for (id, edit) in list.edits().iter().enumerate() {
+            for _ in 0..8 {
+                let p = Vec3::new(next(-3.0, 3.0), next(-3.0, 3.0), next(-3.0, 3.0));
+                let expected = edit.node.eval(p) as f32;
+                let actual = corpus.eval_edit(id, p).expect("eval edit");
+                assert!(
+                    (actual - expected).abs() <= 1e-4 * (1.0 + expected.abs()),
+                    "edit {id} at {p:?}: packed {actual} vs oracle {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn corpus_repacks_after_add_delete_reorder_and_parameter_change() {
+        let base = EditList::new(sphere(Vec3::ZERO, 1.0));
+        let mut added = base.clone();
+        added.push(EditOp::Union, sphere(Vec3::new(2.0, 0.0, 0.0), 0.4));
+        added.push(EditOp::Subtract, sphere(Vec3::new(2.0, 0.0, 0.0), 0.15));
+        let first = EditCorpus::pack(&added).expect("pack added");
+        check_against_oracle(&first, &added);
+
+        // Append: the existing ids' packed info stays at the same offsets.
+        let mut appended = added.clone();
+        appended.push(EditOp::Union, sphere(Vec3::new(-2.0, 0.0, 0.0), 0.3));
+        let grown = EditCorpus::pack(&appended).expect("pack appended");
+        check_against_oracle(&grown, &appended);
+        for id in 0..first.edits {
+            assert_eq!(first.info[id], grown.info[id], "edit {id} moved on append");
+            assert_eq!(first.opk[id], grown.opk[id]);
+        }
+
+        // Delete the middle edit: ids shift, so the corpus must be rebuilt
+        // rather than reusing the stale tape table.
+        let mut deleted = base.clone();
+        deleted.push(EditOp::Subtract, sphere(Vec3::new(2.0, 0.0, 0.0), 0.15));
+        let shortened = EditCorpus::pack(&deleted).expect("pack deleted");
+        check_against_oracle(&shortened, &deleted);
+        assert_eq!(shortened.edits, 2);
+
+        // Reorder: the same two edits folded in the other order.
+        let mut reordered = base.clone();
+        reordered.push(EditOp::Subtract, sphere(Vec3::new(2.0, 0.0, 0.0), 0.15));
+        reordered.push(EditOp::Union, sphere(Vec3::new(2.0, 0.0, 0.0), 0.4));
+        let swapped = EditCorpus::pack(&reordered).expect("pack reordered");
+        check_against_oracle(&swapped, &reordered);
+        assert_eq!(swapped.opk[1] & 0xFF, u32::from(EditOp::Subtract.kind()));
+        assert_eq!(swapped.opk[2] & 0xFF, u32::from(EditOp::Union.kind()));
+
+        // Parameter change: same AABB, different geometry.
+        let mut changed = base.clone();
+        changed.push(
+            EditOp::Union,
+            Node::translate(Vec3::new(2.0, 0.0, 0.0), Node::cuboid(Vec3::splat(0.4))),
+        );
+        changed.push(EditOp::Subtract, sphere(Vec3::new(2.0, 0.0, 0.0), 0.15));
+        let replaced = EditCorpus::pack(&changed).expect("pack replaced");
+        check_against_oracle(&replaced, &changed);
+    }
+
+    #[test]
+    fn cached_packing_reuses_unchanged_tapes() {
+        let mut list = EditList::new(sphere(Vec3::ZERO, 1.0));
+        list.push(EditOp::Union, sphere(Vec3::new(2.0, 0.0, 0.0), 0.4));
+        let mut cache = CorpusCache::default();
+        let first = EditCorpus::pack_cached(&list, &mut cache).expect("first pack");
+        assert_eq!(cache.compiles, 2);
+        let again = EditCorpus::pack_cached(&list, &mut cache).expect("repack");
+        assert_eq!(cache.compiles, 2, "unchanged edits must not recompile");
+        assert_eq!(first.instrs, again.instrs);
+        assert_eq!(first.consts, again.consts);
+        assert_eq!(first.info, again.info);
+        assert_eq!(first.opk, again.opk);
+
+        let mut grown = list.clone();
+        grown.push(EditOp::Subtract, sphere(Vec3::new(2.0, 0.0, 0.0), 0.15));
+        let cached = EditCorpus::pack_cached(&grown, &mut cache).expect("grown pack");
+        assert_eq!(cache.compiles, 3, "only the new edit compiles");
+        let reference = EditCorpus::pack(&grown).expect("reference pack");
+        assert_eq!(cached.instrs, reference.instrs);
+        assert_eq!(cached.consts, reference.consts);
+        assert_eq!(cached.info, reference.info);
+        assert_eq!(cached.opk, reference.opk);
+
+        // A parameter change with the same AABB is a different content hash and
+        // must compile again rather than reuse a stale tape.
+        let mut changed = list.clone();
+        changed.push(
+            EditOp::Union,
+            Node::translate(Vec3::new(2.0, 0.0, 0.0), Node::cuboid(Vec3::splat(0.4))),
+        );
+        let packed = EditCorpus::pack_cached(&changed, &mut cache).expect("changed pack");
+        assert_eq!(cache.compiles, 4);
+        let reference = EditCorpus::pack(&changed).expect("reference changed");
+        assert_eq!(packed.instrs, reference.instrs);
+    }
+
+    #[test]
+    fn streaming_reference_limits_and_offsets_are_checked() {
+        let mut list = EditList::new(sphere(Vec3::ZERO, 1.0));
+        for i in 0..8 {
+            list.push(
+                EditOp::Union,
+                sphere(Vec3::new(i as f64 * 0.5, 0.0, 0.0), 0.2),
+            );
+        }
+        let corpus = EditCorpus::pack(&list).expect("pack");
+        let mut refs = Vec::new();
+        let range = corpus.append_refs(&[0, 3, 7], &mut refs).expect("refs");
+        assert_eq!(range, RefRange { first: 0, count: 3 });
+        assert_eq!(refs.len(), 6);
+        assert_eq!(refs[0], 0);
+        assert_eq!(refs[2], 3);
+        assert_eq!(
+            corpus.append_refs(&[3, 9], &mut refs),
+            Err("edit 9 is outside this corpus".to_string())
+        );
+        // A failed append leaves the arena aligned for a retry.
+        assert_eq!(refs.len() % REF_WORDS, 0);
+        assert!(corpus.append_refs(&[1; 100], &mut refs).is_ok());
+
+        let limits = StreamingLimits {
+            max_jobs: 4,
+            max_ref_words: 8,
+            max_instr_words: corpus.instrs.len() + 8,
+        };
+        corpus
+            .validate_streaming(4, 8, limits)
+            .expect("exactly at the limits");
+        assert!(corpus.validate_streaming(5, 8, limits).is_err());
+        assert!(corpus.validate_streaming(4, 10, limits).is_err());
+        let tight = StreamingLimits {
+            max_instr_words: corpus.instrs.len(),
+            ..limits
+        };
+        assert!(
+            corpus.validate_streaming(1, 2, tight).is_err(),
+            "the reference arena must fit after the tapes"
+        );
     }
 }

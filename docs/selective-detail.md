@@ -77,6 +77,25 @@ Build measurements exclude the common initial clipmap planning and include GPU
 completion. These are static-pose measurements, not a streaming frame-rate
 claim or a guarantee for slower devices.
 
+## Runtime state and field edits (Phase 8)
+
+`DetailPlan` is only the immutable startup layout. `DetailRuntime` retains it
+with the authoritative per-patch map entries — including entries that are
+currently `EMPTY_SLOT` — and a tile → patch index. An edit revision is projected
+into each affected tile's 64³ domain; every changed world cell is planned and
+baked **once** against the revision's active list, then all patch aliases that
+cover it are updated with the same global slot (or `EMPTY_SLOT`) at commit. A
+cut that removes the whole feature therefore leaves known-empty entries, which
+continue to suppress the coarse fallback instead of revealing the source edit.
+
+Fine slots and clipmap slots share one `SlotAllocator`: the initial fine slots
+are allocated immediately after the dense clipmap range, so the startup map is
+one dense prefix, and runtime replacements draw from the remaining pool. The
+patch BVH layout and map offsets stay fixed for the loaded scene; publication
+uploads only the touched map spans, together with the level pointer grids, in
+one queue submission before the next trace. `DetailDelta` spans are validated
+against the retained map before the level publish commits.
+
 ## Verification and remaining limits
 
 The GPU regression places an 8 cm rail 25 m away, with a subtractive cut. The
@@ -88,7 +107,8 @@ cube. CPU tests cover negative coordinates, overlapping patches, shared slots,
 fully removed features, authored tags, and capacity failure.
 
 ```sh
-cargo test -p sdf-core --test detail --test clipmap --test clipmap_stream
+cargo test -p sdf-core --test detail --test detail_runtime --test clipmap --test clipmap_stream
+cargo test -p sdf-gpu --test clipmap_edits
 cargo test -p sdf-gpu --test selective_detail --test clipmap --test clipmap_stream
 cargo run --release -p sdf-core --example detail_counts
 cargo run --release -p sdf-gpu --example selective_detail_measure -- /tmp/detail

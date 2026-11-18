@@ -240,6 +240,101 @@ All GPU gates passed, but the trace paid 32-bit loads for 8-bit samples and the
 render regression was larger than the update-copy saving. The 128 MiB staging
 buffer stays; a compact per-batch staging area is the lower-risk follow-up.
 
+### 8. Ordered edit streaming (Phase 8)
+
+Phase 8 adds a revision-bound transaction: an edit and a recenter share one
+atomic publication, retained bricks copy on write, and the GPU bake corpus is
+repacked only for the edits that changed. The workload is
+[`clipmap_edit_stress`](crates/sdf-gpu/examples/clipmap_edit_stress.rs): a fixed
+add / cut / move / resize / remove sequence every 6 frames, anchored on a
+surface at a thin-feature region, with the 2 km world at default selective detail
+(79,025 fine slots) and a 512³ atlas. Commands are frozen one per revision and
+the camera drifts slowly, so the numbers include combined camera/edit work
+without a fast-flight skip storm.
+
+**Apple M4 Pro (Metal), release, 512³ atlas, budget 2048 level bricks/frame.**
+
+| Run | frame p50 | frame p95 | frame p99 | render p50 | edit p50 | edit p95 | publications | peak memory |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1280×720 camera-only control, 240 frames | 9.12 | 9.16 | 10.73 | 9.12 | — | — | 0 | 302 MiB |
+| **1280×720 with edits, 240 frames** | **9.16** | 34.85 | 37.25 | 9.15 | **24.4** | **28.1** | 40 / 40 | 302 MiB |
+| 1920×1080 camera-only control, 120 frames | 18.17 | 18.25 | 21.41 | 18.17 | — | — | 0 | 302 MiB |
+| 1920×1080 with edits, 120 frames | 18.21 | 43.42 | 46.77 | 18.20 | 24.7 | 28.5 | 20 / 20 | 302 MiB |
+| 1280×720 ~10k-edit stress, 120 frames | 7.64 | 45.58 | 53.48 | 7.64 | 36.2 | 44.8 | 20 / 20 | 308 MiB |
+
+The common frame is unchanged by editing (720p p50 9.12 → 9.16 ms). The p95
+spike is the edit frame: the transaction plans and bakes its dirty bricks in one
+step, and the cold `CellPlanner` lowering of the 1.5k-edit scene costs ~20 ms.
+The atlas peaks at 179,806 / 262,144 slots (68.4%) and persistent memory peaks
+at 308 MiB, inside the 1.5 GB Phase 8 ceiling.
+
+**Edit-to-visible latency** (issue → the frame that publishes the revision) is
+**p50 24.4 / p95 28.1 / p99 29.3 ms** at 720p, **p50 24.7 / p95 28.5 / p99
+30.6 ms** at 1080p, and **p50 36.2 / p95 44.8 / p99 45.9 ms** on the 10k-edit
+scene, all under the 100 ms hypothesis. All commands published, with zero queued
+or pending work at the end and zero rejections; the example asserts the
+published pointer grids reference live slots exactly once.
+
+What made it fit:
+
+- **One ordered revision per transaction.** The session coalesces a dragged
+  handle to one old/final box and freezes one command per revision; a command
+  that arrives during a frozen batch waits for the next transaction. Earlier
+  versions composed queued revisions, which turned a mixed add/replace/remove
+  batch conservative and invalidated the whole stack (74 k–2.1 M cells).
+- **Copy-on-write with the proof.** The changed edit's old/new boxes are
+  projected with the prune margin into the target window; an interval-dominance
+  proof over 4³ blocks marks retained bricks whose stored R8 values can change.
+  The seed is small (a surface brush dirties ~130–400 bricks); a change outside
+  the box (an edit that becomes the nearest surface) is caught by the proof.
+- **Per-block field bounds.** The proof samples the active fold at the block's
+  centre and corners and expands by `L × half diagonal` instead of folding
+  loose primitive intervals. Fixing a `Node::Union` interval bug (the fold
+  started at `-∞`, so any building subtree reported a `-∞` lower bound) was what
+  made the proof decisive for the world.
+- **Tape reuse.** The corpus cache keys compiled tapes by structural node hash;
+  a 1,504-edit base recompiles **one** tape per appended edit (measured: 1,504 →
+  1,505 cache compiles on the first revision) instead of all 1.5k.
+- **A shared pool and atomic publish.** Clipmap levels and fine patches allocate
+  from one `SlotAllocator`; the fine slots are the dense prefix after the initial
+  clipmap slots. Level pointer grids, occupancy summaries, and fine-patch map
+  deltas are queued before the next trace, and an aborted transaction retires
+  its unpublished slots without touching the published view.
+
+Correctness gates added with the measurement:
+
+- `crates/sdf-core/tests/clipmap_stream_edits.rs` — fresh-plan occupancy after
+  add/cut/move/undo, the outside-AABB retained-brick fixture, empty↔occupied
+  flips, acknowledgement gating, abort keeping the old grid, and an undersized
+  atlas refusing the edit.
+- `crates/sdf-core/tests/detail_runtime.rs` — alias resolution across overlapping
+  patches, one bake per fine cell, EMPTY entries kept authoritative, conservative
+  invalidation, and the shared slot prefix.
+- `crates/sdf-gpu/tests/clipmap_edits.rs` — add and undo against a fresh build at
+  the same pose, all 512 samples of every dirty brick against the CPU oracle and
+  adjacent duplicate faces, a pending edit leaving the previous image untouched,
+  a middle delete repacking the corpus, a fine-patch cut publishing maps and
+  levels together, and a refused edit keeping the published frame.
+
+Limitations / next steps:
+
+- A non-trailing change (removing an earlier handle), a smooth/intersect edit, or
+  a queue overflow falls back to conservative whole-stack invalidation. It is
+  refused with the published view intact when the atlas cannot hold a
+  replacement slot for every resident brick; the viewer then rebuilds from the
+  composed session scene.
+- The ~20–30 ms cold planner lowering per edit revision is the p95 frame spike.
+  The plan's next step is to lower the scene off the viewer thread (or extend the
+  interned arena for appended edits) so the per-frame update budget is 1–2 ms
+  CPU / 3–4 ms GPU. The edit frame is a discrete command, and edit-to-visible
+  stays well under 100 ms.
+- The dense `ten_thousand_spheres` lattice puts thousands of edits in each
+  brick's active list and exceeds the GPU storage-binding limit (>128 MiB for the
+  packed reference+tape corpus). Oversized corpora are now rejected with a clear
+  error instead of a `wgpu` validation panic; the 10k stress scene above is the
+  product representation (the 2 km world at 10× density, 9.7k ordered edits),
+  where per-brick lists stay small.
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |
@@ -350,4 +445,15 @@ cargo run -p sdf-gpu --example bench_720p --release
 # parity gates
 cargo test -p sdf-gpu --test brickmap
 bash ci/metal_verify.sh
+
+# Phase 8 workload (control, edits, and 10k-edit stress)
+SDF_EDIT_CONTROL=1 SDF_EDIT_FRAMES=240 SDF_EDIT_WIDTH=1280 SDF_EDIT_HEIGHT=720 \
+  cargo run --release -p sdf-gpu --example clipmap_edit_stress -- \
+  harness/perf/clipmap_edit_stress_world_control_1280x720.json
+SDF_EDIT_FRAMES=240 SDF_EDIT_WIDTH=1280 SDF_EDIT_HEIGHT=720 \
+  cargo run --release -p sdf-gpu --example clipmap_edit_stress -- \
+  harness/perf/clipmap_edit_stress_world_edits_1280x720.json
+SDF_EDIT_SCENE=stress SDF_EDIT_FRAMES=120 SDF_EDIT_WIDTH=1280 SDF_EDIT_HEIGHT=720 \
+  cargo run --release -p sdf-gpu --example clipmap_edit_stress -- \
+  harness/perf/clipmap_edit_stress_stress_edits_1280x720.json
 ```

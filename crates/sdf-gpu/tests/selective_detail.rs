@@ -137,9 +137,11 @@ fn fence_survives_coarse_levels_csg_cuts_and_stream_publications() {
         }
     }
     assert!(publications >= 3);
-    assert!(
-        renderer.stream().unwrap().atlas_capacity() + renderer.stats().detail_slots
-            == config.atlas_capacity()
+    // One allocator spans the levels and the fine patches: the stream owns the
+    // whole pool and the fine slots are a live prefix inside it.
+    assert_eq!(
+        renderer.stream().unwrap().atlas_capacity(),
+        config.atlas_capacity()
     );
 }
 

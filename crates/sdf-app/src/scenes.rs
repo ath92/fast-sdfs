@@ -1,14 +1,27 @@
 //! Scene catalog for the viewer: the five small presets plus all committed
 //! golden scenes used by the parity/perf harness.
 
+use std::sync::OnceLock;
+
 use sdf_core::large_world::{LargeWorld, LargeWorldParams};
-use sdf_core::{Node, Preset, example_scenes, golden_scenes};
+use sdf_core::{EditList, Node, Preset, example_scenes, golden_scenes};
+
+static WORLD: OnceLock<LargeWorld> = OnceLock::new();
 
 /// The generated benchmark world. It is not a fixed scene: it is rebuilt from a
 /// seed, and the viewer renders a *crop* of it because one 64³ brick grid cannot
 /// cover 2 km at useful detail.
-pub fn large_world() -> LargeWorld {
-    LargeWorld::generate(LargeWorldParams::default())
+///
+/// Generated once: rebuilding it on every renderer change costs seconds and the
+/// ordered edit list is the authoritative base for live editing.
+pub fn large_world() -> &'static LargeWorld {
+    WORLD.get_or_init(|| LargeWorld::generate(LargeWorldParams::default()))
+}
+
+/// The world's ordered edit list. This is the product representation; the
+/// viewer keeps it as the session base so a build never re-flattens the scene.
+pub fn large_world_edit_list() -> &'static EditList {
+    &large_world().edits
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
