@@ -86,6 +86,7 @@ fn main() -> Result<(), String> {
                 height,
                 atlas_side: 512,
                 step_scale,
+                normals: sdf_gpu::ClipmapNormalSource::default(),
             },
         )
         .map_err(|e| format!("{} renderer: {e}", pose.name))?;

@@ -36,6 +36,7 @@ fn fence_survives_coarse_levels_csg_cuts_and_stream_publications() {
         height: 216,
         atlas_side: 512,
         step_scale: 1.0,
+        normals: sdf_gpu::ClipmapNormalSource::default(),
     };
     let shape = ClipmapConfig {
         levels: 4,

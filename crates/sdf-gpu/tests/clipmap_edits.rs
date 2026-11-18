@@ -34,6 +34,7 @@ fn render_config(width: u32, height: u32, step_scale: f32) -> ClipmapRenderConfi
         height,
         atlas_side: 512,
         step_scale,
+        normals: sdf_gpu::ClipmapNormalSource::default(),
     }
 }
 

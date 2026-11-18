@@ -210,6 +210,84 @@ therefore derives each brick's AABB from the level descriptor instead of mixing
 frames. That is also why the hit returns `t` (a distance) rather than a world
 position.
 
+### Hit normals
+
+`ClipmapRenderConfig::normals` picks the hit normal. `Field` (the default) is the
+analytic gradient of the R8 trilinear interpolant: the hit cell's four tangential
+corner pairs are differenced forward and blended, so the normal carries a
+forward-difference bias of roughly `h/(2R)` and an R8 quantisation floor near
+1°. `Atlas` bakes a per-corner normal at every field sample instead — central
+differences of the *unquantised* bake samples, second-order one-sided on the six
+brick faces — and the trace blends 8 of them at the hit, exactly like the field
+value.
+
+Measured on the 2 km world against the tape-exact teacher, restricted to smooth
+non-grazing patches where a normal is well posed
+([`clipmap_normals_measure`](../crates/sdf-gpu/examples/clipmap_normals_measure.rs),
+1280×720 for cost, 480×270 for quality; JSON in [`harness/perf`](../harness/perf)):
+
+| Pose | field p50/p95 | atlas p50/p95 | shade step p99.9 | bake | footprint |
+|---|---|---|---|---|---|
+| `cave` (curved, all L0) | 0.96° / 2.08° | **0.09° / 0.19°** | 3.50% → **0.27%** | 582 → 606 ms | 298 → 810 MB |
+| `hero_eye` | 0.02° / 7.38° | 0.32° / 12.76° | 27.5% → 21.9% | 701 → 797 ms | 298 → 810 MB |
+| `hero_air` | 0.00° / 0.02° | 0.32° / 0.32° | 21.4% → 19.2% | 574 → 667 ms | 297 → 809 MB |
+| `far_eye` | 0.00° / 2.27° | 0.32° / 6.14° | 16.6% → 17.9% | 438 → 509 ms | 296 → 808 MB |
+
+![Hit normals on coarse levels](../artifacts/clipmap_lod_normals.png)
+
+*Offline sphere study: the field gradient's forward-difference bias turns each
+coarse level into one flat quad per voxel; a per-corner normal blended at the hit
+does not.*
+
+![Hit normals, cave pose](../artifacts/clipmap_normal_atlas.png)
+
+In the viewer, `SDF_CLIPMAP_NORMALS=atlas` selects the atlas and `P` prints which
+source is live. At 8× contrast the dome from the default hero pose shows the
+difference the eye is not meant to see: the field path's shading is a per-voxel
+checkerboard, the atlas is smooth.
+
+![Viewer A/B at 8x contrast](../artifacts/clipmap_normal_atlas_app.png)
+
+What the numbers say:
+
+- **Curved surfaces win big.** The cave is one smooth rock wall at level 0: the
+  atlas removes the R8 quantisation floor (0.96° → 0.09° p50) and the visible
+  per-voxel shading mottle (3.5% → 0.27% neighbour steps). The compact CSG test
+  scene shows the same at 5.8× (`gpu_normal_atlas_beats_the_field_gradient`).
+- **Flat surfaces lose a little.** A plane's R8 forward difference is *exact*, so
+  the field path reports 0.00° where the atlas pays a 0.32° RGB8 encoding floor.
+  That is invisible in shading, but it is why the whole-image aggregates on the
+  large world are a wash: most of that world's pixels are flat ground, walls and
+  roofs.
+- **Sub-voxel geometry is ill-posed for both.** The coarse-level tails are
+  dominated by rails and rocks thinner than a voxel and by box creases, where a
+  sub-voxel shift flips the normal to another face. Neither source fixes that;
+  it needs resolution, not filtering.
+- **Cost.** Render time is unchanged inside the ±2 ms run-to-run spread (mean
+  14.0 → 13.6 ms at 720p over the six poses, seven samples each): the atlas path
+  swaps the gradient's mix chain for eight cached texel loads. The bake costs
+  5–16% more (mean 10%) because the normals reuse the workgroup's samples, so
+  there are no extra field evaluations — but the brick's 512 samples are read
+  six ways and encoded. Memory is the blocker: a 3D *storage*
+  texture needs a 4-byte format, so the atlas is `4 · 512³` = 512 MiB and the
+  footprint goes from ~298 MB to ~810 MB.
+
+The shippable shape is therefore not this one. Two options, both leaving the
+shader interface alone:
+
+1. Write field and normal into a single `Rgba8Unorm` atlas (field in `R`, normal
+   in `GB` in the `[0,1]` encoding above) and drop the 128 MiB R8 atlas and the
+   128 MiB staging buffer: net +256 MiB instead of +512 MiB, and the
+   bake→staging→copy step disappears.
+2. Keep a separate normal atlas but bake a 1-voxel apron (10³ samples per brick,
+   about +95% field evaluations) so every corner normal is a central difference.
+   That removes the brick-face seams the one-sided stencil leaves — the faint
+   diagonal hatch in the atlas error map, and the reason coarse levels improve
+   less than the offline study predicted.
+
+A 2-byte (`Rg8Unorm`) atlas does not help: the copy path needs 256-byte-aligned
+rows, so its staging buffer lands it at the same footprint.
+
 ## 7. Debug views and counters
 
 - `DebugView::Level` (`SDF_DEBUG=level`, or the viewer's Debug menu) colours the

@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "adapter": "Apple M4 Pro",
+  "backend": "Metal",
+  "width": 1280,
+  "height": 720,
+  "coverage": "ring",
+  "base_extent": 16.0,
+  "levels": 9,
+  "atlas_side": 512,
+  "compare": false,
+  "cases": [
+    {"pose": "hero_eye", "sources": [
+      {"source": "field", "bake_ms": 693.9, "render_ms": 16.54, "normal_p50_deg": 0.000, "normal_p95_deg": 0.000, "normal_p99_deg": 0.000, "normal_mean_deg": 15.106, "normal_max_deg": 0.000, "render_min_ms": 0.00, "normal_over_2deg": 0.0000, "shade_psnr_db": 0.00, "shade_mean_err": 0.00000, "shade_step_p999": 0.0000, "compared_pixels": 0, "same_surface_pixels": 0, "differing_normals": 0, "hit_iou": 0.00000, "persistent_bytes": 312914312, "atlas_bytes": 134217728, "normal_atlas_bytes": 0 },
+      {"source": "atlas", "bake_ms": 724.4, "render_ms": 17.81, "normal_p50_deg": 0.000, "normal_p95_deg": 0.000, "normal_p99_deg": 0.000, "normal_mean_deg": 16.621, "normal_max_deg": 0.000, "render_min_ms": 0.00, "normal_over_2deg": 0.0000, "shade_psnr_db": 0.00, "shade_mean_err": 0.00000, "shade_step_p999": 0.0000, "compared_pixels": 0, "same_surface_pixels": 0, "differing_normals": 0, "hit_iou": 0.00000, "persistent_bytes": 849785224, "atlas_bytes": 134217728, "normal_atlas_bytes": 536870912 }
+    ], "levels": {}},
+    {"pose": "hero_air", "sources": [
+      {"source": "field", "bake_ms": 588.0, "render_ms": 15.27, "normal_p50_deg": 0.000, "normal_p95_deg": 0.000, "normal_p99_deg": 0.000, "normal_mean_deg": 12.526, "normal_max_deg": 0.000, "render_min_ms": 0.00, "normal_over_2deg": 0.0000, "shade_psnr_db": 0.00, "shade_mean_err": 0.00000, "shade_step_p999": 0.0000, "compared_pixels": 0, "same_surface_pixels": 0, "differing_normals": 0, "hit_iou": 0.00000, "persistent_bytes": 311364084, "atlas_bytes": 134217728, "normal_atlas_bytes": 0 },
+      {"source": "atlas", "bake_ms": 603.5, "render_ms": 14.03, "normal_p50_deg": 0.000, "normal_p95_deg": 0.000, "normal_p99_deg": 0.000, "normal_mean_deg": 12.718, "normal_max_deg": 0.000, "render_min_ms": 0.00, "normal_over_2deg": 0.0000, "shade_psnr_db": 0.00, "shade_mean_err": 0.00000, "shade_step_p999": 0.0000, "compared_pixels": 0, "same_surface_pixels": 0, "differing_normals": 0, "hit_iou": 0.00000, "persistent_bytes": 848234996, "atlas_bytes": 134217728, "normal_atlas_bytes": 536870912 }
+    ], "levels": {}},
+    {"pose": "mid_air", "sources": [
+      {"source": "field", "bake_ms": 400.9, "render_ms": 15.30, "normal_p50_deg": 0.000, "normal_p95_deg": 0.000, "normal_p99_deg": 0.000, "normal_mean_deg": 12.740, "normal_max_deg": 0.000, "render_min_ms": 0.00, "normal_over_2deg": 0.0000, "shade_psnr_db": 0.00, "shade_mean_err": 0.00000, "shade_step_p999": 0.0000, "compared_pixels": 0, "same_surface_pixels": 0, "differing_normals": 0, "hit_iou": 0.00000, "persistent_bytes": 308645380, "atlas_bytes": 134217728, "normal_atlas_bytes": 0 },
+      {"source": "atlas", "bake_ms": 424.2, "render_ms": 15.21, "normal_p50_deg": 0.000, "normal_p95_deg": 0.000, "normal_p99_deg": 0.000, "normal_mean_deg": 12.550, "normal_max_deg": 0.000, "render_min_ms": 0.00, "normal_over_2deg": 0.0000, "shade_psnr_db": 0.00, "shade_mean_err": 0.00000, "shade_step_p999": 0.0000, "compared_pixels": 0, "same_surface_pixels": 0, "differing_normals": 0, "hit_iou": 0.00000, "persistent_bytes": 845516292, "atlas_bytes": 134217728, "normal_atlas_bytes": 536870912 }
+    ], "levels": {}},
+    {"pose": "far_eye", "sources": [
+      {"source": "field", "bake_ms": 478.3, "render_ms": 15.26, "normal_p50_deg": 0.000, "normal_p95_deg": 0.000, "normal_p99_deg": 0.000, "normal_mean_deg": 11.459, "normal_max_deg": 0.000, "render_min_ms": 0.00, "normal_over_2deg": 0.0000, "shade_psnr_db": 0.00, "shade_mean_err": 0.00000, "shade_step_p999": 0.0000, "compared_pixels": 0, "same_surface_pixels": 0, "differing_normals": 0, "hit_iou": 0.00000, "persistent_bytes": 310035168, "atlas_bytes": 134217728, "normal_atlas_bytes": 0 },
+      {"source": "atlas", "bake_ms": 510.0, "render_ms": 15.29, "normal_p50_deg": 0.000, "normal_p95_deg": 0.000, "normal_p99_deg": 0.000, "normal_mean_deg": 13.978, "normal_max_deg": 0.000, "render_min_ms": 0.00, "normal_over_2deg": 0.0000, "shade_psnr_db": 0.00, "shade_mean_err": 0.00000, "shade_step_p999": 0.0000, "compared_pixels": 0, "same_surface_pixels": 0, "differing_normals": 0, "hit_iou": 0.00000, "persistent_bytes": 846906080, "atlas_bytes": 134217728, "normal_atlas_bytes": 536870912 }
+    ], "levels": {}},
+    {"pose": "edge_out", "sources": [
+      {"source": "field", "bake_ms": 556.5, "render_ms": 11.50, "normal_p50_deg": 0.000, "normal_p95_deg": 0.000, "normal_p99_deg": 0.000, "normal_mean_deg": 7.534, "normal_max_deg": 0.000, "render_min_ms": 0.00, "normal_over_2deg": 0.0000, "shade_psnr_db": 0.00, "shade_mean_err": 0.00000, "shade_step_p999": 0.0000, "compared_pixels": 0, "same_surface_pixels": 0, "differing_normals": 0, "hit_iou": 0.00000, "persistent_bytes": 310669172, "atlas_bytes": 134217728, "normal_atlas_bytes": 0 },
+      {"source": "atlas", "bake_ms": 589.6, "render_ms": 10.18, "normal_p50_deg": 0.000, "normal_p95_deg": 0.000, "normal_p99_deg": 0.000, "normal_mean_deg": 6.296, "normal_max_deg": 0.000, "render_min_ms": 0.00, "normal_over_2deg": 0.0000, "shade_psnr_db": 0.00, "shade_mean_err": 0.00000, "shade_step_p999": 0.0000, "compared_pixels": 0, "same_surface_pixels": 0, "differing_normals": 0, "hit_iou": 0.00000, "persistent_bytes": 847540084, "atlas_bytes": 134217728, "normal_atlas_bytes": 536870912 }
+    ], "levels": {}},
+    {"pose": "cave", "sources": [
+      {"source": "field", "bake_ms": 632.0, "render_ms": 10.18, "normal_p50_deg": 0.000, "normal_p95_deg": 0.000, "normal_p99_deg": 0.000, "normal_mean_deg": 5.127, "normal_max_deg": 0.000, "render_min_ms": 0.00, "normal_over_2deg": 0.0000, "shade_psnr_db": 0.00, "shade_mean_err": 0.00000, "shade_step_p999": 0.0000, "compared_pixels": 0, "same_surface_pixels": 0, "differing_normals": 0, "hit_iou": 0.00000, "persistent_bytes": 312451604, "atlas_bytes": 134217728, "normal_atlas_bytes": 0 },
+      {"source": "atlas", "bake_ms": 647.4, "render_ms": 8.95, "normal_p50_deg": 0.000, "normal_p95_deg": 0.000, "normal_p99_deg": 0.000, "normal_mean_deg": 3.849, "normal_max_deg": 0.000, "render_min_ms": 0.00, "normal_over_2deg": 0.0000, "shade_psnr_db": 0.00, "shade_mean_err": 0.00000, "shade_step_p999": 0.0000, "compared_pixels": 0, "same_surface_pixels": 0, "differing_normals": 0, "hit_iou": 0.00000, "persistent_bytes": 849322516, "atlas_bytes": 134217728, "normal_atlas_bytes": 536870912 }
+    ], "levels": {}}
+  ]
+}

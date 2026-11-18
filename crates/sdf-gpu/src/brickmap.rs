@@ -32,6 +32,9 @@ pub(crate) struct BakeParams {
     pub(crate) grid_info: [u32; 4],
     /// `[source, first slot, end slot, 0]`; see [`BakeSource`].
     pub(crate) bake_info: [u32; 4],
+    /// `[write normals, normal atlas side, 0, 0]`. The single-cascade brickmap
+    /// bake leaves this at zero; only the clipmap can spend the normal atlas.
+    pub(crate) normal_info: [u32; 4],
 }
 
 #[repr(C)]
@@ -1244,6 +1247,7 @@ impl BrickmapRenderer {
                 self.atlas_width,
             ],
             bake_info: [self.bake_source, base, base + count, 0],
+            normal_info: [0; 4],
         };
         self.queue
             .write_buffer(&self.bake_params, 0, bytemuck::bytes_of(&params));

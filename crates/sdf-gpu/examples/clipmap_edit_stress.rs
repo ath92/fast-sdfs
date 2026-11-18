@@ -301,6 +301,7 @@ fn main() -> Result<(), String> {
         height,
         atlas_side: 512,
         step_scale,
+        normals: sdf_gpu::ClipmapNormalSource::default(),
     };
     let build_started = Instant::now();
     let mut renderer = if regions.is_empty() {

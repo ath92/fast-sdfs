@@ -199,6 +199,13 @@ impl Renderer {
                     height,
                     atlas_side: 512,
                     step_scale,
+                    // `SDF_CLIPMAP_NORMALS=atlas` switches the hit normal to the
+                    // baked per-corner atlas; the default field gradient is
+                    // bit-identical to the Phase 6 image.
+                    normals: std::env::var("SDF_CLIPMAP_NORMALS")
+                        .ok()
+                        .and_then(|name| sdf_gpu::ClipmapNormalSource::from_name(&name))
+                        .unwrap_or_default(),
                 };
                 let mut renderer = if !detail_regions.is_empty() {
                     ClipmapRenderer::new_refined_list(

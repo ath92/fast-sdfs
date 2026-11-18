@@ -20,7 +20,8 @@ pub use brickmap::{
     TraceCounters,
 };
 pub use clipmap::{
-    ClipmapCounters, ClipmapRenderConfig, ClipmapRenderer, ClipmapStats, StreamStep,
+    ClipmapCounters, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, ClipmapStats,
+    StreamStep,
 };
 pub use dense::DenseRenderer;
 

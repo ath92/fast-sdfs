@@ -17,6 +17,7 @@ fn main() -> Result<(), String> {
         height: 720,
         atlas_side: 512,
         step_scale: 1.0 / scene.lipschitz().max(1.0) as f32,
+        normals: sdf_gpu::ClipmapNormalSource::default(),
     };
     let settings = RenderSettings {
         width: 1280,

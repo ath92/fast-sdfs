@@ -1761,6 +1761,11 @@ impl State {
                         stats.atlas_capacity,
                         stats.levels
                     ));
+                    ui.monospace(format!(
+                        "normals {} · {:.0} MiB atlas",
+                        stats.normals.short(),
+                        stats.normal_atlas_bytes as f64 / (1024.0 * 1024.0)
+                    ));
                     ui.add(
                         egui::ProgressBar::new(stats.occupancy() as f32)
                             .desired_width(260.0)
@@ -2259,17 +2264,39 @@ fn scene_id_from_env(name: &str) -> Option<SceneId> {
         })
 }
 
-/// Committed camera pose for the large world (`SDF_WORLD_POSE=0..5`).
+/// Committed camera pose for the large world (`SDF_WORLD_POSE=cave`,
+/// `SDF_WORLD_POSE=hero_air`, or an index `0..5`).
 ///
 /// The scene spec ships fixed poses so captures and perf runs are comparable;
-/// indexing them from the environment keeps headless captures scriptable.
+/// naming them keeps headless captures reader-proof, and an unknown name falls
+/// back to the first pose with a warning rather than silently rendering the
+/// wrong place.
 fn world_pose() -> sdf_core::large_world::CameraPose {
-    let index = std::env::var("SDF_WORLD_POSE")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
     let poses = &scenes::large_world().poses;
-    poses[index.min(poses.len() - 1)]
+    let Some(requested) = std::env::var("SDF_WORLD_POSE").ok() else {
+        return poses[0];
+    };
+    if let Ok(index) = requested.parse::<usize>() {
+        return poses[index.min(poses.len() - 1)];
+    }
+    match poses
+        .iter()
+        .find(|pose| pose.name.eq_ignore_ascii_case(requested.trim()))
+    {
+        Some(pose) => *pose,
+        None => {
+            eprintln!(
+                "SDF_WORLD_POSE={requested} matched no pose; using {} (one of: {})",
+                poses[0].name,
+                poses
+                    .iter()
+                    .map(|pose| pose.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            poses[0]
+        }
+    }
 }
 
 fn backend_from_env(name: &str) -> Option<Backend> {

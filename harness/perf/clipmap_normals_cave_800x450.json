@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "adapter": "Apple M4 Pro",
+  "backend": "Metal",
+  "width": 800,
+  "height": 450,
+  "coverage": "ring",
+  "base_extent": 16.0,
+  "levels": 9,
+  "atlas_side": 512,
+  "compare": true,
+  "cases": [
+    {"pose": "cave", "sources": [
+      {"source": "field", "bake_ms": 652.6, "render_ms": 3.85, "normal_p50_deg": 0.963, "normal_p95_deg": 2.081, "normal_p99_deg": 2.638, "normal_mean_deg": 1.303, "normal_max_deg": 1.038, "render_min_ms": 5.28, "normal_over_2deg": 0.0608, "shade_psnr_db": 44.54, "shade_mean_err": 0.00327, "shade_step_p999": 0.0328, "compared_pixels": 360000, "same_surface_pixels": 360000, "differing_normals": 359898, "hit_iou": 1.00000, "persistent_bytes": 312451604, "atlas_bytes": 134217728, "normal_atlas_bytes": 0 },
+      {"source": "atlas", "bake_ms": 736.7, "render_ms": 2.65, "normal_p50_deg": 0.091, "normal_p95_deg": 0.188, "normal_p99_deg": 0.222, "normal_mean_deg": 2.403, "normal_max_deg": 0.096, "render_min_ms": 0.34, "normal_over_2deg": 0.0000, "shade_psnr_db": 64.83, "shade_mean_err": 0.00032, "shade_step_p999": 0.0018, "compared_pixels": 360000, "same_surface_pixels": 360000, "differing_normals": 346238, "hit_iou": 1.00000, "persistent_bytes": 849322516, "atlas_bytes": 134217728, "normal_atlas_bytes": 536870912 }
+    ], "levels": {"atlas": [{"level": 0, "pixels": 360000, "normal_p50_deg": 0.091, "normal_p95_deg": 0.188, "normal_p99_deg": 0.222, "normal_max_deg": 0.338}], "field": [{"level": 0, "pixels": 360000, "normal_p50_deg": 0.963, "normal_p95_deg": 2.081, "normal_p99_deg": 2.638, "normal_max_deg": 5.285}]}}
+  ]
+}

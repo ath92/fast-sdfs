@@ -11,6 +11,8 @@ struct BakeParams {
     // grid_info.y because a clipmap bakes one level at a time while the active
     // edit ranges stay global.
     bake_info: vec4<u32>,
+    // Per-corner normal atlas: enabled, atlas side, 0, 0.
+    normal_info: vec4<u32>,
 };
 
 struct BrickMeta {
@@ -24,6 +26,10 @@ struct BrickMeta {
 @group(0) @binding(3) var<storage, read> brick_cells: array<u32>;
 @group(0) @binding(4) var<storage, read_write> brick_meta: array<BrickMeta>;
 @group(0) @binding(5) var<storage, read_write> atlas: array<u32>;
+// Optional per-corner normals, written alongside the R8 field. RGB is the
+// normal encoded as `n * 0.5 + 0.5`; A is unused. The trace blends these at
+// the hit instead of differencing the R8 field.
+@group(0) @binding(13) var normal_out: texture_storage_3d<rgba8unorm, write>;
 
 // One brick's active list from the streaming job/ref buffers. References have
 // the same two-word `[edit id, op | k_index << 8]` shape as the full build and
@@ -69,6 +75,58 @@ var<workgroup> brick_scale: f32;
 
 fn cell_coords(cell: u32, grid: u32) -> vec3<u32> {
     return vec3<u32>(cell % grid, (cell / grid) % grid, cell / (grid * grid));
+}
+
+fn lattice(a: i32, b: i32, c: i32) -> f32 {
+    let x = u32(clamp(a, 0, 7));
+    let y = u32(clamp(b, 0, 7));
+    let z = u32(clamp(c, 0, 7));
+    return samples[x + 8u * (y + 8u * z)];
+}
+
+/// One axis of the field gradient at a lattice point, in units of 1/h.
+///
+/// Central differences wherever the brick holds both neighbours; a
+/// second-order one-sided difference on the six brick faces, which is the only
+/// place a neighbour lives in another brick. Using only this brick's 512
+/// samples keeps the bake at one field evaluation per sample — the whole point
+/// of a corner normal instead of a wider hit-time stencil.
+fn axis_gradient(a: i32, b: i32, c: i32, axis: u32) -> f32 {
+    if (axis == 0u) {
+        if (a > 0 && a < 7) {
+            return (lattice(a + 1, b, c) - lattice(a - 1, b, c)) * 0.5;
+        }
+        if (a == 0) {
+            return (-3.0 * lattice(0, b, c) + 4.0 * lattice(1, b, c) - lattice(2, b, c)) * 0.5;
+        }
+        return (3.0 * lattice(7, b, c) - 4.0 * lattice(6, b, c) + lattice(5, b, c)) * 0.5;
+    }
+    if (axis == 1u) {
+        if (b > 0 && b < 7) {
+            return (lattice(a, b + 1, c) - lattice(a, b - 1, c)) * 0.5;
+        }
+        if (b == 0) {
+            return (-3.0 * lattice(a, 0, c) + 4.0 * lattice(a, 1, c) - lattice(a, 2, c)) * 0.5;
+        }
+        return (3.0 * lattice(a, 7, c) - 4.0 * lattice(a, 6, c) + lattice(a, 5, c)) * 0.5;
+    }
+    if (c > 0 && c < 7) {
+        return (lattice(a, b, c + 1) - lattice(a, b, c - 1)) * 0.5;
+    }
+    if (c == 0) {
+        return (-3.0 * lattice(a, b, 0) + 4.0 * lattice(a, b, 1) - lattice(a, b, 2)) * 0.5;
+    }
+    return (3.0 * lattice(a, b, 7) - 4.0 * lattice(a, b, 6) + lattice(a, b, 5)) * 0.5;
+}
+
+fn brick_normal(a: i32, b: i32, c: i32) -> vec3<f32> {
+    let n = vec3<f32>(
+        axis_gradient(a, b, c, 0u),
+        axis_gradient(a, b, c, 1u),
+        axis_gradient(a, b, c, 2u),
+    );
+    let len = length(n);
+    return select(n / len, vec3<f32>(0.0, 1.0, 0.0), len <= 1e-12);
 }
 
 @compute @workgroup_size(2, 8, 8)
@@ -163,4 +221,18 @@ fn main(
     let words_per_row = atlas_width / 4u;
     let word = (atlas_x / 4u) + words_per_row * (atlas_y + atlas_width * atlas_z);
     atlas[word] = packed;
+
+    // Per-corner normals come from the unquantised samples this workgroup
+    // already holds, so enabling them costs no extra field evaluation.
+    if (params.normal_info.x == 1u) {
+        for (var j: u32 = 0u; j < 4u; j = j + 1u) {
+            let lx = i32(x0 + j);
+            let n = brick_normal(lx, i32(ty), i32(tz));
+            textureStore(
+                normal_out,
+                vec3<i32>(i32(atlas_x + j), i32(atlas_y), i32(atlas_z)),
+                vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0),
+            );
+        }
+    }
 }

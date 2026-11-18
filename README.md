@@ -65,10 +65,14 @@ cargo run -p sdf-cli --release -- \
 # Large world: nine-level clipmap (Phase 6). B rebuilds around the camera.
 SDF_SCENE=large_world cargo run --release -p sdf-app
 # Fine patches preserve fences through recenters; SDF_SELECTIVE_DETAIL=0 disables them.
-#   SDF_WORLD_POSE=0..5 selects a committed camera pose; SDF_DEBUG=level colours
-#   the hit by owning level. The single-cascade crop is still available from the
-#   backend menu (Phase 5): Crop 384/512/1024/2048 m, auto-rebake at 32 %.
-#   SDF_WORLD_CROP sets that crop headlessly.
+#   SDF_WORLD_POSE names or indexes a committed camera pose (hero_eye, hero_air,
+#   mid_air, far_eye, edge_out, cave); SDF_DEBUG=level colours the hit by owning
+#   level and SDF_DEBUG=normal shows the hit normal itself. The single-cascade
+#   crop is still available from the backend menu (Phase 5): Crop 384/512/1024/2048 m,
+#   auto-rebake at 32 %. SDF_WORLD_CROP sets that crop headlessly.
+#   SDF_CLIPMAP_NORMALS=atlas switches the hit normal to the baked per-corner
+#   atlas (see docs/clipmap.md "Hit normals"); it costs ~512 MiB of extra atlas,
+#   and `P` prints which source is live.
 
 # Headless clipmap measurement: per-pose plan/bake/render, 1080p by default
 cargo run --release -p sdf-gpu --example clipmap_measure -- \
@@ -300,7 +304,8 @@ it. It reports last and rolling-average frame time (wall clock around submit +
 stats, and the acceleration-structure summary (brick count, plan/bake split, dense grid).
 
 Scripted launches use `SDF_SCENE` (preset name or golden name, with or without `golden:`),
-`SDF_BACKEND` (`teacher`, `brickmap`, `dense`), and `SDF_BRICKMAP_MODE`
+`SDF_BACKEND` (`teacher`, `brickmap`, `clipmap`, `dense`), `SDF_CLIPMAP_NORMALS`
+(`field`, `atlas`), and `SDF_BRICKMAP_MODE`
 (`exact`, `lossy`; brickmap only). `SDF_SHOW_PERF=1` starts with the performance panel
 open and `SDF_FIRST_PERSON=1` starts with the first-person camera (both useful for
 snapshots). `SDF_LOOK_SENSITIVITY` sets first-person radians per mouse point (default

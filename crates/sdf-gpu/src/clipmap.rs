@@ -200,6 +200,49 @@ pub struct ClipmapRenderConfig {
     pub atlas_side: u32,
     /// `1 / 1.1 * Lipschitz scale` style safety factor handed to the marcher.
     pub step_scale: f32,
+    /// Where the hit normal comes from.
+    pub normals: ClipmapNormalSource,
+}
+
+/// Hit-normal reconstruction for the clipmap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClipmapNormalSource {
+    /// Analytic gradient of the R8 trilinear field: bilinear blend of the hit
+    /// cell's forward differences. The Phase 6 product path, and the cheapest.
+    #[default]
+    Field,
+    /// Baked per-corner normal atlas, trilinearly blended at the hit. Costs a
+    /// second atlas (`4 * atlas_side^3` bytes) and eight texture loads on the
+    /// hit, and removes the forward-difference bias that flattens coarse LODs.
+    Atlas,
+}
+
+impl ClipmapNormalSource {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "field" | "gradient" => Some(Self::Field),
+            "atlas" | "baked" | "corner" => Some(Self::Atlas),
+            _ => None,
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Field => "field",
+            Self::Atlas => "atlas",
+        }
+    }
+
+    /// Extra atlas bytes this source reserves (zero for the field path).
+    fn atlas_bytes(self, atlas_side: u32) -> u64 {
+        match self {
+            Self::Field => 0,
+            // Rgba8Unorm is the only 3D-storage-capable format this pipeline can
+            // write from the bake, so three bytes carry a unit normal and one
+            // is padding.
+            Self::Atlas => u64::from(atlas_side).pow(3) * 4,
+        }
+    }
 }
 
 impl Default for ClipmapRenderConfig {
@@ -209,6 +252,7 @@ impl Default for ClipmapRenderConfig {
             height: 720,
             atlas_side: 512,
             step_scale: 1.0,
+            normals: ClipmapNormalSource::default(),
         }
     }
 }
@@ -232,6 +276,11 @@ pub struct ClipmapStats {
     pub total_slots: usize,
     pub atlas_capacity: usize,
     pub atlas_bytes: u64,
+    /// The optional per-corner normal atlas (zero when the field gradient
+    /// supplies the normal).
+    pub normal_atlas_bytes: u64,
+    /// Which hit-normal source this renderer was built with.
+    pub normals: ClipmapNormalSource,
     /// The packed R8 staging buffer used by the bake (transient per build, but
     /// it lives for the renderer's lifetime, so it is counted in memory).
     pub staging_bytes: u64,
@@ -327,6 +376,12 @@ pub struct ClipmapRenderer {
     meta: wgpu::Buffer,
     atlas: wgpu::Texture,
     atlas_staging: wgpu::Buffer,
+    /// Per-corner normals written by the bake; a 1³ view unless
+    /// [`ClipmapNormalSource::Atlas`] is selected.
+    normal_atlas_view: wgpu::TextureView,
+    /// True when the trace blends the normal atlas instead of the field
+    /// gradient. Mirrors `stats.normals`.
+    normal_atlas_enabled: bool,
     _maps: wgpu::Texture,
     /// 4³-block occupancy summary per level, used by the tracer's DDA.
     occupancy: wgpu::Texture,
@@ -452,6 +507,8 @@ impl ClipmapRenderer {
         }
         let atlas_width = config.atlas_side;
         let atlas_bytes = u64::from(atlas_width).pow(3);
+        let normal_atlas_enabled = config.normals == ClipmapNormalSource::Atlas;
+        let normal_atlas_bytes = config.normals.atlas_bytes(atlas_width);
         let focus = plan.clipmap.focus();
 
         // --- shaders -----------------------------------------------------
@@ -483,6 +540,7 @@ impl ClipmapRenderer {
                 storage_entry(10, true),
                 storage_entry(11, true),
                 storage_entry(12, true),
+                storage_texture_entry_3d(13, wgpu::TextureFormat::Rgba8Unorm),
             ],
         });
         let trace_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -500,6 +558,7 @@ impl ClipmapRenderer {
                 sampled_texture_entry_3d_uint(9),
                 storage_entry(10, true),
                 storage_entry(11, true),
+                sampled_texture_entry_3d(12),
             ],
         });
         let bake_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -555,6 +614,26 @@ impl ClipmapRenderer {
             mapped_at_creation: false,
         });
         let atlas_view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Per-corner normals: same slot layout as the field atlas, one 3D texel
+        // per field sample. A 1^3 texture stands in when the field gradient
+        // supplies the normal, so the bind group and layout never change shape.
+        let normal_atlas_side = if normal_atlas_enabled { atlas_width } else { 1 };
+        let normal_atlas = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sdf-clipmap-normal-atlas"),
+            size: wgpu::Extent3d {
+                width: normal_atlas_side,
+                height: normal_atlas_side,
+                depth_or_array_layers: normal_atlas_side,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            view_formats: &[],
+        });
+        let normal_atlas_view = normal_atlas.create_view(&wgpu::TextureViewDescriptor::default());
 
         // One pointer grid per level, stacked along z. Cell -> global slot.
         let grid = plan.clipmap.level(0).expect("level 0").grid();
@@ -796,6 +875,10 @@ impl ClipmapRenderer {
                             binding: 12,
                             resource: info.as_entire_binding(),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 13,
+                            resource: wgpu::BindingResource::TextureView(&normal_atlas_view),
+                        },
                     ],
                 }),
             );
@@ -927,6 +1010,10 @@ impl ClipmapRenderer {
                     binding: 9,
                     resource: wgpu::BindingResource::TextureView(&occupancy_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&normal_atlas_view),
+                },
             ],
         });
 
@@ -934,6 +1021,7 @@ impl ClipmapRenderer {
         let staging_bytes = atlas_bytes;
         let persistent_bytes = detail_bytes as u64
             + atlas_bytes
+            + normal_atlas_bytes
             + staging_bytes
             + (meta_count * size_of::<GpuBrickMeta>()) as u64
             + (bake.instrs.len() * size_of::<u32>()) as u64
@@ -951,6 +1039,8 @@ impl ClipmapRenderer {
             total_slots: plan.total_slots + detail.slots,
             atlas_capacity: config.atlas_capacity(),
             atlas_bytes,
+            normal_atlas_bytes,
+            normals: config.normals,
             staging_bytes,
             plan_ms: 0.0,
             bake_ms: 0.0,
@@ -978,6 +1068,8 @@ impl ClipmapRenderer {
             meta,
             atlas,
             atlas_staging,
+            normal_atlas_view,
+            normal_atlas_enabled,
             _maps: maps,
             occupancy,
             counters_texture,
@@ -1503,6 +1595,10 @@ impl ClipmapRenderer {
                     binding: 12,
                     resource: info.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(&self.normal_atlas_view),
+                },
             ],
         })
     }
@@ -1662,6 +1758,7 @@ impl ClipmapRenderer {
                 grid_extent: [tile_side as f32, tile_side as f32, tile_side as f32, 0.0],
                 grid_info: [sdf_core::detail::DETAIL_TILE_CELLS, 0, 0, self.atlas_side],
                 bake_info: [3, 0, chunk.len() as u32, 0],
+                normal_info: self.normal_bake_info(),
             };
             self.queue
                 .write_buffer(&self.detail_params, 0, bytemuck::bytes_of(&params));
@@ -2085,6 +2182,7 @@ impl ClipmapRenderer {
                 // 3 = streaming jobs; [first, end) is the job range and
                 // `.w` is the edit-info offset in the info buffer.
                 bake_info: [3, 0, chunk.len() as u32, info_slots as u32],
+                normal_info: self.normal_bake_info(),
             };
             self.queue.write_buffer(
                 &self.bake_params[level_index as usize],
@@ -2281,6 +2379,20 @@ impl ClipmapRenderer {
         Ok(())
     }
 
+    /// Bake-time selector for the per-corner normal atlas.
+    fn normal_bake_info(&self) -> [u32; 4] {
+        [
+            u32::from(self.normal_atlas_enabled),
+            if self.normal_atlas_enabled {
+                self.atlas_side
+            } else {
+                0
+            },
+            0,
+            0,
+        ]
+    }
+
     fn refresh_stream_stats(&mut self) {
         let Some(stream) = self.stream.as_ref() else {
             return;
@@ -2328,6 +2440,7 @@ impl ClipmapRenderer {
                 // 1 = active edit lists; [base, base + count) is this level's
                 // global slot range.
                 bake_info: [1, base, base + count, 0],
+                normal_info: self.normal_bake_info(),
             };
             self.queue.write_buffer(
                 &self.bake_params[level_index],
@@ -2694,7 +2807,13 @@ impl ClipmapRenderer {
                 self.plan.levels.len() as u32,
                 u32::from(self.plan.clipmap.coverage() == Coverage::Ring),
             ],
-            step_scale: [self.step_scale, 0.0, 0.0, 0.0],
+            // y selects the normal source: 0 = field gradient, 1 = atlas.
+            step_scale: [
+                self.step_scale,
+                if self.normal_atlas_enabled { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
             focus: [focus.x as f32, focus.y as f32, focus.z as f32, 0.0],
             detail: [
                 self.detail_brick as f32,
@@ -2932,6 +3051,22 @@ fn storage_texture_entry_2d(
             access: wgpu::StorageTextureAccess::WriteOnly,
             format,
             view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+fn storage_texture_entry_3d(
+    binding: u32,
+    format: wgpu::TextureFormat,
+) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format,
+            view_dimension: wgpu::TextureViewDimension::D3,
         },
         count: None,
     }

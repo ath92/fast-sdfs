@@ -68,6 +68,7 @@ fn build_renderer(
         height,
         atlas_side: 512,
         step_scale: 1.0 / scene.lipschitz().max(1.0) as f32,
+        normals: sdf_gpu::ClipmapNormalSource::default(),
     };
     let mut renderer = ClipmapRenderer::new(ctx.device(), ctx.queue(), list, index, plan, config)
         .expect("clipmap renderer");
@@ -361,6 +362,7 @@ fn compare_with_teacher(
         height,
         atlas_side: 512,
         step_scale: 1.0 / scene.lipschitz().max(1.0) as f32,
+        normals: sdf_gpu::ClipmapNormalSource::default(),
     };
     let mut renderer = ClipmapRenderer::new(ctx.device(), ctx.queue(), list, index, plan, config)
         .expect("clipmap renderer");
@@ -626,6 +628,7 @@ fn gpu_full_nested_world_renders_the_same_surface_as_ring() {
                 height: 120,
                 atlas_side: 512,
                 step_scale: 1.0 / scene.lipschitz().max(1.0) as f32,
+                normals: sdf_gpu::ClipmapNormalSource::default(),
             },
         )
         .expect("renderer");
@@ -727,4 +730,105 @@ fn gpu_camera_on_a_shell_boundary_tracks_the_teacher() {
             deeper * 100.0
         );
     }
+}
+
+/// Median normal error against the exact teacher, over pixels where both paths
+/// hit the same surface (1 % + 5 cm depth agreement).
+fn median_normal_error(clip: &sdf_core::GBuffer, teacher: &sdf_core::GBuffer) -> (f64, usize) {
+    let mut angles = Vec::new();
+    for i in 0..teacher.pixel_count() {
+        if teacher.hit[i] != 1 || clip.hit[i] != 1 {
+            continue;
+        }
+        let b = f64::from(teacher.depth[i]);
+        if (f64::from(clip.depth[i]) - b).abs() > 0.05 + 0.01 * b.abs() {
+            continue;
+        }
+        let a = clip.normal[i];
+        let c = teacher.normal[i];
+        let dot = (a[0] * c[0] + a[1] * c[1] + a[2] * c[2]).clamp(-1.0, 1.0);
+        angles.push(f64::from(dot.acos().to_degrees()));
+    }
+    angles.sort_by(|x, y| x.total_cmp(y));
+    let median = angles
+        .get(angles.len() / 2)
+        .copied()
+        .unwrap_or(f64::INFINITY);
+    (median, angles.len())
+}
+
+/// The normal atlas exists to remove the R8 forward-difference floor on curved
+/// surfaces, so it must beat the field gradient against the exact teacher. The
+/// comparison is a median, which ignores the ill-posed tails (box creases, thin
+/// rails, grazing pixels) that both paths get wrong for different reasons.
+#[test]
+fn gpu_normal_atlas_beats_the_field_gradient() {
+    let ctx = context();
+    let scene = compact_scene();
+    let list = EditList::from_node(&scene).expect("flatten");
+    let index = EditIndex::build(&list);
+    let eye = Vec3::new(3.0, 2.2, 4.0);
+    let camera = Camera {
+        eye,
+        target: Vec3::ZERO,
+        ..Camera::default()
+    };
+    let settings = settings(160, 120);
+    let fitted = sdf_core::fitted(&scene.aabb(), eye, 4, Coverage::Ring);
+    let (clipmap_config, focus) = fitted;
+
+    let mut medians = Vec::new();
+    for source in [
+        sdf_gpu::ClipmapNormalSource::Field,
+        sdf_gpu::ClipmapNormalSource::Atlas,
+    ] {
+        let clipmap = Clipmap::around(clipmap_config, focus).expect("clipmap");
+        let plan = ClipmapPlan::plan(&scene, clipmap, atlas_capacity(512)).expect("plan");
+        let config = ClipmapRenderConfig {
+            width: 160,
+            height: 120,
+            atlas_side: 512,
+            step_scale: 1.0 / scene.lipschitz().max(1.0) as f32,
+            normals: source,
+        };
+        let mut renderer =
+            ClipmapRenderer::new(ctx.device(), ctx.queue(), &list, &index, plan, config)
+                .expect("renderer");
+        renderer.build().expect("bake");
+        let stats = renderer.stats();
+        assert_eq!(stats.normals, source);
+        if source == sdf_gpu::ClipmapNormalSource::Atlas {
+            assert!(
+                stats.normal_atlas_bytes > 0,
+                "atlas mode must reserve memory"
+            );
+            assert!(
+                stats.normal_atlas_bytes == 4 * 512u64.pow(3),
+                "one Rgba8 texel per field voxel, got {}",
+                stats.normal_atlas_bytes
+            );
+        } else {
+            assert_eq!(stats.normal_atlas_bytes, 0);
+        }
+        renderer
+            .render(&camera, &settings, DebugView::Shaded)
+            .expect("render");
+        let frame = renderer.read_frame().expect("readback");
+        let teacher = ctx
+            .render_scene_gbuffer(&scene, &camera, &settings, DebugView::Shaded)
+            .expect("teacher");
+        let (median, samples) = median_normal_error(&frame.gbuffer, &teacher.gbuffer);
+        assert!(samples > 2000, "only {samples} comparable pixels");
+        medians.push(median);
+    }
+    let (field, atlas) = (medians[0], medians[1]);
+    println!(
+        "normal p50 vs teacher: field {field:.3} deg, atlas {atlas:.3} deg ({:.1}x)",
+        field / atlas.max(1e-6)
+    );
+    assert!(
+        atlas < field * 0.5,
+        "atlas median {atlas:.3} deg should be under half the field gradient's {field:.3} deg"
+    );
+    assert!(atlas < 0.6, "atlas median {atlas:.3} deg is too high");
 }

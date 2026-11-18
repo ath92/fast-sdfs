@@ -72,6 +72,9 @@ struct DetailNode {
 };
 @group(0) @binding(10) var<storage, read> detail_tree: array<DetailNode>;
 @group(0) @binding(11) var<storage, read> detail_maps: array<u32>;
+// Per-corner normals, RGB = n * 0.5 + 0.5. Only sampled when
+// params.step_scale.y selects the atlas; the texture is 1^3 otherwise.
+@group(0) @binding(12) var normal_atlas: texture_3d<f32>;
 
 const EMPTY: u32 = 0xffffffffu;
 
@@ -87,6 +90,12 @@ fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>
 fn load_atlas(c: vec3<i32>) -> f32 {
     let limit = i32(params.atlas_info.x) - 1;
     return textureLoad(atlas, clamp(c, vec3<i32>(0), vec3<i32>(limit)), 0).r;
+}
+
+fn load_normal_atlas(c: vec3<i32>) -> vec3<f32> {
+    let limit = i32(params.atlas_info.x) - 1;
+    let e = textureLoad(normal_atlas, clamp(c, vec3<i32>(0), vec3<i32>(limit)), 0).rgb;
+    return normalize(e * 2.0 - vec3<f32>(1.0));
 }
 
 /// World-space brick minimum for a level-local cell.
@@ -165,24 +174,46 @@ fn sample_normal_brick(
     let c101 = load_atlas(base_atlas + vec3<i32>(x0 + 1, y0, z0 + 1));
     let c011 = load_atlas(base_atlas + vec3<i32>(x0, y0 + 1, z0 + 1));
     let c111 = load_atlas(base_atlas + vec3<i32>(x0 + 1, y0 + 1, z0 + 1));
-    let dx = mix(
-        mix(c100 - c000, c110 - c010, f.y),
-        mix(c101 - c001, c111 - c011, f.y),
-        f.z,
-    ) / h;
-    let dy = mix(
-        mix(c010 - c000, c110 - c100, f.x),
-        mix(c011 - c001, c111 - c101, f.x),
-        f.z,
-    ) / h;
-    let dz = mix(
-        mix(c001 - c000, c101 - c100, f.x),
-        mix(c011 - c010, c111 - c110, f.x),
-        f.y,
-    ) / h;
-    let n = vec3<f32>(dx, dy, dz);
-    let len = length(n);
-    let normal = select(n / len, vec3<f32>(0.0, 1.0, 0.0), len <= 1e-12);
+    // Shading normal. The default is the analytic gradient of the R8
+    // interpolant; the atlas branch blends per-corner normals baked from the
+    // *unquantised* field, so it carries neither the forward-difference bias
+    // nor the R8 quantisation floor of the gradient path.
+    var normal: vec3<f32>;
+    if (params.step_scale.y > 0.5) {
+        let nb = slot_origin(slot);
+        let n000 = load_normal_atlas(nb + vec3<i32>(x0, y0, z0));
+        let n100 = load_normal_atlas(nb + vec3<i32>(x0 + 1, y0, z0));
+        let n010 = load_normal_atlas(nb + vec3<i32>(x0, y0 + 1, z0));
+        let n110 = load_normal_atlas(nb + vec3<i32>(x0 + 1, y0 + 1, z0));
+        let n001 = load_normal_atlas(nb + vec3<i32>(x0, y0, z0 + 1));
+        let n101 = load_normal_atlas(nb + vec3<i32>(x0 + 1, y0, z0 + 1));
+        let n011 = load_normal_atlas(nb + vec3<i32>(x0, y0 + 1, z0 + 1));
+        let n111 = load_normal_atlas(nb + vec3<i32>(x0 + 1, y0 + 1, z0 + 1));
+        let nx00 = mix(n000, n100, f.x);
+        let nx10 = mix(n010, n110, f.x);
+        let nx01 = mix(n001, n101, f.x);
+        let nx11 = mix(n011, n111, f.x);
+        normal = normalize(mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z));
+    } else {
+        let dx = mix(
+            mix(c100 - c000, c110 - c010, f.y),
+            mix(c101 - c001, c111 - c011, f.y),
+            f.z,
+        ) / h;
+        let dy = mix(
+            mix(c010 - c000, c110 - c100, f.x),
+            mix(c011 - c001, c111 - c101, f.x),
+            f.z,
+        ) / h;
+        let dz = mix(
+            mix(c001 - c000, c101 - c100, f.x),
+            mix(c011 - c010, c111 - c110, f.x),
+            f.y,
+        ) / h;
+        let n = vec3<f32>(dx, dy, dz);
+        let len = length(n);
+        normal = select(n / len, vec3<f32>(0.0, 1.0, 0.0), len <= 1e-12);
+    }
     // The value uses the same corners; the gradient's base-6 clamp still
     // spans the full cell at the upper face.
     let q = mix(

@@ -33,6 +33,7 @@ fn render_config(step_scale: f32) -> ClipmapRenderConfig {
         height: 120,
         atlas_side: 512,
         step_scale,
+        normals: sdf_gpu::ClipmapNormalSource::default(),
     }
 }
 
@@ -215,6 +216,7 @@ fn gpu_published_stack_covers_a_camera_that_flew_away() {
             height,
             atlas_side: 512,
             step_scale,
+            normals: sdf_gpu::ClipmapNormalSource::default(),
         },
     )
     .expect("streaming renderer");

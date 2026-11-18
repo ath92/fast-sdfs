@@ -55,6 +55,7 @@ fn main() -> Result<(), String> {
             height: 360,
             atlas_side: 512,
             step_scale,
+            normals: sdf_gpu::ClipmapNormalSource::default(),
         },
     )
     .map_err(|error| error.to_string())?;
@@ -137,6 +138,7 @@ fn main() -> Result<(), String> {
             height: 360,
             atlas_side: 512,
             step_scale,
+            normals: sdf_gpu::ClipmapNormalSource::default(),
         },
     )
     .map_err(|error| error.to_string())?;
