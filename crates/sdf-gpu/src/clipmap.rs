@@ -67,6 +67,7 @@ struct StreamBake {
     /// Per-edit fold words, indexed by edit id.
     opk: Vec<u32>,
     revision: u64,
+    revision_identity: RevisionRef,
 }
 
 #[repr(C)]
@@ -208,12 +209,16 @@ pub struct ClipmapRenderConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClipmapNormalSource {
     /// Analytic gradient of the R8 trilinear field: bilinear blend of the hit
-    /// cell's forward differences. The Phase 6 product path, and the cheapest.
-    #[default]
+    /// cell's forward differences. Cheapest, but its forward-difference bias
+    /// flattens coarse levels into one quad per voxel. Kept for A/B and for
+    /// backends without 3D storage textures.
     Field,
     /// Baked per-corner normal atlas, trilinearly blended at the hit. Costs a
     /// second atlas (`4 * atlas_side^3` bytes) and eight texture loads on the
     /// hit, and removes the forward-difference bias that flattens coarse LODs.
+    /// The default: on the 24 GB reference the extra 512 MiB still fits the
+    /// 1.5 GB acceleration budget.
+    #[default]
     Atlas,
 }
 
@@ -286,7 +291,13 @@ pub struct ClipmapStats {
     pub staging_bytes: u64,
     pub plan_ms: f64,
     pub bake_ms: f64,
+    /// Startup persistent GPU allocation estimate; excludes transient overlap.
     pub persistent_bytes: u64,
+    /// Current revision corpus GPU buffers (additional to startup resources).
+    pub stream_corpus_gpu_bytes: u64,
+    /// CPU compiled-tape cache allocation estimate, including retained capacity.
+    pub corpus_cache_cpu_bytes: u64,
+    pub corpus_cache_entries: usize,
     /// Distinct edits packed into the shared bake corpus.
     pub edits: usize,
     /// Edits referenced by at least one brick.
@@ -398,6 +409,8 @@ pub struct ClipmapRenderer {
     /// Forward focus bias as a fraction of level 0's extent. `0` centres the
     /// stack on the eye.
     focus_bias: f64,
+    /// Soft CPU planning slice; preparation, bake, and publication are separate.
+    stream_plan_budget_ms: f64,
     /// Set for a renderer built by [`Self::new_streaming`].
     stream: Option<ClipmapStream>,
     /// Revision-bound corpus and bind groups; `None` for the static build.
@@ -1045,6 +1058,9 @@ impl ClipmapRenderer {
             plan_ms: 0.0,
             bake_ms: 0.0,
             persistent_bytes,
+            stream_corpus_gpu_bytes: 0,
+            corpus_cache_cpu_bytes: 0,
+            corpus_cache_entries: 0,
             edits: bake.edits,
             referenced_edits: bake.referenced,
         };
@@ -1092,6 +1108,7 @@ impl ClipmapRenderer {
             detail_revision: 0,
             stream_update_started: None,
             focus_bias: 0.0,
+            stream_plan_budget_ms: 2.0,
             plan,
             atlas_side: atlas_width,
             width: config.width,
@@ -1157,6 +1174,28 @@ impl ClipmapRenderer {
         self.revision = Some(revision.clone());
         self.detail_revision = revision.number;
         Ok(())
+    }
+
+    /// Attach caller-owned handles and generation to an identical freshly built
+    /// streaming scene. This is only valid before admitting further work.
+    pub fn adopt_built_revision(&mut self, revision: RevisionRef) -> Result<(), String> {
+        let stream = self.stream.as_ref().ok_or("clipmap is not streaming")?;
+        if stream.has_pending_update() || stream.queued_revisions() != 0 {
+            return Err("cannot adopt a built revision with streaming work in flight".into());
+        }
+        let built = self.revision.as_ref().ok_or("missing built revision")?;
+        if built.list.len() != revision.list.len()
+            || built
+                .list
+                .edits()
+                .iter()
+                .zip(revision.list.edits())
+                .any(|(a, b)| a.op != b.op || a.node != b.node)
+        {
+            return Err("built revision does not match the baked scene".into());
+        }
+        let stream = self.stream.take().expect("checked stream");
+        self.install_stream(stream, revision)
     }
 
     /// Build pinned world-space detail and optionally enable clipmap streaming.
@@ -1278,11 +1317,23 @@ impl ClipmapRenderer {
 
     /// Bake the retained fine-patch layout with the revision's active lists.
     fn bake_startup_detail(&mut self, revision: &RevisionRef) -> Result<(), String> {
-        let Some(detail) = self.detail.as_ref() else {
-            return Ok(());
+        let (jobs, tile_side) = {
+            let Some(detail) = self.detail.as_ref() else {
+                return Ok(());
+            };
+            (
+                detail.startup_jobs(
+                    &revision.list,
+                    &revision.index,
+                    revision.number,
+                    revision.lipschitz,
+                )?,
+                detail.tile_side(),
+            )
         };
-        let jobs = detail.startup_jobs(&revision.list, &revision.index, revision.number)?;
-        let tile_side = detail.tile_side();
+        if let Some(detail) = self.detail.as_mut() {
+            detail.record_bounds(&jobs);
+        }
         let mut by_tile: BTreeMap<[i64; 3], Vec<DetailBakeJob>> = BTreeMap::new();
         for job in jobs {
             by_tile.entry(job.tile).or_default().push(job);
@@ -1342,6 +1393,24 @@ impl ClipmapRenderer {
         self.stream
             .as_ref()
             .and_then(|stream| stream.failed_reason())
+    }
+
+    /// Clear a failed edit after the caller rebased on the published revision.
+    pub fn clear_failed_reason(&mut self) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.clear_failed_edit();
+        }
+    }
+
+    /// Published revision, cloned for a caller that wants to restore its state.
+    pub fn published_revision_ref(&self) -> Option<RevisionRef> {
+        self.published_revision().cloned()
+    }
+
+    /// World origin and brick size of one clipmap level, for debug overlays.
+    pub fn level_frame(&self, index: usize) -> Option<(Vec3, f64)> {
+        let level = self.plan.clipmap.level(index as u32)?;
+        Some((level.origin(), level.brick_size()))
     }
 
     /// Re-queue a failed edit revision after its cause clears.
@@ -1439,9 +1508,6 @@ impl ClipmapRenderer {
                 .or_else(|| stream.published_revision().cloned())
                 .or_else(|| self.revision.clone());
         }
-        if let Some(rev) = stream.next_transaction_revision() {
-            return Some(rev.clone());
-        }
         stream
             .published_revision()
             .cloned()
@@ -1453,11 +1519,10 @@ impl ClipmapRenderer {
     /// Only the instruction/constant/info buffers and the bake bind groups are
     /// recreated; the atlas, level descriptors, and trace pipeline stay put.
     fn prepare_stream_corpus(&mut self, revision: &RevisionRef) -> Result<(), String> {
-        if self
-            .stream_bake
-            .as_ref()
-            .is_some_and(|bake| bake.revision == revision.number)
-        {
+        if self.stream_bake.as_ref().is_some_and(|bake| {
+            bake.revision == revision.number
+                && std::sync::Arc::ptr_eq(&bake.revision_identity, revision)
+        }) {
             return Ok(());
         }
         let corpus = EditCorpus::pack_cached(&revision.list, &mut self.corpus_cache)?;
@@ -1543,6 +1608,7 @@ impl ClipmapRenderer {
             info_slots: 0,
             opk: corpus.opk.clone(),
             revision: revision.number,
+            revision_identity: revision.clone(),
         });
         Ok(())
     }
@@ -1619,14 +1685,14 @@ impl ClipmapRenderer {
             return None;
         }
         let runtime = self.detail.as_ref()?;
-        let conservative = scope == RevisionScope::Conservative;
         let allocator = self.stream.as_mut()?.allocator_mut();
         match runtime.plan_changes(
             &revision.scene,
             &revision.list,
             &revision.index,
             &revision.changes,
-            conservative,
+            scope,
+            revision.lipschitz,
             revision.number,
             allocator,
         ) {
@@ -1843,12 +1909,6 @@ impl ClipmapRenderer {
             .unwrap_or(sdf_core::clipmap::DEFAULT_BASE_EXTENT);
         let focus = eye + forward * (self.focus_bias * base_extent);
 
-        // Pack the corpus for the revision the next transaction will use before
-        // any job can be planned against it.
-        if let Some(target) = self.target_revision() {
-            self.prepare_stream_corpus(&target)?;
-        }
-
         let profile_corpus = profile_start.elapsed().as_secs_f64() * 1000.0;
         let recenter_started = Instant::now();
         let queued_before = self
@@ -1889,6 +1949,12 @@ impl ClipmapRenderer {
             }
         }
 
+        // Admission may reserve this turn for camera progress while an edit
+        // waits. Bind the admitted scene, never the merely queued target.
+        if let Some(target) = self.target_revision() {
+            self.prepare_stream_corpus(&target)?;
+        }
+
         let profile_maybe = profile_start.elapsed().as_secs_f64() * 1000.0;
         let mut failed: Option<String> = if queued_before > 0 && started.is_none() {
             // The queue was consumed but no transaction started: the stream
@@ -1913,7 +1979,8 @@ impl ClipmapRenderer {
         }
 
         let plan_started = Instant::now();
-        let deadline = plan_started + std::time::Duration::from_millis(20);
+        let deadline =
+            plan_started + std::time::Duration::from_secs_f64(self.stream_plan_budget_ms / 1000.0);
         let mut jobs: Vec<StreamJob> = Vec::new();
         if failed.is_none() && self.stream.as_ref().expect("stream").has_pending_update() {
             let revision = self
@@ -1960,7 +2027,7 @@ impl ClipmapRenderer {
                     .as_ref()
                     .expect("checked above")
                     .pending_bricks();
-                remaining = remaining.saturating_sub(chunk);
+                remaining = remaining.saturating_sub(before.saturating_sub(after));
                 jobs.extend(batch);
                 if after == before {
                     break;
@@ -2229,7 +2296,7 @@ impl ClipmapRenderer {
                 }
             }
         }
-        let published = self
+        let mut published = self
             .stream
             .as_mut()
             .ok_or_else(|| "clipmap renderer is not streaming".to_string())?
@@ -2314,6 +2381,7 @@ impl ClipmapRenderer {
                     (delta.map_offset * size_of::<u32>()) as u64,
                     bytemuck::cast_slice(&delta.cells),
                 );
+                published.upload_bytes += (delta.cells.len() * size_of::<u32>()) as u64;
             }
             if let Some(stream) = self.stream.as_mut() {
                 stream.retire_slots(&leaving);
@@ -2339,6 +2407,7 @@ impl ClipmapRenderer {
             self.stats.edits = revision.list.len();
             if let Some(bake) = self.stream_bake.as_mut() {
                 bake.revision = revision.number;
+                bake.revision_identity = revision.clone();
             }
             self.revision = Some(revision.clone());
         }
@@ -2494,13 +2563,28 @@ impl ClipmapRenderer {
         Ok(())
     }
 
+    /// Set the soft CPU planning slice checked between bounded planning calls.
+    /// Zero pauses level planning. This does not bound corpus preparation,
+    /// transaction setup, fine patches, baking, or publication.
+    pub fn set_stream_plan_budget_ms(&mut self, budget_ms: f64) {
+        if budget_ms.is_finite() {
+            self.stream_plan_budget_ms = budget_ms.clamp(0.0, 60_000.0);
+        }
+    }
+
     /// Record the plan time the caller measured (planning happens before `new`).
     pub fn set_plan_ms(&mut self, plan_ms: f64) {
         self.stats.plan_ms = plan_ms;
     }
 
     pub fn stats(&self) -> ClipmapStats {
-        self.stats.clone()
+        let mut stats = self.stats.clone();
+        stats.corpus_cache_entries = self.corpus_cache.len();
+        stats.corpus_cache_cpu_bytes = self.corpus_cache.estimated_bytes() as u64;
+        stats.stream_corpus_gpu_bytes = self.stream_bake.as_ref().map_or(0, |bake| {
+            bake.instrs.size() + bake._consts.size() + bake._info.size()
+        });
+        stats
     }
 
     pub fn counters(&self) -> Result<ClipmapCounters, String> {

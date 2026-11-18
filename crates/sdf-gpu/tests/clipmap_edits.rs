@@ -419,11 +419,13 @@ fn gpu_middle_delete_repacks_the_corpus_and_matches_fresh() {
     let both = session.freeze();
     publish(&mut renderer, &both, eye, target, 4096);
 
-    // Removing a non-trailing edit invalidates conservatively, forces a corpus
-    // repack, and must not leave a stale tape bound to an old id.
+    // Removing a non-trailing union ahead of a later union is one homogeneous
+    // batch removal: the dominance proof covers the removed operand. The corpus
+    // is still repacked per revision and must not leave a stale tape bound to an
+    // old id.
     assert!(session.remove(first));
     let removed = session.freeze();
-    assert_eq!(removed.scope, RevisionScope::Conservative);
+    assert_eq!(removed.scope, RevisionScope::Batch);
     publish(&mut renderer, &removed, eye, target, 8192);
     renderer
         .render(&cam, &settings(width, height), DebugView::Shaded)
@@ -561,11 +563,19 @@ fn gpu_refused_edit_keeps_the_published_stack_and_reports_failure() {
         EditOp::Union,
         Node::translate(Vec3::new(-2.0, 1.0, 2.0), Node::sphere(0.6)),
     );
+    session.add(
+        EditOp::Subtract,
+        Node::translate(Vec3::new(0.0, 1.0, 2.0), Node::sphere(0.3)),
+    );
     session.freeze();
     let first = session.handles().next().expect("first handle");
     assert!(session.remove(first));
     let revision = session.freeze();
-    assert_eq!(revision.scope, RevisionScope::Conservative);
+    assert_eq!(
+        revision.scope,
+        RevisionScope::Conservative,
+        "a later subtraction keeps the removal out of the batch tier"
+    );
 
     renderer.queue_revision(revision.clone());
     let direction = (target - eye).normalize_or_zero();
@@ -599,4 +609,95 @@ fn gpu_refused_edit_keeps_the_published_stack_and_reports_failure() {
     assert!(renderer.retry_failed_edit());
     let published = publish(&mut renderer, &revision, eye, target, 8192);
     assert_eq!(published.revision, revision.number);
+}
+
+#[test]
+fn gpu_rejected_target_retry_bakes_the_new_field_not_the_rejected_one() {
+    let ctx = context();
+    let base = scene();
+    let eye = Vec3::new(0.0, 5.0, 12.0);
+    let target = Vec3::ZERO;
+    let cam = camera(eye, target);
+    let (width, height) = (128, 96);
+    let mut renderer = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &base,
+        plan_for(&base, eye, 2, 16.0),
+        render_config(width, height, step_scale(&base)),
+    )
+    .expect("streaming renderer");
+    let mut session = EditSession::new(base).expect("session");
+    let mover = session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(1.5, 1.0, 2.0), Node::sphere(0.4)),
+    );
+    // A later subtraction keeps the mover out of the batch tier, so the retry
+    // exercises the conservative replacement path.
+    session.add(
+        EditOp::Subtract,
+        Node::translate(Vec3::new(-2.0, 1.0, 2.0), Node::sphere(0.3)),
+    );
+    let initial = session.freeze();
+    publish(&mut renderer, &initial, eye, target, 4096);
+    let published = renderer.published_revision_ref().expect("published");
+
+    // Prepare target A, then refuse it before publication.
+    session.replace(
+        mover,
+        EditOp::Union,
+        Node::translate(Vec3::new(1.5, 1.0, 2.0), Node::sphere(0.8)),
+    );
+    let rejected = session.freeze();
+    assert_eq!(rejected.scope, RevisionScope::Conservative);
+    renderer.set_edit_headroom(1_000_000);
+    renderer.queue_revision(rejected.clone());
+    let direction = (target - eye).normalize_or_zero();
+    let mut failed = None;
+    for _ in 0..32 {
+        let step = renderer
+            .stream_step(&rejected.scene, eye, direction, 45.0_f64.to_radians(), 256)
+            .expect("step");
+        if step.failed.is_some() {
+            failed = step.failed;
+            break;
+        }
+    }
+    assert!(
+        failed.is_some(),
+        "the forced-headroom target was not refused"
+    );
+    assert_eq!(renderer.revision_number(), published.number);
+
+    // Rebase on the published revision and prepare a different target B.
+    assert!(session.restore_from_revision(&published), "rebase failed");
+    session.replace(
+        mover,
+        EditOp::Union,
+        Node::translate(Vec3::new(1.5, 1.0, 2.0), Node::sphere(1.1)),
+    );
+    let retry = session.freeze();
+    assert!(
+        retry.number > rejected.number,
+        "revision identity was reused"
+    );
+    assert_eq!(
+        session.edit(mover).expect("mover").1,
+        &Node::translate(Vec3::new(1.5, 1.0, 2.0), Node::sphere(1.1)),
+        "the retry did not carry the new field"
+    );
+    assert_ne!(
+        session.edit(mover).expect("mover").1,
+        &Node::translate(Vec3::new(1.5, 1.0, 2.0), Node::sphere(0.8)),
+        "the retry still carried the rejected field"
+    );
+    renderer.set_edit_headroom(0);
+    renderer.clear_failed_reason();
+    publish(&mut renderer, &retry, eye, target, 8192);
+    renderer
+        .render(&cam, &settings(width, height), DebugView::Shaded)
+        .expect("render retry");
+    let streamed = renderer.read_frame().expect("streamed frame");
+    let fresh = fresh_stream_scene(&ctx, &retry.scene, eye, 2, 16.0, width, height, &cam);
+    compare_frames(&streamed, &fresh, 0.999);
 }

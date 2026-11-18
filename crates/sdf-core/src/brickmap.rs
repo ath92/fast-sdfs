@@ -626,7 +626,27 @@ pub struct CellPlanner {
     /// keys would be invalidated by every 0.25 m move even though the world
     /// block and its prune are unchanged.
     cache: HashMap<WorldBlockKey, usize>,
+    /// Leaves after the initial lowering, the baseline for arena compaction.
+    base_leaves: usize,
+    /// Scene rebinds since the last full rebuild.
+    rebinds: u32,
 }
+
+/// What a scene rebind did, for the planner-reuse counters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RebindStats {
+    /// True when the arena grew past its bound and was rebuilt from scratch.
+    pub rebuilt: bool,
+    /// Tapes compiled during this rebind.
+    pub tape_compiles: u64,
+    /// Leaves interned after the rebind.
+    pub leaves: usize,
+}
+
+/// Arena growth allowed before a rebind rebuilds the planner from scratch.
+const MAX_ARENA_GROWTH: usize = 4096;
+/// Rebinds allowed before a rebuild, even if the arena stayed small.
+const MAX_PLANNER_REBINDS: u32 = 2048;
 
 /// World-space identity of a pruned block: `(node, block size in cells,
 /// brick size bits, min corner in brick units)`.
@@ -644,13 +664,59 @@ impl CellPlanner {
         }
         let mut planner = Planner::new(domain);
         let root = planner.intern_scene(scene)?;
+        let base_leaves = planner.leaves.len();
         Ok(Self {
             planner,
             root,
             domain,
             scene_bounds: scene.aabb(),
             cache: HashMap::new(),
+            base_leaves,
+            rebinds: 0,
         })
+    }
+
+    /// Re-lower a revised scene into the existing arena.
+    ///
+    /// Interning is hash-consed and ids are append-only, so every unchanged
+    /// subtree keeps its node id and its world-keyed prune entry. Only the
+    /// changed leaves and their ancestors are new. The arena grows by a few
+    /// nodes per revision, so [`MAX_ARENA_GROWTH`] and [`MAX_PLANNER_REBINDS`]
+    /// bound it; a rebuild starts from a clean arena and cache.
+    ///
+    /// This is the Milestone C planner reuse path: a parameter-only movement
+    /// does not recompile the static world's tapes or descend it again.
+    pub fn rebind_scene(&mut self, scene: &Node) -> Result<RebindStats, BrickmapError> {
+        if self.planner.leaves.len() > self.base_leaves + MAX_ARENA_GROWTH
+            || self.rebinds >= MAX_PLANNER_REBINDS
+        {
+            let domain = self.domain;
+            *self = Self::new(scene, domain)?;
+            return Ok(RebindStats {
+                rebuilt: true,
+                tape_compiles: 0,
+                leaves: self.planner.leaves.len(),
+            });
+        }
+        let before = self.planner.tape_compiles;
+        self.root = self.planner.intern_scene(scene)?;
+        self.scene_bounds = scene.aabb();
+        self.rebinds += 1;
+        Ok(RebindStats {
+            rebuilt: false,
+            tape_compiles: self.planner.tape_compiles - before,
+            leaves: self.planner.leaves.len(),
+        })
+    }
+
+    /// Leaves in the interned arena, for memory reporting and tests.
+    pub fn arena_leaves(&self) -> usize {
+        self.planner.leaves.len()
+    }
+
+    /// Tapes compiled over the planner's lifetime.
+    pub fn tape_compiles(&self) -> u64 {
+        self.planner.tape_compiles
     }
 
     /// Move this planner to a new window without re-lowering the scene.
@@ -1282,6 +1348,11 @@ struct Planner {
     /// Where the brick grid lives. Distinct from `domain`, which is the pruning
     /// box of the subtree currently being interned.
     grid_domain: BrickmapDomain,
+    /// Leaf body content hash -> leaf id, so re-lowering an unchanged scene
+    /// does not recompile its tapes.
+    leaf_hashes: HashMap<(u64, u64), u32>,
+    /// Tapes actually compiled, for the reuse counters.
+    tape_compiles: u64,
 }
 
 impl Planner {
@@ -1298,6 +1369,8 @@ impl Planner {
             regs: Vec::new(),
             compile_tapes: true,
             grid_domain,
+            leaf_hashes: HashMap::new(),
+            tape_compiles: 0,
         }
     }
 
@@ -1305,9 +1378,18 @@ impl Planner {
 
     /// Intern a leaf body (already carrying its ancestor transforms).
     fn leaf(&mut self, body: &Node) -> Result<usize, CompileError> {
+        // Re-lowering a mostly unchanged scene must not recompile every leaf.
+        // The tape bytes are still the identity: a content-hash hit is verified
+        // by `leaf_keys` when the tape is first compiled.
+        let hash = body.content_hash();
+        if let Some(&id) = self.leaf_hashes.get(&hash) {
+            return Ok(self.intern(CsgKey::Leaf(id)));
+        }
         let tape = compile(body)?;
+        self.tape_compiles += 1;
         let key = tape_key(&tape);
         if let Some(&id) = self.leaf_keys.get(&key) {
+            self.leaf_hashes.insert(hash, id);
             return Ok(self.intern(CsgKey::Leaf(id)));
         }
         let id = self.leaves.len() as u32;
@@ -1315,6 +1397,7 @@ impl Planner {
         self.tapes.push(tape);
         let tape_index = self.tapes.len() - 1;
         self.leaf_keys.insert(key, id);
+        self.leaf_hashes.insert(hash, id);
         let index = self.intern(CsgKey::Leaf(id));
         self.nodes[index].tape = Some(tape_index);
         Ok(index)

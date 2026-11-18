@@ -199,9 +199,9 @@ impl Renderer {
                     height,
                     atlas_side: 512,
                     step_scale,
-                    // `SDF_CLIPMAP_NORMALS=atlas` switches the hit normal to the
-                    // baked per-corner atlas; the default field gradient is
-                    // bit-identical to the Phase 6 image.
+                    // Baked per-corner normals are the default. `field` keeps
+                    // the cheaper analytic gradient (512 MiB less atlas; the
+                    // image is bit-identical to Phase 6).
                     normals: std::env::var("SDF_CLIPMAP_NORMALS")
                         .ok()
                         .and_then(|name| sdf_gpu::ClipmapNormalSource::from_name(&name))
@@ -281,6 +281,16 @@ impl Renderer {
         }
     }
 
+    /// Preserve session handles/base identity when replacing a whole renderer.
+    pub fn adopt_built_revision(&mut self, revision: RevisionRef) -> Result<(), String> {
+        match &mut self.kind {
+            Kind::Clipmap(renderer) if renderer.is_streaming() => {
+                renderer.adopt_built_revision(revision)
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Revision the streaming clipmap now renders.
     pub fn clipmap_revision(&self) -> Option<u64> {
         match &self.kind {
@@ -293,6 +303,29 @@ impl Renderer {
     pub fn clipmap_edit_failed(&self) -> Option<&str> {
         match &self.kind {
             Kind::Clipmap(renderer) => renderer.failed_reason(),
+            _ => None,
+        }
+    }
+
+    /// Published revision, for rebasing after a rejected target.
+    pub fn clipmap_published_revision(&self) -> Option<RevisionRef> {
+        match &self.kind {
+            Kind::Clipmap(renderer) => renderer.published_revision_ref(),
+            _ => None,
+        }
+    }
+
+    /// Clear a failed edit after the caller rebased on the published revision.
+    pub fn clear_clipmap_failure(&mut self) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.clear_failed_reason();
+        }
+    }
+
+    /// World origin and brick size of one clipmap level, for the debug overlay.
+    pub fn clipmap_level_frame(&self, level: usize) -> Option<(Vec3, f64)> {
+        match &self.kind {
+            Kind::Clipmap(renderer) => renderer.level_frame(level),
             _ => None,
         }
     }
@@ -350,6 +383,13 @@ impl Renderer {
     pub fn set_stream_max_edge(&mut self, max_edge: usize) {
         if let Kind::Clipmap(renderer) = &mut self.kind {
             renderer.set_stream_max_edge(max_edge);
+        }
+    }
+
+    /// Largest recenter that may share a transaction with an edit.
+    pub fn set_combine_edit_limit(&mut self, limit: usize) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_combine_edit_limit(limit);
         }
     }
 

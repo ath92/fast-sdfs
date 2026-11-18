@@ -27,7 +27,7 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
 - **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit, and clipmap level colouring.
 - **Twenty-four golden scenes** used by CPU/GPU parity tests.
-- **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/clipmap/brickmap/dense backends, A/B exact vs lossy brickmap, read live frame times, and **edit the world in place**: click a surface to add or cut a sphere, with undo and clear. Press **F** for a locked-pointer first-person camera where moving the mouse looks around (no drag), **T** to toggle edit mode, and **P** to show the performance panel (hidden by default). The large world opens on the clipmap and follows the camera with budgeted edge updates; normal flight is 8 m/s (`SDF_FLY_SPEED`), Shift is 4x, `SDF_FOCUS_BIAS` shifts the stack toward the gaze, `B` is an explicit full rebuild, and `SDF_CLIPMAP_STREAM=0` restores the static build. The HUD shows recenters, pending edge bricks, and recenters skipped because the camera outran the entering-band cap.
+- **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/clipmap/brickmap/dense backends, A/B exact vs lossy brickmap, read live frame times, and **edit the world in place**: click a surface to add or cut a sphere, with undo and clear. Press **F** for a locked-pointer first-person camera where moving the mouse looks around (no drag), **T** to toggle edit mode, **N** to start or stop the continuous-animation demo (movable spheres with geometry-age and publication HUD and a regenerated-brick overlay), and **P** to show the performance panel (hidden by default). The large world opens on the clipmap and follows the camera with budgeted edge updates; normal flight is 8 m/s (`SDF_FLY_SPEED`), Shift is 4x, `SDF_FOCUS_BIAS` shifts the stack toward the gaze, `B` is an explicit full rebuild, and `SDF_CLIPMAP_STREAM=0` restores the static build. The HUD shows recenters, pending edge bricks, and recenters skipped because the camera outran the entering-band cap.
 - **Clipmap verification**: a per-pose no-holes gate against the GPU teacher (160×90, block coverage), shell-face/corner/grazing tests, an occupancy panel in the viewer, and clipmap captures in `scripts/review.sh`; streaming adds core recenter-equivalence, GPU streamed-vs-fresh, and far-camera no-holes tests.
 - **Portability guardrails**: wasm32 check for the core, naga WGSL validation, native-API scan; not a verification tier.
 
@@ -70,9 +70,9 @@ SDF_SCENE=large_world cargo run --release -p sdf-app
 #   level and SDF_DEBUG=normal shows the hit normal itself. The single-cascade
 #   crop is still available from the backend menu (Phase 5): Crop 384/512/1024/2048 m,
 #   auto-rebake at 32 %. SDF_WORLD_CROP sets that crop headlessly.
-#   SDF_CLIPMAP_NORMALS=atlas switches the hit normal to the baked per-corner
-#   atlas (see docs/clipmap.md "Hit normals"); it costs ~512 MiB of extra atlas,
-#   and `P` prints which source is live.
+#   Hit normals default to the baked per-corner atlas (see docs/clipmap.md "Hit
+#   normals"); SDF_CLIPMAP_NORMALS=field selects the cheaper analytic gradient
+#   (512 MiB less atlas), and `P` prints which source is live.
 
 # Headless clipmap measurement: per-pose plan/bake/render, 1080p by default
 cargo run --release -p sdf-gpu --example clipmap_measure -- \

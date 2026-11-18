@@ -260,21 +260,57 @@ pub fn active_edits_with(
 /// needs an `L`-aware bound per fold step, so it is left for a follow-up rather
 /// than assumed sound.
 pub fn dominance_active_edits(list: &EditList, domain: &BrickmapDomain, cell: u32) -> Vec<EditId> {
+    dominance_active_edits_prefix(list, domain, cell, list.len()).0
+}
+
+/// [`dominance_active_edits`] over the first `end` edits, returning the
+/// accumulator interval so a caller can extend it with a later suffix.
+///
+/// A static base can be cached per world brick: a later authored suffix cannot
+/// change which base edits were dominated at their own fold position, so the
+/// cached prefix and interval remain exact.
+pub fn dominance_active_edits_prefix(
+    list: &EditList,
+    domain: &BrickmapDomain,
+    cell: u32,
+    end: usize,
+) -> (Vec<EditId>, Interval) {
     let brick = prune_domain(domain, cell);
     let edits = list.edits();
     let mut out = Vec::with_capacity(8);
     // The empty accumulator is `+inf`, the identity of the fold for a leading
     // union; the list guarantees its first edit is one.
     let mut acc = Interval::infinite();
-
-    for (index, edit) in edits.iter().enumerate() {
+    for (index, edit) in edits.iter().take(end).enumerate() {
         if index > 0 && dominated(edit, &acc, &brick) {
             continue;
         }
         out.push(index as EditId);
         acc = fold_interval(acc, edit.op, edit.node.interval(&brick));
     }
-    out
+    (out, acc)
+}
+
+/// Continue a dominance fold from `start`, appending surviving ids to `out`.
+///
+/// `acc` is the interval the prefix fold ended with; `brick` must be the same
+/// pruning box that produced it.
+pub fn extend_dominance(
+    list: &EditList,
+    brick: &Aabb,
+    start: usize,
+    mut acc: Interval,
+    out: &mut Vec<EditId>,
+) -> Interval {
+    let edits = list.edits();
+    for (index, edit) in edits.iter().enumerate().skip(start) {
+        if dominated(edit, &acc, brick) {
+            continue;
+        }
+        out.push(index as EditId);
+        acc = fold_interval(acc, edit.op, edit.node.interval(brick));
+    }
+    acc
 }
 
 /// True when `edit` provably cannot change the fold over `brick`.

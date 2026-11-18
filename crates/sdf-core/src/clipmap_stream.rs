@@ -26,15 +26,19 @@
 //! deliberately GPU-free: planning, ownership, retirement, budgets, and the
 //! reuse proof are unit-testable without an adapter.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::atlas::SlotAllocator;
-use crate::bake::{ActivePolicy, active_edits_with, field_bounds};
+use crate::bake::{
+    ActivePolicy, active_edits_with, dominance_active_edits_prefix, extend_dominance, field_bounds,
+    prune_domain,
+};
 use crate::brickmap::{BRICK_GRID, CellPlanner, EMPTY_SLOT};
 use crate::clipmap::{Clipmap, ClipmapError, ClipmapLevel, ClipmapPlan, Coverage};
 use crate::dirty_region::project_dirty_regions;
 use crate::edit::EditList;
 use crate::edit_index::EditIndex;
+use crate::interval::Interval;
 use crate::math::{Aabb, Vec3};
 use crate::revision::{EditChange, RevisionRef, RevisionScope};
 use crate::scene::Node;
@@ -45,6 +49,16 @@ pub type BrickLattice = [i64; 3];
 
 /// Bricks per axis in one edit-proof block. Matches the GPU occupancy summary.
 pub const PROOF_BLOCK_BRICKS: usize = 4;
+
+/// Largest total edit-invalidated cell count one `plan_pending` call descends.
+///
+/// A camera entering slab is split by the caller's brick budget because its
+/// many bricks are cheap; an edit box is a small, dense region whose descent is
+/// expensive per cell. Capping it bounds the CPU cost of one planning call, so
+/// the caller's deadline can actually be honoured. This is the first step
+/// towards Milestone E's resumable jobs; the publish upload path is still
+/// whole-level.
+pub const MAX_EDIT_PLAN_CHUNK: usize = 256;
 
 /// Revisions kept while a transaction is in flight. A brush burst can outrun a
 /// slow publish; past this depth the stream drops the oldest revision and forces
@@ -145,6 +159,9 @@ pub struct StreamStats {
     pub updates: u64,
     /// Transactions that carried an edit revision.
     pub edits: u64,
+    /// Edit transactions that proved several handles local instead of falling
+    /// back to conservative invalidation.
+    pub batched: u64,
     /// Transactions invalidated conservatively (whole published stack).
     pub conservative: u64,
     /// Edits refused before publication because they could not fit.
@@ -168,6 +185,26 @@ pub struct StreamStats {
     pub skipped: u64,
     /// Oversized recenters started after a run of skips, to catch up.
     pub forced: u64,
+    /// Cells invalidated by edit proofs, summed over transactions.
+    pub dirty_edit_cells: u64,
+    /// Edit-index leaves refitted in place while preparing revisions.
+    pub index_refits: u64,
+    /// Edit-index rebuilds while preparing revisions.
+    pub index_rebuilds: u64,
+    /// Level planners constructed from scratch (cold CSG arena).
+    pub planner_builds: u64,
+    /// Level planners kept and re-seated to a new window.
+    pub planner_reuses: u64,
+    /// Level planners re-lowered into their existing arena for an edit revision.
+    pub planner_rebinds: u64,
+    /// Tapes the planners compiled while re-lowering a scene.
+    pub planner_tape_compiles: u64,
+    /// Base-active lookups served from the world-brick cache.
+    pub base_active_hits: u64,
+    /// Base-active lookups that had to scan the static prefix.
+    pub base_active_misses: u64,
+    /// Cache clears forced by the entry bound.
+    pub base_active_evictions: u64,
 }
 
 /// What a started transaction changed.
@@ -182,6 +219,16 @@ pub struct RecenterStats {
     pub dirty_edit_cells: u64,
     /// True when the revision invalidated the whole published stack.
     pub conservative: bool,
+    /// Index leaves the revision preparation refitted in place.
+    pub index_refits: u64,
+    /// True when revision preparation rebuilt the edit index.
+    pub index_rebuilt: bool,
+    /// Level planners re-lowered into an existing arena by this transaction.
+    pub planner_rebinds: u64,
+    /// Tapes compiled while re-lowering the scene.
+    pub planner_tape_compiles: u64,
+    /// Planners that grew past their bound and rebuilt from scratch.
+    pub planner_rebuilds: u64,
 }
 
 /// What a publish changed.
@@ -194,6 +241,13 @@ pub struct PublishStats {
     pub revision: u64,
     /// True when an edit revision was published.
     pub edited: bool,
+    /// Pointer-grid and occupancy bytes staged by this publication. The GPU
+    /// renderer adds its own copies before the value is reported.
+    pub upload_bytes: u64,
+    /// A bounded sample of regenerated resident bricks, for the viewer overlay.
+    pub dirty_cells: Vec<(u32, [u32; 3])>,
+    /// Resident bricks regenerated, including any beyond the sample cap.
+    pub dirty_cells_total: u64,
 }
 
 impl PublishStats {
@@ -201,6 +255,21 @@ impl PublishStats {
         self.dirty_levels.len()
     }
 }
+
+/// At most this many regenerated bricks are retained per publication for the
+/// debug overlay. Counts stay exact; the sample only bounds memory.
+pub const MAX_DIRTY_CELL_SAMPLE: usize = 4096;
+
+/// World-brick entries retained by the static-base active-list cache.
+const MAX_BASE_ACTIVE_ENTRIES: usize = 1 << 16;
+
+/// Active ids plus the interval a static-base fold ended with.
+type BaseActiveEntry = (Vec<u32>, Interval);
+/// Brick size bits and world brick lattice minimum.
+type BaseActiveKey = (u64, [i64; 3]);
+
+/// Per-level cap on the regenerated-brick sample. Counts stay exact.
+const PER_LEVEL_DIRTY_SAMPLE: usize = 1024;
 
 /// An inclusive box of window-local cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,6 +342,10 @@ struct PendingLevel {
     /// Which next-window cells have already been scheduled. Present whenever
     /// edit boxes can overlap each other or the entering band.
     planned: Option<Vec<bool>>,
+    /// Regenerated resident cells, capped for the overlay.
+    dirty_cells: Vec<[u32; 3]>,
+    /// Resident cells invalidated on this level, including the capped portion.
+    dirty_cells_total: u64,
 }
 
 struct PendingUpdate {
@@ -303,6 +376,11 @@ struct Mutation {
     scope: RevisionScope,
 }
 
+struct RevisionPlanner {
+    revision: Option<RevisionRef>,
+    planner: CellPlanner,
+}
+
 /// A clipmap with an atomic, budgeted recenter and edit transaction.
 pub struct ClipmapStream {
     published: Clipmap,
@@ -311,7 +389,7 @@ pub struct ClipmapStream {
     /// One interned planner per level, re-seated to the new window on every
     /// recenter. Reset when the scene revision changes, because the CSG arena
     /// belongs to the scene that created it.
-    planners: Vec<Option<CellPlanner>>,
+    planners: Vec<Option<RevisionPlanner>>,
     allocator: SlotAllocator,
     /// The revision the published stack bakes against.
     revision: Option<RevisionRef>,
@@ -322,6 +400,10 @@ pub struct ClipmapStream {
     force_conservative: bool,
     /// Conservative interval of the published field per global slot.
     slot_bounds: Vec<Option<(f64, f64)>>,
+    /// Active ids and fold interval of the static base per world brick.
+    base_active: HashMap<BaseActiveKey, BaseActiveEntry>,
+    /// Base prefix length the cache was built for.
+    base_active_len: Option<usize>,
     /// Largest entering band a transaction may plan.
     max_edge: usize,
     /// Consecutive skipped recenters after which one oversized catch-up update
@@ -334,6 +416,9 @@ pub struct ClipmapStream {
     /// Largest recenter a transaction may combine with an edit. A bigger one is
     /// deferred so the edit publishes at the current focus first.
     combine_edit_limit: usize,
+    /// An edit deferred camera work; the next oversized combined request gives
+    /// the camera its own transaction without consuming the queued edit.
+    camera_deferred: bool,
     skipped_run: u64,
     /// Incremental edit revisions the last transaction could not start.
     failed: Option<(RevisionRef, String)>,
@@ -406,11 +491,14 @@ impl ClipmapStream {
             queued: VecDeque::new(),
             force_conservative: false,
             slot_bounds: vec![None; atlas_capacity],
+            base_active: HashMap::new(),
+            base_active_len: None,
             max_edge: 60_000,
             force_after_skips: 30,
             max_focus_step: 2.0,
             edit_headroom: 2048,
             combine_edit_limit: 4096,
+            camera_deferred: false,
             skipped_run: 0,
             failed: None,
             stats: StreamStats::default(),
@@ -753,9 +841,9 @@ impl ClipmapStream {
         if self.pending.is_some() {
             return None;
         }
-        let mutation = self.take_mutation();
+        let has_mutation = !self.queued.is_empty();
         let wants_recenter = (focus - self.published.focus()).length() >= self.recenter_threshold();
-        if mutation.is_none() && !wants_recenter {
+        if !has_mutation && !wants_recenter {
             return None;
         }
 
@@ -775,7 +863,7 @@ impl ClipmapStream {
         if !recentered {
             next = self.published.clone();
         }
-        if !recentered && mutation.is_none() {
+        if !recentered && !has_mutation {
             return None;
         }
 
@@ -783,7 +871,17 @@ impl ClipmapStream {
         // When an edit is waiting, prefer publishing it at the current focus and
         // catching up with a recenter afterwards.
         let estimate = self.edge_estimate(&next);
+        let camera_turn = recentered
+            && has_mutation
+            && self.camera_deferred
+            && estimate > self.combine_edit_limit.min(self.max_edge);
+        let mutation = if camera_turn {
+            None
+        } else {
+            self.take_mutation()
+        };
         if recentered && mutation.is_some() && estimate > self.combine_edit_limit {
+            self.camera_deferred = true;
             // Publish the edit at the current focus and catch up with a later
             // recenter: an edit must not wait for a whole entering slab.
             next = self.published.clone();
@@ -791,6 +889,7 @@ impl ClipmapStream {
         }
         if recentered && estimate > self.max_edge {
             if mutation.is_some() {
+                self.camera_deferred = true;
                 next = self.published.clone();
                 recentered = false;
             } else {
@@ -810,14 +909,28 @@ impl ClipmapStream {
 
         let mutation_revision = mutation.as_ref().map(|m| m.revision.clone());
         match self.build_update(next, mutation) {
-            Ok((update, stats)) => {
+            Ok((update, mut stats)) => {
                 self.skipped_run = 0;
+                if recentered {
+                    self.camera_deferred = false;
+                }
                 self.stats.updates += 1;
                 self.stats.level_moves += u64::from(stats.level_moves);
                 self.stats.reused += stats.reused;
                 self.stats.edge += stats.edge;
+                self.stats.dirty_edit_cells += stats.dirty_edit_cells;
+                self.stats.planner_tape_compiles += stats.planner_tape_compiles;
+                if let Some(revision) = update.revision.as_ref() {
+                    stats.index_refits = revision.prep.index_refit_edits as u64;
+                    stats.index_rebuilt = revision.prep.index_rebuilt;
+                    self.stats.index_refits += stats.index_refits;
+                    self.stats.index_rebuilds += u64::from(stats.index_rebuilt);
+                }
                 if update.edited {
                     self.stats.edits += 1;
+                    if update.scope == RevisionScope::Batch {
+                        self.stats.batched += 1;
+                    }
                     if stats.conservative {
                         self.stats.conservative += 1;
                     }
@@ -826,6 +939,9 @@ impl ClipmapStream {
                 Some(stats)
             }
             Err(error) => {
+                // Setup may have rebound live arenas before admission failed.
+                // They cannot serve a later published-revision camera update.
+                self.planners.iter_mut().for_each(|planner| *planner = None);
                 let reason = error.to_string();
                 if matches!(error, ClipmapError::EditRejected { .. }) {
                     self.stats.rejected += 1;
@@ -947,6 +1063,8 @@ impl ClipmapStream {
                     boxes: Vec::new(),
                     edit_boxes: Vec::new(),
                     planned: None,
+                    dirty_cells: Vec::new(),
+                    dirty_cells_total: 0,
                 });
                 continue;
             }
@@ -1034,6 +1152,8 @@ impl ClipmapStream {
                 boxes,
                 edit_boxes: Vec::new(),
                 planned: None,
+                dirty_cells: Vec::new(),
+                dirty_cells_total: 0,
             });
         }
 
@@ -1053,11 +1173,28 @@ impl ClipmapStream {
             update.edited = mutation.scope != RevisionScope::Unchanged;
             update.scope = mutation.scope;
             if update.edited {
-                // The cached planners' CSG arenas belong to the previous scene
-                // revision. Even a shape change that leaves the AABB unchanged
-                // needs a fresh arena and prune cache.
+                // Re-lower the target scene into each live planner's arena.
+                // Hash-consed interning keeps every unchanged subtree's node id
+                // and world-keyed prune entry, so a parameter change compiles
+                // one leaf and its ancestors instead of the whole world.
                 for planner in &mut self.planners {
-                    *planner = None;
+                    let Some(live) = planner else {
+                        continue;
+                    };
+                    match live.planner.rebind_scene(&mutation.revision.scene) {
+                        Ok(rebind) => {
+                            live.revision = Some(mutation.revision.clone());
+                            stats.planner_tape_compiles += rebind.tape_compiles;
+                            if rebind.rebuilt {
+                                stats.planner_rebuilds += 1;
+                                self.stats.planner_builds += 1;
+                            } else {
+                                stats.planner_rebinds += 1;
+                                self.stats.planner_rebinds += 1;
+                            }
+                        }
+                        Err(_) => *planner = None,
+                    }
                 }
                 let dirty = self.apply_revision(
                     &mut update.levels,
@@ -1170,14 +1307,22 @@ impl ClipmapStream {
                     .ok_or(ClipmapError::InvalidConfig("empty window"))?;
                 boxes.extend(subtract_box(full, unowned));
             } else {
-                // One local change: project its old/new boxes into this window.
-                if changes.len() != 1 {
+                // Local or batch: project every changed edit's old/new box into
+                // this window and prove dominance outside the seed.
+                if changes.is_empty() {
+                    return Err(ClipmapError::InvalidConfig("local revision has no changes"));
+                }
+                let subtract = changes[0].op.is_subtract();
+                if changes.len() > 1
+                    && changes.iter().any(|change| {
+                        change.op.blend() != 0.0 || change.op.is_subtract() != subtract
+                    })
+                {
                     return Err(ClipmapError::InvalidConfig(
-                        "local revision must carry exactly one change",
+                        "local batch must be homogeneous and hard",
                     ));
                 }
-                let change = &changes[0];
-                let influences = influence_boxes(change);
+                let influences: Vec<Aabb> = changes.iter().flat_map(influence_boxes).collect();
                 if influences.is_empty() {
                     return Err(ClipmapError::InvalidConfig(
                         "local revision has no influence box",
@@ -1198,7 +1343,7 @@ impl ClipmapStream {
                     &block_bounds,
                     bounds_known,
                     &influences,
-                    change.op.is_subtract(),
+                    subtract,
                     unowned,
                 );
                 boxes.extend(bounds_for_op);
@@ -1224,6 +1369,10 @@ impl ClipmapStream {
                             if slot != EMPTY_SLOT {
                                 levels[index].leaving.push(slot);
                                 cells[cell] = EMPTY_SLOT;
+                                levels[index].dirty_cells_total += 1;
+                                if levels[index].dirty_cells.len() < PER_LEVEL_DIRTY_SAMPLE {
+                                    levels[index].dirty_cells.push([x, y, z]);
+                                }
                             }
                         }
                     }
@@ -1272,22 +1421,41 @@ impl ClipmapStream {
         let frustum = Frustum::new(view);
         let Self {
             pending,
+            revision: published_revision,
             planners,
             allocator,
             slot_bounds,
+            base_active,
+            base_active_len,
             stats,
             ..
         } = self;
         let Some(update) = pending.as_mut() else {
             return Ok(Vec::new());
         };
-        let revision = update.revision.clone();
-        let (scene, list, index) = match &revision {
+        let revision = update
+            .revision
+            .clone()
+            .or_else(|| published_revision.clone());
+        let (scene, list, _index) = match &revision {
             Some(rev) => (&rev.scene, &rev.list, &rev.index),
             None => (scene, list, index),
         };
+        let base_len = revision
+            .as_ref()
+            .map_or(list.len(), |revision| revision.base_len)
+            .min(list.len());
+        if *base_active_len != Some(base_len) {
+            base_active.clear();
+            *base_active_len = Some(base_len);
+        }
 
+        // Bound the edit work in one callable unit, including overlapping
+        // pieces and multiple levels. Camera entering work keeps the caller's
+        // larger budget: throttling it to the edit cap would make a combined
+        // transaction take dozens of frames.
         let mut remaining = budget;
+        let mut edit_remaining = MAX_EDIT_PLAN_CHUNK;
         let mut jobs = Vec::new();
         for level_index in 0..update.levels.len() {
             if remaining == 0 {
@@ -1308,10 +1476,33 @@ impl ClipmapStream {
             debug_assert!(!shifted, "pending level origin disagrees with clipmap");
             let planner_slot = &mut planners[level_index];
             match planner_slot {
-                Some(planner) => planner.reseat(domain)?,
-                None => *planner_slot = Some(CellPlanner::new(scene, domain)?),
+                Some(bound) => {
+                    let same_revision = match (&bound.revision, &revision) {
+                        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !same_revision {
+                        let rebind = bound.planner.rebind_scene(scene)?;
+                        bound.revision = revision.clone();
+                        stats.planner_rebinds += 1;
+                        stats.planner_tape_compiles += rebind.tape_compiles;
+                    }
+                    bound.planner.reseat(domain)?;
+                    stats.planner_reuses += 1;
+                }
+                None => {
+                    *planner_slot = Some(RevisionPlanner {
+                        revision: revision.clone(),
+                        planner: CellPlanner::new(scene, domain)?,
+                    });
+                    stats.planner_builds += 1;
+                }
             }
-            let planner = planner_slot.as_mut().expect("planner was just installed");
+            let planner = &mut planner_slot
+                .as_mut()
+                .expect("planner was just installed")
+                .planner;
 
             let size = level.brick_size();
             let level_origin = level.origin();
@@ -1328,7 +1519,8 @@ impl ClipmapStream {
                 .sort_unstable_by(by_priority);
 
             while remaining > 0 {
-                let from_edit = !update.levels[level_index].edit_boxes.is_empty();
+                let from_edit =
+                    !update.levels[level_index].edit_boxes.is_empty() && edit_remaining > 0;
                 let queued = if from_edit {
                     update.levels[level_index]
                         .edit_boxes
@@ -1340,7 +1532,12 @@ impl ClipmapStream {
                     };
                     queued
                 };
-                let Some((piece, rest)) = take_prefix(queued, remaining) else {
+                let limit = if from_edit {
+                    remaining.min(edit_remaining)
+                } else {
+                    remaining
+                };
+                let Some((piece, rest)) = take_prefix(queued, limit) else {
                     break;
                 };
                 if from_edit {
@@ -1350,6 +1547,9 @@ impl ClipmapStream {
                 }
                 let volume = piece.volume();
                 remaining = remaining.saturating_sub(volume);
+                if from_edit {
+                    edit_remaining = edit_remaining.saturating_sub(volume);
+                }
                 let occupied = planner.occupied_in_box(piece.min, piece.max)?;
 
                 let PendingLevel {
@@ -1392,8 +1592,7 @@ impl ClipmapStream {
 
                 for (cell, slot) in needed_cells.into_iter().zip(slots) {
                     next_cells[cell as usize] = slot;
-                    let active =
-                        active_edits_with(list, index, &domain, cell, ActivePolicy::Interval);
+                    let active = base_active_for(base_active, list, &domain, cell, base_len, stats);
                     let lipschitz = revision
                         .as_ref()
                         .map(|revision| revision.lipschitz)
@@ -1505,10 +1704,20 @@ impl ClipmapStream {
         let mut dirty = Vec::new();
         let mut leaving = Vec::new();
         let mut published_slots = BTreeSet::new();
+        let occupancy_blocks = blocks;
+        let mut dirty_cells: Vec<(u32, [u32; 3])> = Vec::new();
+        let mut dirty_cells_total = 0u64;
+        let mut upload_bytes = 0u64;
 
         for (index, pending) in next_levels.into_iter().enumerate() {
             let state = &mut self.levels[index];
             let moved = state.published_origin != pending.origin;
+            dirty_cells_total += pending.dirty_cells_total;
+            for cell in pending.dirty_cells {
+                if dirty_cells.len() < MAX_DIRTY_CELL_SAMPLE {
+                    dirty_cells.push((index as u32, cell));
+                }
+            }
             if let Some(next_cells) = pending.cells {
                 let count = next_cells
                     .iter()
@@ -1526,6 +1735,10 @@ impl ClipmapStream {
                     compute_block_bounds(&state.published_cells, &self.slot_bounds, grid, blocks);
                 state.bounds_seeded = true;
                 dirty.push(index as u32);
+                // Pointer grid plus the block occupancy summary.
+                upload_bytes += ((grid * grid * grid
+                    + occupancy_blocks * occupancy_blocks * occupancy_blocks)
+                    * 4) as u64;
                 leaving.extend(pending.leaving);
             } else if moved {
                 return Err(ClipmapError::InvalidConfig(
@@ -1560,6 +1773,9 @@ impl ClipmapStream {
             self.revision = Some(revision);
         }
         stats.dirty_levels = dirty;
+        stats.dirty_cells = dirty_cells;
+        stats.dirty_cells_total = dirty_cells_total;
+        stats.upload_bytes = upload_bytes;
         Ok(stats)
     }
 
@@ -1736,6 +1952,53 @@ fn proof_blocks(
     }
     let _ = grid;
     out
+}
+
+/// Active ids for one brick: a cached static-base prefix extended by the
+/// authored suffix.
+///
+/// The base fold cannot change when an authored edit moves, so only the suffix
+/// has to be evaluated. The cache key is the world brick and brick size, not
+/// the window cell, so it survives recenters.
+fn base_active_for(
+    cache: &mut HashMap<BaseActiveKey, BaseActiveEntry>,
+    list: &EditList,
+    domain: &crate::brickmap::BrickmapDomain,
+    cell: u32,
+    base_len: usize,
+    stats: &mut StreamStats,
+) -> Vec<u32> {
+    let brick_size = domain.brick_size();
+    let origin = domain.brick_origin(cell);
+    let key = (
+        brick_size.to_bits(),
+        [
+            (origin.x / brick_size).round() as i64,
+            (origin.y / brick_size).round() as i64,
+            (origin.z / brick_size).round() as i64,
+        ],
+    );
+    let brick = prune_domain(domain, cell);
+    let (mut active, acc) = match cache.get(&key) {
+        Some(entry) => {
+            stats.base_active_hits += 1;
+            (entry.0.clone(), entry.1)
+        }
+        None => {
+            stats.base_active_misses += 1;
+            if cache.len() >= MAX_BASE_ACTIVE_ENTRIES {
+                cache.clear();
+                stats.base_active_evictions += 1;
+            }
+            let entry = dominance_active_edits_prefix(list, domain, cell, base_len);
+            cache.insert(key, entry.clone());
+            entry
+        }
+    };
+    if base_len < list.len() {
+        extend_dominance(list, &brick, base_len, acc, &mut active);
+    }
+    active
 }
 
 fn compute_block_bounds(

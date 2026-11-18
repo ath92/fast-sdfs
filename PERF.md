@@ -335,6 +335,80 @@ Limitations / next steps:
   product representation (the 2 km world at 10× density, 9.7k ordered edits),
   where per-brick lists stay small.
 
+### 9. Continuous animation (Phase 9 baseline, review follow-up)
+
+The Milestone A workload now reports wall-time freshness at render completion,
+asserts actual camera progress, and separates serial completion-fenced mode from
+paced realtime playback. These captures are **baselines**, not acceptance: one
+run each, 90–300 measured frames, no warm-up separation, no three-run protocol.
+Every summary is under [`harness/perf/clipmap_animation_*.json`](harness/perf/),
+with one JSON object per frame in the matching
+`clipmap_animation_trace_*.jsonl` (schema version 2).
+
+**Apple M4 Pro (Metal), release, 512³ atlas, ring coverage, nine levels, default
+selective detail, 4096-brick budget, 2 ms requested planning deadline, 256 edit
+cells per planning call, 0.5 m focus step, 65 536-brick combine limit,
+deterministic replay unless marked realtime.** Frame time excludes the one-time
+plan/build. GPU bake time is a host wait, not a timestamp query. “Age” is wall
+time from emitting the desired sample to the render completion fence, so it
+includes preparation, queuing, baking, and render. An unpublished handle counts
+as missing, not as zero age.
+
+| Run | frame p50 | frame p95 | frame p99 | update p50 | age p50 | age p95 | publications | frame share | converged | level moves |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| static_control_1280x720 | 10.72 | 10.96 | 11.60 | 0.00 | 0.00 | 0.00 | 0 | 0.0% | yes | 0 |
+| camera_only_1280x720 | 18.07 | 26.80 | 33.80 | 4.06 | 0.00 | 0.00 | 55 | 18.3% | yes | 159 |
+| trailing_union_1280x720 | 20.77 | 35.24 | 36.19 | 10.04 | 91.92 | 166.86 | 108 | 36.0% | yes | 0 |
+| trailing_subtract_1280x720 | 20.92 | 33.55 | 34.72 | 10.25 | 77.75 | 143.12 | 118 | 39.3% | yes | 0 |
+| boundary_crossing_1280x720 | 21.74 | 33.02 | 39.76 | 8.62 | 158.63 | 205.13 | 61 | 20.3% | yes | 178 |
+| four_movers_1280x720 | 17.43 | 39.74 | 42.86 | 3.84 | 228.35 | 321.11 | 32 | 13.3% | yes | 0 |
+| movers_and_camera_1280x720 | 16.58 | 25.61 | 88.18 | 3.55 | 1055.08 | 1372.17 | 6 | 2.5% | yes | 18 |
+| movers_and_camera_realtime_1280x720 | 16.79 | 28.76 | 91.61 | 4.03 | 1108.00 | 1439.64 | 7 | 2.9% | yes | 21 |
+| fast_flight_1280x720 | 18.15 | 27.73 | 39.47 | 3.88 | 0.00 | 0.00 | 40 | 16.7% | **no** | 122 |
+| sixteen_movers_1280x720 | 16.58 | 24.77 | 87.75 | 3.58 | 813.00 | 1044.76 | 6 | 3.3% | yes | 0 |
+| overload_1280x720 | 16.00 | 21.37 | 84.51 | 2.98 | 1185.35 | 1556.55 | 1 | 1.1% | yes | 2 |
+| movers_then_cut_1280x720 | 14.27 | 15.09 | 19.02 | 3.24 | n/a | n/a | 0 | 0.0% | **no** | 0 |
+| static_control_1920x1080 | 19.75 | 19.80 | 19.85 | 0.00 | 0.00 | 0.00 | 0 | 0.0% | yes | 0 |
+| trailing_union_1920x1080 | 29.08 | 43.10 | 46.38 | 9.31 | 125.44 | 218.97 | 110 | 36.7% | yes | 0 |
+| four_movers_1920x1080 | 26.40 | 50.75 | 52.76 | 3.97 | 361.95 | 486.68 | 22 | 12.2% | yes | 0 |
+
+The controls reproduce the earlier result: rendering alone is 10.7 ms at 720p
+and 19.8 ms at 1080p. Bounded planning moves the edited-frame p50 down from the
+previous 35–50 ms to 16–21 ms, but it does so by spreading each transaction over
+several frames, so freshness regresses: one mover at 720p publishes on 36% of
+frames with 92 ms median age; four movers reach 228 ms p50 and 321 ms p95; sixteen
+movers and overload sit above 800 ms. The proposed 33 ms freshness gate is not
+met outside the camera-only control.
+
+The combined camera + mover workload is now a real combined workload rather than
+a camera-starved one: 18 level moves and 131 360 entering cells at 720p, 21
+moves in realtime, and `camera_converged` true after drain. The cost is severe:
+only six edit publications in 240 measured frames and 1.06 s median age. The
+scheduler gives both sides progress, but not both freshness, so the plan's
+combined tier still fails.
+
+`fast_flight` is the announced stress failure: 122 level moves but the camera
+cannot catch up within the drain cap at a 4096-brick budget and 0.5 m focus
+step, so the run exits non-zero after writing its capture. The non-trailing
+scenario still publishes nothing: a mover followed by a later subtraction is
+conservative, and the 67%-occupied atlas cannot reserve a replacement for every
+resident brick. Its capture records 120 rejected targets and no publication.
+
+Incremental preparation is visible in the same summaries. The single-mover run
+refitted the index on every revision except the first, built two planners,
+re-lowered an existing arena 208 times (208 tapes compiled), and served 24 288
+static-base active-list lookups from the world-brick cache against 1 327 scans.
+Publication still uploads whole level grids: 157.6 MiB over 108 publications
+(about 1.46 MiB each). Memory reporting now separates the 301.5 MiB startup
+allocation, the 17.0 MiB revision corpus, and a 1.12 MiB CPU corpus cache with
+~1 500 entries.
+
+Fine patches now retain a conservative field interval per baked slot and apply
+the same outside-seed dominance proof as the levels; a brute-force CPU test
+samples every retained fine cell and finds no changed cell left unbaked.
+Cells without a recorded interval, including aliases that were never resident,
+are rebound conservatively.
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |
@@ -445,6 +519,24 @@ cargo run -p sdf-gpu --example bench_720p --release
 # parity gates
 cargo test -p sdf-gpu --test brickmap
 bash ci/metal_verify.sh
+
+# Continuous animation baselines (Milestone A). The summary is the first
+# argument, the per-frame JSONL trace the second.
+SDF_ANIM_SCENARIO=trailing_union SDF_ANIM_FRAMES=300 SDF_ANIM_WIDTH=1280 \
+  SDF_ANIM_HEIGHT=720 \
+  cargo run --release -p sdf-gpu --example clipmap_animation -- \
+  harness/perf/clipmap_animation_trailing_union_1280x720.json \
+  harness/perf/clipmap_animation_trace_trailing_union_1280x720.jsonl
+SDF_ANIM_SCENARIO=four_movers SDF_ANIM_FRAMES=240 SDF_ANIM_WIDTH=1280 \
+  SDF_ANIM_HEIGHT=720 \
+  cargo run --release -p sdf-gpu --example clipmap_animation -- \
+  harness/perf/clipmap_animation_four_movers_1280x720.json \
+  harness/perf/clipmap_animation_trace_four_movers_1280x720.jsonl
+SDF_ANIM_SCENARIO=movers_and_camera SDF_ANIM_MODE=realtime SDF_ANIM_FRAMES=240 \
+  SDF_ANIM_WIDTH=1280 SDF_ANIM_HEIGHT=720 \
+  cargo run --release -p sdf-gpu --example clipmap_animation -- \
+  harness/perf/clipmap_animation_movers_and_camera_realtime_1280x720.json \
+  harness/perf/clipmap_animation_trace_movers_and_camera_realtime_1280x720.jsonl
 
 # Phase 8 workload (control, edits, and 10k-edit stress)
 SDF_EDIT_CONTROL=1 SDF_EDIT_FRAMES=240 SDF_EDIT_WIDTH=1280 SDF_EDIT_HEIGHT=720 \

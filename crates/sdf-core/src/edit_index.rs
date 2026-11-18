@@ -64,6 +64,21 @@ pub struct EditIndexStats {
     pub leaf_max: usize,
 }
 
+/// What one [`EditIndex::refit`] touched.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EditRefitStats {
+    /// Changed edits supplied by the caller.
+    pub edited: usize,
+    /// Number of leaves whose box was recomputed.
+    pub leaves: usize,
+    /// Number of tree nodes (leaves included) whose box was recomputed.
+    pub nodes: usize,
+    /// Sum of leaf-area growth, in world units squared. A refit keeps the
+    /// spatial partition, so repeated moves slowly loosen leaves; this is the
+    /// signal the caller uses to decide whether a rebuild is worthwhile.
+    pub growth: f64,
+}
+
 /// A binary AABB tree over the edits of one [`EditList`].
 ///
 /// The edit order is the list order: leaves cover contiguous ranges of the list
@@ -76,8 +91,14 @@ pub struct EditIndex {
     /// Edit ids in tree-leaf order. Leaves cover contiguous ranges of this
     /// array; a query sorts its hits, because the fold needs ascending ids.
     order: Vec<EditId>,
+    /// Node index of the leaf holding each edit id.
+    leaf_of: Vec<u32>,
+    /// Parent node index, or `u32::MAX` for the root.
+    parent: Vec<u32>,
     root: u32,
     stats: EditIndexStats,
+    refits_since_rebuild: u64,
+    refit_growth: f64,
 }
 
 impl EditIndex {
@@ -96,6 +117,18 @@ impl EditIndex {
         };
         let root = builder.node(&boxes, &mut order, 0, 1);
         let nodes = builder.nodes;
+        let mut parent = vec![u32::MAX; nodes.len()];
+        let mut leaf_of = vec![u32::MAX; boxes.len()];
+        for (index, node) in nodes.iter().enumerate() {
+            if node.is_leaf() {
+                for position in node.start as usize..node.end as usize {
+                    leaf_of[order[position] as usize] = index as u32;
+                }
+            } else {
+                parent[node.left as usize] = index as u32;
+                parent[node.right as usize] = index as u32;
+            }
+        }
         Self {
             stats: EditIndexStats {
                 nodes: nodes.len(),
@@ -103,9 +136,117 @@ impl EditIndex {
             },
             boxes,
             order,
+            leaf_of,
+            parent,
             root,
             nodes,
+            refits_since_rebuild: 0,
+            refit_growth: 0.0,
         }
+    }
+
+    /// Update the boxes of edits that moved, keeping the spatial partition.
+    ///
+    /// Leaves are not re-split: a changed edit stays in the leaf it belonged to,
+    /// the leaf's box grows to cover its members, and ancestors recompute their
+    /// union. Queries stay correct because every node's box is still a
+    /// conservative bound on its members. Query quality degrades as leaves
+    /// loosen, which [`Self::should_rebuild`] reports.
+    ///
+    /// `changed` holds edit-list positions (dense ids). Positions outside the
+    /// tree or duplicated are ignored. The list length must match the tree.
+    pub fn refit(&mut self, list: &EditList, changed: &[usize]) -> EditRefitStats {
+        if self.nodes.is_empty() || list.len() != self.boxes.len() {
+            return EditRefitStats::default();
+        }
+        let edits = list.edits();
+        let mut leaves: Vec<u32> = Vec::new();
+        let mut edited = 0;
+        for position in changed {
+            let position = *position;
+            if position >= self.boxes.len() {
+                continue;
+            }
+            let leaf = self.leaf_of[position];
+            if leaf == u32::MAX {
+                continue;
+            }
+            let fresh = edits[position].aabb;
+            if self.boxes[position] != fresh {
+                self.boxes[position] = fresh;
+                edited += 1;
+            }
+            leaves.push(leaf);
+        }
+        if leaves.is_empty() {
+            return EditRefitStats::default();
+        }
+        leaves.sort_unstable();
+        leaves.dedup();
+
+        // Every node index on a path from a dirty leaf to the root. Nodes are
+        // emitted parent-first, so descending order recomputes children before
+        // their parents.
+        let mut touched: Vec<u32> = Vec::new();
+        for leaf in &leaves {
+            let mut node = *leaf;
+            while node != u32::MAX {
+                touched.push(node);
+                node = self.parent[node as usize];
+            }
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        let mut growth = 0.0;
+        for index in touched.iter().rev() {
+            let node = self.nodes[*index as usize];
+            let fresh = if node.is_leaf() {
+                let mut aabb = Aabb::empty();
+                for position in node.start as usize..node.end as usize {
+                    aabb = aabb.union(&self.boxes[self.order[position] as usize]);
+                }
+                aabb
+            } else {
+                let left = self.nodes[node.left as usize].aabb;
+                let right = self.nodes[node.right as usize].aabb;
+                left.union(&right)
+            };
+            if node.is_leaf() && fresh != node.aabb {
+                growth += (fresh.surface_area() - node.aabb.surface_area()).max(0.0);
+            }
+            self.nodes[*index as usize].aabb = fresh;
+        }
+        self.refits_since_rebuild += 1;
+        self.refit_growth += growth;
+        EditRefitStats {
+            edited,
+            leaves: leaves.len(),
+            nodes: touched.len(),
+            growth,
+        }
+    }
+
+    /// True when accumulated refits have loosened the partition enough that a
+    /// rebuild is likely to pay for itself.
+    pub fn should_rebuild(&self) -> bool {
+        self.refits_since_rebuild > 512 || self.refit_growth > self.root_area()
+    }
+
+    /// Total surface area of the root box, the scale for [`Self::should_rebuild`].
+    fn root_area(&self) -> f64 {
+        if self.nodes.is_empty() {
+            0.0
+        } else {
+            self.nodes[self.root as usize].aabb.surface_area().max(1.0)
+        }
+    }
+
+    pub fn refits_since_rebuild(&self) -> u64 {
+        self.refits_since_rebuild
+    }
+
+    pub fn len(&self) -> usize {
+        self.boxes.len()
     }
 
     pub fn stats(&self) -> EditIndexStats {

@@ -11,7 +11,7 @@ use crate::primitive::Primitive;
 
 pub const MAX_DEPTH: usize = 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Node {
     Primitive(Primitive),
     Transform {

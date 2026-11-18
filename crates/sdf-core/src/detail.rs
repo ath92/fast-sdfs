@@ -12,13 +12,13 @@
 //! during field edits, so the renderer only uploads the touched map spans.
 
 use crate::atlas::SlotAllocator;
-use crate::bake::{ActivePolicy, active_edits_with};
+use crate::bake::{ActivePolicy, active_edits_with, field_bounds};
 use crate::brickmap::{BrickmapDomain, EMPTY_SLOT};
 use crate::dirty_region::project_dirty_regions;
 use crate::edit::EditList;
 use crate::edit_index::EditIndex;
 use crate::math::{Aabb, Vec3};
-use crate::revision::EditChange;
+use crate::revision::{EditChange, RevisionScope};
 use crate::scene::Node;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -202,7 +202,7 @@ impl DetailPatchState {
 }
 
 /// One fine brick that a revision needs baked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DetailBakeJob {
     /// Tile origin in fine cells, `world / 64`.
     pub tile: [i64; 3],
@@ -214,6 +214,9 @@ pub struct DetailBakeJob {
     pub active: Vec<u32>,
     /// Scene revision the active ids index.
     pub revision: u64,
+    /// Conservative field interval over the baked brick, used by the
+    /// outside-seed reuse proof on later revisions.
+    pub bounds: (f64, f64),
 }
 
 /// A contiguous span of changed map entries, ready for a buffer upload.
@@ -235,6 +238,8 @@ pub struct PendingDetail {
     pub allocations: Vec<u32>,
     /// Slots this transaction replaces and retires at commit.
     pub leaving: Vec<u32>,
+    /// Field intervals for the slots this transaction bakes.
+    pub bounds: Vec<(u32, (f64, f64))>,
 }
 
 /// Retained fine-patch layout plus its authoritative map state.
@@ -249,6 +254,12 @@ pub struct DetailRuntime {
     slots: usize,
     /// Startup bake work: (tile, cell, global slot) per distinct fine brick.
     initial: Vec<([i64; 3], u32, u32)>,
+    /// Conservative field interval per baked fine slot.
+    slot_bounds: HashMap<u32, (f64, f64)>,
+    /// Every lattice cell a patch covers, with one map entry that aliases it.
+    /// Used by the outside-seed proof to visit cells that no influence box
+    /// reaches.
+    cells: Vec<([i64; 3], usize)>,
 }
 
 impl DetailRuntime {
@@ -329,6 +340,24 @@ impl DetailRuntime {
                 initial.push((tile, cell, base[local as usize]));
             }
         }
+        let mut unique = BTreeMap::<[i64; 3], usize>::new();
+        for (patch_index, patch) in patches.iter().enumerate() {
+            let _ = patch_index;
+            for z in 0..patch.dims[2] as i64 {
+                for y in 0..patch.dims[1] as i64 {
+                    for x in 0..patch.dims[0] as i64 {
+                        let world = [
+                            patch.origin_cell[0] + x,
+                            patch.origin_cell[1] + y,
+                            patch.origin_cell[2] + z,
+                        ];
+                        if let Some(entry) = patch.entry(world) {
+                            unique.entry(world).or_insert(entry);
+                        }
+                    }
+                }
+            }
+        }
         Ok(Self {
             brick_size: plan.brick_size,
             tile_side,
@@ -337,6 +366,8 @@ impl DetailRuntime {
             map,
             slots: plan.slots,
             initial,
+            slot_bounds: HashMap::new(),
+            cells: unique.into_iter().collect(),
         })
     }
 
@@ -374,28 +405,65 @@ impl DetailRuntime {
         list: &EditList,
         index: &EditIndex,
         revision: u64,
+        lipschitz: f64,
     ) -> Result<Vec<DetailBakeJob>, String> {
         let mut jobs = Vec::with_capacity(self.initial.len());
         for &(tile, cell, slot) in &self.initial {
             let domain = self.tile_domain(tile)?;
             let active = active_edits_with(list, index, &domain, cell, ActivePolicy::Interval);
+            let bounds = field_bounds(list, &active, &domain.brick_aabb(cell), lipschitz);
             jobs.push(DetailBakeJob {
                 tile,
                 cell,
                 slot,
                 active,
                 revision,
+                bounds,
             });
         }
         Ok(jobs)
     }
 
+    /// Record the intervals of baked fine slots so later revisions can prove a
+    /// retained cell unchanged outside the edit's influence box.
+    pub fn record_bounds(&mut self, jobs: &[DetailBakeJob]) {
+        for job in jobs {
+            self.slot_bounds.insert(job.slot, job.bounds);
+        }
+    }
+
+    /// Baked fine slots and their retained intervals, for tests and diagnostics.
+    pub fn tracked_bounds(&self) -> usize {
+        self.slot_bounds.len()
+    }
+
+    /// Add one world cell to the per-tile dirty set.
+    fn mark_world(world: [i64; 3], cells: &mut BTreeMap<[i64; 3], BTreeSet<u32>>) {
+        let tile = [
+            world[0].div_euclid(i64::from(DETAIL_TILE_CELLS)),
+            world[1].div_euclid(i64::from(DETAIL_TILE_CELLS)),
+            world[2].div_euclid(i64::from(DETAIL_TILE_CELLS)),
+        ];
+        let local = [
+            world[0] - tile[0] * i64::from(DETAIL_TILE_CELLS),
+            world[1] - tile[1] * i64::from(DETAIL_TILE_CELLS),
+            world[2] - tile[2] * i64::from(DETAIL_TILE_CELLS),
+        ];
+        let cell = local[0] as u32
+            + DETAIL_TILE_CELLS * (local[1] as u32 + DETAIL_TILE_CELLS * local[2] as u32);
+        cells.entry(tile).or_default().insert(cell);
+    }
+
     /// Resolve which patch entries an edit revision changes, bake each changed
     /// world cell once, and stage every alias update.
     ///
-    /// `conservative` invalidates every patch cell; otherwise the changes' old
-    /// and new influence boxes are projected into each affected tile with the
-    /// same prune margin and closed faces the clipmap stream uses.
+    /// A conservative scope invalidates every patch cell. A local or batch
+    /// scope seeds from the changes' old/new influence boxes and then proves
+    /// every other resident fine cell unchanged with the same interval
+    /// dominance the clipmap levels use: a union operand farther than the
+    /// stored maximum cannot be the minimum, and a subtraction operand below
+    /// the stored minimum cannot be the maximum. Cells without a recorded
+    /// interval are conservatively rebound.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_changes(
         &self,
@@ -403,12 +471,22 @@ impl DetailRuntime {
         list: &EditList,
         index: &EditIndex,
         changes: &[EditChange],
-        conservative: bool,
+        scope: RevisionScope,
+        lipschitz: f64,
         revision: u64,
         allocator: &mut SlotAllocator,
     ) -> Result<PendingDetail, String> {
         let next_map = self.map.clone();
         let mut cells: BTreeMap<[i64; 3], BTreeSet<u32>> = BTreeMap::new();
+        if scope == RevisionScope::Unchanged {
+            return Ok(PendingDetail {
+                map: next_map,
+                ..Default::default()
+            });
+        }
+        let homogeneous_hard =
+            !changes.is_empty() && changes.iter().all(|change| change.op.blend() == 0.0);
+        let conservative = scope == RevisionScope::Conservative || !homogeneous_hard;
 
         if conservative {
             for patch in &self.patches {
@@ -479,6 +557,40 @@ impl DetailRuntime {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if !conservative {
+            let influences: Vec<Aabb> = changes
+                .iter()
+                .flat_map(|change| change.old_aabb.into_iter().chain(change.new_aabb))
+                .collect();
+            let subtract = changes
+                .first()
+                .is_some_and(|change| change.op.is_subtract());
+            for &(world, entry) in &self.cells {
+                let slot = next_map[entry];
+                let origin =
+                    Vec3::new(world[0] as f64, world[1] as f64, world[2] as f64) * self.brick_size;
+                let brick = Aabb::new(origin, origin + Vec3::splat(self.brick_size));
+                let distance = influences
+                    .iter()
+                    .map(|influence| brick.distance_to(influence))
+                    .fold(f64::INFINITY, f64::min);
+                let clean = if slot == EMPTY_SLOT {
+                    // A positive-distance hard operand cannot create or remove
+                    // a surface in a brick that had none.
+                    distance > 0.0
+                } else {
+                    match self.slot_bounds.get(&slot).copied() {
+                        Some((lo, _)) if subtract => distance > -lo,
+                        Some((_, hi)) => distance > hi,
+                        None => false,
+                    }
+                };
+                if !clean {
+                    Self::mark_world(world, &mut cells);
                 }
             }
         }
@@ -555,12 +667,15 @@ impl DetailRuntime {
             for (cell, slot) in occupied.iter().copied().zip(slots.iter().copied()) {
                 slot_for.insert(cell, slot);
                 let active = active_edits_with(list, index, &domain, cell, ActivePolicy::Interval);
+                let bounds = field_bounds(list, &active, &domain.brick_aabb(cell), lipschitz);
+                pending.bounds.push((slot, bounds));
                 pending.jobs.push(DetailBakeJob {
                     tile,
                     cell,
                     slot,
                     active,
                     revision,
+                    bounds,
                 });
             }
 
@@ -602,6 +717,12 @@ impl DetailRuntime {
 
     /// Apply a pending revision and return the map spans the GPU must upload.
     pub fn commit(&mut self, pending: PendingDetail) -> Vec<DetailDelta> {
+        for slot in &pending.leaving {
+            self.slot_bounds.remove(slot);
+        }
+        for (slot, bounds) in &pending.bounds {
+            self.slot_bounds.insert(*slot, *bounds);
+        }
         self.map = pending.map;
         pending.deltas
     }

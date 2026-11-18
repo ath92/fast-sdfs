@@ -9,6 +9,7 @@
 //!   the scene · R: reset the camera · Space: pause rendering
 //! - W/A/S/D: fly forward/left/back/right · Q/E: down/up · Shift: 4× speed
 //! - T: toggle edit mode · X: switch the brush between add and cut
+//! - N: start/stop the continuous-animation demo
 //! - M: toggle brickmap exact/lossy mode (no rebake)
 //! - P: toggle the performance panel · O: save a UI snapshot
 //! - B: rebuild · Z: undo edit · Esc: leave first person, or quit
@@ -17,6 +18,7 @@
 //! verification renders raw scene/G-buffer output with no UI, via `sdf-cli` /
 //! `sdf-gpu`'s harness, never this path.
 
+mod animation;
 mod camera;
 mod renderer;
 mod scenes;
@@ -27,10 +29,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use animation::AnimationDemo;
 use camera::OrbitCamera;
 use egui_wgpu::ScreenDescriptor;
 use renderer::{Backend, BuildRequest, OutputSize, Renderer};
 use scenes::{SceneEntry, SceneId};
+use sdf_core::animation_workload::AnimationScenario;
 use sdf_core::brickmap::BRICK_GRID;
 use sdf_core::revision::EditSession;
 use sdf_core::{BrickmapDomain, EditOp, Node, Preset, RenderSettings, Tape, Vec3};
@@ -222,6 +226,10 @@ impl ApplicationHandler for App {
                 }
                 KeyCode::KeyZ => {
                     state.undo_edit();
+                    return;
+                }
+                KeyCode::KeyN => {
+                    state.toggle_animation();
                     return;
                 }
                 _ => {}
@@ -442,6 +450,10 @@ struct State {
     stream_focus_step: f64,
     /// Entering-band cap for the streaming update.
     stream_max_edge: usize,
+    /// Largest recenter that may share a transaction with an edit. A short
+    /// animation needs edits and camera work in the same transaction, or they
+    /// alternate and both starve.
+    stream_combine_limit: usize,
     /// Last skipped-recenter count seen, for the "fast flight" status.
     last_stream_skipped: u64,
     /// Consecutive frames with no camera input, for the at-rest rebuild.
@@ -460,6 +472,13 @@ struct State {
     stream_working: bool,
     /// Last live-edit failure, kept for the HUD.
     edit_failed: Option<String>,
+    /// Continuous-animation demo, when one is running.
+    animation: Option<AnimationDemo>,
+    animation_frame_at: Instant,
+    /// Scenario the next demo starts (also the object-count source).
+    animation_scenario: AnimationScenario,
+    /// A requested scenario change waiting for the previous removals to drain.
+    animation_pending: Option<AnimationScenario>,
 
     live: bool,
     /// Performance panel visibility; hidden by default (P).
@@ -663,6 +682,11 @@ impl State {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|edge| *edge > 0)
             .unwrap_or(60_000);
+        let stream_combine_limit = std::env::var("SDF_STREAM_COMBINE")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|limit| *limit > 0)
+            .unwrap_or(65_536);
 
         let scripted = Self::edits_from_env();
         let scripted_frame = std::env::var("SDF_EDIT_AT")
@@ -732,6 +756,7 @@ impl State {
             focus_bias,
             stream_focus_step,
             stream_max_edge,
+            stream_combine_limit,
             last_stream_skipped: 0,
             still_frames: 0,
             autopilot,
@@ -742,6 +767,10 @@ impl State {
             needs_rebuild: true,
             stream_working: false,
             edit_failed: None,
+            animation: None,
+            animation_frame_at: Instant::now(),
+            animation_scenario: AnimationScenario::TrailingUnion,
+            animation_pending: None,
             live: true,
             show_perf: std::env::var("SDF_SHOW_PERF")
                 .ok()
@@ -1102,6 +1131,157 @@ impl State {
     }
 
     /// Route a command to the live stream when possible, otherwise to a rebuild.
+    /// Start/stop the continuous-animation demo (A).
+    fn toggle_animation(&mut self) {
+        if self.animation.is_some() {
+            self.stop_animation();
+            self.animation_pending = None;
+        } else {
+            self.start_animation(self.animation_scenario);
+        }
+    }
+
+    /// Install the scenario's movers and run it against the streaming clipmap.
+    fn start_animation(&mut self, scenario: AnimationScenario) {
+        if self.animation.is_some() {
+            return;
+        }
+        if self.backend != Backend::Clipmap {
+            self.backend = Backend::Clipmap;
+            self.needs_rebuild = true;
+        }
+        if !self.clipmap_streaming {
+            // The demo only makes sense on the incremental stream; a rebuild
+            // with streaming enabled is cheaper than forcing it in place.
+            self.clipmap_streaming = true;
+            self.needs_rebuild = true;
+        }
+        self.animation_scenario = scenario;
+        let demo = AnimationDemo::new(scenario, &mut self.session);
+        self.scene_dirty = true;
+        self.animation = Some(demo);
+        self.animation_frame_at = Instant::now();
+        self.live = true;
+        self.stream_working = true;
+        self.render_needed = true;
+        self.camera_dirty = true;
+        self.status = format!(
+            "animation · {} · {} mover(s) · 60 Hz desired",
+            scenario.name(),
+            scenario.mover_count()
+        );
+        self.egui_ctx.request_repaint();
+        self.window.request_redraw();
+    }
+
+    /// Stop is a desired state: drain the admitted pose before removing it.
+    fn stop_animation(&mut self) {
+        let Some(demo) = self.animation.as_mut() else {
+            return;
+        };
+        demo.request_stop();
+        self.stream_working = true;
+        self.render_needed = true;
+        self.status = "animation stopping · draining published removals".to_string();
+        self.egui_ctx.request_repaint();
+        self.window.request_redraw();
+    }
+
+    /// Queue a scenario change: removals publish first, then the new movers.
+    fn queue_animation_scenario(&mut self, scenario: AnimationScenario) {
+        self.animation_scenario = scenario;
+        if self.animation.is_some() {
+            self.stop_animation();
+            self.animation_pending = Some(scenario);
+        } else {
+            self.start_animation(scenario);
+        }
+    }
+
+    fn animation_row(&mut self, ui: &mut egui::Ui) {
+        let active = self.animation.is_some();
+        let mut toggle = false;
+        let mut chosen = None;
+        let mut play = false;
+        let mut step = false;
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            ui.label("Animate");
+            if ui
+                .button(if active { "Stop" } else { "Start" })
+                .on_hover_text("Start or stop the continuous-animation demo (N)")
+                .clicked()
+            {
+                toggle = true;
+            }
+            if let Some(demo) = self.animation.as_mut() {
+                if ui
+                    .button(if demo.playing { "Pause" } else { "Play" })
+                    .clicked()
+                {
+                    play = true;
+                }
+                if ui
+                    .button("Step")
+                    .on_hover_text("Advance one 60 Hz sample while paused")
+                    .clicked()
+                {
+                    step = true;
+                }
+                if ui.button("Reset").clicked() {
+                    reset = true;
+                }
+                ui.label("Speed");
+                ui.add(
+                    egui::DragValue::new(&mut demo.speed)
+                        .speed(0.01)
+                        .range(0.05..=8.0)
+                        .suffix("×"),
+                );
+                ui.checkbox(&mut demo.follow_camera, "Camera path")
+                    .on_hover_text("Drive the camera from the scenario route");
+                ui.checkbox(&mut demo.overlay, "Dirty bricks")
+                    .on_hover_text("Tint regenerated bricks in the viewport");
+                ui.label(format!("{} mover(s)", demo.objects()));
+                if let Some(scenario) = animation_scenario_choice(
+                    ui,
+                    demo.scenario,
+                    &[
+                        AnimationScenario::TrailingUnion,
+                        AnimationScenario::FourMovers,
+                        AnimationScenario::SixteenMovers,
+                    ],
+                ) {
+                    chosen = Some(scenario);
+                }
+            } else {
+                if let Some(scenario) =
+                    animation_scenario_choice(ui, self.animation_scenario, &AnimationScenario::ALL)
+                {
+                    chosen = Some(scenario);
+                }
+                ui.small("press N to start");
+            }
+        });
+        if toggle {
+            self.toggle_animation();
+        }
+        if let Some(scenario) = chosen {
+            self.queue_animation_scenario(scenario);
+        }
+        if let Some(demo) = self.animation.as_mut() {
+            if play {
+                demo.playing = !demo.playing;
+            }
+            if step {
+                demo.step_once();
+            }
+            if reset {
+                demo.reset();
+            }
+        }
+    }
+
     fn after_edit(&mut self) {
         self.scene_dirty = true;
         let live = !self.needs_rebuild
@@ -1182,6 +1362,9 @@ impl State {
     }
 
     fn rebuild_renderer(&mut self) {
+        if self.animation.is_some() {
+            self.scene_dirty = true;
+        }
         if !self.ensure_scene() {
             self.status = format!("{} · keeping the published renderer", self.status);
             return;
@@ -1225,7 +1408,17 @@ impl State {
             },
         ) {
             Ok(mut renderer) => {
+                let revision = self.session.freeze();
+                if let Err(error) = renderer.adopt_built_revision(revision) {
+                    self.status = format!("renderer revision adoption failed: {error}");
+                    self.needs_rebuild = true;
+                    return;
+                }
+                if let Some(demo) = self.animation.as_mut() {
+                    demo.observe_rebuilt();
+                }
                 renderer.set_stream_max_edge(self.stream_max_edge);
+                renderer.set_combine_edit_limit(self.stream_combine_limit);
                 renderer.set_focus_bias(self.focus_bias);
                 renderer.set_stream_focus_step(self.stream_focus_step);
                 self.last_stream_skipped = 0;
@@ -1563,6 +1756,7 @@ impl State {
                 );
             });
 
+            self.animation_row(ui);
             ui.label(&self.status);
         });
     }
@@ -1620,6 +1814,17 @@ impl State {
                 ) {
                     self.camera_dirty = true;
                     self.maybe_recenter_world();
+                }
+                if let Some(demo) = self.animation.as_ref() {
+                    if demo.overlay && !demo.last_dirty_cells.is_empty() {
+                        paint_dirty_bricks(
+                            ui.painter(),
+                            rect,
+                            &self.last_camera,
+                            &demo.last_dirty_cells,
+                            self.renderer.as_ref(),
+                        );
+                    }
                 }
                 if self.first_person && !self.mouse_look && response.drag_stopped() {
                     // Pointer lock is unavailable; keep the invisible pointer in
@@ -1800,6 +2005,41 @@ impl State {
                     } else {
                         ui.monospace(
                             "stream  off · rebuild with SDF_CLIPMAP_STREAM=1 to follow the camera",
+                        );
+                    }
+                }
+                if let Some(demo) = self.animation.as_ref() {
+                    ui.separator();
+                    ui.monospace(format!(
+                        "animate  {} · {} mover(s) · t {:.2}s · {}",
+                        demo.scenario.name(),
+                        demo.objects(),
+                        demo.time,
+                        if demo.playing { "playing" } else { "paused" }
+                    ));
+                    ui.monospace(format!(
+                        "geometry age {:.1} ms · publication {:.1}/s · {} publications · {} rebase(s)",
+                        demo.geometry_age_ms(),
+                        demo.publication_rate_hz(),
+                        demo.publications,
+                        demo.rebases
+                    ));
+                    let pending = self
+                        .renderer
+                        .as_ref()
+                        .and_then(|renderer| renderer.clipmap_stream_stats())
+                        .map(|(_, pending)| pending)
+                        .unwrap_or(0);
+                    ui.monospace(format!(
+                        "dirty bricks {} last · {} pending · {} in flight",
+                        demo.last_dirty_total,
+                        pending,
+                        demo.is_in_flight()
+                    ));
+                    if demo.queue_rejections > 0 {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(235, 160, 90),
+                            format!("animation queue rejected {} target(s)", demo.queue_rejections),
                         );
                     }
                 }
@@ -2015,6 +2255,62 @@ impl State {
             self.needs_rebuild = false;
             self.rebuild_renderer();
         }
+        // A queued scenario change waits for the previous removals to drain, so
+        // the new movers never share a conservative transaction with them.
+        if self.animation.is_none() {
+            if let Some(scenario) = self.animation_pending {
+                if !self.stream_working
+                    && self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|renderer| renderer.clipmap_edit_failed().is_none())
+                {
+                    self.animation_pending = None;
+                    self.start_animation(scenario);
+                }
+            }
+        }
+        let frame_at = Instant::now();
+        let animation_dt = frame_at
+            .duration_since(self.animation_frame_at)
+            .as_secs_f64();
+        self.animation_frame_at = frame_at;
+        if let Some(demo) = self.animation.as_mut() {
+            if demo.follow_camera && !demo.is_stopping() {
+                let camera = demo.camera();
+                if (self.camera.eye() - camera.eye).length() > 1e-6
+                    || (self.camera.target - camera.target).length() > 1e-6
+                {
+                    self.camera.look_from(camera.eye, camera.target);
+                    self.camera_dirty = true;
+                    self.still_frames = 0;
+                }
+            }
+            if let Some(revision) = demo.step(&mut self.session, animation_dt) {
+                let queued = self
+                    .renderer
+                    .as_mut()
+                    .is_some_and(|renderer| renderer.queue_revision(revision));
+                if queued {
+                    self.stream_working = true;
+                    self.render_needed = true;
+                } else {
+                    demo.on_queue_rejected();
+                    self.status = "animation queue unavailable · retrying target".to_string();
+                    self.stream_working = true;
+                    self.render_needed = true;
+                }
+            }
+        }
+        if self
+            .animation
+            .as_ref()
+            .is_some_and(AnimationDemo::is_stopped)
+        {
+            self.animation = None;
+            self.scene_dirty = true;
+            self.status = "animation stopped".to_string();
+        }
         if self.backend == Backend::Clipmap {
             let eye = self.camera.eye();
             let forward = (self.camera.target - eye).normalize_or_zero();
@@ -2032,14 +2328,26 @@ impl State {
                             self.render_needed = true;
                         }
                         if let Some(reason) = &step.failed {
-                            // The stream kept the published revision. Rebuild
-                            // from the composed scene so the session and the
-                            // renderer agree again; a failed rebuild keeps the
-                            // old publication up.
+                            // The stream kept the published revision. An
+                            // animation target is rebased on that publication so
+                            // the next admission diffs published-to-latest; a
+                            // static interactive edit falls back to a rebuild.
                             self.edit_failed = Some(reason.clone());
-                            self.status = format!("live edit failed: {reason} · resyncing");
-                            self.needs_rebuild = true;
                             self.stream_working = false;
+                            let restored = if let Some(demo) = self.animation.as_mut() {
+                                let published = renderer.clipmap_published_revision();
+                                demo.on_failure(&mut self.session, published.as_deref())
+                            } else {
+                                false
+                            };
+                            if restored {
+                                renderer.clear_clipmap_failure();
+                                self.status =
+                                    format!("animation target rejected: {reason} · rebased");
+                            } else {
+                                self.status = format!("live edit failed: {reason} · resyncing");
+                                self.needs_rebuild = true;
+                            }
                         } else if step.stream.skipped > self.last_stream_skipped {
                             self.status = format!(
                                 "fast flight: edge band over the {}k cap · slow down or press B to rebuild",
@@ -2065,6 +2373,11 @@ impl State {
                             if drift > 2.0 {
                                 self.needs_rebuild = true;
                                 self.status = "rebuilding at rest after fast flight…".to_string();
+                            }
+                        }
+                        if let Some(published) = &step.published {
+                            if let Some(demo) = self.animation.as_mut() {
+                                demo.observe_published(published);
                             }
                         }
                         self.last_stream_skipped = step.stream.skipped;
@@ -2216,6 +2529,96 @@ impl State {
 }
 
 /// Small high-contrast crosshair at the centre of the first-person view.
+/// Project a world point with the camera that produced the displayed frame.
+fn project_world(camera: &sdf_core::Camera, rect: egui::Rect, point: Vec3) -> Option<egui::Pos2> {
+    let forward = (camera.target - camera.eye).normalize_or_zero();
+    let right = forward.cross(camera.up).normalize_or_zero();
+    let up = right.cross(forward);
+    let relative = point - camera.eye;
+    let depth = relative.dot(forward);
+    if depth <= 0.05 {
+        return None;
+    }
+    let tan_half = (camera.fov_y * 0.5).tan();
+    let width = f64::from(rect.width());
+    let height = f64::from(rect.height()).max(1.0);
+    let aspect = width / height;
+    let x = relative.dot(right) / (depth * tan_half * aspect);
+    let y = relative.dot(up) / (depth * tan_half);
+    if !(-1.0..=1.0).contains(&x) || !(-1.0..=1.0).contains(&y) {
+        return None;
+    }
+    Some(egui::pos2(
+        rect.min.x + ((x + 1.0) * 0.5 * width) as f32,
+        rect.min.y + ((1.0 - y) * 0.5 * height) as f32,
+    ))
+}
+
+/// Tint the bricks regenerated by the last publication.
+fn paint_dirty_bricks(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    camera: &sdf_core::Camera,
+    cells: &[(u32, [u32; 3])],
+    renderer: Option<&Renderer>,
+) {
+    let Some(renderer) = renderer else {
+        return;
+    };
+    let mut frames: [Option<(Vec3, f64)>; 9] = [None; 9];
+    let color = egui::Color32::from_rgba_unmultiplied(90, 255, 130, 150);
+    for (level, cell) in cells.iter().take(1024) {
+        let index = *level as usize;
+        if index >= frames.len() {
+            continue;
+        }
+        let frame = *frames[index].get_or_insert_with(|| {
+            renderer
+                .clipmap_level_frame(index)
+                .unwrap_or((Vec3::ZERO, 0.0))
+        });
+        if frame.1 <= 0.0 {
+            continue;
+        }
+        let centre = frame.0
+            + Vec3::new(
+                (cell[0] as f64 + 0.5) * frame.1,
+                (cell[1] as f64 + 0.5) * frame.1,
+                (cell[2] as f64 + 0.5) * frame.1,
+            );
+        if let Some(point) = project_world(camera, rect, centre) {
+            painter.rect_filled(
+                egui::Rect::from_center_size(point, egui::vec2(3.0, 3.0)),
+                0.0,
+                color,
+            );
+        }
+    }
+}
+
+fn animation_scenario_choice(
+    ui: &mut egui::Ui,
+    current: AnimationScenario,
+    choices: &[AnimationScenario],
+) -> Option<AnimationScenario> {
+    let mut selected = current;
+    let mut changed = false;
+    egui::ComboBox::from_id_salt("animation-scenario")
+        .width(150.0)
+        .selected_text(current.name())
+        .show_ui(ui, |ui| {
+            for scenario in choices {
+                if ui
+                    .selectable_value(&mut selected, *scenario, scenario.name())
+                    .clicked()
+                {
+                    changed = true;
+                }
+            }
+        });
+    changed.then_some(selected)
+}
+
 fn paint_crosshair(painter: &egui::Painter, centre: egui::Pos2) {
     const ARM: f32 = 9.0;
     const GAP: f32 = 3.0;

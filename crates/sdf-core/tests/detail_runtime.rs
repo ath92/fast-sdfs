@@ -24,7 +24,15 @@ fn fixture(scene: &Node) -> Fixture {
     let bounds = scene.aabb();
     let plan = DetailPlan::plan(scene, &[bounds, bounds], BRICK, 8192).expect("plan");
     let mut allocator = SlotAllocator::new(CAPACITY);
-    let runtime = DetailRuntime::from_plan(&plan, &mut allocator).expect("runtime");
+    let mut runtime = DetailRuntime::from_plan(&plan, &mut allocator).expect("runtime");
+    // Seed the retained intervals the outside-seed proof uses, as the GPU
+    // startup bake does.
+    let list = EditList::from_node(scene).expect("list");
+    let index = EditIndex::build(&list);
+    let jobs = runtime
+        .startup_jobs(&list, &index, 0, scene.lipschitz())
+        .expect("startup jobs");
+    runtime.record_bounds(&jobs);
     Fixture { runtime, allocator }
 }
 
@@ -85,7 +93,7 @@ fn fine_slots_follow_the_clipmap_prefix_and_startup_jobs_are_distinct() {
     let list = EditList::from_node(&scene).expect("list");
     let index = EditIndex::build(&list);
     let jobs = runtime
-        .startup_jobs(&list, &index, 0)
+        .startup_jobs(&list, &index, 0, scene.lipschitz())
         .expect("startup jobs");
     assert_eq!(jobs.len(), plan.slots);
     let mut cells = std::collections::BTreeSet::new();
@@ -137,7 +145,8 @@ fn a_cut_updates_every_alias_with_one_baked_slot() {
             &revision.list,
             &revision.index,
             &revision.changes,
-            false,
+            revision.scope,
+            revision.lipschitz,
             revision.number,
             &mut fx.allocator,
         )
@@ -191,7 +200,8 @@ fn removing_the_whole_feature_empties_the_patch_entries() {
             &revision.list,
             &revision.index,
             &revision.changes,
-            false,
+            revision.scope,
+            revision.lipschitz,
             revision.number,
             &mut fx.allocator,
         )
@@ -240,7 +250,8 @@ fn undo_restores_the_previous_entries_and_cells_outside_stay_put() {
             &cut.list,
             &cut.index,
             &cut.changes,
-            false,
+            cut.scope,
+            cut.lipschitz,
             cut.number,
             &mut fx.allocator,
         )
@@ -257,7 +268,8 @@ fn undo_restores_the_previous_entries_and_cells_outside_stay_put() {
             &undone.list,
             &undone.index,
             &undone.changes,
-            false,
+            undone.scope,
+            undone.lipschitz,
             undone.number,
             &mut fx.allocator,
         )
@@ -294,6 +306,12 @@ fn conservative_invalidation_covers_every_patch_cell() {
         EditOp::Union,
         Node::translate(Vec3::new(-5.0, 0.6, -0.1), Node::sphere(0.2)),
     );
+    // A later subtraction keeps this revision out of the homogeneous batch
+    // tier, so the conservative detail path is what the test exercises.
+    session.add(
+        EditOp::Subtract,
+        Node::translate(Vec3::new(-6.0, 0.6, -0.1), Node::sphere(0.2)),
+    );
     session.freeze();
     session.replace(
         first,
@@ -309,7 +327,8 @@ fn conservative_invalidation_covers_every_patch_cell() {
             &revision.list,
             &revision.index,
             &revision.changes,
-            true,
+            sdf_core::RevisionScope::Conservative,
+            revision.lipschitz,
             revision.number,
             &mut fx.allocator,
         )
@@ -329,4 +348,143 @@ fn conservative_invalidation_covers_every_patch_cell() {
         .sum::<usize>();
     assert!(changed > 0);
     assert_eq!(pending.map.len(), before.len());
+}
+
+/// Brute-force check of the fine-patch outside-seed proof: every cell whose
+/// stored field changes must be planned, even when its centre is outside every
+/// changed influence box.
+#[test]
+fn fine_proof_never_misses_a_changed_cell_outside_the_seed() {
+    use sdf_core::Aabb;
+    use sdf_core::detail::DetailBakeJob;
+
+    let scene = Node::sphere(5.0);
+    let region = Aabb::from_center_half(Vec3::new(0.0, 5.0, 0.0), Vec3::splat(1.4));
+    let plan = DetailPlan::plan(&scene, &[region], BRICK, 8192).expect("plan");
+    let mut allocator = SlotAllocator::new(CAPACITY);
+    let mut runtime = DetailRuntime::from_plan(&plan, &mut allocator).expect("runtime");
+    let base_list = EditList::from_node(&scene).expect("base list");
+    let base_index = EditIndex::build(&base_list);
+    let jobs = runtime
+        .startup_jobs(&base_list, &base_index, 0, scene.lipschitz())
+        .expect("startup jobs");
+    runtime.record_bounds(&jobs);
+
+    let mut session = EditSession::new(scene.clone()).expect("session");
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(0.6, 5.0, 0.0), Node::sphere(0.35)),
+    );
+    let revision = session.freeze();
+    assert!(
+        revision.scope.is_local_like(),
+        "fixture must be a proven tier"
+    );
+    let pending = runtime
+        .plan_changes(
+            &revision.scene,
+            &revision.list,
+            &revision.index,
+            &revision.changes,
+            revision.scope,
+            revision.lipschitz,
+            revision.number,
+            &mut allocator,
+        )
+        .expect("plan detail");
+
+    // Cells the planner actually bakes, as world coordinates.
+    let dirty: std::collections::BTreeSet<[i64; 3]> = pending
+        .jobs
+        .iter()
+        .map(|job: &DetailBakeJob| {
+            [
+                job.tile[0] * i64::from(sdf_core::detail::DETAIL_TILE_CELLS)
+                    + i64::from(job.cell % sdf_core::detail::DETAIL_TILE_CELLS),
+                job.tile[1] * i64::from(sdf_core::detail::DETAIL_TILE_CELLS)
+                    + i64::from(
+                        (job.cell / sdf_core::detail::DETAIL_TILE_CELLS)
+                            % sdf_core::detail::DETAIL_TILE_CELLS,
+                    ),
+                job.tile[2] * i64::from(sdf_core::detail::DETAIL_TILE_CELLS)
+                    + i64::from(
+                        job.cell
+                            / (sdf_core::detail::DETAIL_TILE_CELLS
+                                * sdf_core::detail::DETAIL_TILE_CELLS),
+                    ),
+            ]
+        })
+        .collect();
+    let influences: Vec<Aabb> = revision
+        .changes
+        .iter()
+        .flat_map(|change| change.old_aabb.into_iter().chain(change.new_aabb))
+        .collect();
+    let mut missed = 0usize;
+    let mut outside_dirty = 0usize;
+    let mut checked = 0usize;
+    for patch in runtime.patch_layout() {
+        for z in 0..patch.dims[2] as i64 {
+            for y in 0..patch.dims[1] as i64 {
+                for x in 0..patch.dims[0] as i64 {
+                    let world = [
+                        patch.origin_cell[0] + x,
+                        patch.origin_cell[1] + y,
+                        patch.origin_cell[2] + z,
+                    ];
+                    let origin =
+                        Vec3::new(world[0] as f64, world[1] as f64, world[2] as f64) * BRICK;
+                    let centre = origin + Vec3::splat(BRICK * 0.5);
+                    let outside = influences
+                        .iter()
+                        .all(|influence| !influence.contains(centre));
+                    let is_dirty = dirty.contains(&world);
+                    if outside && is_dirty {
+                        outside_dirty += 1;
+                    }
+                    if is_dirty {
+                        continue;
+                    }
+                    checked += 1;
+                    let entry = patch.entry(world).expect("cell belongs to patch");
+                    let resident = runtime.map()[entry] != EMPTY_SLOT;
+                    // Sample corners and centre. A resident cell stores exact
+                    // distances, so every sample must be unchanged. An empty
+                    // cell only has to keep the same sign: a surface must not
+                    // appear unnoticed.
+                    for corner in 0..9 {
+                        let point = if corner == 8 {
+                            centre
+                        } else {
+                            origin
+                                + Vec3::new(
+                                    if corner & 1 == 0 { 0.0 } else { BRICK },
+                                    if corner & 2 == 0 { 0.0 } else { BRICK },
+                                    if corner & 4 == 0 { 0.0 } else { BRICK },
+                                )
+                        };
+                        let before = scene.eval(point);
+                        let after = revision.scene.eval(point);
+                        let wrong = if resident {
+                            (before - after).abs() > 1e-9
+                        } else {
+                            (before > 0.0) != (after > 0.0)
+                        };
+                        if wrong {
+                            missed += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(missed, 0, "{missed} changed cells were left clean");
+    println!(
+        "checked {checked} clean cells; {outside_dirty} dirty cells outside the influence box"
+    );
+    assert!(
+        outside_dirty > 0,
+        "fixture did not exercise outside-seed dirt"
+    );
 }

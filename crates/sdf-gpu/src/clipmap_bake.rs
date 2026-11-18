@@ -17,7 +17,7 @@
 //! A reference is `[edit id, op | k_index << 8]`. [`ClipmapBake::eval`] is a CPU
 //! interpreter over this layout, used as the oracle in tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sdf_core::bake::{ActivePolicy, active_edits_with};
 use sdf_core::clipmap::ClipmapPlan;
@@ -59,12 +59,33 @@ struct CachedTape {
 ///
 /// A brush appends one edit to a base with thousands; recompiling every tape on
 /// each revision costs milliseconds. The key is the node's structural content
-/// hash (not the edit-list fingerprint, which omits geometry).
+/// hash (not the edit-list fingerprint, which omits geometry). Only tapes in
+/// the latest requested corpus are retained; packed GPU corpora own their data.
 #[derive(Default)]
 pub struct CorpusCache {
     tapes: HashMap<(u64, u64), CachedTape>,
     /// Tapes compiled since the cache was created.
     pub compiles: u64,
+}
+
+impl CorpusCache {
+    pub fn len(&self) -> usize {
+        self.tapes.len()
+    }
+
+    /// Heap allocation estimate, including map and vector retained capacity.
+    /// Allocator metadata and alignment overhead are not included.
+    pub fn estimated_bytes(&self) -> usize {
+        self.tapes.capacity() * (std::mem::size_of::<((u64, u64), CachedTape)>() + 1)
+            + self
+                .tapes
+                .values()
+                .map(|tape| {
+                    tape.instrs.capacity() * std::mem::size_of::<u32>()
+                        + tape.consts.capacity() * std::mem::size_of::<f32>()
+                })
+                .sum::<usize>()
+    }
 }
 
 /// A job's reference range, relative to the reference arena the caller binds.
@@ -92,6 +113,15 @@ impl EditCorpus {
 
     /// [`Self::pack`] reusing tapes whose edit content did not change.
     pub fn pack_cached(list: &EditList, cache: &mut CorpusCache) -> Result<Self, String> {
+        let live: HashSet<_> = list
+            .edits()
+            .iter()
+            .map(|edit| edit.node.content_hash())
+            .collect();
+        cache.tapes.retain(|key, _| live.contains(key));
+        if cache.tapes.capacity() > live.len().saturating_mul(4).max(16) {
+            cache.tapes.shrink_to(live.len());
+        }
         let mut instrs: Vec<u32> = Vec::new();
         let mut consts: Vec<f32> = Vec::new();
         let mut info: Vec<GpuTapeInfo> = Vec::with_capacity(list.len());

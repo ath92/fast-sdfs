@@ -212,14 +212,14 @@ position.
 
 ### Hit normals
 
-`ClipmapRenderConfig::normals` picks the hit normal. `Field` (the default) is the
-analytic gradient of the R8 trilinear interpolant: the hit cell's four tangential
-corner pairs are differenced forward and blended, so the normal carries a
-forward-difference bias of roughly `h/(2R)` and an R8 quantisation floor near
-1°. `Atlas` bakes a per-corner normal at every field sample instead — central
-differences of the *unquantised* bake samples, second-order one-sided on the six
-brick faces — and the trace blends 8 of them at the hit, exactly like the field
-value.
+`ClipmapRenderConfig::normals` picks the hit normal. `Atlas` (the default) bakes
+a per-corner normal at every field sample — central differences of the
+*unquantised* bake samples, second-order one-sided on the six brick faces — and
+the trace blends 8 of them at the hit, exactly like the field value. `Field`
+(selected with `SDF_CLIPMAP_NORMALS=field`) is the analytic gradient of the R8
+trilinear interpolant: the hit cell's four tangential corner pairs are
+differenced forward and blended, so the normal carries a forward-difference bias
+of roughly `h/(2R)` and an R8 quantisation floor near 1°.
 
 Measured on the 2 km world against the tape-exact teacher, restricted to smooth
 non-grazing patches where a normal is well posed
@@ -241,10 +241,11 @@ does not.*
 
 ![Hit normals, cave pose](../artifacts/clipmap_normal_atlas.png)
 
-In the viewer, `SDF_CLIPMAP_NORMALS=atlas` selects the atlas and `P` prints which
-source is live. At 8× contrast the dome from the default hero pose shows the
-difference the eye is not meant to see: the field path's shading is a per-voxel
-checkerboard, the atlas is smooth.
+In the viewer, the baked atlas is the default; `SDF_CLIPMAP_NORMALS=field` selects
+the analytic gradient instead, and `P` prints which source is live. At 8×
+contrast the dome from the default hero pose shows the difference the eye is not
+meant to see: the field path's shading is a per-voxel checkerboard, the atlas is
+smooth.
 
 ![Viewer A/B at 8x contrast](../artifacts/clipmap_normal_atlas_app.png)
 
@@ -268,12 +269,15 @@ What the numbers say:
   swaps the gradient's mix chain for eight cached texel loads. The bake costs
   5–16% more (mean 10%) because the normals reuse the workgroup's samples, so
   there are no extra field evaluations — but the brick's 512 samples are read
-  six ways and encoded. Memory is the blocker: a 3D *storage*
-  texture needs a 4-byte format, so the atlas is `4 · 512³` = 512 MiB and the
-  footprint goes from ~298 MB to ~810 MB.
+  six ways and encoded. Memory is the tradeoff: a 3D *storage* texture needs a
+  4-byte format, so the atlas is `4 · 512³` = 512 MiB and the footprint goes from
+  ~298 MB to ~810 MB. That 810 MB is inside the 1.5 GB acceleration budget on the
+  24 GB reference, so the atlas is the default; `SDF_CLIPMAP_NORMALS=field`
+  restores the cheaper ~298 MB path, and is the fallback to use on backends
+  where 3D storage textures are unavailable (some WebGPU targets).
 
-The shippable shape is therefore not this one. Two options, both leaving the
-shader interface alone:
+The lower-memory shape is still worth taking for constrained targets. Two
+options, both leaving the shader interface alone:
 
 1. Write field and normal into a single `Rgba8Unorm` atlas (field in `R`, normal
    in `GB` in the `[0,1]` encoding above) and drop the 128 MiB R8 atlas and the

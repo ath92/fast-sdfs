@@ -13,6 +13,7 @@
 //! flattens the base once and appends the authored suffix, so a revision's
 //! leading edits (and GPU tapes) stay at the same ids.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::edit::{EditError, EditList, EditOp};
@@ -84,8 +85,125 @@ pub enum RevisionScope {
     /// One bounded hard change to the trailing edit; the seed is the old/new
     /// influence boxes plus an interval-dominance proof outside them.
     Local,
+    /// Several bounded hard changes inside one trailing run of the same
+    /// operator (all unions or all subtractions). The same interval proof
+    /// applies to the whole batch: an operand that is farther than the
+    /// published field cannot affect a min (union) or max (subtraction) fold.
+    Batch,
     /// Any resident brick may hold a different value.
     Conservative,
+}
+
+impl RevisionScope {
+    /// True when the stream can restrict invalidation to proven dirty bricks.
+    pub fn is_local_like(self) -> bool {
+        matches!(self, Self::Local | Self::Batch)
+    }
+
+    /// True when the revision carries several proven-local changes.
+    pub fn is_batch(self) -> bool {
+        self == Self::Batch
+    }
+}
+
+/// How a revision was prepared, for the performance counters.
+///
+/// Preparation is reported separately from planning and baking so a run can
+/// show whether a still-expensive frame is rewriting the edit index rather than
+/// rebaking bricks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RevisionPrep {
+    /// Composed edits, base plus authored suffix.
+    pub edits: usize,
+    /// Changed edits the cached index refitted in place.
+    pub index_refit_edits: usize,
+    /// True when the index was rebuilt rather than refitted.
+    pub index_rebuilt: bool,
+}
+
+/// Invalidation scope of a change set.
+///
+/// A single bounded hard change to the trailing edit is the only case the
+/// stream can prove local outside its influence boxes. Multiple changes, later
+/// operations, smooth blends, intersections, and operator replacements all fall
+/// back to conservative invalidation.
+pub fn scope_for(changes: &[EditChange]) -> RevisionScope {
+    match changes {
+        [] => RevisionScope::Unchanged,
+        [change] if change.is_local() => RevisionScope::Local,
+        _ => RevisionScope::Conservative,
+    }
+}
+
+/// Invalidation scope of a change set against the target list.
+///
+/// Besides the single trailing change, a *batch* of hard changes is local when
+/// every changed edit and every edit after the earliest changed position uses
+/// the same operator:
+///
+/// - all unions: the fold is `min(acc, u₁ … uₙ)`. If every changed operand is
+///   farther than the published field at a point, none of them can be the
+///   minimum, so the result is the unchanged operand's value.
+/// - all subtractions: the fold is `max(acc, −u₁ … −uₙ)`, symmetric.
+///
+/// Mixed operators, later operations of a different kind, smooth blends, and
+/// removals stay conservative. Multi-handle movement of appended union or
+/// subtraction movers is the case this tier exists for.
+pub fn scope_for_list(
+    changes: &[EditChange],
+    list: &EditList,
+    authored_len: usize,
+) -> RevisionScope {
+    match changes {
+        [] => RevisionScope::Unchanged,
+        [change] if change.is_local() => RevisionScope::Local,
+        _ if homogeneous_trailing_batch(changes, list, authored_len) => RevisionScope::Batch,
+        _ => RevisionScope::Conservative,
+    }
+}
+
+fn homogeneous_trailing_batch(
+    changes: &[EditChange],
+    list: &EditList,
+    authored_len: usize,
+) -> bool {
+    let Some(first) = changes.first() else {
+        return false;
+    };
+    let subtract = first.op.is_subtract();
+    let mut earliest = usize::MAX;
+    for change in changes {
+        if change.op.blend() != 0.0 {
+            return false;
+        }
+        if !matches!(change.op, EditOp::Union | EditOp::Subtract)
+            || change.op.is_subtract() != subtract
+        {
+            return false;
+        }
+        if change.old_op.is_some_and(|old| old != change.op) {
+            return false;
+        }
+        earliest = earliest.min(change.position);
+    }
+    if earliest == usize::MAX {
+        return false;
+    }
+    // Change positions are authored-suffix indices; the composed list starts
+    // with the flattened base.
+    let Some(suffix_start) = list.len().checked_sub(authored_len) else {
+        return false;
+    };
+    let Some(tail) = list.edits().get(suffix_start + earliest..) else {
+        return false;
+    };
+    // An empty tail is fine: the later edits were removed in the same
+    // homogeneous batch, so the published tail held only operands of this kind.
+    tail.iter().all(|edit| {
+        edit.op.blend() == 0.0
+            && matches!(edit.op, EditOp::Union | EditOp::Subtract)
+            && edit.op.is_subtract() == subtract
+    })
 }
 
 /// Snapshot of the composed scene at one revision.
@@ -101,24 +219,83 @@ pub struct SceneRevision {
     /// Changes since the previous revision, oldest first.
     pub changes: Vec<EditChange>,
     pub lipschitz: f64,
+    /// Stable handles of the authored suffix, in fold order.
+    ///
+    /// A revision built from a plain list has no authored suffix. Keeping the
+    /// handles here lets a canceled target be rebased on the published state
+    /// without guessing which handle an edit belonged to.
+    pub authored: Vec<EditHandle>,
+    pub prep: RevisionPrep,
 }
 
 impl SceneRevision {
+    /// Validate the immutable base and authored identities before adoption.
+    /// Snapshot fields are public, so callers must not trust only their lengths.
+    pub(crate) fn matches_base(&self, base: &EditList) -> bool {
+        let Some(suffix_len) = self.list.len().checked_sub(self.base_len) else {
+            return false;
+        };
+        self.base_len == base.len()
+            && self.authored.len() == suffix_len
+            && self.list.edits()[..self.base_len]
+                .iter()
+                .zip(base.edits())
+                .all(|(left, right)| left.op == right.op && left.node == right.node)
+            && valid_handles(self.authored.iter().copied())
+    }
+
     /// Build a revision from an already flattened list, as a static backend does.
     pub fn from_list(number: u64, list: EditList) -> Self {
-        let scene = list.to_node();
-        let index = EditIndex::build(&list);
         let base_len = list.len();
+        Self::build(number, list, base_len, Vec::new(), Vec::new())
+    }
+
+    /// Assemble a revision from a composed list and an explicit change set.
+    ///
+    /// This is the one place that derives scene, index, Lipschitz bound, and
+    /// scope together, so a driver that computes its own published-to-target
+    /// differences cannot disagree with [`EditSession::freeze`].
+    pub fn build(
+        number: u64,
+        list: EditList,
+        base_len: usize,
+        changes: Vec<EditChange>,
+        authored: Vec<EditHandle>,
+    ) -> Self {
+        let index = EditIndex::build(&list);
+        let prep = RevisionPrep {
+            edits: list.len(),
+            index_refit_edits: 0,
+            index_rebuilt: true,
+        };
+        Self::assemble(number, list, index, base_len, changes, authored, prep)
+    }
+
+    /// Assemble with a caller-provided index, used by the session's refit path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble(
+        number: u64,
+        list: EditList,
+        index: EditIndex,
+        base_len: usize,
+        changes: Vec<EditChange>,
+        authored: Vec<EditHandle>,
+        prep: RevisionPrep,
+    ) -> Self {
+        let scene = list.to_node();
         let lipschitz = scene.lipschitz();
+        let scope = scope_for_list(&changes, &list, authored.len());
         Self {
             number,
             scene,
             list,
             index,
             base_len,
-            scope: RevisionScope::Unchanged,
-            changes: Vec::new(),
+            scope,
+            changes,
             lipschitz,
+            authored,
+            prep,
         }
     }
 }
@@ -127,6 +304,13 @@ struct AuthoredEdit {
     handle: EditHandle,
     op: EditOp,
     node: Node,
+}
+
+fn valid_handles(handles: impl IntoIterator<Item = EditHandle>) -> bool {
+    let mut seen = BTreeSet::new();
+    handles
+        .into_iter()
+        .all(|handle| handle != 0 && handle != EditHandle::MAX && seen.insert(handle))
 }
 
 enum UndoAction {
@@ -152,21 +336,23 @@ pub struct EditSession {
     pending: Vec<EditChange>,
     next_handle: EditHandle,
     number: u64,
+    /// Highest target generation ever allocated or adopted. Restoring an older
+    /// baseline must never recycle a canceled target's cache identity.
+    generation: u64,
+    /// Index over the last frozen composed list. Replacements refit it in place;
+    /// structural changes rebuild it.
+    index: EditIndex,
+    /// Dense edit positions whose boxes changed since the last freeze.
+    dirty_positions: Vec<usize>,
+    /// An add, remove, or reinsert reorders the list, so refitting cannot work.
+    index_topology_dirty: bool,
 }
 
 impl EditSession {
     /// Start a session over `base`, flattening it once.
     pub fn new(base: Node) -> Result<Self, EditError> {
         let base_list = EditList::from_node(&base)?;
-        Ok(Self {
-            base,
-            base_list,
-            edits: Vec::new(),
-            history: Vec::new(),
-            pending: Vec::new(),
-            next_handle: 1,
-            number: 0,
-        })
+        Ok(Self::from_parts(base, base_list))
     }
 
     /// Start a session from an already flattened ordered base.
@@ -176,14 +362,22 @@ impl EditSession {
     /// cut nested under a union into an opaque subtree and widen every interval.
     pub fn from_edit_list(base_list: EditList) -> Self {
         let base = base_list.to_node();
+        Self::from_parts(base, base_list)
+    }
+
+    fn from_parts(base: Node, base_list: EditList) -> Self {
         Self {
             base,
+            index: EditIndex::build(&base_list),
             base_list,
             edits: Vec::new(),
             history: Vec::new(),
             pending: Vec::new(),
             next_handle: 1,
             number: 0,
+            generation: 0,
+            dirty_positions: Vec::new(),
+            index_topology_dirty: false,
         }
     }
 
@@ -210,8 +404,26 @@ impl EditSession {
         self.edits.iter().map(|edit| edit.handle)
     }
 
+    /// Authored suffix as owned copies, in fold order.
+    pub fn authored(&self) -> Vec<(EditHandle, EditOp, Node)> {
+        self.edits
+            .iter()
+            .map(|edit| (edit.handle, edit.op, edit.node.clone()))
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.edits.len()
+    }
+
+    /// Number of the last frozen revision.
+    pub fn number(&self) -> u64 {
+        self.number
+    }
+
+    /// User undo entries. Simulation replacements do not add entries.
+    pub fn history_len(&self) -> usize {
+        self.history.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -231,13 +443,96 @@ impl EditSession {
         self.edits.last().is_some_and(|edit| edit.handle == handle)
     }
 
+    /// Dense edit position of a handle in the composed list.
+    fn dense_position(&self, index: usize) -> usize {
+        self.base_list.len() + index
+    }
+
+    fn note_replace(&mut self, index: usize) {
+        let position = self.dense_position(index);
+        if !self.dirty_positions.contains(&position) {
+            self.dirty_positions.push(position);
+        }
+    }
+
+    /// Replace the authored suffix with `edits`, in fold order.
+    ///
+    /// This is the viewer's reset path: it restores the state saved before an
+    /// animation installed its movers. Undo history and pending changes are
+    /// discarded, and the index is rebuilt on the next freeze.
+    /// Returns false without changing the session for duplicate, zero, or
+    /// exhausted handles.
+    pub fn set_authored(
+        &mut self,
+        edits: impl IntoIterator<Item = (EditHandle, EditOp, Node)>,
+    ) -> bool {
+        let edits: Vec<_> = edits
+            .into_iter()
+            .map(|(handle, op, node)| AuthoredEdit { handle, op, node })
+            .collect();
+        if !valid_handles(edits.iter().map(|edit| edit.handle)) {
+            return false;
+        }
+        self.edits = edits;
+        self.history.clear();
+        self.pending.clear();
+        let highest = self.edits.iter().map(|edit| edit.handle).max().unwrap_or(0);
+        self.next_handle = self.next_handle.max(highest + 1);
+        self.dirty_positions.clear();
+        self.index_topology_dirty = true;
+        true
+    }
+
+    /// Rebuild the authored suffix from a published revision.
+    ///
+    /// Work that arrives while a revision is baking can be canceled back to the
+    /// published state. Restoring this way makes the next freeze compute a
+    /// published-to-latest difference instead of the difference between two
+    /// input events, which would silently drop a rejected target. Returns false
+    /// when the revision's base is not this session's base.
+    pub fn restore_from_revision(&mut self, revision: &SceneRevision) -> bool {
+        if !revision.matches_base(&self.base_list) {
+            return false;
+        }
+        self.edits = revision.list.edits()[revision.base_len..]
+            .iter()
+            .zip(&revision.authored)
+            .map(|(edit, handle)| AuthoredEdit {
+                handle: *handle,
+                op: edit.op,
+                node: edit.node.clone(),
+            })
+            .collect();
+        self.history.clear();
+        self.pending.clear();
+        self.number = revision.number;
+        self.generation = self.generation.max(revision.number);
+        self.next_handle = self
+            .edits
+            .iter()
+            .map(|edit| edit.handle)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .expect("validated handles")
+            .max(self.next_handle);
+        self.index = EditIndex::build(&revision.list);
+        self.dirty_positions.clear();
+        self.index_topology_dirty = false;
+        true
+    }
+
     /// Append an edit and return its stable handle.
     pub fn add(&mut self, op: EditOp, node: Node) -> EditHandle {
         let handle = self.next_handle;
-        self.next_handle += 1;
+        self.next_handle = self
+            .next_handle
+            .checked_add(1)
+            .expect("edit handles exhausted");
         let aabb = influence(op, &node);
         let position = self.edits.len();
         self.edits.push(AuthoredEdit { handle, op, node });
+        self.index_topology_dirty = true;
         self.history.push(UndoAction::Remove(handle));
         self.record(EditChange {
             kind: ChangeKind::Add,
@@ -259,6 +554,7 @@ impl EditSession {
             return false;
         };
         let edit = self.edits.remove(index);
+        self.index_topology_dirty = true;
         self.history.push(UndoAction::Reinsert {
             index,
             edit: AuthoredEdit {
@@ -283,19 +579,41 @@ impl EditSession {
     /// Replace an edit's operator and node in place, keeping its fold position.
     /// Moving an edit is a replace with a translated node.
     pub fn replace(&mut self, handle: EditHandle, op: EditOp, node: Node) -> bool {
+        self.replace_internal(handle, op, node, true)
+    }
+
+    /// Apply a simulation pose without adding to the user's undo history.
+    /// Identical poses return false and do not create a pending revision.
+    pub fn replace_transient(&mut self, handle: EditHandle, op: EditOp, node: Node) -> bool {
+        self.replace_internal(handle, op, node, false)
+    }
+
+    fn replace_internal(
+        &mut self,
+        handle: EditHandle,
+        op: EditOp,
+        node: Node,
+        record_undo: bool,
+    ) -> bool {
         let Some(index) = self.edits.iter().position(|edit| edit.handle == handle) else {
             return false;
         };
+        if self.edits[index].op == op && self.edits[index].node == node {
+            return false;
+        }
         let old_op = self.edits[index].op;
         let old_node = self.edits[index].node.clone();
         let old_aabb = influence(old_op, &old_node);
-        self.history.push(UndoAction::Restore {
-            handle,
-            op: old_op,
-            node: old_node,
-        });
+        if record_undo {
+            self.history.push(UndoAction::Restore {
+                handle,
+                op: old_op,
+                node: old_node,
+            });
+        }
         self.edits[index].op = op;
         self.edits[index].node = node.clone();
+        self.note_replace(index);
         self.record(EditChange {
             kind: ChangeKind::Replace,
             handle,
@@ -332,6 +650,7 @@ impl EditSession {
                 let op = edit.op;
                 let node = edit.node.clone();
                 self.edits.insert(index, edit);
+                self.index_topology_dirty = true;
                 self.record(EditChange {
                     kind: ChangeKind::Add,
                     handle,
@@ -350,6 +669,7 @@ impl EditSession {
                 let current = influence(self.edits[index].op, &self.edits[index].node);
                 self.edits[index].op = op;
                 self.edits[index].node = node.clone();
+                self.note_replace(index);
                 self.record(EditChange {
                     kind: ChangeKind::Replace,
                     handle,
@@ -370,6 +690,7 @@ impl EditSession {
             return false;
         };
         let edit = self.edits.remove(index);
+        self.index_topology_dirty = true;
         if record_undo {
             self.history.push(UndoAction::Reinsert {
                 index,
@@ -432,28 +753,45 @@ impl EditSession {
     ///
     /// The base list is cloned and the authored suffix appended in order, so
     /// base edit ids and their packed tapes stay stable across revisions.
+    /// Replacements refit the cached [`EditIndex`] in place; adds, removes, and
+    /// undo reordering rebuild it, because the spatial partition would no longer
+    /// cover the list.
     pub fn freeze(&mut self) -> RevisionRef {
         let list = self.composed_list();
-        let scene = list.to_node();
-        let index = EditIndex::build(&list);
-        let lipschitz = scene.lipschitz();
-        let changes = std::mem::take(&mut self.pending);
-        let scope = match changes.as_slice() {
-            [] => RevisionScope::Unchanged,
-            [change] if change.is_local() => RevisionScope::Local,
-            _ => RevisionScope::Conservative,
+        let mut prep = RevisionPrep {
+            edits: list.len(),
+            ..RevisionPrep::default()
         };
-        self.number += 1;
-        Arc::new(SceneRevision {
-            number: self.number,
-            scene,
+        if self.index_topology_dirty
+            || self.index.len() != list.len()
+            || self.index.should_rebuild()
+        {
+            self.index = EditIndex::build(&list);
+            self.dirty_positions.clear();
+            self.index_topology_dirty = false;
+            prep.index_rebuilt = true;
+        } else {
+            let positions = std::mem::take(&mut self.dirty_positions);
+            let refit = self.index.refit(&list, &positions);
+            prep.index_refit_edits = refit.edited;
+        }
+        let changes = std::mem::take(&mut self.pending);
+        let authored: Vec<EditHandle> = self.edits.iter().map(|edit| edit.handle).collect();
+        let index = self.index.clone();
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("revision generations exhausted");
+        self.number = self.generation;
+        Arc::new(SceneRevision::assemble(
+            self.number,
             list,
             index,
-            base_len: self.base_list.len(),
-            scope,
+            self.base_list.len(),
             changes,
-            lipschitz,
-        })
+            authored,
+            prep,
+        ))
     }
 
     /// Freeze only if a command is waiting; returns `None` otherwise.
@@ -561,15 +899,48 @@ mod tests {
     }
 
     #[test]
-    fn changing_an_earlier_edit_is_conservative() {
+    fn an_earlier_union_change_among_later_unions_is_a_batch() {
         let mut session = EditSession::new(sphere(Vec3::ZERO, 1.0)).expect("session");
         let first = session.add(EditOp::Union, sphere(Vec3::new(2.0, 0.0, 0.0), 0.4));
         session.add(EditOp::Union, sphere(Vec3::new(-2.0, 0.0, 0.0), 0.4));
         session.freeze();
         session.replace(first, EditOp::Union, sphere(Vec3::new(2.5, 0.0, 0.0), 0.4));
         let revision = session.freeze();
-        assert_eq!(revision.scope, RevisionScope::Conservative);
+        // The later edit is a union too, so the min fold's dominance proof
+        // covers the non-trailing change.
+        assert_eq!(revision.scope, RevisionScope::Batch);
         assert!(!revision.changes[0].last);
+    }
+
+    #[test]
+    fn an_earlier_union_change_before_a_subtraction_is_conservative() {
+        let mut session = EditSession::new(sphere(Vec3::ZERO, 1.0)).expect("session");
+        let first = session.add(EditOp::Union, sphere(Vec3::new(2.0, 0.0, 0.0), 0.4));
+        session.add(EditOp::Subtract, sphere(Vec3::new(-2.0, 0.0, 0.0), 0.4));
+        session.freeze();
+        session.replace(first, EditOp::Union, sphere(Vec3::new(2.5, 0.0, 0.0), 0.4));
+        let revision = session.freeze();
+        assert_eq!(revision.scope, RevisionScope::Conservative);
+    }
+
+    #[test]
+    fn a_homogeneous_batch_removal_is_local() {
+        let mut session = EditSession::new(sphere(Vec3::ZERO, 1.0)).expect("session");
+        let handles: Vec<_> = (0..4)
+            .map(|step| {
+                session.add(
+                    EditOp::Union,
+                    sphere(Vec3::new(step as f64 + 1.0, 0.0, 0.0), 0.3),
+                )
+            })
+            .collect();
+        session.freeze();
+        for handle in handles.iter().rev() {
+            assert!(session.remove(*handle));
+        }
+        let revision = session.freeze();
+        assert_eq!(revision.scope, RevisionScope::Batch);
+        assert_eq!(revision.changes.len(), 4);
     }
 
     #[test]

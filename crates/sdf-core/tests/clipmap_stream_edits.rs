@@ -392,3 +392,57 @@ fn an_undersized_atlas_refuses_the_edit_and_keeps_rendering() {
     stream.validate_published().expect("published view intact");
     assert_eq!(stream.pending_bricks(), 0);
 }
+
+#[test]
+fn a_batch_of_trailing_union_movers_stays_local_and_matches_a_fresh_plan() {
+    let scene = Node::intersection([
+        Node::sphere(12.0),
+        Node::plane(Vec3::new(0.0, 1.0, 0.0), 0.0),
+    ]);
+    let mut stream = stream_at(&scene, Vec3::ZERO, 2, 16.0);
+    let resident = stream.resident_total();
+    assert!(resident > 0);
+
+    let mut session = EditSession::new(scene.clone()).expect("session");
+    let mut handles = Vec::new();
+    for step in 0..4 {
+        let angle = step as f64 / 4.0 * std::f64::consts::TAU;
+        handles.push(session.add(
+            EditOp::Union,
+            Node::translate(
+                Vec3::new(angle.cos() * 2.0, 0.6, angle.sin() * 2.0),
+                Node::sphere(0.4),
+            ),
+        ));
+    }
+    let added = session.freeze();
+    assert_eq!(
+        added.scope,
+        RevisionScope::Batch,
+        "four trailing hard unions are one provable batch"
+    );
+    apply_revision(&mut stream, &added, 512);
+
+    for (step, handle) in handles.iter().enumerate() {
+        let angle = step as f64 / 4.0 * std::f64::consts::TAU + 0.15;
+        session.replace(
+            *handle,
+            EditOp::Union,
+            Node::translate(
+                Vec3::new(angle.cos() * 2.2, 0.6, angle.sin() * 2.2),
+                Node::sphere(0.4),
+            ),
+        );
+    }
+    let moved = session.freeze();
+    assert_eq!(moved.scope, RevisionScope::Batch);
+    let cells = apply_revision(&mut stream, &moved, 512);
+    assert!(!cells.is_empty(), "the batch dirtied no brick");
+    assert!(
+        cells.len() < resident,
+        "a four-handle batch scheduled {} of {resident} resident bricks; it fell back to the \
+         whole stack",
+        cells.len()
+    );
+    assert_matches_fresh(&stream, &moved.scene, 2, 16.0);
+}

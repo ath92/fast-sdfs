@@ -11,6 +11,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod animation_state;
+pub mod animation_workload;
 pub mod atlas;
 pub mod bake;
 pub mod bench;
@@ -64,7 +66,7 @@ pub use detail::{
     PendingDetail,
 };
 pub use edit::{Edit, EditError, EditId, EditList, EditOp};
-pub use edit_index::{EditIndex, EditIndexStats, EditNode};
+pub use edit_index::{EditIndex, EditIndexStats, EditNode, EditRefitStats};
 pub use error::{CompileError, SceneError, TapeError};
 pub use examples::{example_scenes, menger_mod};
 pub use gbuffer::GBuffer;
@@ -79,8 +81,8 @@ pub use render::{
     render_frame, trace_ray,
 };
 pub use revision::{
-    ChangeKind, EditChange, EditHandle, EditSession, RevisionRef, RevisionScope, SceneRevision,
-    influence,
+    ChangeKind, EditChange, EditHandle, EditSession, RevisionPrep, RevisionRef, RevisionScope,
+    SceneRevision, influence, scope_for,
 };
 pub use scene::Node;
 pub use tape::{Instr, Op, Tape, compile};
