@@ -20,6 +20,7 @@
 
 mod animation;
 mod camera;
+mod frame_trace;
 mod renderer;
 mod scenes;
 
@@ -32,6 +33,7 @@ use std::time::{Duration, Instant};
 use animation::AnimationDemo;
 use camera::OrbitCamera;
 use egui_wgpu::ScreenDescriptor;
+use frame_trace::{FrameTrace, RenderedImage, ViewerTrace};
 use renderer::{Backend, BuildRequest, OutputSize, Renderer};
 use scenes::{SceneEntry, SceneId};
 use sdf_core::animation_workload::AnimationScenario;
@@ -98,6 +100,7 @@ struct LastEdit {
 /// flies high.
 const WORLD_SURFACE_Y: f64 = 0.0;
 const HISTORY_LEN: usize = 120;
+const SPRAY_INTERVAL: Duration = Duration::from_millis(100);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
@@ -161,8 +164,11 @@ impl ApplicationHandler for App {
         if let WindowEvent::Focused(focused) = &event {
             if *focused {
                 state.has_been_focused = true;
-            } else if state.has_been_focused && state.mouse_look {
-                state.set_first_person(false);
+            } else {
+                state.next_spray = None;
+                if state.has_been_focused && state.mouse_look {
+                    state.set_first_person(false);
+                }
             }
         }
 
@@ -307,18 +313,19 @@ impl ApplicationHandler for App {
         };
         if let Some(limit) = state.exit_after_frames {
             if state.frame_index >= limit {
+                let avg = state.average_ms();
+                let timing = if state.pipelined {
+                    format!("avg render submit {avg:.2} ms")
+                } else {
+                    let fps = if avg > 0.0 { 1000.0 / avg } else { 0.0 };
+                    format!("avg {avg:.2} ms ({fps:.1} fps)")
+                };
                 println!(
-                    "viewer: {} · {} · {} frames in {:?} · avg {:.2} ms ({:.1} fps) · last {:.2} ms",
+                    "viewer: {} · {} · {} frames in {:?} · {timing} · last {:.2} ms",
                     state.scene_id.label(),
                     state.backend.short(),
                     state.frame_index,
                     state.started.elapsed(),
-                    state.average_ms(),
-                    if state.average_ms() > 0.0 {
-                        1000.0 / state.average_ms()
-                    } else {
-                        0.0
-                    },
                     state.last_ms,
                 );
                 if let Some((stream, pending)) = state
@@ -335,23 +342,33 @@ impl ApplicationHandler for App {
                 return;
             }
         }
-        // Live mode renders continuously so the HUD reports sustained frame time;
-        // otherwise repaint only when egui asks for it.
+        // Live mode renders continuously. In on-demand mode the brush also
+        // needs to wake up at its next placement, even with no mouse motion.
         event_loop.set_control_flow(if state.live {
             ControlFlow::Poll
+        } else if let Some(next) = state.next_spray {
+            ControlFlow::WaitUntil(next)
         } else {
             ControlFlow::Wait
         });
-        if state.live || state.egui_ctx.has_requested_repaint() {
+        if state.live
+            || state.egui_ctx.has_requested_repaint()
+            || state.next_spray.is_some_and(|next| Instant::now() >= next)
+        {
             state.window.request_redraw();
         }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // Never leave a first-person session with a locked or hidden cursor.
-        if let Some(state) = &self.state {
+        if let Some(state) = self.state.as_mut() {
             let _ = state.window.set_cursor_grab(CursorGrabMode::None);
             state.window.set_cursor_visible(true);
+            if let Some(trace) = state.trace.as_mut() {
+                if let Err(error) = trace.flush() {
+                    eprintln!("viewer trace flush failed: {error}");
+                }
+            }
         }
     }
 }
@@ -404,6 +421,8 @@ struct State {
     last_tool: EditTool,
     /// Radius of the sphere an edit places, in world units.
     brush: f64,
+    /// Next sphere placement during a primary-button stroke in the viewport.
+    next_spray: Option<Instant>,
     tape: Tape,
 
     camera: OrbitCamera,
@@ -442,18 +461,23 @@ struct State {
     clipmap_streaming: bool,
     /// Edge bricks a streaming frame may plan and bake.
     stream_budget: usize,
+    /// Soft CPU planning slice, in milliseconds.
+    stream_plan_budget_ms: f64,
     /// Metres per second for WASD flight; `None` scales with orbit distance.
     fly_speed: Option<f64>,
     /// Forward focus bias as a fraction of the world's level-0 extent.
     focus_bias: f64,
     /// Largest focus chase step for streaming, in metres.
     stream_focus_step: f64,
+    /// Lookahead for the experimental velocity-predicted stream focus.
+    camera_lead_ms: f64,
     /// Entering-band cap for the streaming update.
     stream_max_edge: usize,
     /// Largest recenter that may share a transaction with an edit. A short
     /// animation needs edits and camera work in the same transaction, or they
     /// alternate and both starve.
     stream_combine_limit: usize,
+    interleave_camera_edits: bool,
     /// Last skipped-recenter count seen, for the "fast flight" status.
     last_stream_skipped: u64,
     /// Consecutive frames with no camera input, for the at-rest rebuild.
@@ -475,6 +499,8 @@ struct State {
     /// Continuous-animation demo, when one is running.
     animation: Option<AnimationDemo>,
     animation_frame_at: Instant,
+    /// Shared namespace for authored and demo revisions sent to the renderer.
+    revision_generation: u64,
     /// Scenario the next demo starts (also the object-count source).
     animation_scenario: AnimationScenario,
     /// A requested scenario change waiting for the previous removals to drain.
@@ -486,6 +512,9 @@ struct State {
     camera_dirty: bool,
     render_needed: bool,
     frame_index: u64,
+    trace: Option<ViewerTrace>,
+    pipelined: bool,
+    pending_gpu_frame: Option<PendingGpuFrame>,
     status: String,
 
     last_ms: f64,
@@ -510,6 +539,12 @@ struct Capture {
     width: u32,
     height: u32,
     bytes_per_row: u32,
+}
+
+struct PendingGpuFrame {
+    submission: wgpu::SubmissionIndex,
+    trace_frame: Option<u64>,
+    timed_out: bool,
 }
 
 impl State {
@@ -648,6 +683,12 @@ impl State {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|budget| *budget > 0)
             .unwrap_or(8192);
+        let stream_plan_budget_ms = std::env::var("SDF_STREAM_PLAN_MS")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|budget| budget.is_finite())
+            .unwrap_or(2.0)
+            .clamp(0.0, 60_000.0);
         // The world is 2 km across; the old distance-scaled fly speed crossed
         // it at ~63 m/s, far faster than the edge bake can follow.
         let fly_speed = std::env::var("SDF_FLY_SPEED")
@@ -676,7 +717,13 @@ impl State {
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|step| *step > 0.0)
-            .unwrap_or(1.0);
+            .unwrap_or(1.0)
+            .max(0.05);
+        let camera_lead_ms = std::env::var("SDF_CAMERA_LEAD_MS")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|lead| lead.is_finite() && *lead > 0.0)
+            .unwrap_or(0.0);
         let stream_max_edge = std::env::var("SDF_STREAM_MAX_EDGE")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -702,6 +749,12 @@ impl State {
         } else {
             EditSession::new(scene.clone()).map_err(|error| format!("edit session: {error}"))?
         };
+        let trace = std::env::var_os("SDF_VIEWER_TRACE")
+            .map(|path| {
+                ViewerTrace::open(PathBuf::from(path).as_path())
+                    .map_err(|error| format!("open viewer trace: {error}"))
+            })
+            .transpose()?;
         let mut state = Self {
             window,
             surface,
@@ -727,6 +780,7 @@ impl State {
             undo_frame,
             tool: EditTool::Off,
             last_tool: EditTool::Union,
+            next_spray: None,
             brush: 0.5,
             tape,
             last_camera: camera.to_camera(),
@@ -752,11 +806,14 @@ impl State {
             world_domain: None,
             clipmap_streaming,
             stream_budget,
+            stream_plan_budget_ms,
             fly_speed,
             focus_bias,
             stream_focus_step,
+            camera_lead_ms,
             stream_max_edge,
             stream_combine_limit,
+            interleave_camera_edits: std::env::var("SDF_STREAM_INTERLEAVE").as_deref() == Ok("1"),
             last_stream_skipped: 0,
             still_frames: 0,
             autopilot,
@@ -769,6 +826,7 @@ impl State {
             edit_failed: None,
             animation: None,
             animation_frame_at: Instant::now(),
+            revision_generation: 0,
             animation_scenario: AnimationScenario::TrailingUnion,
             animation_pending: None,
             live: true,
@@ -778,6 +836,9 @@ impl State {
             camera_dirty: true,
             render_needed: true,
             frame_index: 0,
+            trace,
+            pipelined: std::env::var("SDF_VIEWER_PIPELINED").as_deref() == Ok("1"),
+            pending_gpu_frame: None,
             status: "building renderer…".to_string(),
             last_ms: 0.0,
             history: VecDeque::with_capacity(HISTORY_LEN),
@@ -790,6 +851,21 @@ impl State {
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|limit| *limit > 0),
         };
+        // Select the scenario before autostart: the demo captures the scenario
+        // name when it starts, so reading the environment afterwards would
+        // start the default trailing-union route instead of the requested one.
+        if let Ok(name) = std::env::var("SDF_ANIM_SCENARIO") {
+            match AnimationScenario::from_name(name.trim()) {
+                Some(scenario) => state.animation_scenario = scenario,
+                None => eprintln!(
+                    "SDF_ANIM_SCENARIO={name:?} matched no scenario; keeping {}",
+                    state.animation_scenario.name()
+                ),
+            }
+        }
+        if std::env::var("SDF_ANIM_AUTOSTART").as_deref() == Ok("1") {
+            state.start_animation(state.animation_scenario);
+        }
         state.set_title();
         if state.first_person {
             // `SDF_FIRST_PERSON=1` starts with the first-person presentation
@@ -909,12 +985,17 @@ impl State {
     /// Toggle edit mode off and back to the last add/cut tool.
     fn toggle_edit_tool(&mut self) {
         self.tool = self.tool.toggled(self.last_tool);
-        if self.tool != EditTool::Off {
+        if self.tool == EditTool::Off {
+            self.next_spray = None;
+        } else {
             self.last_tool = self.tool;
         }
         self.status = match self.tool {
             EditTool::Off => "edit mode: off".to_string(),
-            tool => format!("edit mode: {} · click a surface", tool.label()),
+            tool => format!(
+                "edit mode: {} · press to place, hold to spray",
+                tool.label()
+            ),
         };
         self.window.request_redraw();
     }
@@ -924,12 +1005,15 @@ impl State {
         let tool = self.last_tool.swapped();
         self.last_tool = tool;
         self.tool = tool;
-        self.status = format!("edit mode: {} · click a surface", tool.label());
+        self.status = format!(
+            "edit mode: {} · press to place, hold to spray",
+            tool.label()
+        );
         self.window.request_redraw();
     }
 
     fn load_scene(&mut self, id: SceneId) {
-        if id == self.scene_id {
+        if id == self.scene_id || self.animation.is_some() {
             return;
         }
         match scenes::build(id) {
@@ -1057,7 +1141,11 @@ impl State {
             return true;
         }
         let started = Instant::now();
-        let scene = self.session.scene();
+        let scene = self
+            .animation
+            .as_ref()
+            .map_or(&self.session, |demo| &demo.session)
+            .scene();
         match renderer::compile_tape(&scene, self.scene_id) {
             Ok(tape) => {
                 self.scene = scene;
@@ -1078,6 +1166,9 @@ impl State {
     /// A streaming clipmap publishes the new revision in place. Every other
     /// backend keeps the Phase 7 behavior and rebuilds.
     fn apply_edit(&mut self, subtract: bool, centre: Vec3, radius: f64) {
+        if !self.allow_authored_edit() {
+            return;
+        }
         let op = if subtract {
             EditOp::Subtract
         } else {
@@ -1096,7 +1187,7 @@ impl State {
     /// Undo the most recent edit command (which may be an add, cut, move, or a
     /// parameter change) by applying its inverse.
     fn undo_edit(&mut self) {
-        if self.session.undo() {
+        if self.allow_authored_edit() && self.session.undo() {
             self.last_edit = None;
             self.after_edit();
             self.window.request_redraw();
@@ -1105,6 +1196,9 @@ impl State {
 
     /// Reset the session to the loaded scene.
     fn clear_edits(&mut self) {
+        if !self.allow_authored_edit() {
+            return;
+        }
         let session = if self.scene_id == SceneId::LargeWorld {
             Ok(EditSession::from_edit_list(
                 scenes::large_world_edit_list().clone(),
@@ -1130,8 +1224,16 @@ impl State {
         }
     }
 
-    /// Route a command to the live stream when possible, otherwise to a rebuild.
-    /// Start/stop the continuous-animation demo (A).
+    fn allow_authored_edit(&mut self) -> bool {
+        if self.animation.is_some() {
+            self.status = "stop animation before editing the scene".to_string();
+            self.window.request_redraw();
+            return false;
+        }
+        true
+    }
+
+    /// Start/stop the continuous-animation demo (N).
     fn toggle_animation(&mut self) {
         if self.animation.is_some() {
             self.stop_animation();
@@ -1146,6 +1248,15 @@ impl State {
         if self.animation.is_some() {
             return;
         }
+        // The capsule fixture is authored against the generated seed-0 world's
+        // ground and hero pose; switch there instead of cutting empty space in
+        // an unrelated preset.
+        if scenario.is_capsule() && self.scene_id != SceneId::LargeWorld {
+            self.load_scene(SceneId::LargeWorld);
+            if self.scene_id != SceneId::LargeWorld {
+                return;
+            }
+        }
         if self.backend != Backend::Clipmap {
             self.backend = Backend::Clipmap;
             self.needs_rebuild = true;
@@ -1156,8 +1267,22 @@ impl State {
             self.clipmap_streaming = true;
             self.needs_rebuild = true;
         }
+        // A camera-only transaction is fine. An unpublished authored command
+        // requires a fresh baseline so a rejected first pose cannot drop it.
+        if let Some(renderer) = self.renderer.as_mut() {
+            if renderer
+                .clipmap_published_revision()
+                .as_ref()
+                .map(|revision| revision.number)
+                != Some(self.revision_generation)
+                || renderer.clipmap_edit_failed().is_some()
+            {
+                self.needs_rebuild = true;
+            }
+            renderer.set_edit_plan_chunk(self.stream_budget.min(4096));
+        }
         self.animation_scenario = scenario;
-        let demo = AnimationDemo::new(scenario, &mut self.session);
+        let demo = AnimationDemo::new(scenario, &self.session, self.revision_generation);
         self.scene_dirty = true;
         self.animation = Some(demo);
         self.animation_frame_at = Instant::now();
@@ -1166,9 +1291,9 @@ impl State {
         self.render_needed = true;
         self.camera_dirty = true;
         self.status = format!(
-            "animation · {} · {} mover(s) · 60 Hz desired",
+            "animation · {} · {} object(s) · 60 Hz desired",
             scenario.name(),
-            scenario.mover_count()
+            scenario.mover_count() + scenario.cutter_count()
         );
         self.egui_ctx.request_repaint();
         self.window.request_redraw();
@@ -1200,6 +1325,7 @@ impl State {
 
     fn animation_row(&mut self, ui: &mut egui::Ui) {
         let active = self.animation.is_some();
+        let choices = viewer_animation_choices(self.scene_id == SceneId::LargeWorld);
         let mut toggle = false;
         let mut chosen = None;
         let mut play = false;
@@ -1242,21 +1368,13 @@ impl State {
                     .on_hover_text("Drive the camera from the scenario route");
                 ui.checkbox(&mut demo.overlay, "Dirty bricks")
                     .on_hover_text("Tint regenerated bricks in the viewport");
-                ui.label(format!("{} mover(s)", demo.objects()));
-                if let Some(scenario) = animation_scenario_choice(
-                    ui,
-                    demo.scenario,
-                    &[
-                        AnimationScenario::TrailingUnion,
-                        AnimationScenario::FourMovers,
-                        AnimationScenario::SixteenMovers,
-                    ],
-                ) {
+                ui.label(format!("{} object(s)", demo.objects()));
+                if let Some(scenario) = animation_scenario_choice(ui, demo.scenario, &choices) {
                     chosen = Some(scenario);
                 }
             } else {
                 if let Some(scenario) =
-                    animation_scenario_choice(ui, self.animation_scenario, &AnimationScenario::ALL)
+                    animation_scenario_choice(ui, self.animation_scenario, &choices)
                 {
                     chosen = Some(scenario);
                 }
@@ -1282,6 +1400,14 @@ impl State {
         }
     }
 
+    fn freeze_authored_revision(&mut self) -> sdf_core::revision::RevisionRef {
+        let mut revision = self.session.freeze();
+        self.revision_generation += 1;
+        Arc::get_mut(&mut revision).expect("fresh revision").number = self.revision_generation;
+        revision
+    }
+
+    /// Route a command to the live stream when possible, otherwise to a rebuild.
     fn after_edit(&mut self) {
         self.scene_dirty = true;
         let live = !self.needs_rebuild
@@ -1290,7 +1416,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|renderer| renderer.supports_live_edits());
         if live {
-            let revision = self.session.freeze();
+            let revision = self.freeze_authored_revision();
             let queued = self
                 .renderer
                 .as_mut()
@@ -1388,7 +1514,11 @@ impl State {
         };
         // Pass the composed ordered list so a clipmap build never re-flattens
         // the scene (and so the flat large-world base keeps its edit ids).
-        let composed = self.session.composed_list();
+        let composed = self
+            .animation
+            .as_ref()
+            .map_or(&self.session, |demo| &demo.session)
+            .composed_list();
         match Renderer::create(
             &self.device,
             &self.queue,
@@ -1408,7 +1538,11 @@ impl State {
             },
         ) {
             Ok(mut renderer) => {
-                let revision = self.session.freeze();
+                let revision = match self.animation.as_mut() {
+                    Some(demo) => demo.rebuild_revision(),
+                    None => self.freeze_authored_revision(),
+                };
+                self.revision_generation = self.revision_generation.max(revision.number);
                 if let Err(error) = renderer.adopt_built_revision(revision) {
                     self.status = format!("renderer revision adoption failed: {error}");
                     self.needs_rebuild = true;
@@ -1419,8 +1553,14 @@ impl State {
                 }
                 renderer.set_stream_max_edge(self.stream_max_edge);
                 renderer.set_combine_edit_limit(self.stream_combine_limit);
+                renderer.set_interleave_camera_edits(self.interleave_camera_edits);
+                if self.animation.is_some() {
+                    renderer.set_edit_plan_chunk(self.stream_budget.min(4096));
+                }
                 renderer.set_focus_bias(self.focus_bias);
                 renderer.set_stream_focus_step(self.stream_focus_step);
+                renderer.set_stream_plan_budget_ms(self.stream_plan_budget_ms);
+                renderer.set_camera_prediction_lead_ms(self.camera_lead_ms);
                 self.last_stream_skipped = 0;
                 if let Some(old) = self.texture_id.take() {
                     self.retired_textures.push(old);
@@ -1486,9 +1626,8 @@ impl State {
         self.render_needed = true;
     }
 
-    /// Render one frame and block until the GPU is done, so the timing (and the
-    /// displayed image) correspond to work that actually finished.
-    fn render_scene(&mut self) {
+    /// Submit one scene render. The serial path also waits for GPU completion.
+    fn render_scene(&mut self, mut trace: Option<&mut FrameTrace>) {
         let Some(renderer) = self.renderer.as_ref() else {
             return;
         };
@@ -1509,11 +1648,48 @@ impl State {
         };
         let started = Instant::now();
         let camera = self.camera.to_camera();
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.render_start = Some(trace.at(started));
+        }
         let result = renderer.render(&camera, &settings, self.debug);
         if result.is_ok() {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.render_submitted = Some(trace.now());
+                trace.render_revision = renderer.clipmap_revision();
+                trace.render_cutter_sequence = self
+                    .animation
+                    .as_ref()
+                    .and_then(|demo| demo.published_cutter_sequence);
+            }
             self.last_camera = camera;
-            if let Err(e) = self.device.poll(wgpu::PollType::Wait) {
-                self.status = format!("GPU poll failed: {e:?}");
+            let mut image_valid = true;
+            if !self.pipelined {
+                match self.device.poll(wgpu::PollType::Wait) {
+                    Ok(_) => {
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.render_completed = Some(trace.now());
+                        }
+                    }
+                    Err(e) => {
+                        self.status = format!("GPU poll failed: {e:?}");
+                        image_valid = false;
+                    }
+                }
+            }
+            if let Some(trace) = trace {
+                if let Some(writer) = self.trace.as_mut() {
+                    writer.image =
+                        self.texture_id
+                            .filter(|_| image_valid)
+                            .map(|texture| RenderedImage {
+                                texture,
+                                render_frame: trace.frame,
+                                revision: trace.render_revision,
+                                cutter_sequence: trace.render_cutter_sequence,
+                                width: renderer.width(),
+                                height: renderer.height(),
+                            });
+                }
             }
         }
         self.record_frame(started.elapsed().as_secs_f64() * 1000.0);
@@ -1550,7 +1726,8 @@ impl State {
         egui::TopBottomPanel::top("controls").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Scene");
-                egui::ComboBox::from_id_salt("scene")
+                ui.add_enabled_ui(self.animation.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("scene")
                     .width(230.0)
                     .selected_text(self.scene_id.label())
                     .show_ui(ui, |ui| {
@@ -1564,6 +1741,7 @@ impl State {
                             }
                         }
                     });
+                }).response.on_disabled_hover_text("Stop animation before changing scenes");
 
                 if self.scene_id == SceneId::LargeWorld && self.backend == Backend::Brickmap {
                     ui.separator();
@@ -1604,7 +1782,8 @@ impl State {
                 }
 
                 ui.separator();
-                egui::ComboBox::from_id_salt("backend")
+                ui.add_enabled_ui(self.animation.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("backend")
                     .width(210.0)
                     .selected_text(self.backend.label())
                     .show_ui(ui, |ui| {
@@ -1618,6 +1797,7 @@ impl State {
                             }
                         }
                     });
+                }).response.on_disabled_hover_text("Stop animation before changing backends");
 
                 ui.separator();
                 if self.backend == Backend::Brickmap {
@@ -1694,15 +1874,15 @@ impl State {
                         .prefix("r ")
                         .suffix(" m"),
                 )
-                .on_hover_text("Radius of the sphere a click places");
+                .on_hover_text("Sphere radius. Press to place, hold to spray.");
                 if ui
-                    .button("Undo edit")
+                    .add_enabled(self.animation.is_none(), egui::Button::new("Undo edit"))
                     .on_hover_text("Remove the last edit (Z)")
                     .clicked()
                 {
                     self.undo_edit();
                 }
-                if !self.session.is_empty() && ui.button("Clear edits").clicked() {
+                if !self.session.is_empty() && ui.add_enabled(self.animation.is_none(), egui::Button::new("Clear edits")).clicked() {
                     self.clear_edits();
                 }
 
@@ -1768,6 +1948,7 @@ impl State {
                 let Some(id) = self.texture_id else {
                     // No image to steer yet; do not bank mouse motion for later.
                     self.raw_look = (0.0, 0.0);
+                    self.next_spray = None;
                     ui.centered_and_justified(|ui| {
                         ui.label(if self.renderer.is_none() {
                             "Building renderer…"
@@ -1803,14 +1984,15 @@ impl State {
 
                 let dt = ctx.input(|i| i.stable_dt as f64).clamp(1.0 / 240.0, 0.1);
                 let look_delta = std::mem::take(&mut self.raw_look);
+                let editing = self.tool != EditTool::Off && self.animation.is_none();
                 if camera::apply_input(
                     &mut self.camera,
-                    ctx,
                     &response,
                     dt,
                     self.fly_speed,
                     self.first_person,
                     look_delta,
+                    editing,
                 ) {
                     self.camera_dirty = true;
                     self.maybe_recenter_world();
@@ -1832,42 +2014,45 @@ impl State {
                     self.centre_pointer();
                 }
 
-                // Click to place an edit sphere at the surface under the cursor.
-                // In first person the hidden cursor is not a useful aim point,
-                // so the crosshair at the viewport centre is.
-                if self.tool != EditTool::Off && response.clicked() {
-                    let aim = if self.first_person {
-                        Some((width as usize / 2, height as usize / 2))
-                    } else {
-                        response.interact_pointer_pos().and_then(|pos| {
-                            let u = ((pos.x - rect.min.x) / rect.width()) as f64;
-                            let v = ((pos.y - rect.min.y) / rect.height()) as f64;
-                            ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then(|| {
-                                (
-                                    ((u * width as f64) as usize).min(width as usize - 1),
-                                    ((v * height as f64) as usize).min(height as usize - 1),
-                                )
-                            })
-                        })
-                    };
-                    if let Some((px, py)) = aim {
-                        if let Some(depth) = self.renderer.as_ref().and_then(|r| r.depth_at(px, py))
-                        {
-                            let camera = self.last_camera;
-                            let ray = camera.ray(
-                                (px as f64 + 0.5) / width as f64,
-                                (py as f64 + 0.5) / height as f64,
-                                width as f64 / height as f64,
-                            );
-                            let centre = ray.at(f64::from(depth));
-                            self.apply_edit(self.tool == EditTool::Difference, centre, self.brush);
-                            self.window.request_redraw();
-                        } else {
-                            self.status = "edit: the click ray missed".to_string();
-                        }
-                    }
+                if self.tool == EditTool::Off {
+                    self.next_spray = None;
+                    return;
+                }
+                if let Some(pos) = viewport_brush_position(
+                    &response,
+                    &mut self.next_spray,
+                    Instant::now(),
+                    editing,
+                    self.first_person,
+                ) {
+                    self.place_viewport_edit(rect, pos, width, height);
                 }
             });
+    }
+
+    fn place_viewport_edit(&mut self, rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) {
+        let (px, py) = if self.first_person {
+            (width as usize / 2, height as usize / 2)
+        } else {
+            let u = (pos.x - rect.min.x) / rect.width();
+            let v = (pos.y - rect.min.y) / rect.height();
+            (
+                ((u as f64 * width as f64) as usize).min(width as usize - 1),
+                ((v as f64 * height as f64) as usize).min(height as usize - 1),
+            )
+        };
+        if let Some(depth) = self.renderer.as_ref().and_then(|r| r.depth_at(px, py)) {
+            let ray = self.last_camera.ray(
+                (px as f64 + 0.5) / width as f64,
+                (py as f64 + 0.5) / height as f64,
+                width as f64 / height as f64,
+            );
+            let centre = ray.at(f64::from(depth));
+            self.apply_edit(self.tool == EditTool::Difference, centre, self.brush);
+            self.window.request_redraw();
+        } else {
+            self.status = "edit: the brush ray missed".to_string();
+        }
     }
 
     fn hud(&mut self, ctx: &egui::Context) {
@@ -1902,12 +2087,16 @@ impl State {
                     width,
                     height
                 ));
-                ui.monospace(format!("last  {:>8.2} ms", self.last_ms));
-                ui.monospace(format!(
-                    "avg   {:>8.2} ms  ({fps:>5.1} fps, n={})",
-                    avg,
-                    self.history.len()
-                ));
+                if self.pipelined {
+                    ui.monospace(format!("render submit {:.2} ms last · {avg:.2} ms avg", self.last_ms));
+                } else {
+                    ui.monospace(format!("last  {:>8.2} ms", self.last_ms));
+                    ui.monospace(format!(
+                        "avg   {:>8.2} ms  ({fps:>5.1} fps, n={})",
+                        avg,
+                        self.history.len()
+                    ));
+                }
                 ui.monospace(format!("build {:>8.2} ms", build_ms));
                 if let Some(last) = self.last_edit {
                     ui.monospace(format!(
@@ -2011,7 +2200,7 @@ impl State {
                 if let Some(demo) = self.animation.as_ref() {
                     ui.separator();
                     ui.monospace(format!(
-                        "animate  {} · {} mover(s) · t {:.2}s · {}",
+                        "animate  {} · {} object(s) · t {:.2}s · {}",
                         demo.scenario.name(),
                         demo.objects(),
                         demo.time,
@@ -2207,6 +2396,39 @@ impl State {
     }
 
     fn render_frame(&mut self) -> Result<(), wgpu::SurfaceError> {
+        let mut trace = self.trace.as_mut().map(ViewerTrace::begin);
+        let result = self.render_frame_inner(trace.as_mut());
+        if let (Some(writer), Some(trace)) = (self.trace.as_mut(), trace) {
+            if let Err(error) = writer.write(trace) {
+                eprintln!("viewer trace write failed: {error}");
+                self.trace = None;
+            }
+        }
+        result
+    }
+
+    fn render_frame_inner(
+        &mut self,
+        mut trace: Option<&mut FrameTrace>,
+    ) -> Result<(), wgpu::SurfaceError> {
+        let previous_image = self.trace.as_ref().and_then(|trace| trace.image);
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.surface_size = [self.config.width, self.config.height];
+            trace.stream_budget = self.stream_budget;
+            trace.stream_plan_budget_ms = self.stream_plan_budget_ms;
+            trace.stream_focus_step = self.stream_focus_step;
+            trace.camera_lead_ms = self.camera_lead_ms;
+            trace.pipelined = self.pipelined;
+        }
+        if self
+            .pending_gpu_frame
+            .as_ref()
+            .is_some_and(|pending| pending.timed_out)
+        {
+            // A timed-out wait gets retried before doing more update work.
+            self.wait_for_previous_frame(trace.as_deref_mut())?;
+        }
+
         // Live scripted edits: the same `apply_edit` path a viewport click uses,
         // but at a frame after the renderer has been built.
         if self.scripted_frame == Some(self.frame_index) {
@@ -2237,24 +2459,6 @@ impl State {
                 self.still_frames = 0;
             }
         }
-        if self.backend == Backend::Clipmap {
-            // Safety net: if the camera outruns the published stack, rebuild
-            // around it rather than rendering past the stack's draw distance.
-            let eye = self.camera.eye();
-            if let Some(renderer) = self.renderer.as_ref() {
-                if let (Some(focus), Some(reach)) =
-                    (renderer.clipmap_focus(), renderer.clipmap_draw_distance())
-                {
-                    if (eye - focus).length() > reach * 0.75 {
-                        self.needs_rebuild = true;
-                    }
-                }
-            }
-        }
-        if self.needs_rebuild {
-            self.needs_rebuild = false;
-            self.rebuild_renderer();
-        }
         // A queued scenario change waits for the previous removals to drain, so
         // the new movers never share a conservative transaction with them.
         if self.animation.is_none() {
@@ -2276,22 +2480,62 @@ impl State {
             .as_secs_f64();
         self.animation_frame_at = frame_at;
         if let Some(demo) = self.animation.as_mut() {
+            demo.advance(animation_dt);
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.scenario = demo.scenario.name();
+                trace.animation_clock = Some(trace.at(frame_at));
+                trace.animation_time = Some(demo.time);
+                trace.desired_sequence = Some(demo.desired_sequence());
+            }
             if demo.follow_camera && !demo.is_stopping() {
                 let camera = demo.camera();
-                if (self.camera.eye() - camera.eye).length() > 1e-6
-                    || (self.camera.target - camera.target).length() > 1e-6
-                {
-                    self.camera.look_from(camera.eye, camera.target);
+                if self.camera.apply_scripted_sample(camera) {
                     self.camera_dirty = true;
                     self.still_frames = 0;
                 }
             }
-            if let Some(revision) = demo.step(&mut self.session, animation_dt) {
+        }
+        if self.backend == Backend::Clipmap {
+            // Safety net: if the camera outruns the published stack, rebuild
+            // around it rather than rendering past the stack's draw distance.
+            let eye = self.camera.eye();
+            if let Some(renderer) = self.renderer.as_ref() {
+                if let (Some(focus), Some(reach)) =
+                    (renderer.clipmap_focus(), renderer.clipmap_draw_distance())
+                {
+                    if (eye - focus).length() > reach * 0.75 {
+                        self.needs_rebuild = true;
+                    }
+                }
+            }
+        }
+        if self.needs_rebuild {
+            self.needs_rebuild = false;
+            let rebuild_start = trace.as_ref().map(|trace| trace.now());
+            self.rebuild_renderer();
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.rebuild_us = rebuild_start.map(|start| trace.now() - start);
+            }
+        }
+        if let Some(demo) = self.animation.as_mut() {
+            let prepare_start = trace.as_ref().map(|trace| trace.now());
+            let prepared = demo.prepare();
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.prepare_us = prepare_start.map(|start| trace.now() - start);
+            }
+            if let Some(revision) = prepared {
+                let revision_number = revision.number;
+                self.revision_generation = self.revision_generation.max(revision.number);
                 let queued = self
                     .renderer
                     .as_mut()
                     .is_some_and(|renderer| renderer.queue_revision(revision));
                 if queued {
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.queued_us = Some(trace.now());
+                        trace.queued_revision = Some(revision_number);
+                        trace.queued_cutter_sequence = demo.prepared_cutter_sequence();
+                    }
                     self.stream_working = true;
                     self.render_needed = true;
                 } else {
@@ -2308,6 +2552,9 @@ impl State {
             .is_some_and(AnimationDemo::is_stopped)
         {
             self.animation = None;
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_edit_plan_chunk(sdf_core::clipmap_stream::MAX_EDIT_PLAN_CHUNK);
+            }
             self.scene_dirty = true;
             self.status = "animation stopped".to_string();
         }
@@ -2316,13 +2563,25 @@ impl State {
             let forward = (self.camera.target - eye).normalize_or_zero();
             let budget = self.stream_budget;
             if let Some(renderer) = self.renderer.as_mut() {
-                match renderer.clipmap_stream_step(
+                let stream_start = trace.as_ref().map(|trace| trace.now());
+                let result = renderer.clipmap_stream_step(
                     &self.scene,
                     eye,
                     forward,
                     self.camera.fov_y,
                     budget,
-                ) {
+                );
+                if let (Some(trace), Some(result)) = (trace.as_deref_mut(), result.as_ref()) {
+                    trace.stream_start = stream_start;
+                    trace.stream_end = Some(trace.now());
+                    trace.stream = result.as_ref().ok().map(Into::into);
+                    trace.stream_error = result.is_err();
+                    trace.requested_focus_offset = result
+                        .as_ref()
+                        .ok()
+                        .map(|step| (step.requested_focus - eye).length());
+                }
+                match result {
                     Some(Ok(step)) => {
                         if step.planned > 0 || step.detail_baked > 0 || step.published.is_some() {
                             self.render_needed = true;
@@ -2336,7 +2595,7 @@ impl State {
                             self.stream_working = false;
                             let restored = if let Some(demo) = self.animation.as_mut() {
                                 let published = renderer.clipmap_published_revision();
-                                demo.on_failure(&mut self.session, published.as_deref())
+                                demo.on_failure(published.as_deref())
                             } else {
                                 false
                             };
@@ -2414,8 +2673,12 @@ impl State {
                 }
             }
         }
+        // The update can run while the previous image is in flight. Its GPU
+        // writes use the same queue and follow that image's trace and blit.
+        // Finish the previous frame before submitting another scene trace.
+        self.wait_for_previous_frame(trace.as_deref_mut())?;
         if self.live || self.render_needed || self.camera_dirty || self.stream_working {
-            self.render_scene();
+            self.render_scene(trace.as_deref_mut());
             self.render_needed = false;
             self.camera_dirty = false;
             if !self.live {
@@ -2470,7 +2733,36 @@ impl State {
             None
         };
 
-        let frame = self.surface.get_current_texture()?;
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.acquire_start = Some(trace.now());
+        }
+        let frame = self.surface.get_current_texture();
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.acquire_end = Some(trace.now());
+            trace.surface_status = match &frame {
+                Ok(_) => "ok",
+                Err(wgpu::SurfaceError::Timeout) => "timeout",
+                Err(wgpu::SurfaceError::Outdated) => "outdated",
+                Err(wgpu::SurfaceError::Lost) => "lost",
+                Err(wgpu::SurfaceError::OutOfMemory) => "out_of_memory",
+                Err(wgpu::SurfaceError::Other) => "other",
+            };
+        }
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(error) => {
+                if self.pipelined {
+                    // A trace may already be queued. Preserve the one-frame
+                    // limit even when there is no compositor submission.
+                    self.pending_gpu_frame = Some(PendingGpuFrame {
+                        submission: self.queue.submit([]),
+                        trace_frame: trace.as_ref().map(|trace| trace.frame),
+                        timed_out: false,
+                    });
+                }
+                return Err(error);
+            }
+        };
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -2504,12 +2796,39 @@ impl State {
         }
 
         self.window.pre_present_notify();
-        self.queue.submit(
+        let submission = self.queue.submit(
             user_cmds
                 .into_iter()
                 .chain(std::iter::once(encoder.finish())),
         );
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.compositor_submitted = Some(trace.now());
+        }
+        if self.pipelined {
+            self.pending_gpu_frame = Some(PendingGpuFrame {
+                submission,
+                trace_frame: trace.as_ref().map(|trace| trace.frame),
+                timed_out: false,
+            });
+        }
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.present_call = Some(trace.now());
+        }
         frame.present();
+        if let Some(trace) = trace {
+            trace.present_submitted = Some(trace.now());
+            // Egui composed the old texture if it built its viewport before a
+            // rebuild during this redraw. Attribute the submitted image by
+            // texture id, or leave it empty when this frame only painted UI.
+            let current = self.trace.as_ref().and_then(|trace| trace.image);
+            let retired = previous_image.filter(|image| Some(image.texture) != self.texture_id);
+            trace.present_image = current.into_iter().chain(retired).find(|image| {
+                clipped.iter().any(|primitive| {
+                    matches!(&primitive.primitive, egui::epaint::Primitive::Mesh(mesh)
+                        if mesh.texture_id == image.texture)
+                })
+            });
+        }
 
         // The previous renderer's texture was retired after this frame's egui
         // pass referenced it, so it is safe to drop now.
@@ -2525,6 +2844,83 @@ impl State {
         }
         self.frame_index = self.frame_index.saturating_add(1);
         Ok(())
+    }
+
+    fn wait_for_previous_frame(
+        &mut self,
+        trace: Option<&mut FrameTrace>,
+    ) -> Result<(), wgpu::SurfaceError> {
+        let Some(mut pending) = self.pending_gpu_frame.take() else {
+            return Ok(());
+        };
+        let start = trace.as_ref().map(|trace| trace.now());
+        let result = self.device.poll(wgpu::PollType::WaitForSubmissionIndex(
+            pending.submission.clone(),
+        ));
+        if let Some(trace) = trace {
+            let observed = trace.now();
+            trace.prior_wait_us = start.map(|start| observed - start);
+            trace.prior_gpu_frame = pending.trace_frame;
+            trace.prior_gpu_completion_observed = result.is_ok().then_some(observed);
+        }
+        if let Err(error) = result {
+            self.status = format!("previous GPU frame wait failed: {error}");
+            pending.timed_out = true;
+            self.pending_gpu_frame = Some(pending);
+            return Err(wgpu::SurfaceError::Timeout);
+        }
+        Ok(())
+    }
+}
+
+fn viewport_brush_position(
+    response: &egui::Response,
+    next_spray: &mut Option<Instant>,
+    now: Instant,
+    can_repeat: bool,
+    first_person: bool,
+) -> Option<egui::Pos2> {
+    let rect = response.rect;
+    let primary = egui::PointerButton::Primary;
+    let (press, held, cursor) = response.ctx.input(|input| {
+        // The adapter can report an unfocused initial state before delivering
+        // a focus event. A real focus loss still cancels the stroke.
+        if input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::WindowFocused(false)))
+        {
+            return (None, false, None);
+        }
+        let press = input.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            } => Some((*pos, modifiers.shift)),
+            _ => None,
+        });
+        let held = input.pointer.primary_down() && !input.modifiers.shift;
+        (press, held, input.pointer.hover_pos())
+    });
+
+    // A short press and release can arrive in the same egui frame.
+    // In that case clicked_by still identifies the press owner.
+    if let Some((pos, false)) = press.filter(|(pos, _)| {
+        rect.contains(*pos)
+            && (response.is_pointer_button_down_on() || response.clicked_by(primary))
+    }) {
+        *next_spray = (held && can_repeat).then_some(now + SPRAY_INTERVAL);
+        Some(pos)
+    } else if !held || !can_repeat {
+        *next_spray = None;
+        None
+    } else if next_spray.is_some_and(|next| now >= next) {
+        *next_spray = Some(now + SPRAY_INTERVAL);
+        cursor.filter(|pos| first_person || (rect.contains(*pos) && response.contains_pointer()))
+    } else {
+        None
     }
 }
 
@@ -2594,6 +2990,14 @@ fn paint_dirty_bricks(
             );
         }
     }
+}
+
+fn viewer_animation_choices(on_generated_world: bool) -> Vec<AnimationScenario> {
+    AnimationScenario::ALL
+        .iter()
+        .copied()
+        .filter(|scenario| on_generated_world || !scenario.is_capsule())
+        .collect()
 }
 
 fn animation_scenario_choice(
@@ -2776,6 +3180,70 @@ mod tests {
 
 #[cfg(test)]
 mod edit_tool_tests {
+    use super::{SPRAY_INTERVAL, viewport_brush_position};
+    use std::time::Instant;
+
+    #[test]
+    fn viewport_brush_handles_a_trackpad_tap_and_a_held_press() {
+        let ctx = egui::Context::default();
+        let pos = egui::pos2(200.0, 150.0);
+        let start = Instant::now();
+        let mut next_spray = None;
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut frame = |events, now| {
+            let input = egui::RawInput {
+                // The native adapter starts here until it receives a focus event.
+                focused: false,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut placement = None;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    placement =
+                        viewport_brush_position(&response, &mut next_spray, now, true, false);
+                });
+            });
+            placement
+        };
+
+        assert_eq!(frame(vec![egui::Event::PointerMoved(pos)], start), None);
+        assert_eq!(frame(vec![button(true), button(false)], start), Some(pos));
+        assert_eq!(frame(vec![], start + SPRAY_INTERVAL), None);
+
+        let press_time = start + SPRAY_INTERVAL * 2;
+        assert_eq!(frame(vec![button(true)], press_time), Some(pos));
+        assert_eq!(frame(vec![], press_time + SPRAY_INTERVAL / 2), None);
+        assert_eq!(frame(vec![], press_time + SPRAY_INTERVAL), Some(pos));
+        assert_eq!(
+            frame(vec![button(false)], press_time + SPRAY_INTERVAL * 2),
+            None
+        );
+        assert_eq!(frame(vec![], press_time + SPRAY_INTERVAL * 3), None);
+
+        let press_time = press_time + SPRAY_INTERVAL * 4;
+        assert_eq!(frame(vec![button(true)], press_time), Some(pos));
+        assert_eq!(
+            frame(
+                vec![egui::Event::WindowFocused(false)],
+                press_time + SPRAY_INTERVAL
+            ),
+            None
+        );
+        assert_eq!(frame(vec![], press_time + SPRAY_INTERVAL * 2), None);
+    }
+
     use super::EditTool;
 
     #[test]

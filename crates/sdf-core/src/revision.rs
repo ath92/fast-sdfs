@@ -818,6 +818,98 @@ pub fn influence(op: EditOp, node: &Node) -> Aabb {
     node.aabb().expand(op.blend())
 }
 
+/// Operator and node of one handle in a frozen revision's authored suffix.
+pub(crate) fn authored_node(
+    revision: &SceneRevision,
+    handle: EditHandle,
+) -> Option<(EditOp, &Node)> {
+    revision
+        .authored
+        .iter()
+        .position(|authored| *authored == handle)
+        .and_then(|index| revision.list.edits().get(revision.base_len + index))
+        .map(|edit| (edit.op, &edit.node))
+}
+
+/// Old and new operator/node pairs for the changed edits.
+///
+/// The interval proof evaluates these nodes directly over a brick, which is far
+/// tighter than a distance to the edit's world AABB for a thin rotated shape
+/// (a cutter capsule's AABB is many times its own volume). A replacement
+/// contributes both nodes: leaving the old region and entering the new one are
+/// separate reasons a stored brick can change.
+pub fn proof_edits_for(
+    published: Option<&SceneRevision>,
+    target: &SceneRevision,
+    changes: &[EditChange],
+) -> Vec<(EditOp, Node)> {
+    let mut edits = Vec::with_capacity(changes.len() * 2);
+    for change in changes {
+        if let Some((op, node)) = authored_node(target, change.handle) {
+            edits.push((op, node.clone()));
+        }
+        if let Some(published) = published {
+            if let Some((op, node)) = authored_node(published, change.handle) {
+                edits.push((op, node.clone()));
+            }
+        }
+    }
+    edits
+}
+
+/// Published state of one brick under the edit proof.
+#[derive(Clone, Copy)]
+pub(crate) enum PublishedBounds {
+    /// The published field has no surface in this brick. It may be uniformly
+    /// empty or uniformly solid, and in both cases the base field it hides may
+    /// contain a surface that removing an edit would expose.
+    SurfaceFree,
+    /// Conservative bounds of the published field over the brick.
+    Known(f64, f64),
+    /// A resident brick with no recorded interval. It cannot be proven.
+    Unknown,
+}
+
+/// Reusable inputs for testing a changed node against published cells.
+pub(crate) struct EditProof<'a> {
+    op: EditOp,
+    node: &'a Node,
+    distance_bound: Option<Aabb>,
+}
+
+impl<'a> EditProof<'a> {
+    pub(crate) fn new(op: EditOp, node: &'a Node) -> Self {
+        Self {
+            op,
+            node,
+            distance_bound: node
+                .has_aabb_distance_bound()
+                .then(|| node.aabb())
+                .filter(|bounds| bounds.is_finite() && !bounds.is_empty()),
+        }
+    }
+
+    /// A subtract is inert if its negated field stays below the published
+    /// minimum. A union is inert if its field stays above the published
+    /// maximum. Check both poses of a replacement so an old dominating node
+    /// cannot hide a surface that the new revision should restore.
+    pub(crate) fn leaves_unchanged(&self, world: &Aabb, published: PublishedBounds) -> bool {
+        let limit = match published {
+            PublishedBounds::SurfaceFree => 0.0,
+            PublishedBounds::Unknown => return false,
+            PublishedBounds::Known(lo, _) if self.op.is_subtract() => -lo,
+            PublishedBounds::Known(_, hi) => hi,
+        };
+        // A certified box distance provides a lower field bound strictly
+        // outside the box. Apply the same dominance threshold as the full
+        // interval test, including for a resident brick.
+        self.distance_bound.is_some_and(|bounds| {
+            let distance = world.distance_to(&bounds);
+            distance > 0.0 && distance > limit
+        }) || self.node.interval(world).lo > limit
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

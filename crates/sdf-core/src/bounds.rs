@@ -61,6 +61,14 @@ fn primitive_interval(primitive: &Primitive, domain: &Aabb, centre: Vec3) -> Int
             let low = box_distance(domain, &Aabb::from_center_half(centre, Vec3::ZERO)) - radius;
             Interval::new(low, farthest_corner(domain, centre) - radius)
         }
+        Primitive::RoundedBox { .. } => {
+            // The field is nondecreasing in each absolute coordinate, even
+            // inside the inner box. Each axis can reach its nearest and
+            // farthest values independently over an axis-aligned query.
+            let nearest = Vec3::ZERO.max(domain.min).min(domain.max);
+            let farthest = domain.min.abs().max(domain.max.abs());
+            Interval::new(primitive.eval(nearest), primitive.eval(farthest))
+        }
         Primitive::Torus { major, minor } => {
             // A torus is not convex: its hole has a positive field while the
             // generic box bound below would call it negative. That unsound
@@ -113,6 +121,28 @@ fn primitive_interval(primitive: &Primitive, domain: &Aabb, centre: Vec3) -> Int
 }
 
 impl Node {
+    /// Whether distance to the finite node AABB bounds the field from below
+    /// at points strictly outside the box.
+    ///
+    /// A transform that stretches coordinates can make the field grow more
+    /// slowly than world-space distance. Compound fields whose envelope is
+    /// harder to establish use their intervals instead.
+    pub(crate) fn has_aabb_distance_bound(&self) -> bool {
+        match self {
+            Self::Primitive(Primitive::Plane { .. } | Primitive::Slab { .. }) => false,
+            Self::Primitive(_) => true,
+            Self::Transform { transform, child } => {
+                transform.scale.abs().max_element() <= 1.0 && child.has_aabb_distance_bound()
+            }
+            Self::ScaleExact { child, .. }
+            | Self::Offset { child, .. }
+            | Self::Shell { child, .. } => child.has_aabb_distance_bound(),
+            Self::Union(children) => children.iter().all(Self::has_aabb_distance_bound),
+            Self::Difference { a, .. } => a.has_aabb_distance_bound(),
+            _ => false,
+        }
+    }
+
     /// Conservative range of the field over `domain`.
     pub fn interval(&self, domain: &Aabb) -> Interval {
         if domain.is_empty() {
@@ -270,6 +300,20 @@ mod tests {
             "hi {}",
             interval.hi
         );
+    }
+
+    #[test]
+    fn a_rounded_box_interval_is_exact_even_inside_the_inner_box() {
+        let node = Node::rounded_box(Vec3::new(1.0, 2.0, 1.5), 0.25);
+        let inside = Aabb::new(Vec3::new(-0.1, 0.2, -0.3), Vec3::new(0.2, 0.4, 0.1));
+        let bounds = node.interval(&inside);
+        assert_eq!(bounds.lo, node.eval(Vec3::new(0.0, 0.2, 0.0)));
+        assert_eq!(bounds.hi, node.eval(Vec3::new(0.2, 0.4, -0.3)));
+
+        let crossing = Aabb::new(Vec3::new(-1.2, 1.9, -0.2), Vec3::new(1.1, 2.1, 0.4));
+        let bounds = node.interval(&crossing);
+        assert_eq!(bounds.lo, node.eval(Vec3::new(0.0, 1.9, 0.0)));
+        assert_eq!(bounds.hi, node.eval(Vec3::new(-1.2, 2.1, 0.4)));
     }
 
     #[test]

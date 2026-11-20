@@ -282,11 +282,11 @@ pub fn dominance_active_edits_prefix(
     // union; the list guarantees its first edit is one.
     let mut acc = Interval::infinite();
     for (index, edit) in edits.iter().take(end).enumerate() {
-        if index > 0 && dominated(edit, &acc, &brick) {
+        let Some(interval) = undominated_interval(edit, acc, &brick) else {
             continue;
-        }
+        };
         out.push(index as EditId);
-        acc = fold_interval(acc, edit.op, edit.node.interval(&brick));
+        acc = fold_interval(acc, edit.op, interval);
     }
     (out, acc)
 }
@@ -304,49 +304,33 @@ pub fn extend_dominance(
 ) -> Interval {
     let edits = list.edits();
     for (index, edit) in edits.iter().enumerate().skip(start) {
-        if dominated(edit, &acc, brick) {
+        let Some(interval) = undominated_interval(edit, acc, brick) else {
             continue;
-        }
+        };
         out.push(index as EditId);
-        acc = fold_interval(acc, edit.op, edit.node.interval(brick));
+        acc = fold_interval(acc, edit.op, interval);
     }
     acc
 }
 
-/// True when `edit` provably cannot change the fold over `brick`.
-///
-/// Every branch uses a *lower* bound on the edit's field (the distance from the
-/// brick to the edit's box) or an *upper* bound where the operator needs one.
-fn dominated(edit: &Edit, acc: &Interval, brick: &Aabb) -> bool {
-    let lower = box_distance(brick, &edit.aabb);
-    match edit.op {
-        // min(acc, b) = acc when b >= acc everywhere.
-        EditOp::Union => lower >= acc.hi,
-        // The blend is inactive and the min is unchanged.
-        EditOp::SmoothUnion { k } => lower >= acc.hi + k,
-        // max(acc, -b) = acc when -b <= acc, i.e. b >= -acc.
-        EditOp::Subtract => lower >= -acc.lo,
-        EditOp::SmoothSubtract { k } => lower >= k - acc.lo,
-        // max(acc, b) = acc when b <= acc everywhere; needs an upper bound.
-        EditOp::Intersect => edit_upper(edit, brick) <= acc.lo,
-        EditOp::SmoothIntersect { k } => edit_upper(edit, brick) <= acc.lo - k,
-    }
-}
-
-/// Upper bound on an edit's field over the brick, from its box only.
-fn edit_upper(edit: &Edit, brick: &Aabb) -> f64 {
-    let centre = edit.aabb.center();
-    let mut far = 0.0f64;
-    for x in [brick.min.x, brick.max.x] {
-        for y in [brick.min.y, brick.max.y] {
-            for z in [brick.min.z, brick.max.z] {
-                far = far.max((Vec3::new(x, y, z) - centre).length());
-            }
+/// The operand's interval, or `None` if it cannot change the ordered fold.
+fn undominated_interval(edit: &Edit, acc: Interval, brick: &Aabb) -> Option<Interval> {
+    let blend = edit.op.blend();
+    let lower_limit = match edit.op {
+        EditOp::Union | EditOp::SmoothUnion { .. } => acc.hi + blend,
+        EditOp::Subtract | EditOp::SmoothSubtract { .. } => blend - acc.lo,
+        EditOp::Intersect | EditOp::SmoothIntersect { .. } => {
+            let interval = edit.node.interval(brick);
+            return (interval.hi > acc.lo - blend).then_some(interval);
         }
+    };
+
+    let distance = brick.distance_to(&edit.aabb);
+    if distance > 0.0 && distance >= lower_limit && edit.node.has_aabb_distance_bound() {
+        return None;
     }
-    // Any point inside the box is at most half a diagonal from the shape, and
-    // the field is 1-Lipschitz.
-    far + edit.aabb.size().length() * 0.5
+    let interval = edit.node.interval(brick);
+    (interval.lo < lower_limit).then_some(interval)
 }
 
 fn fold_interval(acc: Interval, op: EditOp, b: Interval) -> Interval {
@@ -366,13 +350,6 @@ fn fold_interval(acc: Interval, op: EditOp, b: Interval) -> Interval {
             Interval::new(acc.lo.max(b.lo), acc.hi.max(b.hi) + k * 0.25)
         }
     }
-}
-
-fn box_distance(a: &Aabb, b: &Aabb) -> f64 {
-    let dx = (b.min.x - a.max.x).max(a.min.x - b.max.x).max(0.0);
-    let dy = (b.min.y - a.max.y).max(a.min.y - b.max.y).max(0.0);
-    let dz = (b.min.z - a.max.z).max(a.min.z - b.max.z).max(0.0);
-    (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
 /// Every edit id in the list, in order: the unpruned bake.

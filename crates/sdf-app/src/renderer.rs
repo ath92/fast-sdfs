@@ -379,6 +379,18 @@ impl Renderer {
         }
     }
 
+    pub fn set_stream_plan_budget_ms(&mut self, budget_ms: f64) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_stream_plan_budget_ms(budget_ms);
+        }
+    }
+
+    pub fn set_camera_prediction_lead_ms(&mut self, lead_ms: f64) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_camera_prediction_lead_ms(lead_ms);
+        }
+    }
+
     /// Change the live stream's entering-band cap.
     pub fn set_stream_max_edge(&mut self, max_edge: usize) {
         if let Kind::Clipmap(renderer) = &mut self.kind {
@@ -390,6 +402,19 @@ impl Renderer {
     pub fn set_combine_edit_limit(&mut self, limit: usize) {
         if let Kind::Clipmap(renderer) = &mut self.kind {
             renderer.set_combine_edit_limit(limit);
+        }
+    }
+
+    pub fn set_interleave_camera_edits(&mut self, enabled: bool) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_interleave_camera_edits(enabled);
+        }
+    }
+
+    /// Edit cells one planning call may schedule.
+    pub fn set_edit_plan_chunk(&mut self, chunk: usize) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_edit_plan_chunk(chunk);
         }
     }
 

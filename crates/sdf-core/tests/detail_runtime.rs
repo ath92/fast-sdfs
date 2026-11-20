@@ -2,8 +2,8 @@
 //! cell, COW map updates, and the shared slot prefix.
 
 use sdf_core::detail::{DetailPlan, DetailRuntime};
-use sdf_core::revision::EditSession;
-use sdf_core::{EMPTY_SLOT, EditIndex, EditList, EditOp, Node, SlotAllocator, Vec3};
+use sdf_core::revision::{EditSession, RevisionScope, proof_edits_for};
+use sdf_core::{Aabb, EMPTY_SLOT, EditIndex, EditList, EditOp, Node, SlotAllocator, Vec3};
 
 const BRICK: f64 = 0.25;
 const CAPACITY: usize = 262_144;
@@ -148,6 +148,7 @@ fn a_cut_updates_every_alias_with_one_baked_slot() {
             revision.scope,
             revision.lipschitz,
             revision.number,
+            &[],
             &mut fx.allocator,
         )
         .expect("plan detail");
@@ -203,6 +204,7 @@ fn removing_the_whole_feature_empties_the_patch_entries() {
             revision.scope,
             revision.lipschitz,
             revision.number,
+            &[],
             &mut fx.allocator,
         )
         .expect("plan detail");
@@ -253,6 +255,7 @@ fn undo_restores_the_previous_entries_and_cells_outside_stay_put() {
             cut.scope,
             cut.lipschitz,
             cut.number,
+            &[],
             &mut fx.allocator,
         )
         .expect("plan cut");
@@ -271,6 +274,7 @@ fn undo_restores_the_previous_entries_and_cells_outside_stay_put() {
             undone.scope,
             undone.lipschitz,
             undone.number,
+            &[],
             &mut fx.allocator,
         )
         .expect("plan undo");
@@ -330,6 +334,7 @@ fn conservative_invalidation_covers_every_patch_cell() {
             sdf_core::RevisionScope::Conservative,
             revision.lipschitz,
             revision.number,
+            &[],
             &mut fx.allocator,
         )
         .expect("plan conservative");
@@ -355,7 +360,6 @@ fn conservative_invalidation_covers_every_patch_cell() {
 /// changed influence box.
 #[test]
 fn fine_proof_never_misses_a_changed_cell_outside_the_seed() {
-    use sdf_core::Aabb;
     use sdf_core::detail::DetailBakeJob;
 
     let scene = Node::sphere(5.0);
@@ -371,6 +375,7 @@ fn fine_proof_never_misses_a_changed_cell_outside_the_seed() {
     runtime.record_bounds(&jobs);
 
     let mut session = EditSession::new(scene.clone()).expect("session");
+    let base = session.freeze();
     session.add(
         EditOp::Union,
         Node::translate(Vec3::new(0.6, 5.0, 0.0), Node::sphere(0.35)),
@@ -389,6 +394,7 @@ fn fine_proof_never_misses_a_changed_cell_outside_the_seed() {
             revision.scope,
             revision.lipschitz,
             revision.number,
+            &proof_edits_for(Some(&base), &revision, &revision.changes),
             &mut allocator,
         )
         .expect("plan detail");
@@ -487,4 +493,119 @@ fn fine_proof_never_misses_a_changed_cell_outside_the_seed() {
         outside_dirty > 0,
         "fixture did not exercise outside-seed dirt"
     );
+}
+
+#[test]
+fn a_slow_scaled_cutter_rebakes_resident_fine_aliases_in_a_distant_tile() {
+    let base = Node::translate(
+        -Vec3::Y,
+        Node::scale(Vec3::new(1.0, 0.005, 1.0), Node::cuboid(Vec3::splat(200.0))),
+    );
+    // At 0.25 m per cell the tile side is 16 m. This patch is outside
+    // the old one-tile slack around the cutter's 1 m radius AABB.
+    let region = Aabb::from_center_half(Vec3::new(33.0, 0.0, 0.125), Vec3::splat(0.4));
+    let plan = DetailPlan::plan(&base, &[region, region], BRICK, 8192).expect("plan");
+    let mut allocator = SlotAllocator::new(CAPACITY);
+    let mut runtime = DetailRuntime::from_plan(&plan, &mut allocator).expect("runtime");
+    let mut session = EditSession::new(base).expect("session");
+    let old = session.freeze();
+    let jobs = runtime
+        .startup_jobs(&old.list, &old.index, old.number, old.lipschitz)
+        .expect("startup jobs");
+    runtime.record_bounds(&jobs);
+
+    let cutter = Node::scale(Vec3::splat(1000.0), Node::sphere(0.001));
+    let probe = Vec3::new(33.0, -0.25, 0.0);
+    assert!(!cutter.aabb().contains(probe));
+    let handle = session.add(EditOp::Subtract, cutter);
+    let active = session.freeze();
+    assert_eq!(active.scope, RevisionScope::Local);
+    assert!((old.scene.eval(probe) - active.scene.eval(probe)).abs() > 1.0);
+    let entries = aliases(&runtime, [132, -1, 0]);
+    assert_eq!(entries.len(), 2);
+
+    assert!(session.remove(handle));
+    let restored = session.freeze();
+    for (published, target) in [(&old, &active), (&active, &restored)] {
+        let before = runtime.map()[entries[0]];
+        assert_ne!(before, EMPTY_SLOT);
+        let proof = proof_edits_for(Some(published), target, &target.changes);
+        let pending = runtime
+            .plan_changes(
+                &target.scene,
+                &target.list,
+                &target.index,
+                &target.changes,
+                target.scope,
+                target.lipschitz,
+                target.number,
+                &proof,
+                &mut allocator,
+            )
+            .expect("plan");
+        assert_eq!(runtime.map()[entries[0]], before);
+        let next = pending.map[entries[0]];
+        assert_ne!(next, before, "distant resident brick kept its old bake");
+        assert_ne!(next, EMPTY_SLOT);
+        assert_eq!(pending.map[entries[1]], next);
+        let mut jobs = pending.jobs.iter().filter(|job| job.slot == next);
+        let job = jobs.next().expect("replacement bake");
+        assert!(jobs.next().is_none(), "aliases must share one bake");
+        assert_eq!(
+            sdf_core::bake::fold_active(&target.list, &job.active, probe),
+            target.scene.eval(probe),
+        );
+        runtime.commit(pending);
+    }
+}
+
+#[test]
+fn a_multi_tile_reservation_failure_preserves_slots_and_allows_retry() {
+    let base = Node::translate(-Vec3::Y, Node::cuboid(Vec3::new(30.0, 1.0, 30.0)));
+    let regions = [2.125, 20.125]
+        .map(|x| Aabb::from_center_half(Vec3::new(x, 0.125, 2.125), Vec3::splat(0.2)));
+    let plan = DetailPlan::plan(&base, &regions, BRICK, 8192).expect("plan");
+    let mut session = EditSession::new(base).expect("session");
+    let revision = session.freeze();
+    let stage = |runtime: &mut DetailRuntime, allocator: &mut SlotAllocator| {
+        runtime.plan_changes(
+            &revision.scene,
+            &revision.list,
+            &revision.index,
+            &revision.changes,
+            RevisionScope::Conservative,
+            revision.lipschitz,
+            revision.number,
+            &[],
+            allocator,
+        )
+    };
+    let mut roomy = SlotAllocator::new(CAPACITY);
+    let mut runtime = DetailRuntime::from_plan(&plan, &mut roomy).expect("runtime");
+    let full = stage(&mut runtime, &mut roomy).expect("full plan");
+    let first_tile = full.jobs[0].tile;
+    let first_tile_jobs = full
+        .jobs
+        .iter()
+        .take_while(|job| job.tile == first_tile)
+        .count();
+    let later_jobs = full.jobs.len() - first_tile_jobs;
+    assert!(later_jobs > 0);
+
+    let mut tight = SlotAllocator::new(plan.slots + full.jobs.len());
+    let mut runtime = DetailRuntime::from_plan(&plan, &mut tight).expect("runtime");
+    let blockers = tight.allocate_many(later_jobs).expect("reserve headroom");
+    let before = runtime.map().to_vec();
+    let before_stats = tight.stats();
+    assert_eq!(before_stats.free, first_tile_jobs);
+    assert!(stage(&mut runtime, &mut tight).is_err());
+    assert_eq!(tight.stats(), before_stats);
+    assert_eq!(runtime.map(), before);
+
+    for slot in blockers {
+        tight.free(slot).expect("release block");
+    }
+    let retry = stage(&mut runtime, &mut tight).expect("retry");
+    assert_eq!(retry.map, full.map);
+    assert_eq!(retry.allocations, full.allocations);
 }

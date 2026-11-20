@@ -14,7 +14,7 @@
 
 use sdf_core::bake::{ActivePolicy, BRICK_SAMPLES_3, active_edits_with, bake_brick, fold_active};
 use sdf_core::brickmap::{BRICK_GRID, BrickmapDomain, plan_bricks_in_domain};
-use sdf_core::edit::EditList;
+use sdf_core::edit::{EditList, EditOp};
 use sdf_core::large_world::{LargeWorld, LargeWorldParams};
 use sdf_core::{Aabb, BrickBake, EditIndex, Node, Vec3, golden_scenes};
 
@@ -71,6 +71,32 @@ fn check_bake(
         }
     }
     (worst, sign_errors)
+}
+
+#[test]
+fn interval_bake_keeps_dominant_unions_with_slow_fields_or_overlapping_boxes() {
+    let cases = [
+        // The AABB distance greatly exceeds the scaled sphere's positive field.
+        (
+            Node::translate(Vec3::X * 10.0, Node::sphere(1.0)),
+            Node::scale(Vec3::splat(1000.0), Node::sphere(0.001)),
+            Vec3::X * 11.0,
+        ),
+        // Overlapping boxes give zero distance even deeply inside the operand.
+        (Node::sphere(1.0), Node::sphere(2.0), Vec3::ZERO),
+    ];
+    for (base, operand, origin) in cases {
+        let mut list = EditList::new(base);
+        let id = list.push(EditOp::Union, operand);
+        let index = EditIndex::build(&list);
+        let domain = BrickmapDomain::new(origin, BRICK_GRID, 0.25).expect("domain");
+        let active = active_edits_with(&list, &index, &domain, 0, ActivePolicy::Interval);
+        assert!(active.contains(&id));
+        for index in 0..BRICK_SAMPLES_3 {
+            let point = sample_position(&domain, 0, index);
+            assert_eq!(fold_active(&list, &active, point), list.eval(point));
+        }
+    }
 }
 
 #[test]

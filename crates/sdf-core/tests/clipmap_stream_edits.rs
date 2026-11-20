@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use sdf_core::animation_workload::CapsuleSample;
 use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT};
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
 use sdf_core::clipmap_stream::{ClipmapStream, StreamJob, StreamView};
@@ -445,4 +446,161 @@ fn a_batch_of_trailing_union_movers_stays_local_and_matches_a_fresh_plan() {
         cells.len()
     );
     assert_matches_fresh(&stream, &moved.scene, 2, 16.0);
+}
+
+#[test]
+fn a_trailing_capsule_move_restores_the_old_probe_and_matches_a_fresh_plan() {
+    // Flat ground whose top face is y = 0. The capsule crosses it at an angle,
+    // so its influence AABB is much larger than its own volume: exactly the
+    // case the per-brick interval proof and direct scheduling target.
+    let base = Node::translate(
+        Vec3::new(0.0, -5.0, 0.0),
+        Node::cuboid(Vec3::new(20.0, 5.0, 20.0)),
+    );
+    let mut stream = stream_at(&base, Vec3::ZERO, 2, 16.0);
+    let mut session = EditSession::new(base.clone()).expect("session");
+
+    let pose_a = CapsuleSample {
+        a: Vec3::new(0.0, 1.0, 0.0),
+        b: Vec3::new(0.0, -0.871, 0.0),
+        radius: 0.6,
+    };
+    let pose_b = CapsuleSample {
+        a: Vec3::new(3.0, 1.0, 0.0),
+        b: Vec3::new(3.0, -0.871, 0.0),
+        radius: 0.6,
+    };
+    let probe_a = pose_a.b;
+    let probe_b = pose_b.b;
+
+    let handle = session.add(EditOp::Subtract, pose_a.node());
+    let a = session.freeze();
+    assert_eq!(a.scope, RevisionScope::Local);
+    apply_revision(&mut stream, &a, 512);
+    assert_matches_fresh(&stream, &a.scene, 2, 16.0);
+    assert!((a.scene.eval(probe_a) - 0.6).abs() < 1e-9);
+    assert!((a.scene.eval(probe_b) + 0.871).abs() < 1e-9);
+
+    // Move to B: the old cavity is restored and the new one opens.
+    session.replace(handle, EditOp::Subtract, pose_b.node());
+    let b = session.freeze();
+    assert_eq!(b.scope, RevisionScope::Local);
+    apply_revision(&mut stream, &b, 512);
+    assert_matches_fresh(&stream, &b.scene, 2, 16.0);
+    assert!((b.scene.eval(probe_a) + 0.871).abs() < 1e-9);
+    assert!((b.scene.eval(probe_b) - 0.6).abs() < 1e-9);
+
+    // Reverse: A is cut again and B is restored.
+    session.replace(handle, EditOp::Subtract, pose_a.node());
+    let reversed = session.freeze();
+    apply_revision(&mut stream, &reversed, 512);
+    assert_matches_fresh(&stream, &reversed.scene, 2, 16.0);
+    assert!((reversed.scene.eval(probe_a) - 0.6).abs() < 1e-9);
+    assert!((reversed.scene.eval(probe_b) + 0.871).abs() < 1e-9);
+
+    // Remove: both probes are inside the original solid again.
+    assert!(session.remove(handle));
+    let removed = session.freeze();
+    apply_revision(&mut stream, &removed, 512);
+    assert_matches_fresh(&stream, &removed.scene, 2, 16.0);
+    assert!((removed.scene.eval(probe_a) + 0.871).abs() < 1e-9);
+    assert!((removed.scene.eval(probe_b) + 0.871).abs() < 1e-9);
+}
+
+#[test]
+fn a_surface_hidden_inside_the_old_capsule_is_restored_when_it_moves_away() {
+    // A slanted ground: the brick grid does not align with the surface, so some
+    // bricks are wholly inside the moving capsule and also contain the base
+    // surface. Cutting those bricks makes them uniformly positive and they keep
+    // no stored surface; moving or removing the capsule must expose the hidden
+    // base surface again. A "wholly inside the old node, therefore uniform"
+    // shortcut misses exactly this case.
+    let base = Node::intersection([
+        Node::sphere(30.0),
+        Node::plane(Vec3::new(0.2, 1.0, 0.1).normalize(), 0.0),
+    ]);
+    let mut stream = stream_at(&base, Vec3::ZERO, 2, 16.0);
+    let mut session = EditSession::new(base.clone()).expect("session");
+    let pose_a = CapsuleSample {
+        a: Vec3::new(0.31, 1.0, 0.17),
+        b: Vec3::new(0.31, -1.0, 0.17),
+        radius: 0.6,
+    };
+    let pose_b = CapsuleSample {
+        a: Vec3::new(2.31, 1.0, 0.17),
+        b: Vec3::new(2.31, -1.0, 0.17),
+        radius: 0.6,
+    };
+
+    let handle = session.add(EditOp::Subtract, pose_a.node());
+    let a = session.freeze();
+    assert_eq!(a.scope, RevisionScope::Local);
+    apply_revision(&mut stream, &a, 512);
+    assert_matches_fresh(&stream, &a.scene, 2, 16.0);
+
+    session.replace(handle, EditOp::Subtract, pose_b.node());
+    let b = session.freeze();
+    apply_revision(&mut stream, &b, 512);
+    assert_matches_fresh(&stream, &b.scene, 2, 16.0);
+
+    assert!(session.remove(handle));
+    let removed = session.freeze();
+    apply_revision(&mut stream, &removed, 512);
+    assert_matches_fresh(&stream, &removed.scene, 2, 16.0);
+}
+
+#[test]
+fn a_steep_base_surface_outside_two_bricks_of_the_edit_is_still_rebaked() {
+    // A steep field (gradient 10) makes a subtract change retained bricks far
+    // outside its world AABB: the reach is bounded by the published brick's
+    // minimum field, not by a fixed number of bricks. An unconditional AABB
+    // cutoff of two bricks misses those bricks.
+    let base = Node::scale(Vec3::splat(0.1), Node::sphere(100.0));
+    let mut stream = stream_at(&base, Vec3::new(10.0, 0.0, 0.0), 2, 16.0);
+    let mut session = EditSession::new(base.clone()).expect("session");
+    // Radius 1 at x = 13: the base surface at x = 10 is two metres from the
+    // edit's world AABB, but the base field is about -4 inside a surface brick.
+    session.add(
+        EditOp::Subtract,
+        Node::translate(Vec3::new(13.0, 0.0, 0.0), Node::sphere(1.0)),
+    );
+    let revision = session.freeze();
+    assert_eq!(revision.scope, RevisionScope::Local);
+    let scheduled = apply_revision(&mut stream, &revision, 512);
+    assert_matches_fresh(&stream, &revision.scene, 2, 16.0);
+    // Occupancy alone cannot catch a stale bake: the retained base brick keeps
+    // its slot either way. Require the retained surface brick to be rescheduled.
+    let level = stream.clipmap().level(0).expect("level 0");
+    let (x, y, z) = level
+        .brick_coords(Vec3::new(10.0, 0.0, 0.0))
+        .expect("base surface cell");
+    let cell = level.domain().expect("domain").index(x, y, z);
+    assert!(
+        scheduled.contains(&(0, cell)),
+        "the retained base surface cell {cell} was not rebaked"
+    );
+}
+
+#[test]
+fn an_offset_scaled_union_reaches_empty_blocks_outside_its_edit_box() {
+    let base_extent = 16.0;
+    let base = Node::translate(Vec3::new(-6.0, 0.0, 0.0), Node::sphere(0.5));
+    let mut stream = stream_at(&base, Vec3::ZERO, 1, base_extent);
+    let mut session = EditSession::new(base.clone()).expect("session");
+    // The transform divides coordinates by 20 without rescaling distances.
+    // The 0.2 field offset expands the sphere by 4 m, not 0.2 m.
+    let edit = Node::offset(Node::scale(Vec3::splat(20.0), Node::sphere(0.05)), 0.2);
+    let point = Vec3::new(4.9, 0.1, 0.1);
+    assert!(!edit.aabb().contains(point));
+    assert!(edit.eval(point) < 0.0);
+    let handle = session.add(EditOp::Union, edit);
+    let added = session.freeze();
+    assert_eq!(added.scope, RevisionScope::Local);
+    apply_revision(&mut stream, &added, 512);
+    assert_matches_fresh(&stream, &added.scene, 1, base_extent);
+
+    assert!(session.remove(handle));
+    let removed = session.freeze();
+    apply_revision(&mut stream, &removed, 512);
+    assert_matches_fresh(&stream, &base, 1, base_extent);
 }

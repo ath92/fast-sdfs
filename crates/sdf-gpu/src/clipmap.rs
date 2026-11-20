@@ -28,6 +28,7 @@ use sdf_core::revision::{RevisionRef, RevisionScope, SceneRevision};
 use sdf_core::{Aabb, Camera, EditIndex, EditList, GBuffer, Image, Node, RenderSettings, Vec3};
 
 use crate::brickmap::BakeParams;
+use crate::camera_prediction::CameraPrediction;
 use crate::clipmap_bake::{ClipmapBake, CorpusCache, EditCorpus, StreamingLimits};
 use crate::{DebugView, GpuFrame, create_gbuffer_texture, create_texture};
 
@@ -324,10 +325,21 @@ pub struct StreamStep {
     pub pending: usize,
     pub stream: StreamStats,
     pub recenter_ms: f64,
+    /// Host planning time before level bake submission.
     pub plan_ms: f64,
+    /// Host encoding and submission time for the level bakes.
     pub bake_ms: f64,
+    /// Admission corpus preparation.
+    pub corpus_ms: f64,
+    /// Fine-patch preparation and bake submission.
+    pub detail_ms: f64,
+    /// Host-side publication: pointer/occupancy uploads, detail deltas, and
+    /// descriptor refresh. Excludes the bake and the trace.
+    pub publish_ms: f64,
     /// Distance from the camera eye to the published stack focus after this step.
     pub focus_lag: f64,
+    /// Desired focus before the stream applies its recenter limits.
+    pub requested_focus: Vec3,
     /// Fine patch bakes submitted by this step and still queued.
     pub detail_baked: usize,
     pub detail_remaining: usize,
@@ -363,6 +375,15 @@ impl ClipmapCounters {
     pub fn coverage_scans_per_ray(&self) -> f64 {
         self.coverage_scans as f64 / self.pixels.max(1) as f64
     }
+}
+
+/// Logical traversal work captured by a separately specialized profiling pass.
+#[derive(Clone, Copy, Debug)]
+pub struct ClipmapTraceWork {
+    pub level_dda_iterations: u64,
+    pub detail_dda_iterations: u64,
+    pub march_field_samples: u64,
+    pub grazing_field_samples: u64,
 }
 
 /// A multi-level clipmap renderer.
@@ -409,6 +430,7 @@ pub struct ClipmapRenderer {
     /// Forward focus bias as a fraction of level 0's extent. `0` centres the
     /// stack on the eye.
     focus_bias: f64,
+    camera_prediction: Option<CameraPrediction>,
     /// Soft CPU planning slice; preparation, bake, and publication are separate.
     stream_plan_budget_ms: f64,
     /// Set for a renderer built by [`Self::new_streaming`].
@@ -1108,6 +1130,7 @@ impl ClipmapRenderer {
             detail_revision: 0,
             stream_update_started: None,
             focus_bias: 0.0,
+            camera_prediction: None,
             stream_plan_budget_ms: 2.0,
             plan,
             atlas_side: atlas_width,
@@ -1354,6 +1377,21 @@ impl ClipmapRenderer {
         self.focus_bias = bias.clamp(0.0, 0.75);
     }
 
+    /// Lead the requested focus by measured eye velocity. A positive finite
+    /// duration in milliseconds enables prediction in place of the gaze bias.
+    /// The actual eye and frustum still drive planning and rendering.
+    pub fn set_camera_prediction_lead_ms(&mut self, lead_ms: f64) {
+        if !lead_ms.is_finite() || lead_ms <= 0.0 {
+            self.camera_prediction = None;
+        } else if self
+            .camera_prediction
+            .as_ref()
+            .is_none_or(|prediction| prediction.lead_ms != lead_ms)
+        {
+            self.camera_prediction = Some(CameraPrediction::new(lead_ms));
+        }
+    }
+
     /// Largest focus move one streaming recenter may chase, in metres.
     pub fn set_max_focus_step(&mut self, step: f64) {
         if let Some(stream) = self.stream.as_mut() {
@@ -1437,6 +1475,20 @@ impl ClipmapRenderer {
     pub fn set_combine_edit_limit(&mut self, limit: usize) {
         if let Some(stream) = self.stream.as_mut() {
             stream.set_combine_edit_limit(limit);
+        }
+    }
+
+    pub fn set_interleave_camera_edits(&mut self, enabled: bool) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_interleave_camera_edits(enabled);
+        }
+    }
+
+    /// Set the per-call edit scheduling cap. Interactivity keeps the default;
+    /// a continuous animation raises it to publish a pose in one frame.
+    pub fn set_edit_plan_chunk(&mut self, chunk: usize) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_edit_plan_chunk(chunk);
         }
     }
 
@@ -1675,16 +1727,18 @@ impl ClipmapRenderer {
         if self.detail.is_none() || self.pending_detail.is_some() {
             return None;
         }
-        let (revision, scope) = {
+        let (revision, scope, published) = {
             let stream = self.stream.as_ref()?;
             let revision = stream.pending_revision()?.clone();
             let scope = stream.pending_scope()?;
-            (revision, scope)
+            (revision, scope, stream.published_revision().cloned())
         };
         if scope == RevisionScope::Unchanged {
             return None;
         }
-        let runtime = self.detail.as_ref()?;
+        let proof_edits =
+            sdf_core::revision::proof_edits_for(published.as_deref(), &revision, &revision.changes);
+        let runtime = self.detail.as_mut()?;
         let allocator = self.stream.as_mut()?.allocator_mut();
         match runtime.plan_changes(
             &revision.scene,
@@ -1694,6 +1748,7 @@ impl ClipmapRenderer {
             scope,
             revision.lipschitz,
             revision.number,
+            &proof_edits,
             allocator,
         ) {
             Ok(pending) => {
@@ -1895,21 +1950,47 @@ impl ClipmapRenderer {
         fov_y: f64,
         max_bricks: usize,
     ) -> Result<StreamStep, String> {
+        let time_s = self
+            .camera_prediction
+            .as_ref()
+            .map_or(0.0, CameraPrediction::elapsed_s);
+        self.stream_step_at(_scene, eye, forward, fov_y, max_bricks, time_s)
+    }
+
+    /// Like [`Self::stream_step`] with an explicit monotonic camera sample
+    /// time in seconds. Use a single clock for successive samples.
+    pub fn stream_step_at(
+        &mut self,
+        _scene: &Node,
+        eye: Vec3,
+        forward: Vec3,
+        fov_y: f64,
+        max_bricks: usize,
+        camera_time_s: f64,
+    ) -> Result<StreamStep, String> {
         if self.stream.is_none() {
             return Err("clipmap renderer is not streaming".to_string());
         }
         let profile = std::env::var_os("SDF_STREAM_PROFILE").is_some();
         let profile_start = Instant::now();
+        // Build-time bake numbers must not leak into a frame that baked nothing.
+        self.stats.bake_ms = 0.0;
         let forward = forward.normalize_or_zero();
-        let base_extent = self
-            .plan
-            .clipmap
-            .level(0)
-            .map(|level| level.extent())
-            .unwrap_or(sdf_core::clipmap::DEFAULT_BASE_EXTENT);
-        let focus = eye + forward * (self.focus_bias * base_extent);
+        let level0 = self.plan.clipmap.level(0);
+        let base_extent = level0.map_or(sdf_core::clipmap::DEFAULT_BASE_EXTENT, |level| {
+            level.extent()
+        });
+        let focus_offset = if let Some(prediction) = &mut self.camera_prediction {
+            // Protect a metre around the eye in the requested L0 cube, even
+            // after the level origin snaps to the nearest brick.
+            let snap_margin = level0.map_or(0.0, |level| level.brick_size() * 0.5);
+            let max_lead = (base_extent * 0.5 - 1.0 - snap_margin).max(0.0);
+            prediction.offset(eye, camera_time_s, max_lead)
+        } else {
+            forward * (self.focus_bias * base_extent)
+        };
+        let focus = eye + focus_offset;
 
-        let profile_corpus = profile_start.elapsed().as_secs_f64() * 1000.0;
         let recenter_started = Instant::now();
         let queued_before = self
             .stream
@@ -1951,25 +2032,28 @@ impl ClipmapRenderer {
 
         // Admission may reserve this turn for camera progress while an edit
         // waits. Bind the admitted scene, never the merely queued target.
+        let corpus_started = Instant::now();
         if let Some(target) = self.target_revision() {
             self.prepare_stream_corpus(&target)?;
         }
+        let corpus_ms = corpus_started.elapsed().as_secs_f64() * 1000.0;
 
         let profile_maybe = profile_start.elapsed().as_secs_f64() * 1000.0;
-        let mut failed: Option<String> = if queued_before > 0 && started.is_none() {
-            // The queue was consumed but no transaction started: the stream
-            // refused the revision before staging and kept the published stack.
-            self.stream
-                .as_ref()
-                .expect("stream")
-                .failed_reason()
-                .map(str::to_string)
-        } else {
-            None
-        };
+        let stream = self.stream.as_ref().expect("stream");
+        let mut failed: Option<String> =
+            if stream.queued_revisions() < queued_before && started.is_none() {
+                // The queue was consumed but no transaction started: the stream
+                // refused the revision before staging and kept the published stack.
+                stream.failed_reason().map(str::to_string)
+            } else {
+                None
+            };
+        let detail_started = Instant::now();
         if self.stream.as_ref().expect("stream").has_pending_update() {
             failed = self.prepare_pending_detail();
         }
+        let detail_prepare_ms = detail_started.elapsed().as_secs_f64() * 1000.0;
+        let detail_bake_started = Instant::now();
         let mut detail_baked = 0usize;
         if failed.is_none() && self.stream.as_ref().expect("stream").has_pending_update() {
             match self.bake_pending_detail(max_bricks.min(STREAM_DETAIL_JOBS)) {
@@ -1977,11 +2061,14 @@ impl ClipmapRenderer {
                 Err(error) => failed = Some(error),
             }
         }
+        let detail_ms = detail_started.elapsed().as_secs_f64() * 1000.0;
+        let detail_bake_ms = detail_bake_started.elapsed().as_secs_f64() * 1000.0;
 
         let plan_started = Instant::now();
         let deadline =
             plan_started + std::time::Duration::from_secs_f64(self.stream_plan_budget_ms / 1000.0);
         let mut jobs: Vec<StreamJob> = Vec::new();
+        let mut plan_ms = 0.0;
         if failed.is_none() && self.stream.as_ref().expect("stream").has_pending_update() {
             let revision = self
                 .stream
@@ -1992,6 +2079,14 @@ impl ClipmapRenderer {
                 .or_else(|| self.revision.clone())
                 .ok_or_else(|| "streaming renderer has no scene revision".to_string())?;
             let mut remaining = max_bricks;
+            let mut plan_calls = 0usize;
+            let mut plan_consumed = 0usize;
+            let mut plan_call_ms = 0.0_f64;
+            let pending_before_loop = self
+                .stream
+                .as_ref()
+                .expect("checked above")
+                .pending_bricks();
             while remaining > 0 && Instant::now() < deadline {
                 let chunk = remaining.min(4096);
                 let before = self
@@ -1999,6 +2094,7 @@ impl ClipmapRenderer {
                     .as_ref()
                     .expect("checked above")
                     .pending_bricks();
+                let call_started = Instant::now();
                 let planned = {
                     let stream = self.stream.as_mut().expect("checked above");
                     let view = StreamView::new(
@@ -2015,6 +2111,8 @@ impl ClipmapRenderer {
                         chunk,
                     )
                 };
+                plan_call_ms += call_started.elapsed().as_secs_f64() * 1000.0;
+                plan_calls += 1;
                 let batch = match planned {
                     Ok(batch) => batch,
                     Err(error) => {
@@ -2027,12 +2125,23 @@ impl ClipmapRenderer {
                     .as_ref()
                     .expect("checked above")
                     .pending_bricks();
+                plan_consumed += before.saturating_sub(after);
                 remaining = remaining.saturating_sub(before.saturating_sub(after));
                 jobs.extend(batch);
                 if after == before {
                     break;
                 }
             }
+            plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
+            if profile {
+                eprintln!(
+                    "profile plan loop: {plan_calls} calls · {plan_consumed}/{pending_before_loop} \
+                     cells in {plan_call_ms:.1} ms · loop total {plan_ms:.1} ms · remaining {} · deadline now {}",
+                    self.stream.as_ref().expect("stream").pending_bricks(),
+                    Instant::now() < deadline,
+                );
+            }
+            let bake_wall_started = Instant::now();
             if failed.is_none() && !jobs.is_empty() {
                 match self.bake_stream_jobs(&jobs) {
                     Ok(()) => {
@@ -2045,9 +2154,17 @@ impl ClipmapRenderer {
                     Err(error) => failed = Some(error),
                 }
             }
+            if profile {
+                eprintln!(
+                    "profile plan bake: {} jobs · wall {:.1} ms · stats {:.1} ms · pending after {}",
+                    jobs.len(),
+                    bake_wall_started.elapsed().as_secs_f64() * 1000.0,
+                    self.stats.bake_ms,
+                    self.stream.as_ref().expect("stream").pending_bricks(),
+                );
+            }
         }
-        let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
-        let profile_plan = profile_start.elapsed().as_secs_f64() * 1000.0;
+        let before_publish_ms = profile_start.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(reason) = &failed {
             // Abandon the whole transaction: level allocations and the tracked
@@ -2064,6 +2181,7 @@ impl ClipmapRenderer {
         let ready = failed.is_none()
             && self.stream.as_ref().expect("stream").ready_to_publish()
             && self.detail_ready();
+        let publish_started = Instant::now();
         let published = if ready {
             match self.publish_stream() {
                 Ok(published) => Some(published),
@@ -2074,6 +2192,11 @@ impl ClipmapRenderer {
             }
         } else {
             None
+        };
+        let publish_ms = if ready {
+            publish_started.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
         };
         if published.is_none() && failed.is_none() {
             // Reclaim retired slots with frame/submission progress.
@@ -2100,9 +2223,10 @@ impl ClipmapRenderer {
             let bake = self.stats.bake_ms;
             if total > 2.0 {
                 eprintln!(
-                    "profile: corpus {profile_corpus:.1} · maybe {profile_maybe:.1} · plan \
-                     {profile_plan:.1} · bake {bake:.1} · publish+ {:.1} · total {total:.1} ms",
-                    total - profile_plan
+                    "profile: corpus {corpus_ms:.1} · maybe {profile_maybe:.1} · detail \
+                     {detail_ms:.1} (prepare {detail_prepare_ms:.1}, submit {detail_bake_ms:.1}) · \
+                     plan {plan_ms:.1} · bake {bake:.1} · publish+ {:.1} · total {total:.1} ms",
+                    total - before_publish_ms
                 );
             }
         }
@@ -2116,12 +2240,16 @@ impl ClipmapRenderer {
             planned: jobs.len(),
             baked: jobs.len() + detail_baked,
             published,
-            pending,
+            pending: pending + self.stream.as_ref().expect("stream").parked_camera_bricks(),
             stream: self.stream.as_ref().expect("stream").stats(),
             recenter_ms,
             plan_ms,
             bake_ms: self.stats.bake_ms,
+            corpus_ms,
+            detail_ms,
+            publish_ms,
             focus_lag: (eye - self.plan.clipmap.focus()).length(),
+            requested_focus: focus,
             detail_baked,
             detail_remaining,
             revision: self.stream.as_ref().expect("stream").revision_number(),
@@ -2283,6 +2411,7 @@ impl ClipmapRenderer {
     /// Swap the stream's pending revision in, upload its pointer grids, and
     /// publish the fine-patch deltas in the same queue submission.
     fn publish_stream(&mut self) -> Result<PublishStats, String> {
+        let profile = std::env::var_os("SDF_STREAM_PROFILE").is_some();
         // Validate the staged patch spans before committing anything.
         if let Some(pending) = self.pending_detail.as_ref() {
             let map_len = self.detail.as_ref().map_or(0, |detail| detail.map_len());
@@ -2296,13 +2425,17 @@ impl ClipmapRenderer {
                 }
             }
         }
+        let core_started = Instant::now();
         let mut published = self
             .stream
             .as_mut()
             .ok_or_else(|| "clipmap renderer is not streaming".to_string())?
             .publish()
             .map_err(|error| format!("clipmap publish: {error}"))?;
+        let core_ms = core_started.elapsed().as_secs_f64() * 1000.0;
 
+        let mut upload_ms = 0.0_f64;
+        let mut occupancy_ms = 0.0_f64;
         let grid = self
             .plan
             .clipmap
@@ -2315,6 +2448,7 @@ impl ClipmapRenderer {
                 let Some(cells) = stream.published_cells(level as usize) else {
                     continue;
                 };
+                let upload_started = Instant::now();
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &self._maps,
@@ -2338,7 +2472,9 @@ impl ClipmapRenderer {
                         depth_or_array_layers: grid,
                     },
                 );
+                upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
                 // Refresh this level's 4³-block occupancy summary too.
+                let occupancy_started = Instant::now();
                 let blocks = grid / OCCUPANCY_BLOCK as u32;
                 let words = occupancy_of(cells, grid as usize);
                 self.queue.write_texture(
@@ -2364,18 +2500,34 @@ impl ClipmapRenderer {
                         depth_or_array_layers: blocks,
                     },
                 );
+                occupancy_ms += occupancy_started.elapsed().as_secs_f64() * 1000.0;
             }
         }
 
         // Fine-patch map deltas go out before the next trace, so a cut crossing
         // a patch boundary cannot render two scene revisions.
+        let detail_started = Instant::now();
+        let mut detail_commit_ms = 0.0_f64;
+        let mut detail_write_ms = 0.0_f64;
+        let mut detail_retire_ms = 0.0_f64;
+        let mut detail_leaving = 0usize;
+        let mut detail_delta_bytes = 0usize;
+        let mut detail_deltas = 0usize;
         if let Some(pending) = self.pending_detail.take() {
+            detail_leaving = pending.leaving.len();
+            let leaving_started = Instant::now();
             let leaving = pending.leaving.clone();
+            let leaving_ms = leaving_started.elapsed().as_secs_f64() * 1000.0;
+            let commit_started = Instant::now();
             let deltas = match self.detail.as_mut() {
                 Some(detail) => detail.commit(pending),
                 None => Vec::new(),
             };
+            detail_commit_ms = leaving_ms + commit_started.elapsed().as_secs_f64() * 1000.0;
+            detail_deltas = deltas.len();
+            let write_started = Instant::now();
             for delta in &deltas {
+                detail_delta_bytes += delta.cells.len() * size_of::<u32>();
                 self.queue.write_buffer(
                     &self.detail_map_buffer,
                     (delta.map_offset * size_of::<u32>()) as u64,
@@ -2383,11 +2535,15 @@ impl ClipmapRenderer {
                 );
                 published.upload_bytes += (delta.cells.len() * size_of::<u32>()) as u64;
             }
+            detail_write_ms = write_started.elapsed().as_secs_f64() * 1000.0;
+            let retire_started = Instant::now();
             if let Some(stream) = self.stream.as_mut() {
                 stream.retire_slots(&leaving);
             }
+            detail_retire_ms = retire_started.elapsed().as_secs_f64() * 1000.0;
             self.detail_cursor = 0;
         }
+        let detail_ms = detail_started.elapsed().as_secs_f64() * 1000.0;
         self.detail_revision = published.revision;
         if std::env::var_os("SDF_STREAM_LOG").is_some() {
             eprintln!(
@@ -2411,8 +2567,18 @@ impl ClipmapRenderer {
             }
             self.revision = Some(revision.clone());
         }
+        let descs_started = Instant::now();
         self.upload_level_descs()?;
+        let descs_ms = descs_started.elapsed().as_secs_f64() * 1000.0;
         self.refresh_stream_stats();
+        if profile {
+            eprintln!(
+                "profile publish: core {core_ms:.1} · pointer {upload_ms:.1} · occupancy \
+                 {occupancy_ms:.1} · detail {detail_ms:.1} (commit {detail_commit_ms:.1}, write \
+                 {detail_write_ms:.1}, retire {detail_retire_ms:.1}) · descs {descs_ms:.1} ms · \
+                 detail leaving {detail_leaving} · {detail_deltas} deltas / {detail_delta_bytes} B"
+            );
+        }
         Ok(published)
     }
 
@@ -2588,6 +2754,16 @@ impl ClipmapRenderer {
     }
 
     pub fn counters(&self) -> Result<ClipmapCounters, String> {
+        let [bricks, _, segments, coverage_scans] = self.read_counter_totals()?;
+        Ok(ClipmapCounters {
+            pixels: u64::from(self.width) * u64::from(self.height),
+            bricks,
+            segments,
+            coverage_scans,
+        })
+    }
+
+    fn read_counter_totals(&self) -> Result<[u64; 4], String> {
         let bytes_per_row = (self.width * 16 + 255) & !255;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-clipmap-counters-readback"),
@@ -2597,10 +2773,7 @@ impl ClipmapRenderer {
         });
         self.copy_texture_to_buffer(&self.counters_texture, &buffer, bytes_per_row)?;
         let data = self.map_buffer(&buffer)?;
-        let mut counters = ClipmapCounters {
-            pixels: u64::from(self.width) * u64::from(self.height),
-            ..Default::default()
-        };
+        let mut totals = [0; 4];
         for row in 0..self.height {
             let start = (row * bytes_per_row) as usize;
             for x in 0..self.width {
@@ -2613,14 +2786,14 @@ impl ClipmapRenderer {
                         data[i + offset + 3],
                     ]) as u64
                 };
-                counters.bricks += read(0);
-                counters.segments += read(8);
-                counters.coverage_scans += read(12);
+                for (channel, total) in totals.iter_mut().enumerate() {
+                    *total += read(channel * 4);
+                }
             }
         }
         drop(data);
         buffer.unmap();
-        Ok(counters)
+        Ok(totals)
     }
 
     pub fn width(&self) -> u32 {
@@ -2852,6 +3025,82 @@ impl ClipmapRenderer {
         settings: &RenderSettings,
         debug: DebugView,
     ) -> Result<(), String> {
+        self.render_inner(camera, settings, debug, &self.trace_pipeline, false)
+    }
+
+    /// Measure trace cost without writing the per-pixel traversal counters.
+    ///
+    /// Color and all G-buffer outputs are still written. [`Self::counters`]
+    /// will still report the most recent render that wrote the counters.
+    pub fn render_without_counter_writes(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+    ) -> Result<(), String> {
+        self.render_inner(camera, settings, debug, &self.trace_pipeline, true)
+    }
+
+    /// Count DDA iterations and field samples with a separate trace pipeline.
+    ///
+    /// This recompiles the diagnostic shader and reads back its counters. Run
+    /// outside timing samples. Render normally before calling [`Self::counters`]
+    /// again, since this pass reuses the counter texture.
+    pub fn measure_trace_work(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+    ) -> Result<ClipmapTraceWork, String> {
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("sdf-clipmap-trace-work"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("clipmap_trace.wgsl").into()),
+            });
+        let layout = self.trace_pipeline.get_bind_group_layout(0);
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("sdf-clipmap-trace-work-layout"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("sdf-clipmap-trace-work"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("COUNT_TRACE_WORK", 1.0)],
+                    ..Default::default()
+                },
+                cache: None,
+            });
+        self.render_inner(camera, settings, DebugView::Shaded, &pipeline, false)?;
+        let [
+            level_dda_iterations,
+            detail_dda_iterations,
+            march_field_samples,
+            grazing_field_samples,
+        ] = self.read_counter_totals()?;
+        Ok(ClipmapTraceWork {
+            level_dda_iterations,
+            detail_dda_iterations,
+            march_field_samples,
+            grazing_field_samples,
+        })
+    }
+
+    fn render_inner(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+        pipeline: &wgpu::ComputePipeline,
+        skip_counter_writes: bool,
+    ) -> Result<(), String> {
         if settings.width as u32 != self.width || settings.height as u32 != self.height {
             return Err(format!(
                 "clipmap renderer is {}x{}, settings are {}x{}",
@@ -2891,11 +3140,11 @@ impl ClipmapRenderer {
                 self.plan.levels.len() as u32,
                 u32::from(self.plan.clipmap.coverage() == Coverage::Ring),
             ],
-            // y selects the normal source: 0 = field gradient, 1 = atlas.
+            // y selects atlas normals. z suppresses the counter texture write.
             step_scale: [
                 self.step_scale,
                 if self.normal_atlas_enabled { 1.0 } else { 0.0 },
-                0.0,
+                if skip_counter_writes { 1.0 } else { 0.0 },
                 0.0,
             ],
             focus: [focus.x as f32, focus.y as f32, focus.z as f32, 0.0],
@@ -2919,7 +3168,7 @@ impl ClipmapRenderer {
                 label: Some("sdf-clipmap-trace-pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.trace_pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.trace_bind_group, &[]);
             pass.dispatch_workgroups(
                 self.width.div_ceil(TRACE_WORKGROUP.0),

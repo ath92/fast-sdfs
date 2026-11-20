@@ -1,0 +1,289 @@
+//! Opt-in, buffered CSV of viewer redraws, including failed surface acquisitions.
+//!
+//! Timestamps are microseconds since tracing started. Serial render completion
+//! is observed at a blocking device poll. Pipelined rows record when the next
+//! redraw observed the prior frame's GPU fence. Neither is a GPU timestamp.
+//! Present submission brackets SurfaceTexture::present on the CPU.
+
+use std::fmt;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+pub struct RenderedImage {
+    pub texture: egui::TextureId,
+    pub render_frame: u64,
+    pub revision: Option<u64>,
+    pub cutter_sequence: Option<u64>,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct ViewerTrace {
+    start: Instant,
+    output: BufWriter<File>,
+    next_frame: u64,
+    pub image: Option<RenderedImage>,
+}
+
+impl ViewerTrace {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let mut output = BufWriter::with_capacity(64 * 1024, File::create(path)?);
+        writeln!(
+            output,
+            "frame,redraw_start_us,scenario,animation_clock_us,animation_time_s,desired_sequence,\
+             prepare_us,queued_us,queued_revision,queued_cutter_sequence,rebuild_us,stream_start_us,stream_end_us,\
+             stream_recenter_ms,stream_corpus_ms,stream_plan_ms,stream_detail_ms,stream_bake_ms,\
+             stream_publish_ms,stream_planned,stream_pending,stream_published_revision,stream_failed,\
+             published_focus_lag_m,requested_focus_offset_m,\
+             render_start_us,render_submit_return_us,render_completed_us,render_revision,render_cutter_sequence,\
+             surface_acquire_start_us,surface_acquire_end_us,surface_status,\
+             compositor_submit_return_us,present_call_us,present_submit_return_us,\
+             present_image_frame,present_image_revision,present_cutter_sequence,\
+             trace_width,trace_height,surface_width,surface_height,\
+             stream_cell_budget,stream_plan_budget_ms,stream_focus_step_m,camera_lead_ms,\
+             pipelined,prior_gpu_frame,prior_wait_us,prior_gpu_completion_observed_us"
+        )?;
+        Ok(Self {
+            start: Instant::now(),
+            output,
+            next_frame: 0,
+            image: None,
+        })
+    }
+
+    pub fn begin(&mut self) -> FrameTrace {
+        let frame = self.next_frame;
+        self.next_frame += 1;
+        let mut sample = FrameTrace {
+            start: self.start,
+            frame,
+            ..FrameTrace::default()
+        };
+        sample.redraw_start = sample.now();
+        sample
+    }
+
+    pub fn write(&mut self, frame: FrameTrace) -> io::Result<()> {
+        frame.write(&mut self.output)
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
+pub struct FrameTrace {
+    start: Instant,
+    pub frame: u64,
+    redraw_start: u128,
+    pub scenario: &'static str,
+    pub animation_clock: Option<u128>,
+    pub animation_time: Option<f64>,
+    pub desired_sequence: Option<u64>,
+    pub prepare_us: Option<u128>,
+    pub queued_us: Option<u128>,
+    pub queued_revision: Option<u64>,
+    pub queued_cutter_sequence: Option<u64>,
+    pub rebuild_us: Option<u128>,
+    pub stream_start: Option<u128>,
+    pub stream_end: Option<u128>,
+    pub stream: Option<StreamTrace>,
+    pub stream_error: bool,
+    pub requested_focus_offset: Option<f64>,
+    pub render_start: Option<u128>,
+    pub render_submitted: Option<u128>,
+    pub render_completed: Option<u128>,
+    pub render_revision: Option<u64>,
+    pub render_cutter_sequence: Option<u64>,
+    pub acquire_start: Option<u128>,
+    pub acquire_end: Option<u128>,
+    pub surface_status: &'static str,
+    pub compositor_submitted: Option<u128>,
+    pub present_call: Option<u128>,
+    pub present_submitted: Option<u128>,
+    pub present_image: Option<RenderedImage>,
+    pub surface_size: [u32; 2],
+    pub stream_budget: usize,
+    pub stream_plan_budget_ms: f64,
+    pub stream_focus_step: f64,
+    pub camera_lead_ms: f64,
+    pub pipelined: bool,
+    pub prior_gpu_frame: Option<u64>,
+    pub prior_wait_us: Option<u128>,
+    pub prior_gpu_completion_observed: Option<u128>,
+}
+
+impl Default for FrameTrace {
+    fn default() -> Self {
+        Self {
+            start: Instant::now(),
+            frame: 0,
+            redraw_start: 0,
+            scenario: "",
+            animation_clock: None,
+            animation_time: None,
+            desired_sequence: None,
+            prepare_us: None,
+            queued_us: None,
+            queued_revision: None,
+            queued_cutter_sequence: None,
+            rebuild_us: None,
+            stream_start: None,
+            stream_end: None,
+            stream: None,
+            stream_error: false,
+            requested_focus_offset: None,
+            render_start: None,
+            render_submitted: None,
+            render_completed: None,
+            render_revision: None,
+            render_cutter_sequence: None,
+            acquire_start: None,
+            acquire_end: None,
+            surface_status: "",
+            compositor_submitted: None,
+            present_call: None,
+            present_submitted: None,
+            present_image: None,
+            surface_size: [0, 0],
+            stream_budget: 0,
+            stream_plan_budget_ms: 0.0,
+            stream_focus_step: 0.0,
+            camera_lead_ms: 0.0,
+            pipelined: false,
+            prior_gpu_frame: None,
+            prior_wait_us: None,
+            prior_gpu_completion_observed: None,
+        }
+    }
+}
+
+impl FrameTrace {
+    pub fn at(&self, time: Instant) -> u128 {
+        time.duration_since(self.start).as_micros()
+    }
+
+    pub fn now(&self) -> u128 {
+        self.at(Instant::now())
+    }
+
+    fn write(self, output: &mut impl Write) -> io::Result<()> {
+        write!(
+            output,
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},",
+            self.frame,
+            self.redraw_start,
+            self.scenario,
+            Cell(self.animation_clock),
+            Cell(self.animation_time),
+            Cell(self.desired_sequence),
+            Cell(self.prepare_us),
+            Cell(self.queued_us),
+            Cell(self.queued_revision),
+            Cell(self.queued_cutter_sequence),
+            Cell(self.rebuild_us),
+            Cell(self.stream_start),
+            Cell(self.stream_end),
+        )?;
+        if let Some(stream) = self.stream {
+            write!(
+                output,
+                "{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{:.3},{},",
+                stream.recenter_ms,
+                stream.corpus_ms,
+                stream.plan_ms,
+                stream.detail_ms,
+                stream.bake_ms,
+                stream.publish_ms,
+                stream.planned,
+                stream.pending,
+                Cell(stream.published_revision),
+                stream.failed,
+                stream.focus_lag,
+                Cell(self.requested_focus_offset),
+            )?;
+        } else {
+            write!(output, ",,,,,,,,,{},,,", self.stream_error)?;
+        }
+        let image = self.present_image;
+        writeln!(
+            output,
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            Cell(self.render_start),
+            Cell(self.render_submitted),
+            Cell(self.render_completed),
+            Cell(self.render_revision),
+            Cell(self.render_cutter_sequence),
+            Cell(self.acquire_start),
+            Cell(self.acquire_end),
+            self.surface_status,
+            Cell(self.compositor_submitted),
+            Cell(self.present_call),
+            Cell(self.present_submitted),
+            Cell(image.map(|image| image.render_frame)),
+            Cell(image.and_then(|image| image.revision)),
+            Cell(image.and_then(|image| image.cutter_sequence)),
+            Cell(image.map(|image| image.width)),
+            Cell(image.map(|image| image.height)),
+            self.surface_size[0],
+            self.surface_size[1],
+            self.stream_budget,
+            self.stream_plan_budget_ms,
+            self.stream_focus_step,
+            self.camera_lead_ms,
+            self.pipelined,
+            Cell(self.prior_gpu_frame),
+            Cell(self.prior_wait_us),
+            Cell(self.prior_gpu_completion_observed),
+        )
+    }
+}
+
+pub struct StreamTrace {
+    recenter_ms: f64,
+    corpus_ms: f64,
+    plan_ms: f64,
+    detail_ms: f64,
+    bake_ms: f64,
+    publish_ms: f64,
+    planned: usize,
+    pending: usize,
+    published_revision: Option<u64>,
+    failed: bool,
+    focus_lag: f64,
+}
+
+impl From<&sdf_gpu::StreamStep> for StreamTrace {
+    fn from(step: &sdf_gpu::StreamStep) -> Self {
+        Self {
+            recenter_ms: step.recenter_ms,
+            corpus_ms: step.corpus_ms,
+            plan_ms: step.plan_ms,
+            detail_ms: step.detail_ms,
+            bake_ms: step.bake_ms,
+            publish_ms: step.publish_ms,
+            planned: step.planned,
+            pending: step.pending,
+            published_revision: step
+                .published
+                .as_ref()
+                .map(|publication| publication.revision),
+            failed: step.failed.is_some(),
+            focus_lag: step.focus_lag,
+        }
+    }
+}
+
+struct Cell<T>(Option<T>);
+
+impl<T: fmt::Display> fmt::Display for Cell<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(value) = &self.0 {
+            value.fmt(f)?;
+        }
+        Ok(())
+    }
+}

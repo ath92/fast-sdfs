@@ -409,6 +409,139 @@ samples every retained fine cell and finds no changed cell left unbaked.
 Cells without a recorded interval, including aliases that were never resident,
 are rebound conservatively.
 
+### 10. Fixed-eye capsule edit proof
+
+The coarse and fine invalidation passes now prepare each changed operand's
+certified distance bound once. A disjoint box can skip the full operand interval
+only when its distance clears the published field's dominance threshold. This
+keeps the old and new operand tests, and preserves the interval fallback for
+overlaps and operands whose field can grow more slowly than box distance.
+Rounded-box intervals also use the exact extrema of the local query box.
+
+An A/B of `capsule_fixed` at 1280×720 used M4 Pro / Metal on battery power,
+2 s warm-up and 6 s measured per case, with the default 4,096-cell and 2 ms
+planning settings, atlas normals, and selective detail.
+
+| Run | Update CPU p50 / p95 | Fine detail p50 | Frame p95 | New poses/s | Pose age p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Before | 18.38 / 20.02 ms | 7.52 ms | 27.87 ms | 40.7 | 41.35 ms |
+| Updated proof | 15.21 / 16.62 ms | 4.96 ms | 23.28 ms | 47.8 | 37.55 ms |
+
+These are single render-completion runs, with a smaller 180-frame
+baseline–experiment–baseline check showing a similar CPU improvement for the
+distance proof alone. Realtime samples differ as throughput changes. The
+16.67 ms frame-work and 33.3 ms pose-age p95 targets still require further
+work. New stream traces time the level planning loop separately from level
+bake submission.
+
+### 11. Velocity-led camera focus
+
+`SDF_ANIM_CAMERA_LEAD_MS=150` in the harness and
+`SDF_CAMERA_LEAD_MS=150` in the viewer enable the experiment. The predictor
+shifts requested clipmap focus in the travel direction and protects a margin
+around the current eye. Stops and reversals clear the old lead. An admitted
+transaction still publishes as one coherent update.
+
+In a 720p Metal probe with 1 s warm-up and 4 s measured, median published L0
+reach ahead of the eye sampled 150 ms into the route went from 5.77 to 6.78 m
+on the walking control and 5.70 to 6.60 m with the cutter. Cutter age p95 was
+213.6 ms centered and 211.1 ms with velocity lead. The share of nominal 60 Hz
+slots with a new pose was 17.0% and 16.3%, respectively. These are single
+headless runs. Geometric reach measures the grid boundary and leaves
+pixel-visible LOD debt unmeasured. Keep the feature opt-in while testing
+independent, coherent camera and edit updates.
+
+### 12. Static render headroom
+
+The [1080p static profile](docs/clipmap-static-render-profile.md) compares
+three world views, multiple internal resolutions, normal sources, and detail
+settings. It also provides a benchmark entry point for testing the renderer
+without camera streaming or edit work.
+
+### 13. Windowed viewer timing
+
+`SDF_VIEWER_TRACE` writes a CSV with the actual surface and trace dimensions,
+update stages, revision and cutter sequence, and the timestamps around GPU
+submission and present. `SDF_VIEWER_PIPELINED=1` submits the current trace and
+compositor in queue order and lets the next redraw's CPU streaming work
+overlap the previous submission. It waits for the previous submission before
+queuing another trace. The CSV records this completion observation on the
+next redraw. The window system's actual refresh time is still unmeasured.
+
+```sh
+SDF_ANIM_SCENARIO=capsule_fixed SDF_ANIM_AUTOSTART=1 \
+  SDF_STREAM_BUDGET=4096 SDF_STREAM_PLAN_MS=2 SDF_STREAM_STEP=0.5 \
+  SDF_VIEWER_TRACE=/tmp/capsule-fixed-viewer.csv SDF_EXIT_AFTER_FRAMES=300 \
+  cargo run --offline --release -p sdf-app
+```
+
+For a matched pipelined run, set `SDF_VIEWER_PIPELINED=1` and use a different
+trace path. Compare the same scene and surface dimensions and exclude startup
+and warm-up.
+
+The M4 Pro viewer probe used battery power, 1280×720 tracing, a 2560×1600
+surface, and the settings above. Timing starts 5 s after the first
+cutter-bearing submission and covers up to the following 10 s. Each row is
+one run.
+
+| Case | Present submissions/s | New poses submitted/s | Pose age at submit p95 | Redraw to submit p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Fixed eye, serial | 48.3 | 48.0 | 37.2 ms | 22.9 ms |
+| Fixed eye, pipelined | 73.2 | 60.0 | 22.0 ms | 17.3 ms |
+| Walk, pipelined | 81.8 | 20.4 | 117.3 ms | 21.4 ms |
+| Walk, pipelined with 150 ms lead | 82.0 | 17.5 | 124.6 ms | 22.0 ms |
+
+All four runs completed without stream or surface errors. The fixed-eye
+pipeline can submit poses at the source rate in this probe. Redraw to submit
+still exceeds 16.67 ms p95, and actual display refreshes remain unmeasured.
+Walking still needs independent camera and cutter publication. Velocity lead
+can improve geometric coverage, but it reduced cutter cadence in this
+windowed probe.
+
+### 14. Interleaving walking cuts and camera bakes
+
+`SDF_ANIM_INTERLEAVE=1` in the harness and `SDF_STREAM_INTERLEAVE=1` in the
+viewer enable the experiment. A moving trailing hard subtraction can pause
+a camera transaction between bake batches if both cutter poses are proven
+inert over its staged entering regions. The edit publishes on the current
+lattice. The camera continues against the new revision and builds its final
+maps from the current published pointers and compatible staged bricks.
+Unproven or overlapping work keeps the existing publication order.
+
+On M4 Pro / Metal at 1280×720, a control–experiment–control run and a
+follow-up used 3 s warm-up and 8 s measured per case on AC power. Each
+run used the 8 m/s walking cutter, atlas normals, selective detail, a
+4,096-cell budget, and a 0.5 m focus step. These are headless
+render-completion measurements.
+
+| Case | New poses/s | Pose age p95 | Frame work p95 | Peak focus lag |
+| --- | ---: | ---: | ---: | ---: |
+| Combined control | 10.0 | 215.8 ms | 31.5 ms | 3.40 m |
+| Interleaved, eager planner rebinds | 22.5 | 74.3 ms | 28.4 ms | 4.60 m |
+| Combined control, repeated | 10.1 | 213.8 ms | 31.7 ms | 3.37 m |
+| Interleaved, rebind on use | 26.2 | 67.4 ms | 24.8 ms | 4.60 m |
+
+All runs converged with zero stream failures. The final run recorded
+221 camera pauses and 58 rebased camera publications, including warm-up and
+drain. Binding only the planners that an edit actually uses during a pause
+reduced median CPU update time on edit-admission frames from 18.3 to 12.7 ms.
+The scheduler alternates planning turns. It can keep cutter updates moving
+while a camera transaction is open, with slower camera catch-up and a frame
+cost still above budget.
+
+With the viewer pipeline enabled and velocity lead off, the same route
+traced at 1280×720 on a 2560×1600 surface. Each row is a single run with
+5 s warm-up and 9–10 s measured on AC power.
+
+| Windowed case | New poses submitted/s | Pose age at submit p95 | Redraw to submit p95 | Focus lag p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Combined control | 18.8 | 122.8 ms | 21.7 ms | 0.97 m |
+| Interleaved, rebind on use | 48.7 | 47.8 ms | 18.5 ms | 2.87 m |
+
+Both completed without stream or surface failures. The viewer timestamps
+application submissions. Actual refresh cadence and pixel-visible fine
+coverage remain unmeasured.
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |

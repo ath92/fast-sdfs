@@ -89,7 +89,7 @@ cargo run --release -p sdf-gpu --example clipmap_flythrough -- \
 cargo test -p sdf-gpu --test clipmap
 
 # Interactive viewer (scene/backend/resolution pickers, orbit + WASD camera)
-#   Edit menu: Add sphere / Cut sphere. Click a surface to place a sphere
+#   Edit menu: Add sphere / Cut sphere. Press to place, hold to spray spheres
 #   (radius in the "r" field), Z or "Undo edit" to remove the last one.
 #   SDF_EDITS="add:x,y,z,r;cut:x,y,z,r" scripts edits for captures.
 cargo run -p sdf-app --release
@@ -276,7 +276,8 @@ the harness verifies; only the camera controls and HUD are app-local.
 
 | Input | Action |
 |---|---|
-| Left drag | Orbit (first person: mouse look needs no drag) |
+| Left drag with editing off | Orbit (first person: mouse look needs no drag) |
+| Left press / hold with editing on | Place one sphere / spray spheres |
 | Right/middle drag, Shift+left drag | Pan |
 | Wheel / pinch | Zoom |
 | W / A / S / D | Fly forward/left/back/right |

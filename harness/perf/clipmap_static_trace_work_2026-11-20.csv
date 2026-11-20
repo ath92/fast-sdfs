@@ -1,0 +1,4 @@
+pose,width,height,level_dda_per_ray,detail_dda_per_ray,march_samples_per_ray,grazing_samples_per_ray,grazing_samples_per_scan
+hero_eye,1920,1080,73.0614,26.4318,38.6028,24.7184,12.0548
+hero_air,1920,1080,125.9001,0.9267,19.8233,17.5869,11.1674
+cave,1920,1080,72.3209,0.0000,6.4436,3.6034,10.1037

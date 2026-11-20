@@ -20,7 +20,7 @@ struct TraceParams {
     misc: vec4<f32>,
     // atlas side in texels, atlas bricks per axis, level count, ring flag
     atlas_info: vec4<u32>,
-    // 1 / Lipschitz scale factor, 0, 0, 0
+    // 1 / Lipschitz scale factor, atlas normals, skip counter writes, 0
     step_scale: vec4<f32>,
     focus: vec4<f32>,
     detail: vec4<f32>,
@@ -77,6 +77,9 @@ struct DetailNode {
 @group(0) @binding(12) var normal_atlas: texture_3d<f32>;
 
 const EMPTY: u32 = 0xffffffffu;
+override COUNT_TRACE_WORK: bool = false;
+// Per-ray counters used only by the diagnostic pipeline.
+var<private> trace_work: vec4<u32>;
 
 fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {
     let inv = vec3<f32>(1.0) / rd;
@@ -250,12 +253,14 @@ fn scan_field_hit(
     let span = max(hi - lo, 0.0);
     let count = min(u32(max(ceil(span / max(step, 1e-6)), 1.0)), 64u);
     var prev_t = lo;
+    if (COUNT_TRACE_WORK) { trace_work.w++; }
     var prev_d = sample_brick(ro + rd * lo, desc, cell, slot, scale);
     if (prev_d < epsilon) {
         return lo;
     }
     for (var i: u32 = 1u; i <= count; i = i + 1u) {
         let t = lo + span * (f32(i) / f32(count));
+        if (COUNT_TRACE_WORK) { trace_work.w++; }
         let d = sample_brick(ro + rd * t, desc, cell, slot, scale);
         if (d < epsilon) {
             return field_crossing(prev_t, prev_d, t, d, epsilon);
@@ -301,6 +306,7 @@ fn march_brick(
     let epsilon = params.misc.z;
     var t = max(t_entry, 0.0);
     var prev_t = t;
+    if (COUNT_TRACE_WORK) { trace_work.z++; }
     var prev_d = sample_brick(ro + rd * t, desc, cell, slot, m.scale);
     var min_grid_d = abs(prev_d);
     for (var i: u32 = 0u; i < params.resolution.w; i = i + 1u) {
@@ -308,6 +314,7 @@ fn march_brick(
         if (t > t_exit) {
             break;
         }
+        if (COUNT_TRACE_WORK) { trace_work.z++; }
         let d = sample_brick(ro + rd * t, desc, cell, slot, m.scale);
         min_grid_d = min(min_grid_d, abs(d));
         if (d < epsilon) {
@@ -384,6 +391,7 @@ fn trace_level(
             cell.x >= grid || cell.y >= grid || cell.z >= grid) {
             break;
         }
+        if (COUNT_TRACE_WORK) { trace_work.x++; }
 
         // Skip an empty 4³ block outright on the coarse levels. On levels 0–1
         // the ground fills most traversed blocks, so the extra load costs more
@@ -485,6 +493,7 @@ fn trace_detail(ro: vec3<f32>, rd: vec3<f32>, node: DetailNode, lo: f32, hi: f32
     // A patch is at most 64 cells on each axis, hence <= 192 DDA steps.
     for (var i = 0u; i < 196u; i++) {
         if (t >= hi || any(cell < vec3<i32>(0)) || any(cell >= dims)) { break; }
+        if (COUNT_TRACE_WORK) { trace_work.y++; }
         let end = min(hi, min(tmax.x, min(tmax.y, tmax.z)));
         let index = u32(cell.x) + node.dims.x * (u32(cell.y) + node.dims.y * u32(cell.z));
         let slot = detail_maps[node.map + index];
@@ -684,6 +693,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec4<f32>(select(-1.0, hit.t, hit.hit), hit_flag, f32(hit.steps), hit.d),
     );
     textureStore(normal_out, vec2<i32>(gid.xy), vec4<f32>(hit.normal * hit_flag, 0.0));
-    textureStore(counters_out, vec2<i32>(gid.xy), counters);
+    if (COUNT_TRACE_WORK) {
+        textureStore(counters_out, vec2<i32>(gid.xy), trace_work);
+    } else if (params.step_scale.z == 0.0) {
+        textureStore(counters_out, vec2<i32>(gid.xy), counters);
+    }
     textureStore(output, vec2<i32>(gid.xy), vec4<f32>(gamma(color), 1.0));
 }

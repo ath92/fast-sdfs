@@ -1,10 +1,14 @@
 //! Phase 8 GPU revisions: live add/cut/undo, fine-patch atomicity, stale-corpus
 //! repacking, and the bake-value oracle on dirty bricks.
 
-use sdf_core::brickmap::BRICK_GRID;
+use sdf_core::animation_workload::AnimationScenario;
+use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT};
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
+use sdf_core::detail::{DetailPatchState, DetailPlan};
 use sdf_core::revision::{EditSession, RevisionRef, RevisionScope};
-use sdf_core::{Camera, EditIndex, EditList, EditOp, Node, RenderSettings, Vec3, compile};
+use sdf_core::{
+    Aabb, Camera, EditIndex, EditList, EditOp, Node, Ray, RenderSettings, Vec3, compile,
+};
 use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext, GpuFrame, StreamStep};
 
 fn context() -> GpuContext {
@@ -102,9 +106,13 @@ fn publish(
             || step.pending > 0
             || step.queued_revisions > 0
             || step.published.is_some();
-        if step.published.is_some() {
-            assert_eq!(step.revision, revision.number, "wrong revision published");
-            return step;
+        if let Some(published) = &step.published {
+            // A camera-only transaction can publish the previous revision while
+            // the edit is still queued. That is progress, not this target.
+            if published.revision == revision.number {
+                assert_eq!(step.revision, revision.number, "wrong revision published");
+                return step;
+            }
         }
         if worked {
             idle = 0;
@@ -176,6 +184,363 @@ fn compare_frames(actual: &GpuFrame, expected: &GpuFrame, min_iou: f64) {
     }
     assert!(compared > 0);
     assert!(worst < 0.05, "depth difference {worst} m");
+}
+
+// Check the same R8 quantisation contract for clipmap and fine-patch bricks.
+fn compare_brick_to_field(
+    samples: &[u8],
+    scale: f32,
+    list: &EditList,
+    sample_position: impl Fn(u32, u32, u32) -> Vec3,
+) {
+    let clamp = f64::from(scale) * 0.5;
+    let step = f64::from(scale) / 255.0;
+    for z in 0..8 {
+        for y in 0..8 {
+            for x in 0..8 {
+                let p = sample_position(x, y, z);
+                let teacher = list.eval(p);
+                let byte = samples[(x + 8 * (y + 8 * z)) as usize];
+                let decoded = (f64::from(byte) / 255.0 - 0.5) * f64::from(scale);
+                let tolerance = if teacher.abs() > clamp {
+                    step + 1e-6
+                } else {
+                    0.5 * step + 1e-5
+                };
+                assert!(
+                    (decoded - teacher.clamp(-clamp, clamp)).abs() <= tolerance,
+                    "sample at {p:?}: GPU {decoded} vs CPU {teacher} (step {step}, clamp {clamp})"
+                );
+                if teacher.abs() > 2.0 * step {
+                    assert_eq!(decoded.signum(), teacher.signum(), "sign flip at {p:?}");
+                }
+            }
+        }
+    }
+}
+
+fn ray_crosses_box(ray: Ray, bounds: Aabb) -> bool {
+    let (mut enter, mut exit) = (0.0_f64, f64::INFINITY);
+    for axis in 0..3 {
+        if ray.dir[axis].abs() < 1e-12 {
+            if !(bounds.min[axis]..=bounds.max[axis]).contains(&ray.origin[axis]) {
+                return false;
+            }
+        } else {
+            let a = (bounds.min[axis] - ray.origin[axis]) / ray.dir[axis];
+            let b = (bounds.max[axis] - ray.origin[axis]) / ray.dir[axis];
+            enter = enter.max(a.min(b));
+            exit = exit.min(a.max(b));
+        }
+    }
+    enter <= exit
+}
+
+#[test]
+fn gpu_capsule_move_and_removal_match_fresh_on_published_lattice() {
+    let ctx = context();
+    let scenario = AnimationScenario::CapsuleFixed;
+    let camera_sample = scenario.camera_path().sample_at(0.0, scenario.fov_y());
+    // A wider ground view than the capsule's own camera: the influence boxes
+    // then leave a genuine outside-footprint region. The cutter poses still come
+    // from the scenario camera above.
+    let cam = Camera::new(
+        Vec3::new(0.0, 3.2, 17.0),
+        Vec3::new(0.0, -0.4, 9.2),
+        Vec3::Y,
+        55.0_f64.to_radians(),
+    );
+    let cutter = scenario.cutter().expect("fixed cutter");
+    let poses = [0.5, 1.5].map(|t| cutter.sample_at(&camera_sample, t));
+    let walls = poses.map(|p| p.b + p.axis() * p.radius);
+
+    // Keep the production sweep, but use a bounded flat ground control instead
+    // of rebaking the full 2 km world three times in a focused test. Shrink L0
+    // so the entrance is in L0 but the far wall is in L1. Pin detail at A only:
+    // A exercises the authoritative patch map and B the uncovered ring seam.
+    let base = Node::translate(
+        Vec3::new(0.0, -1.25, 10.0),
+        Node::cuboid(Vec3::new(3.0, 1.25, 2.5)),
+    );
+    let regions = [Aabb::new(
+        Vec3::new(-2.05, -1.5, 8.55),
+        Vec3::new(-0.5, 0.10, 10.55),
+    )];
+    // The stream window is centred on the cutter fixture, not the wider view.
+    let lattice = Clipmap::around(config(2, 6.0), camera_sample.eye).expect("lattice");
+    let level0 = lattice.level(0).unwrap();
+    for pose in &poses {
+        let entrance = camera_sample.eye - pose.axis() * (camera_sample.eye.y / pose.axis().y);
+        assert!(level0.aabb().contains(entrance), "entrance must be in L0");
+    }
+    let fine_brick = level0.brick_size();
+    let detail_layout = DetailPlan::plan(&base, &regions, fine_brick, usize::MAX).unwrap();
+    let a_fine_cell = (walls[0] / fine_brick).floor();
+    let mut map_offset = 0;
+    let mut a_fine_entry = None;
+    for patch in &detail_layout.patches {
+        assert!(!patch.bounds(fine_brick).contains(walls[1]));
+        let patch_state = DetailPatchState {
+            origin_cell: (patch.origin / fine_brick).round().as_i64vec3().to_array(),
+            dims: patch.dims,
+            map_offset,
+        };
+        a_fine_entry = a_fine_entry.or(patch_state.entry(a_fine_cell.as_i64vec3().to_array()));
+        map_offset += patch.cells.len();
+    }
+    let a_fine_entry = a_fine_entry.expect("A's wall must be inside a fine patch");
+    let b_wall_level = lattice.level_for_point(walls[1]).unwrap();
+    assert_eq!(
+        b_wall_level.level(),
+        1,
+        "B's wall must be beyond the L0 seam"
+    );
+    let b_wall_cell = b_wall_level.brick_coords(walls[1]).unwrap();
+
+    let (width, height) = (192, 144);
+    let settings = settings(width, height);
+    let gpu_config = render_config(width, height, step_scale(&base));
+    let capacity = gpu_config.atlas_capacity();
+    let mut session = EditSession::new(base.clone()).expect("session");
+    let mut renderer = ClipmapRenderer::new_refined(
+        ctx.device(),
+        ctx.queue(),
+        &base,
+        ClipmapPlan::plan(&base, lattice.clone(), capacity).expect("base plan"),
+        gpu_config,
+        &regions,
+        true,
+    )
+    .expect("refined streaming renderer");
+    let capture = |r: &ClipmapRenderer| {
+        r.render(&cam, &settings, DebugView::Shaded)
+            .expect("render");
+        r.read_frame().expect("read frame")
+    };
+    let before = capture(&renderer);
+    let mut handle = None;
+    for (label, active) in [("A", Some(0)), ("B", Some(1)), ("removed", None)] {
+        match active {
+            Some(0) => handle = Some(session.add(EditOp::Subtract, poses[0].node())),
+            Some(1) => assert!(session.replace_transient(
+                handle.unwrap(),
+                EditOp::Subtract,
+                poses[1].node(),
+            )),
+            None => assert!(session.remove(handle.unwrap())),
+            _ => unreachable!(),
+        }
+        let revision = session.freeze();
+        assert_eq!(revision.scope, RevisionScope::Local, "{label}");
+        // Stream focus follows the fixture camera; the wider view camera only
+        // renders. A recenter toward the view would invalidate the lattice.
+        let published = publish(
+            &mut renderer,
+            &revision,
+            camera_sample.eye,
+            camera_sample.target,
+            4096,
+        );
+        assert!(published.stream.rebaked > 0, "{label}: no level rebakes");
+        assert_eq!(published.detail_remaining, 0, "{label}");
+        renderer
+            .validate_stream()
+            .expect("published allocation state");
+
+        // Build independently from the ordered edits at the exact streamed
+        // lattice, not by re-snapping the render eye to a new set of grids.
+        let published_lattice = renderer.stream().unwrap().clipmap();
+        assert_eq!(published_lattice, &lattice, "{label}: lattice drift");
+        let fresh = ClipmapRenderer::new_refined_list(
+            ctx.device(),
+            ctx.queue(),
+            &revision.scene,
+            &revision.list,
+            ClipmapPlan::plan(&revision.scene, published_lattice.clone(), capacity).unwrap(),
+            gpu_config,
+            &regions,
+            false,
+        )
+        .unwrap_or_else(|err| panic!("{label}: fresh build: {err}"));
+        let expected = capture(&fresh);
+        let streamed = capture(&renderer);
+        eprintln!("comparing capsule publication {label} to its fresh build");
+        compare_frames(&streamed, &expected, 0.999);
+
+        // Non-vacuous atlas checks: A must allocate an empty-to-live fine
+        // brick at the cap, while B must allocate an L1 brick at its cap. Both
+        // interior bricks must disappear as soon as the cutter moves away.
+        let fine_slot = renderer.detail_map().unwrap()[a_fine_entry];
+        assert_eq!(
+            fine_slot != EMPTY_SLOT,
+            active == Some(0),
+            "{label}: A fine cap"
+        );
+        if fine_slot != EMPTY_SLOT {
+            let (bytes, scale) = renderer.read_brick(fine_slot).expect("A fine cap bytes");
+            compare_brick_to_field(&bytes, scale, &revision.list, |x, y, z| {
+                (a_fine_cell + Vec3::new(x as f64, y as f64, z as f64) / 7.0) * fine_brick
+            });
+        }
+        let coarse_slot = renderer.slot_of(1, b_wall_cell);
+        assert_eq!(
+            coarse_slot.is_some(),
+            active == Some(1),
+            "{label}: B L1 cap"
+        );
+        if let Some(slot) = coarse_slot {
+            let (bytes, scale) = renderer.read_brick(slot).expect("B L1 cap bytes");
+            compare_brick_to_field(&bytes, scale, &revision.list, |x, y, z| {
+                renderer.sample_position(1, b_wall_cell, (x, y, z)).unwrap()
+            });
+        }
+
+        let mut cavity_pixels = [0; 2];
+        let mut outside_pixels = 0;
+        let mut outside_hit_changes = 0;
+        let mut outside_worst_depth = 0.0_f32;
+        let outside_boxes = poses.map(|p| p.influence().expand(2.0 * b_wall_level.brick_size()));
+        for (i, &hit) in streamed.gbuffer.hit.iter().enumerate() {
+            let (x, y) = (i % settings.width, i / settings.width);
+            let ray = cam.ray(
+                (x as f64 + 0.5) / f64::from(width),
+                (y as f64 + 0.5) / f64::from(height),
+                f64::from(width) / f64::from(height),
+            );
+            let depth = streamed.gbuffer.depth[i];
+            let original = before.gbuffer.depth[i];
+            let fresh_depth = expected.gbuffer.depth[i];
+            for (j, _pose) in poses.iter().enumerate() {
+                // The cut opens the ground toward the far cap, so a cavity
+                // pixel is one whose depth grew by more than a metre. Its
+                // streamed depth must equal the fresh build, not an analytic
+                // entrance approximation that only holds for axis-aligned rays.
+                if active == Some(j) && depth - original > 1.0 {
+                    cavity_pixels[j] += 1;
+                    assert_eq!(hit, 1, "{label}: missing cavity/ground at ({x}, {y})");
+                    assert_eq!(
+                        expected.gbuffer.hit[i], 1,
+                        "{label}: fresh build missed ({x}, {y})"
+                    );
+                    assert!(
+                        (depth - fresh_depth).abs() < 0.025,
+                        "{label}: probe {j} pixel ({x}, {y}) has streamed {depth} vs fresh {fresh_depth}"
+                    );
+                }
+            }
+            // Before/after at the fixed camera, independent of the global IoU.
+            // Allow two coarse bricks of padding for sampled influence at faces.
+            if !outside_boxes
+                .iter()
+                .any(|&bounds| ray_crosses_box(ray, bounds))
+            {
+                outside_pixels += 1;
+                let was_hit = before.gbuffer.hit[i];
+                outside_hit_changes += usize::from(hit != was_hit);
+                if hit != 0 && was_hit != 0 {
+                    outside_worst_depth = outside_worst_depth.max((depth - original).abs());
+                }
+            }
+        }
+        eprintln!(
+            "{label}: cavity pixels {cavity_pixels:?}; outside footprint: {outside_hit_changes}/{outside_pixels} hit changes, {outside_worst_depth:.6} m max depth delta"
+        );
+        for (j, n) in cavity_pixels.iter().enumerate() {
+            if active == Some(j) {
+                assert!(*n > 50, "{label}: empty probe {j}");
+            }
+        }
+        assert!(
+            outside_pixels > settings.width * settings.height / 4,
+            "{label}: no outside-footprint pixels ({outside_pixels})"
+        );
+        assert_eq!(outside_hit_changes, 0, "{label}: changed outside footprint");
+        assert!(
+            outside_worst_depth < 0.005,
+            "{label}: outside depth drift {outside_worst_depth} m"
+        );
+        if active.is_none() {
+            // Removing the only edit must restore even pixels inside both
+            // influence boxes, not just the cavity probes or the unaffected area.
+            assert_eq!(
+                streamed.gbuffer.hit, before.gbuffer.hit,
+                "removal left holes"
+            );
+            let worst = streamed
+                .gbuffer
+                .depth
+                .iter()
+                .zip(&before.gbuffer.depth)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                worst < 0.005,
+                "full-frame restoration depth drift {worst} m"
+            );
+        }
+    }
+}
+
+#[test]
+fn gpu_rebased_camera_keeps_a_cut_published_during_its_bakes() {
+    let ctx = context();
+    let base = Node::cuboid(Vec3::new(20.0, 1.1, 20.0));
+    let mut session = EditSession::new(base.clone()).unwrap();
+    let mut renderer = ClipmapRenderer::new_refined(
+        ctx.device(),
+        ctx.queue(),
+        &base,
+        plan_for(&base, Vec3::ZERO, 3, 8.0),
+        render_config(96, 72, step_scale(&base)),
+        &[],
+        true,
+    )
+    .unwrap();
+    renderer.set_interleave_camera_edits(true);
+    renderer.set_edit_plan_chunk(4096);
+    let cut = |x| Node::translate(Vec3::new(x, 1.0, 0.0), Node::sphere(0.4));
+    let handle = session.add(EditOp::Subtract, cut(0.0));
+    let start = session.freeze();
+    publish(&mut renderer, &start, Vec3::ZERO, Vec3::X, 4096);
+
+    let focus = Vec3::new(0.25, 0.0, 0.0);
+    let start_camera = renderer
+        .stream_step(&start.scene, focus, Vec3::X, 1.0, 4096)
+        .unwrap();
+    assert!(start_camera.baked > 0);
+    assert!(start_camera.published.is_none());
+
+    assert!(session.replace_transient(handle, EditOp::Subtract, cut(0.25)));
+    let target = session.freeze();
+    publish(&mut renderer, &target, focus, focus + Vec3::X, 4096);
+    assert_eq!(renderer.stream().unwrap().clipmap().focus(), Vec3::ZERO);
+    assert!(renderer.stream().unwrap().parked_camera_bricks() > 0);
+
+    let cam = camera(Vec3::new(0.25, 3.0, 3.0), Vec3::new(0.15, 1.0, 0.0));
+    for expected_focus in [Vec3::ZERO, focus] {
+        for _ in 0..32 {
+            if renderer.stream().unwrap().clipmap().focus() == expected_focus {
+                break;
+            }
+            let step = renderer
+                .stream_step(&target.scene, focus, Vec3::X, 1.0, 4096)
+                .unwrap();
+            assert!(step.failed.is_none());
+        }
+        assert_eq!(renderer.stream().unwrap().clipmap().focus(), expected_focus);
+        assert_eq!(renderer.revision_number(), target.number);
+        renderer
+            .render(&cam, &settings(96, 72), DebugView::Shaded)
+            .unwrap();
+        let actual = renderer.read_frame().unwrap();
+        let expected =
+            fresh_stream_scene(&ctx, &target.scene, expected_focus, 3, 8.0, 96, 72, &cam);
+        compare_frames(&actual, &expected, 0.999);
+    }
+    let stream = renderer.stream().unwrap();
+    assert_eq!(stream.stats().camera_rebases, 1);
+    assert!(!stream.has_pending_work());
+    stream.validate_published().unwrap();
 }
 
 #[test]
@@ -273,39 +638,11 @@ fn gpu_dirty_bricks_match_the_cpu_quantisation_oracle() {
                 };
                 let (bytes, scale) = renderer.read_brick(slot).expect("read brick");
                 let step = f64::from(scale) / 255.0;
-                for sz in 0..8u32 {
-                    for sy in 0..8u32 {
-                        for sx in 0..8u32 {
-                            let p = renderer
-                                .sample_position(0, (x, y, z), (sx, sy, sz))
-                                .expect("sample position");
-                            let teacher = revision.list.eval(p);
-                            let index = (sx + 8 * (sy + 8 * sz)) as usize;
-                            let decoded =
-                                (f64::from(bytes[index]) / 255.0 - 0.5) * f64::from(scale);
-                            if teacher.abs() > f64::from(scale) * 0.5 {
-                                // Saturated: compare against the stored clamp.
-                                let clamp = f64::from(scale) * 0.5;
-                                assert!(
-                                    (decoded.abs() - clamp).abs() <= step + 1e-6,
-                                    "cell {cell} sample {index}: {decoded} not at clamp {clamp}                                      for teacher {teacher}"
-                                );
-                            } else {
-                                assert!(
-                                    (decoded - teacher).abs() <= 0.5 * step + 1e-5,
-                                    "cell {cell} sample {index}: GPU {decoded} vs teacher                                      {teacher} (step {step})"
-                                );
-                            }
-                            if teacher.abs() > 2.0 * step {
-                                assert_eq!(
-                                    decoded.signum(),
-                                    teacher.signum(),
-                                    "cell {cell} sample {index}: sign flip at {decoded} vs                                      {teacher}"
-                                );
-                            }
-                        }
-                    }
-                }
+                compare_brick_to_field(&bytes, scale, &revision.list, |sx, sy, sz| {
+                    renderer
+                        .sample_position(0, (x, y, z), (sx, sy, sz))
+                        .expect("sample position")
+                });
                 // Adjacent bricks must agree on their duplicated face sample.
                 if x + 1 < 64 {
                     if let Some(neighbour) = renderer.slot_of(0, (x + 1, y, z)) {
