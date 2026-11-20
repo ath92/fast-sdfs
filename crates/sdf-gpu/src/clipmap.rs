@@ -28,7 +28,6 @@ use sdf_core::revision::{RevisionRef, RevisionScope, SceneRevision};
 use sdf_core::{Aabb, Camera, EditIndex, EditList, GBuffer, Image, Node, RenderSettings, Vec3};
 
 use crate::brickmap::BakeParams;
-use crate::camera_prediction::CameraPrediction;
 use crate::clipmap_bake::{ClipmapBake, CorpusCache, EditCorpus, StreamingLimits};
 use crate::{DebugView, GpuFrame, create_gbuffer_texture, create_texture};
 
@@ -430,7 +429,6 @@ pub struct ClipmapRenderer {
     /// Forward focus bias as a fraction of level 0's extent. `0` centres the
     /// stack on the eye.
     focus_bias: f64,
-    camera_prediction: Option<CameraPrediction>,
     /// Soft CPU planning slice; preparation, bake, and publication are separate.
     stream_plan_budget_ms: f64,
     /// Set for a renderer built by [`Self::new_streaming`].
@@ -1130,7 +1128,6 @@ impl ClipmapRenderer {
             detail_revision: 0,
             stream_update_started: None,
             focus_bias: 0.0,
-            camera_prediction: None,
             stream_plan_budget_ms: 2.0,
             plan,
             atlas_side: atlas_width,
@@ -1375,21 +1372,6 @@ impl ClipmapRenderer {
     /// gaze direction. Keep it small: rotating the camera moves the focus too.
     pub fn set_focus_bias(&mut self, bias: f64) {
         self.focus_bias = bias.clamp(0.0, 0.75);
-    }
-
-    /// Lead the requested focus by measured eye velocity. A positive finite
-    /// duration in milliseconds enables prediction in place of the gaze bias.
-    /// The actual eye and frustum still drive planning and rendering.
-    pub fn set_camera_prediction_lead_ms(&mut self, lead_ms: f64) {
-        if !lead_ms.is_finite() || lead_ms <= 0.0 {
-            self.camera_prediction = None;
-        } else if self
-            .camera_prediction
-            .as_ref()
-            .is_none_or(|prediction| prediction.lead_ms != lead_ms)
-        {
-            self.camera_prediction = Some(CameraPrediction::new(lead_ms));
-        }
     }
 
     /// Largest focus move one streaming recenter may chase, in metres.
@@ -1950,24 +1932,6 @@ impl ClipmapRenderer {
         fov_y: f64,
         max_bricks: usize,
     ) -> Result<StreamStep, String> {
-        let time_s = self
-            .camera_prediction
-            .as_ref()
-            .map_or(0.0, CameraPrediction::elapsed_s);
-        self.stream_step_at(_scene, eye, forward, fov_y, max_bricks, time_s)
-    }
-
-    /// Like [`Self::stream_step`] with an explicit monotonic camera sample
-    /// time in seconds. Use a single clock for successive samples.
-    pub fn stream_step_at(
-        &mut self,
-        _scene: &Node,
-        eye: Vec3,
-        forward: Vec3,
-        fov_y: f64,
-        max_bricks: usize,
-        camera_time_s: f64,
-    ) -> Result<StreamStep, String> {
         if self.stream.is_none() {
             return Err("clipmap renderer is not streaming".to_string());
         }
@@ -1980,16 +1944,7 @@ impl ClipmapRenderer {
         let base_extent = level0.map_or(sdf_core::clipmap::DEFAULT_BASE_EXTENT, |level| {
             level.extent()
         });
-        let focus_offset = if let Some(prediction) = &mut self.camera_prediction {
-            // Protect a metre around the eye in the requested L0 cube, even
-            // after the level origin snaps to the nearest brick.
-            let snap_margin = level0.map_or(0.0, |level| level.brick_size() * 0.5);
-            let max_lead = (base_extent * 0.5 - 1.0 - snap_margin).max(0.0);
-            prediction.offset(eye, camera_time_s, max_lead)
-        } else {
-            forward * (self.focus_bias * base_extent)
-        };
-        let focus = eye + focus_offset;
+        let focus = eye + forward * (self.focus_bias * base_extent);
 
         let recenter_started = Instant::now();
         let queued_before = self

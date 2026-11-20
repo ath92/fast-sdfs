@@ -43,7 +43,7 @@ impl ViewerTrace {
              compositor_submit_return_us,present_call_us,present_submit_return_us,\
              present_image_frame,present_image_revision,present_cutter_sequence,\
              trace_width,trace_height,surface_width,surface_height,\
-             stream_cell_budget,stream_plan_budget_ms,stream_focus_step_m,camera_lead_ms,\
+             stream_cell_budget,stream_plan_budget_ms,stream_focus_step_m,\
              pipelined,prior_gpu_frame,prior_wait_us,prior_gpu_completion_observed_us"
         )?;
         Ok(Self {
@@ -109,7 +109,6 @@ pub struct FrameTrace {
     pub stream_budget: usize,
     pub stream_plan_budget_ms: f64,
     pub stream_focus_step: f64,
-    pub camera_lead_ms: f64,
     pub pipelined: bool,
     pub prior_gpu_frame: Option<u64>,
     pub prior_wait_us: Option<u128>,
@@ -152,7 +151,6 @@ impl Default for FrameTrace {
             stream_budget: 0,
             stream_plan_budget_ms: 0.0,
             stream_focus_step: 0.0,
-            camera_lead_ms: 0.0,
             pipelined: false,
             prior_gpu_frame: None,
             prior_wait_us: None,
@@ -211,7 +209,7 @@ impl FrameTrace {
         let image = self.present_image;
         writeln!(
             output,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             Cell(self.render_start),
             Cell(self.render_submitted),
             Cell(self.render_completed),
@@ -233,7 +231,6 @@ impl FrameTrace {
             self.stream_budget,
             self.stream_plan_budget_ms,
             self.stream_focus_step,
-            self.camera_lead_ms,
             self.pipelined,
             Cell(self.prior_gpu_frame),
             Cell(self.prior_wait_us),

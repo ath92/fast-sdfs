@@ -385,12 +385,6 @@ impl Renderer {
         }
     }
 
-    pub fn set_camera_prediction_lead_ms(&mut self, lead_ms: f64) {
-        if let Kind::Clipmap(renderer) = &mut self.kind {
-            renderer.set_camera_prediction_lead_ms(lead_ms);
-        }
-    }
-
     /// Change the live stream's entering-band cap.
     pub fn set_stream_max_edge(&mut self, max_edge: usize) {
         if let Kind::Clipmap(renderer) = &mut self.kind {

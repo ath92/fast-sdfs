@@ -470,7 +470,6 @@ struct State {
     /// Largest focus chase step for streaming, in metres.
     stream_focus_step: f64,
     /// Lookahead for the experimental velocity-predicted stream focus.
-    camera_lead_ms: f64,
     /// Entering-band cap for the streaming update.
     stream_max_edge: usize,
     /// Largest recenter that may share a transaction with an edit. A short
@@ -719,11 +718,6 @@ impl State {
             .filter(|step| *step > 0.0)
             .unwrap_or(1.0)
             .max(0.05);
-        let camera_lead_ms = std::env::var("SDF_CAMERA_LEAD_MS")
-            .ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|lead| lead.is_finite() && *lead > 0.0)
-            .unwrap_or(0.0);
         let stream_max_edge = std::env::var("SDF_STREAM_MAX_EDGE")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -810,7 +804,6 @@ impl State {
             fly_speed,
             focus_bias,
             stream_focus_step,
-            camera_lead_ms,
             stream_max_edge,
             stream_combine_limit,
             interleave_camera_edits: std::env::var("SDF_STREAM_INTERLEAVE").as_deref() == Ok("1"),
@@ -1560,7 +1553,6 @@ impl State {
                 renderer.set_focus_bias(self.focus_bias);
                 renderer.set_stream_focus_step(self.stream_focus_step);
                 renderer.set_stream_plan_budget_ms(self.stream_plan_budget_ms);
-                renderer.set_camera_prediction_lead_ms(self.camera_lead_ms);
                 self.last_stream_skipped = 0;
                 if let Some(old) = self.texture_id.take() {
                     self.retired_textures.push(old);
@@ -2417,7 +2409,6 @@ impl State {
             trace.stream_budget = self.stream_budget;
             trace.stream_plan_budget_ms = self.stream_plan_budget_ms;
             trace.stream_focus_step = self.stream_focus_step;
-            trace.camera_lead_ms = self.camera_lead_ms;
             trace.pipelined = self.pipelined;
         }
         if self

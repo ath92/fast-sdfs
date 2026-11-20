@@ -22,9 +22,8 @@
 //! - `SDF_ANIM_DETAIL` — `0` disables the world's default fine patches
 //! - `SDF_ANIM_MODE` — `replay` (default) or `realtime`
 //! - `SDF_ANIM_SPEED` — realtime playback speed multiplier (default 1.0)
-//! - `SDF_ANIM_CAMERA_LEAD_MS` — velocity prediction horizon (default 0, off)
-//! - `SDF_ANIM_FOCUS_BIAS` — gaze bias as a fraction of the L0 extent, used
-//!   when velocity prediction is off (default 0, centred on the eye)
+//! - `SDF_ANIM_FOCUS_BIAS` — gaze bias as a fraction of the L0 extent
+//!   (default 0, centred on the eye)
 //! - `SDF_ANIM_CAPTURE` — write a PPM every `SDF_ANIM_CAPTURE_EVERY` frames
 //!
 //! Replay samples a fixed `frame / 60` simulation clock and reports throughput;
@@ -36,9 +35,7 @@
 //! Timings are CPU submit and device-completion separated; there are no GPU
 //! timestamp queries yet, so GPU bake time is reported as an explicit wait,
 //! not as an on-device measurement.
-//! L0 reach is the geometric distance to the published grid's edge. It is
-//! sampled along the actual gaze and along the scripted path from the eye
-//! 150 ms ahead. The future path sample is for measurement only.
+//! L0 reach is the geometric distance to the published grid's edge along the gaze.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -56,7 +53,6 @@ use sdf_core::{Camera, Node, RenderSettings, Vec3};
 use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext};
 
 const LEVEL0_BRICK: f64 = 0.25;
-const COVERAGE_LOOKAHEAD_S: f64 = 0.15;
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -168,7 +164,6 @@ struct FrameTrace {
     focus_lag_m: f64,
     requested_focus_lead_m: f64,
     l0_gaze_reach_m: Option<f64>,
-    l0_future_travel_reach_m: Option<f64>,
     gate: &'static str,
     prepare_ms: f64,
     admit_ms: f64,
@@ -316,8 +311,7 @@ fn json_line(trace: &FrameTrace) -> String {
          \"detail_remaining\":{},\"queued\":{},\"pending\":{},\"conservative\":{},\
          \"failed\":{},\"unpublished_handles\":{},\"replay_lag_samples\":{},\
          \"completed_wall_ms\":{:.3},\"focus_lag_m\":{:.4},\
-         \"requested_focus_lead_m\":{:.4},\"l0_gaze_reach_m\":{},\
-         \"l0_future_travel_reach_m\":{}}}",
+         \"requested_focus_lead_m\":{:.4},\"l0_gaze_reach_m\":{}}}",
         trace.frame,
         trace.time_ms,
         trace.sequence,
@@ -384,7 +378,6 @@ fn json_line(trace: &FrameTrace) -> String {
         trace.focus_lag_m,
         trace.requested_focus_lead_m,
         optional_number(trace.l0_gaze_reach_m),
-        optional_number(trace.l0_future_travel_reach_m),
     )
 }
 
@@ -610,11 +603,7 @@ fn main() -> Result<(), String> {
     let combine_limit = env_usize("SDF_ANIM_COMBINE", 65_536).max(1);
     let interleave_camera_edits = std::env::var("SDF_ANIM_INTERLEAVE").as_deref() == Ok("1");
     let max_edge = env_usize("SDF_ANIM_MAX_EDGE", 32_768).max(1);
-    let camera_lead_ms = env_f64("SDF_ANIM_CAMERA_LEAD_MS", 0.0);
     let focus_bias = env_f64("SDF_ANIM_FOCUS_BIAS", 0.0);
-    if !camera_lead_ms.is_finite() || camera_lead_ms < 0.0 {
-        return Err("SDF_ANIM_CAMERA_LEAD_MS must be finite and nonnegative".into());
-    }
     if !focus_bias.is_finite() || !(0.0..=0.75).contains(&focus_bias) {
         return Err("SDF_ANIM_FOCUS_BIAS must be in 0..=0.75".into());
     }
@@ -699,7 +688,6 @@ fn main() -> Result<(), String> {
     renderer.set_stream_plan_budget_ms(plan_deadline_ms);
     renderer.set_max_focus_step(focus_step);
     renderer.set_focus_bias(focus_bias);
-    renderer.set_camera_prediction_lead_ms(camera_lead_ms);
     renderer.set_combine_edit_limit(combine_limit);
     renderer.set_interleave_camera_edits(interleave_camera_edits);
     renderer.set_stream_max_edge(max_edge);
@@ -795,7 +783,6 @@ fn main() -> Result<(), String> {
     let mut admit_times = Vec::with_capacity(config.frames);
 
     let playback_started = Instant::now();
-    let camera_clock_speed = if config.realtime { config.speed } else { 1.0 };
     let camera_at = |time_s: f64| match flythrough_axis {
         Some((a, b, _)) => {
             flythrough_camera(a, b, scenario.fov_y(), time_s, config.flythrough_seconds)
@@ -915,13 +902,12 @@ fn main() -> Result<(), String> {
         }
 
         let update_started = Instant::now();
-        let step = renderer.stream_step_at(
+        let step = renderer.stream_step(
             &world.scene,
             camera_sample.eye,
             camera_sample.forward(),
             camera_sample.fov_y,
             config.budget,
-            sim_time / camera_clock_speed,
         );
         let step = match step {
             Ok(step) => step,
@@ -1102,10 +1088,7 @@ fn main() -> Result<(), String> {
         let focus_lag_m = step.focus_lag;
         peak_focus_lag_m = peak_focus_lag_m.max(focus_lag_m);
         let l0 = published_clipmap.level(0).expect("L0").aabb();
-        let future_camera = camera_at(sim_time + COVERAGE_LOOKAHEAD_S * camera_clock_speed);
         let l0_gaze_reach_m = l0_reach(l0, camera_sample.eye, camera_sample.forward());
-        let l0_future_travel_reach_m =
-            l0_reach(l0, future_camera.eye, future_camera.eye - camera_sample.eye);
 
         if frame_ms > FIXED_STEP_S * 1000.0 {
             deadline_misses += 1;
@@ -1170,7 +1153,6 @@ fn main() -> Result<(), String> {
             focus_lag_m,
             requested_focus_lead_m: (step.requested_focus - camera_sample.eye).length(),
             l0_gaze_reach_m,
-            l0_future_travel_reach_m,
             gate: gate_name(&step),
             prepare_ms,
             admit_ms,
@@ -1248,7 +1230,6 @@ fn main() -> Result<(), String> {
 
     // Drain: desired state is frozen at the last sample; keep rendering until
     // the publication catches up. This is the convergence the plan requires.
-    renderer.set_camera_prediction_lead_ms(0.0);
     renderer.set_focus_bias(0.0);
     let drain_started = Instant::now();
     let mut drain_frames = 0usize;
@@ -1626,10 +1607,7 @@ fn main() -> Result<(), String> {
         optional_number(last_publication_render_age),
     ));
     json.push_str(&format!("  \"scenario\": \"{}\",\n", scenario.name()));
-    json.push_str(&format!(
-        "  \"camera_lead_ms\": {camera_lead_ms},\n  \"camera_focus_bias\": {focus_bias},\n  \"coverage_lookahead_ms\": {},\n",
-        COVERAGE_LOOKAHEAD_S * 1000.0
-    ));
+    json.push_str(&format!("  \"camera_focus_bias\": {focus_bias},\n"));
     json.push_str(&format!(
         "  \"purpose\": \"{}\",\n",
         json_escape(scenario.purpose())

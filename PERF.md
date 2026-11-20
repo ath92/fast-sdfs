@@ -434,13 +434,12 @@ distance proof alone. Realtime samples differ as throughput changes. The
 work. New stream traces time the level planning loop separately from level
 bake submission.
 
-### 11. Velocity-led camera focus
+### 11. Velocity-led camera focus (removed experiment)
 
-`SDF_ANIM_CAMERA_LEAD_MS=150` in the harness and
-`SDF_CAMERA_LEAD_MS=150` in the viewer enable the experiment. The predictor
-shifts requested clipmap focus in the travel direction and protects a margin
-around the current eye. Stops and reversals clear the old lead. An admitted
-transaction still publishes as one coherent update.
+The harness and viewer tested shifting the requested clipmap focus in the
+direction of travel with a 150 ms horizon. The predictor cleared the old
+lead on stops and reversals. Each admitted transaction published as one
+coherent update. The implementation and its runtime flags have been removed.
 
 In a 720p Metal probe with 1 s warm-up and 4 s measured, median published L0
 reach ahead of the eye sampled 150 ms into the route went from 5.77 to 6.78 m
@@ -448,8 +447,8 @@ on the walking control and 5.70 to 6.60 m with the cutter. Cutter age p95 was
 213.6 ms centered and 211.1 ms with velocity lead. The share of nominal 60 Hz
 slots with a new pose was 17.0% and 16.3%, respectively. These are single
 headless runs. Geometric reach measures the grid boundary and leaves
-pixel-visible LOD debt unmeasured. Keep the feature opt-in while testing
-independent, coherent camera and edit updates.
+pixel-visible LOD debt unmeasured. The streaming plan now prioritizes
+eye-centered coverage and smaller coherent camera updates.
 
 ### 12. Static render headroom
 
@@ -489,14 +488,13 @@ one run.
 | Fixed eye, serial | 48.3 | 48.0 | 37.2 ms | 22.9 ms |
 | Fixed eye, pipelined | 73.2 | 60.0 | 22.0 ms | 17.3 ms |
 | Walk, pipelined | 81.8 | 20.4 | 117.3 ms | 21.4 ms |
-| Walk, pipelined with 150 ms lead | 82.0 | 17.5 | 124.6 ms | 22.0 ms |
+| Walk, pipelined with 150 ms lead (removed experiment) | 82.0 | 17.5 | 124.6 ms | 22.0 ms |
 
 All four runs completed without stream or surface errors. The fixed-eye
 pipeline can submit poses at the source rate in this probe. Redraw to submit
 still exceeds 16.67 ms p95, and actual display refreshes remain unmeasured.
-Walking still needs independent camera and cutter publication. Velocity lead
-can improve geometric coverage, but it reduced cutter cadence in this
-windowed probe.
+Walking still needs independent camera and cutter publication. The
+velocity-led run traded cutter cadence for geometric coverage.
 
 ### 14. Interleaving walking cuts and camera bakes
 
@@ -529,7 +527,7 @@ The scheduler alternates planning turns. It can keep cutter updates moving
 while a camera transaction is open, with slower camera catch-up and a frame
 cost still above budget.
 
-With the viewer pipeline enabled and velocity lead off, the same route
+With the viewer pipeline enabled and focus centered on the eye, the same route
 traced at 1280×720 on a 2560×1600 surface. Each row is a single run with
 5 s warm-up and 9–10 s measured on AC power.
 

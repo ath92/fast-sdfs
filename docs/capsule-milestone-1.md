@@ -415,6 +415,11 @@ existing transaction.
 
 ## Decision and next experiment
 
+The [velocity-led follow-up](../PERF.md#11-velocity-led-camera-focus-removed-experiment)
+was tested and removed. The [current streaming plan](interactive-world-performance-plan.md#2-publish-useful-static-coverage-sooner)
+prioritizes a protected margin around the eye and smaller coherent camera
+updates. The decision below records the original gate follow-up.
+
 The milestone is a quantified miss, not a performance pass. Correctness passes;
 the fixed-eye p99 age and missing-pose checks pass; the fixed-eye refresh share
 (60.5–63.7% of 60 Hz slots), p95 age (42.5–44.2 ms) and frame work
