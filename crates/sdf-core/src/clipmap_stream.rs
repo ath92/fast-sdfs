@@ -212,6 +212,10 @@ pub struct StreamStats {
     pub camera_pauses: u64,
     /// Camera publications remapped after one or more compatible edits.
     pub camera_rebases: u64,
+    /// Pending camera updates redirected or dropped as the eye moves away.
+    pub camera_retargets: u64,
+    /// Acknowledged bricks kept across those camera retargets.
+    pub camera_retained_bricks: u64,
 }
 
 /// What a started transaction changed.
@@ -255,6 +259,8 @@ pub struct PublishStats {
     pub dirty_cells: Vec<(u32, [u32; 3])>,
     /// Resident bricks regenerated, including any beyond the sample cap.
     pub dirty_cells_total: u64,
+    /// Newly baked slots made visible by this publication, including fine detail.
+    pub baked_slots: Vec<u32>,
 }
 
 impl PublishStats {
@@ -314,6 +320,19 @@ impl CellBox {
             f64::from(self.max[2] - self.min[2] + 1) * 0.5,
         );
         half.length()
+    }
+
+    fn intersection(self, other: Self) -> Option<Self> {
+        Self::new(
+            std::array::from_fn(|axis| self.min[axis].max(other.min[axis])),
+            std::array::from_fn(|axis| self.max[axis].min(other.max[axis])),
+        )
+    }
+
+    fn contains(self, cell: BrickLattice) -> bool {
+        (0..3).all(|axis| {
+            (i64::from(self.min[axis])..=i64::from(self.max[axis])).contains(&cell[axis])
+        })
     }
 }
 
@@ -386,6 +405,80 @@ struct CameraWork {
     planned_regions: Vec<Vec<CellBox>>,
     baked: Vec<(usize, u32, u32)>,
     needs_rebase: bool,
+    retargeted: bool,
+}
+
+impl CameraWork {
+    fn new(levels: usize) -> Self {
+        Self {
+            planned_regions: vec![Vec::new(); levels],
+            baked: Vec::new(),
+            needs_rebase: false,
+            retargeted: false,
+        }
+    }
+}
+
+/// Move processed world cells into a replacement camera update. Its boxes
+/// already exclude cells outside the new window or owned by a finer level.
+fn retain_camera_work(next: &mut PendingUpdate, old: PendingUpdate) -> Vec<u32> {
+    let old_camera = old.camera.expect("camera update");
+    debug_assert_eq!(old.allocations.len(), old_camera.baked.len());
+    let grid = next.clipmap.levels()[0].grid() as usize;
+    let deltas: Vec<BrickLattice> = next
+        .levels
+        .iter()
+        .zip(&old.levels)
+        .map(|(new, old)| std::array::from_fn(|axis| new.origin[axis] - old.origin[axis]))
+        .collect();
+    let mut camera = CameraWork::new(next.levels.len());
+    camera.retargeted = true;
+    let mut discarded = Vec::new();
+    for (index, cell, slot) in old_camera.baked {
+        let cell = cell as usize;
+        let old_coords = [cell % grid, cell / grid % grid, cell / (grid * grid)];
+        let coords = std::array::from_fn(|axis| old_coords[axis] as i64 - deltas[index][axis]);
+        let level = &mut next.levels[index];
+        if !level.boxes.iter().any(|bounds| bounds.contains(coords)) {
+            discarded.push(slot);
+            continue;
+        }
+        let [x, y, z] = coords.map(|value| value as usize);
+        let cell = grid_index(x, y, z, grid);
+        let cells = level.cells.as_mut().expect("camera work has a grid");
+        debug_assert_eq!(cells[cell], EMPTY_SLOT);
+        cells[cell] = slot;
+        level.dirty_cells_total += 1;
+        if level.dirty_cells.len() < PER_LEVEL_DIRTY_SAMPLE {
+            level.dirty_cells.push([x as u32, y as u32, z as u32]);
+        }
+        camera.baked.push((index, cell as u32, slot));
+        next.allocations.push(slot);
+    }
+
+    // Carry forward known-empty work as well as the occupied slots. Keep
+    // those same regions in the proof for any later compatible edit pause.
+    for (index, regions) in old_camera.planned_regions.into_iter().enumerate() {
+        let boxes = &mut next.levels[index].boxes;
+        let mut remaining = Vec::new();
+        for region in regions {
+            let bounds = (region.min.map(i64::from), region.max.map(i64::from));
+            let Some(shifted) = shift_clamp_box(bounds, deltas[index], grid) else {
+                continue;
+            };
+            for todo in boxes.drain(..) {
+                if let Some(overlap) = todo.intersection(shifted) {
+                    camera.planned_regions[index].push(overlap);
+                    remaining.extend(subtract_box(todo, Some(overlap)));
+                } else {
+                    remaining.push(todo);
+                }
+            }
+            std::mem::swap(boxes, &mut remaining);
+        }
+    }
+    next.camera = Some(camera);
+    discarded
 }
 
 /// A composite change set from one or more queued revisions.
@@ -432,6 +525,11 @@ pub struct ClipmapStream {
     force_after_skips: u64,
     /// Largest focus move one recenter may chase.
     max_focus_step: f64,
+    /// Allow the two finest origins to publish before unrelated outer levels.
+    split_recenter: bool,
+    latest_camera: bool,
+    /// An outer update gets the next turn when both groups need to move.
+    prefer_outer_recenter: bool,
     /// Minimum free slots kept in reserve after an edit reservation.
     edit_headroom: usize,
     /// Largest recenter a transaction may combine with an edit. A bigger one is
@@ -523,6 +621,9 @@ impl ClipmapStream {
             max_edge: 60_000,
             force_after_skips: 30,
             max_focus_step: 2.0,
+            split_recenter: false,
+            latest_camera: false,
+            prefer_outer_recenter: false,
             edit_headroom: 2048,
             combine_edit_limit: 4096,
             edit_plan_chunk: MAX_EDIT_PLAN_CHUNK,
@@ -724,13 +825,8 @@ impl ClipmapStream {
         }
     }
 
-    /// Retire slots replaced by a published fine-patch map delta.
-    ///
-    /// The only caller is the detail map commit, whose slots live in the fine
-    /// patch table rather than in the coarse level grids. Scanning every
-    /// published coarse cell to prove that (178k entries per edit) dominated
-    /// publication; the fine table owns these slots exclusively, so
-    /// de-duplicating the input is sufficient.
+    /// Retire slots owned exclusively by the fine-detail map being replaced
+    /// or by a discarded camera update, without scanning the level grids.
     pub fn retire_slots(&mut self, slots: &[u32]) -> usize {
         let mut retired = 0;
         let mut seen = BTreeSet::new();
@@ -803,6 +899,30 @@ impl ClipmapStream {
     pub fn with_max_focus_step(mut self, step: f64) -> Self {
         self.set_max_focus_step(step);
         self
+    }
+
+    /// Stage near and outer camera moves as separate coherent publications.
+    pub fn set_split_recenter(&mut self, enabled: bool) {
+        self.split_recenter = enabled;
+        self.prefer_outer_recenter = false;
+    }
+
+    /// Let obsolete camera-only work yield to the current eye.
+    pub fn set_latest_camera(&mut self, enabled: bool) {
+        self.latest_camera = enabled;
+    }
+
+    /// Whether this focus still needs a camera update, including after an
+    /// edge-cap skip or while the outer origins of a split catch up.
+    pub fn has_deferred_camera_work(&self, focus: Vec3) -> bool {
+        let Some(target) = self.recenter_focus(focus) else {
+            return false;
+        };
+        self.published.needs_recenter(target)
+            || (self.latest_camera
+                && self
+                    .camera_target(focus, self.prefer_outer_recenter)
+                    .is_some())
     }
 
     /// Slots kept free after an edit reservation.
@@ -889,6 +1009,177 @@ impl ClipmapStream {
         self.allocator.advance_epoch()
     }
 
+    fn recenter_focus(&self, focus: Vec3) -> Option<Vec3> {
+        let current = self.published.focus();
+        let delta = focus - current;
+        let distance = delta.length();
+        if distance >= self.recenter_threshold() {
+            // Bound the work from a camera that has outrun the current stack.
+            Some(if distance > self.max_focus_step {
+                current + delta * (self.max_focus_step / distance)
+            } else {
+                focus
+            })
+        } else {
+            // Preserve near-field hysteresis while settling coarse levels.
+            (self.split_recenter || self.latest_camera)
+                .then_some(current)
+                .filter(|target| self.published.needs_recenter(*target))
+        }
+    }
+
+    fn camera_candidate(
+        &self,
+        target: Vec3,
+        prefer_outer: bool,
+        split: bool,
+    ) -> Option<(Clipmap, bool)> {
+        const NEAR_LEVELS: usize = 2;
+        let current = &self.published;
+        let mut full = current.clone();
+        if !full.recenter(target) {
+            return None;
+        }
+        if !split
+            || full.levels().len() <= NEAR_LEVELS
+            || full.levels()[..NEAR_LEVELS] == current.levels()[..NEAR_LEVELS]
+            || full.levels()[NEAR_LEVELS..] == current.levels()[NEAR_LEVELS..]
+        {
+            return Some((full, false));
+        }
+        let mixed = if prefer_outer {
+            current.with_outer_levels(&full, NEAR_LEVELS)
+        } else {
+            full.with_outer_levels(current, NEAR_LEVELS)
+        };
+        Some(match mixed {
+            Some(next) => (next, !prefer_outer),
+            // Retain the legacy full move when the hybrid would break nesting.
+            None => (full, false),
+        })
+    }
+
+    fn camera_target(&self, focus: Vec3, prefer_outer: bool) -> Option<(Clipmap, bool)> {
+        let base = self.recenter_focus(focus)?;
+        let current = self.published.focus();
+        let delta = focus - current;
+        let distance = delta.length();
+        if self.latest_camera && distance >= 2.0 * self.max_focus_step {
+            let near_extent = self.published.levels()[0].extent();
+            let direction = delta / distance;
+            let base_distance = (base - current).length();
+            // Catch up faster when there is room in the edge budget. Bound
+            // the candidates by the near window's size and fall back to the
+            // ordinary step when a diagonal or shell change costs too much.
+            let mut extra = distance.min(near_extent * 0.25) - base_distance;
+            while extra >= self.recenter_threshold() {
+                let target = current + direction * (base_distance + extra);
+                if let Some(candidate) = self.bounded_camera_split(target, prefer_outer) {
+                    return Some(candidate);
+                }
+                extra *= 0.5;
+            }
+        }
+        let candidate = self.camera_candidate(base, prefer_outer, self.split_recenter)?;
+        if !self.latest_camera || self.edge_estimate(&candidate.0) <= self.max_edge {
+            return Some(candidate);
+        }
+
+        // A diagonal move can exceed the cap even at the regular step.
+        // Try a near split, then shorter steps, before the skip/recovery path.
+        let offset = base - current;
+        let mut scale = 1.0;
+        let brick = self.recenter_threshold();
+        while (offset * scale).length() >= brick * 0.5 {
+            let target = current + offset * scale;
+            if let Some(split) = self.bounded_camera_split(target, prefer_outer) {
+                return Some(split);
+            }
+            scale *= 0.5;
+        }
+        Some(candidate)
+    }
+
+    fn bounded_camera_split(&self, target: Vec3, prefer_outer: bool) -> Option<(Clipmap, bool)> {
+        let fits = |candidate: &(Clipmap, bool)| self.edge_estimate(&candidate.0) <= self.max_edge;
+        self.camera_candidate(target, prefer_outer, true)
+            .filter(fits)
+            .or_else(|| {
+                // An outer turn is a preference. If the outer band is too
+                // large, take a safe near turn instead of idling at the cap.
+                prefer_outer
+                    .then(|| self.camera_candidate(target, false, true).filter(fits))
+                    .flatten()
+            })
+    }
+
+    fn retarget_camera(&mut self, focus: Vec3) -> Option<RecenterStats> {
+        let pending = self.pending.as_ref()?;
+        let camera = pending.camera.as_ref()?;
+        if !self.latest_camera
+            || camera.retargeted
+            || camera.needs_rebase
+            || pending.revision.is_some()
+            || !pending.outstanding.is_empty()
+            || !self.queued.is_empty()
+            || self.ready_to_publish()
+        {
+            return None;
+        }
+
+        let published_distance = (focus - self.published.focus()).length();
+        let pending_distance = (focus - pending.clipmap.focus()).length();
+        let margin = self.recenter_threshold();
+        let reversed = pending_distance >= published_distance + margin;
+        let outran_target = pending_distance >= (2.0 * self.max_focus_step).max(4.0 * margin);
+        if !reversed && !outran_target {
+            return None;
+        }
+
+        let Some((next, prefer_outer)) = self.camera_target(focus, false) else {
+            if reversed && published_distance < margin {
+                let pending = self.pending.take().expect("camera is pending");
+                self.retire_slots(&pending.allocations);
+                self.prefer_outer_recenter = false;
+                self.stats.camera_retargets += 1;
+            }
+            return None;
+        };
+        if pending.clipmap.levels() == next.levels()
+            || (focus - next.focus()).length() + margin > pending_distance
+            || self.edge_estimate(&next) > self.max_edge
+        {
+            return None;
+        }
+        // Build against the last published grids first. If moving the target
+        // fails, the existing transaction can still finish.
+        let (mut next, mut stats) = self.build_update(next, None).ok()?;
+        let pending = self.pending.take().expect("camera is pending");
+        let discarded = retain_camera_work(&mut next, pending);
+        self.retire_slots(&discarded);
+        stats.edge = next
+            .levels
+            .iter()
+            .flat_map(|level| &level.boxes)
+            .map(CellBox::volume)
+            .sum::<usize>() as u64;
+        self.stats.camera_retargets += 1;
+        self.stats.camera_retained_bricks += next.allocations.len() as u64;
+        self.record_update(&stats);
+        self.prefer_outer_recenter = prefer_outer;
+        self.pending = Some(next);
+        Some(stats)
+    }
+
+    fn record_update(&mut self, stats: &RecenterStats) {
+        self.stats.updates += 1;
+        self.stats.level_moves += u64::from(stats.level_moves);
+        self.stats.reused += stats.reused;
+        self.stats.edge += stats.edge;
+        self.stats.dirty_edit_cells += stats.dirty_edit_cells;
+        self.stats.planner_tape_compiles += stats.planner_tape_compiles;
+    }
+
     /// Start a transaction if the focus moved far enough or an edit revision is
     /// queued. Returns the work the transaction will need.
     ///
@@ -898,7 +1189,7 @@ impl ClipmapStream {
     pub fn maybe_recenter(&mut self, focus: Vec3) -> Option<RecenterStats> {
         if self.pending.is_some() {
             if !self.interleave_camera_edits || !self.can_park_camera() {
-                return None;
+                return self.retarget_camera(focus);
             }
             self.parked_camera = self.pending.take();
             let camera = self
@@ -919,30 +1210,13 @@ impl ClipmapStream {
             return None;
         }
         let has_mutation = !self.queued.is_empty();
-        let wants_recenter = (focus - self.published.focus()).length() >= self.recenter_threshold();
-        if !has_mutation && !wants_recenter {
-            return None;
-        }
-
-        let mut next = self.published.clone();
-        let mut recentered = false;
-        if wants_recenter {
-            // Chase in bounded steps. A stale camera that is a kilometre behind
-            // would otherwise start a multi-second atomic update.
-            let delta = focus - self.published.focus();
-            let target = if delta.length() > self.max_focus_step {
-                self.published.focus() + delta * (self.max_focus_step / delta.length())
-            } else {
-                focus
-            };
-            recentered = next.recenter(target);
-        }
-        if !recentered {
-            next = self.published.clone();
-        }
+        let target = self.camera_target(focus, self.prefer_outer_recenter);
+        let mut recentered = target.is_some();
         if !recentered && !has_mutation {
             return None;
         }
+        let (mut next, prefer_outer) =
+            target.unwrap_or_else(|| (self.published.clone(), self.prefer_outer_recenter));
 
         // A fast flight can make the entering band larger than the whole stack.
         // When an edit is waiting, prefer publishing it at the current focus and
@@ -984,7 +1258,11 @@ impl ClipmapStream {
                 self.skipped_run = 0;
             }
         }
-        self.start_update(next, mutation, recentered)
+        let started = self.start_update(next, mutation, recentered);
+        if recentered && started.is_some() {
+            self.prefer_outer_recenter = prefer_outer;
+        }
+        started
     }
 
     fn start_update(
@@ -993,27 +1271,20 @@ impl ClipmapStream {
         mutation: Option<Mutation>,
         recentered: bool,
     ) -> Option<RecenterStats> {
-        let track_camera = self.interleave_camera_edits && mutation.is_none() && recentered;
+        let track_camera = (self.interleave_camera_edits || self.latest_camera)
+            && mutation.is_none()
+            && recentered;
         let mutation_revision = mutation.as_ref().map(|m| m.revision.clone());
         match self.build_update(next, mutation) {
             Ok((mut update, mut stats)) => {
                 if track_camera {
-                    update.camera = Some(CameraWork {
-                        planned_regions: vec![Vec::new(); update.levels.len()],
-                        baked: Vec::new(),
-                        needs_rebase: false,
-                    });
+                    update.camera = Some(CameraWork::new(update.levels.len()));
                 }
                 self.skipped_run = 0;
                 if recentered {
                     self.camera_deferred = false;
                 }
-                self.stats.updates += 1;
-                self.stats.level_moves += u64::from(stats.level_moves);
-                self.stats.reused += stats.reused;
-                self.stats.edge += stats.edge;
-                self.stats.dirty_edit_cells += stats.dirty_edit_cells;
-                self.stats.planner_tape_compiles += stats.planner_tape_compiles;
+                self.record_update(&stats);
                 if let Some(revision) = update.revision.as_ref() {
                     stats.index_refits = revision.prep.index_refit_edits as u64;
                     stats.index_rebuilt = revision.prep.index_rebuilt;
@@ -1169,6 +1440,14 @@ impl ClipmapStream {
                 origin[1] - published[1],
                 origin[2] - published[2],
             ];
+            if self.latest_camera {
+                estimate += self
+                    .camera_boxes(next, index, delta, grid)
+                    .iter()
+                    .map(CellBox::volume)
+                    .sum::<usize>();
+                continue;
+            }
             let overlap = delta
                 .iter()
                 .map(|d| (grid as i64 - d.unsigned_abs().min(grid as u64) as i64).max(0) as usize)
@@ -1176,6 +1455,33 @@ impl ClipmapStream {
             estimate += cells_per_level - overlap;
         }
         estimate
+    }
+
+    fn camera_boxes(
+        &self,
+        next: &Clipmap,
+        index: usize,
+        delta: BrickLattice,
+        grid: usize,
+    ) -> Vec<CellBox> {
+        let mut boxes = entering_boxes(delta, grid);
+        if next.coverage() != Coverage::Ring || index == 0 {
+            return boxes;
+        }
+        let level = &next.levels()[index];
+        let unowned = unowned_box(level, index, next).and_then(|bounds| clamp_box(bounds, grid));
+        if next.levels()[index - 1] != self.published.levels()[index - 1] {
+            let old_level = &self.published.levels()[index];
+            // Refill cells exposed by the moving finer cube. They are
+            // inside the old window and disjoint from the entering slabs.
+            let old_unowned = unowned_box(old_level, index, &self.published)
+                .and_then(|bounds| shift_clamp_box(bounds, delta, grid));
+            boxes.extend(old_unowned);
+        }
+        boxes
+            .into_iter()
+            .flat_map(|box_| subtract_box(box_, unowned))
+            .collect()
     }
 
     /// Remap the retained window and layer the edit invalidation on it.
@@ -1243,17 +1549,6 @@ impl ClipmapStream {
             }
 
             let unowned = ring.then(|| unowned_box(level, index, &next)).flatten();
-            let old_unowned = if ring {
-                unowned_box(
-                    self.published
-                        .level(index as u32)
-                        .ok_or(ClipmapError::InvalidConfig("bad level index"))?,
-                    index,
-                    &self.published,
-                )
-            } else {
-                None
-            };
 
             // Reuse every brick whose world lattice is still in the new window
             // and still owned. This is the strided shift; anything that falls
@@ -1291,25 +1586,7 @@ impl ClipmapStream {
                 }
             }
 
-            // The entering band in the new window, minus whatever the finer
-            // level owns. These boxes are outside the old window, so none of
-            // their cells were copied above.
-            let mut boxes = Vec::new();
-            for slab in entering_boxes(delta, grid) {
-                boxes.extend(subtract_box(slab, unowned.and_then(|b| clamp_box(b, grid))));
-            }
-
-            // A moving finer cube changes which shell cells this level owns.
-            // Only old-unowned minus new-unowned can become newly owned; the
-            // reverse is already handled by the copy above.
-            if finer_moved && ring {
-                let old_shifted =
-                    old_unowned.and_then(|bounds| shift_clamp_box(bounds, delta, grid));
-                if let Some(old_shifted) = old_shifted {
-                    let cut = unowned.and_then(|b| clamp_box(b, grid));
-                    boxes.extend(subtract_box(old_shifted, cut));
-                }
-            }
+            let boxes = self.camera_boxes(&next, index, delta, grid);
 
             let edge: u64 = boxes.iter().map(|b| b.volume() as u64).sum();
             stats.reused += reused;
@@ -2012,7 +2289,7 @@ impl ClipmapStream {
             revision,
             clipmap: next_clipmap,
             levels: next_levels,
-            allocations: _,
+            allocations: baked_slots,
             outstanding: _,
             revision_number,
             edited,
@@ -2027,6 +2304,7 @@ impl ClipmapStream {
         let mut stats = PublishStats {
             revision: revision_number,
             edited,
+            baked_slots,
             ..Default::default()
         };
         let mut dirty = Vec::new();

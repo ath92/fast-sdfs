@@ -80,10 +80,12 @@ pub enum DebugView {
     /// Clipmap-only: colour the hit by owning level. Other backends fall back
     /// to the SDF view.
     Level = 6,
+    /// Clipmap-only: colour bricks by the stream publication that baked them.
+    BrickUpdates = 7,
 }
 
 impl DebugView {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Shaded,
         Self::Depth,
         Self::Normal,
@@ -91,6 +93,7 @@ impl DebugView {
         Self::HitMask,
         Self::Sdf,
         Self::Level,
+        Self::BrickUpdates,
     ];
 
     pub fn as_u32(self) -> u32 {
@@ -106,6 +109,7 @@ impl DebugView {
             "hit" | "hitmask" => Some(Self::HitMask),
             "sdf" => Some(Self::Sdf),
             "level" | "levels" => Some(Self::Level),
+            "updates" | "brick-updates" => Some(Self::BrickUpdates),
             _ => None,
         }
     }
@@ -119,6 +123,7 @@ impl DebugView {
             Self::HitMask => "Hit / miss",
             Self::Sdf => "SDF at hit",
             Self::Level => "Clipmap level",
+            Self::BrickUpdates => "Brick updates",
         }
     }
 }

@@ -469,7 +469,6 @@ struct State {
     focus_bias: f64,
     /// Largest focus chase step for streaming, in metres.
     stream_focus_step: f64,
-    /// Lookahead for the experimental velocity-predicted stream focus.
     /// Entering-band cap for the streaming update.
     stream_max_edge: usize,
     /// Largest recenter that may share a transaction with an edit. A short
@@ -477,10 +476,10 @@ struct State {
     /// alternate and both starve.
     stream_combine_limit: usize,
     interleave_camera_edits: bool,
+    split_recenter: bool,
+    latest_camera: bool,
     /// Last skipped-recenter count seen, for the "fast flight" status.
     last_stream_skipped: u64,
-    /// Consecutive frames with no camera input, for the at-rest rebuild.
-    still_frames: u32,
     /// Headless validation autopilot: metres per second along the view.
     autopilot: Option<f64>,
     /// Stop the autopilot after this many frames.
@@ -651,10 +650,12 @@ impl State {
         let debug = std::env::var("SDF_DEBUG")
             .ok()
             .and_then(|name| {
-                DebugView::ALL
-                    .iter()
-                    .copied()
-                    .find(|view| view.label().eq_ignore_ascii_case(&name))
+                DebugView::from_name(&name.to_ascii_lowercase()).or_else(|| {
+                    DebugView::ALL
+                        .iter()
+                        .copied()
+                        .find(|view| view.label().eq_ignore_ascii_case(&name))
+                })
             })
             .unwrap_or(DebugView::Shaded);
 
@@ -807,8 +808,9 @@ impl State {
             stream_max_edge,
             stream_combine_limit,
             interleave_camera_edits: std::env::var("SDF_STREAM_INTERLEAVE").as_deref() == Ok("1"),
+            split_recenter: std::env::var("SDF_STREAM_SPLIT_RECENTER").as_deref() == Ok("1"),
+            latest_camera: std::env::var("SDF_STREAM_LATEST_CAMERA").as_deref() != Ok("0"),
             last_stream_skipped: 0,
-            still_frames: 0,
             autopilot,
             autopilot_stop,
             renderer: None,
@@ -1547,6 +1549,8 @@ impl State {
                 renderer.set_stream_max_edge(self.stream_max_edge);
                 renderer.set_combine_edit_limit(self.stream_combine_limit);
                 renderer.set_interleave_camera_edits(self.interleave_camera_edits);
+                renderer.set_split_recenter(self.split_recenter);
+                renderer.set_latest_camera(self.latest_camera);
                 if self.animation.is_some() {
                     renderer.set_edit_plan_chunk(self.stream_budget.min(4096));
                 }
@@ -1902,10 +1906,14 @@ impl State {
                     .selected_text(self.debug.label())
                     .show_ui(ui, |ui| {
                         for debug in DebugView::ALL {
-                            if ui
-                                .selectable_value(&mut self.debug, debug, debug.label())
-                                .clicked()
-                            {
+                            let mut response =
+                                ui.selectable_value(&mut self.debug, debug, debug.label());
+                            if debug == DebugView::BrickUpdates {
+                                response = response.on_hover_text(
+                                    "Streaming clipmap: new bricks change hue on each publication. Older updates dim to gray.",
+                                );
+                            }
+                            if response.clicked() {
                                 self.render_needed = true;
                             }
                         }
@@ -2435,11 +2443,6 @@ impl State {
         let egui_ctx = self.egui_ctx.clone();
         let full_output = egui_ctx.run(raw_input, |ctx| self.ui(ctx));
 
-        if self.camera_dirty {
-            self.still_frames = 0;
-        } else {
-            self.still_frames = self.still_frames.saturating_add(1);
-        }
         if let Some(speed) = self.autopilot {
             let moving = self
                 .autopilot_stop
@@ -2447,7 +2450,6 @@ impl State {
             if moving {
                 self.camera.translate(speed / 60.0, 0.0, 0.0);
                 self.camera_dirty = true;
-                self.still_frames = 0;
             }
         }
         // A queued scenario change waits for the previous removals to drain, so
@@ -2482,7 +2484,6 @@ impl State {
                 let camera = demo.camera();
                 if self.camera.apply_scripted_sample(camera) {
                     self.camera_dirty = true;
-                    self.still_frames = 0;
                 }
             }
         }
@@ -2600,7 +2601,7 @@ impl State {
                             }
                         } else if step.stream.skipped > self.last_stream_skipped {
                             self.status = format!(
-                                "fast flight: edge band over the {}k cap · slow down or press B to rebuild",
+                                "stream catching up · edge band over the {}k cap · retrying incrementally",
                                 self.stream_max_edge / 1000
                             );
                         } else if step.focus_lag > 4.0 {
@@ -2609,21 +2610,6 @@ impl State {
                                 step.focus_lag,
                                 step.recenter_ms + step.plan_ms + step.bake_ms
                             );
-                        }
-                        // A camera that outran the update while moving should
-                        // recover once it stops: rebuild around the current
-                        // position instead of leaving the stale stack up.
-                        if self.still_frames >= 45 && step.stream.skipped > 0 {
-                            let drift = self
-                                .renderer
-                                .as_ref()
-                                .and_then(|renderer| renderer.clipmap_focus())
-                                .map(|focus| (eye - focus).length())
-                                .unwrap_or(0.0);
-                            if drift > 2.0 {
-                                self.needs_rebuild = true;
-                                self.status = "rebuilding at rest after fast flight…".to_string();
-                            }
                         }
                         if let Some(published) = &step.published {
                             if let Some(demo) = self.animation.as_mut() {
@@ -2646,6 +2632,7 @@ impl State {
                         // Keep pumping even in on-demand mode while any edit or
                         // recenter work is still queued.
                         let working = step.pending > 0
+                            || step.camera_pending
                             || step.queued_revisions > 0
                             || step.detail_remaining > 0;
                         if working {

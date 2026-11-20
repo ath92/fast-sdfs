@@ -403,6 +403,19 @@ impl Clipmap {
         })
     }
 
+    /// Combine this stack's finer levels and focus with another recenter's
+    /// coarser levels, provided their shared ring boundary is still nested.
+    pub(crate) fn with_outer_levels(&self, outer: &Self, split: usize) -> Option<Self> {
+        let child = self.levels[split - 1].aabb();
+        let parent = outer.levels[split].aabb();
+        if !parent.contains(child.min) || !parent.contains(child.max) {
+            return None;
+        }
+        let mut mixed = self.clone();
+        mixed.levels[split..].copy_from_slice(&outer.levels[split..]);
+        Some(mixed)
+    }
+
     /// Finest level whose cube contains `p`.
     pub fn level_for_point(&self, p: Vec3) -> Option<&ClipmapLevel> {
         self.levels.iter().find(|level| level.aabb().contains(p))

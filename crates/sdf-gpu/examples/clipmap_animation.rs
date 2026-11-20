@@ -24,6 +24,8 @@
 //! - `SDF_ANIM_SPEED` — realtime playback speed multiplier (default 1.0)
 //! - `SDF_ANIM_FOCUS_BIAS` — gaze bias as a fraction of the L0 extent
 //!   (default 0, centred on the eye)
+//! - `SDF_ANIM_SPLIT_RECENTER=1` — publish the near camera levels first
+//! - `SDF_ANIM_LATEST_CAMERA=1` — redirect stale camera work and adapt catch-up steps
 //! - `SDF_ANIM_CAPTURE` — write a PPM every `SDF_ANIM_CAPTURE_EVERY` frames
 //!
 //! Replay samples a fixed `frame / 60` simulation clock and reports throughput;
@@ -227,14 +229,20 @@ fn oldest_age_ms(
     })
 }
 
-fn camera_caught_up(renderer: &ClipmapRenderer, eye: Vec3) -> bool {
+fn camera_caught_up(renderer: &ClipmapRenderer, eye: Vec3, latest_camera: bool) -> bool {
     let Some(stream) = renderer.stream() else {
         return true;
     };
+    if latest_camera {
+        // The live scheduler can accept an eye offset when every candidate
+        // still snaps to the published lattice, including diagonal offsets.
+        return !stream.has_deferred_camera_work(eye);
+    }
     // Match the stream's own recenter policy. Exact snap equality is stricter
     // than the threshold the scheduler uses, so drain could wait forever on a
     // sub-brick offset the stream correctly considers covered.
     (eye - stream.clipmap().focus()).length() < stream.recenter_threshold()
+        && !stream.has_deferred_camera_work(eye)
 }
 
 /// Distance from an L0-covered point to a cube face in a given direction.
@@ -601,6 +609,8 @@ fn main() -> Result<(), String> {
     let plan_deadline_ms = env_f64("SDF_ANIM_PLAN_MS", 2.0).max(0.1);
     let focus_step = env_f64("SDF_ANIM_FOCUS_STEP", 0.5).max(0.01);
     let combine_limit = env_usize("SDF_ANIM_COMBINE", 65_536).max(1);
+    let split_recenter = std::env::var("SDF_ANIM_SPLIT_RECENTER").as_deref() == Ok("1");
+    let latest_camera = std::env::var("SDF_ANIM_LATEST_CAMERA").as_deref() == Ok("1");
     let interleave_camera_edits = std::env::var("SDF_ANIM_INTERLEAVE").as_deref() == Ok("1");
     let max_edge = env_usize("SDF_ANIM_MAX_EDGE", 32_768).max(1);
     let focus_bias = env_f64("SDF_ANIM_FOCUS_BIAS", 0.0);
@@ -689,6 +699,8 @@ fn main() -> Result<(), String> {
     renderer.set_max_focus_step(focus_step);
     renderer.set_focus_bias(focus_bias);
     renderer.set_combine_edit_limit(combine_limit);
+    renderer.set_split_recenter(split_recenter);
+    renderer.set_latest_camera(latest_camera);
     renderer.set_interleave_camera_edits(interleave_camera_edits);
     renderer.set_stream_max_edge(max_edge);
     // One animation pose is one target: let its dirty set fit inside a frame
@@ -1238,7 +1250,7 @@ fn main() -> Result<(), String> {
         let idle = driver.is_converged()
             && !stream.has_pending_work()
             && stream.queued_revisions() == 0
-            && camera_caught_up(&renderer, last_camera.eye);
+            && camera_caught_up(&renderer, last_camera.eye, latest_camera);
         if idle {
             break;
         }
@@ -1276,7 +1288,7 @@ fn main() -> Result<(), String> {
                 step.queued_revisions,
                 renderer.stream().expect("stream").clipmap().focus(),
                 camera_sample.eye,
-                camera_caught_up(&renderer, camera_sample.eye)
+                camera_caught_up(&renderer, camera_sample.eye, latest_camera)
             );
         }
         if let Some(reason) = &step.failed {
@@ -1312,7 +1324,7 @@ fn main() -> Result<(), String> {
         &published_wall_times,
     );
     let geometry_converged = driver.is_converged();
-    let camera_converged = camera_caught_up(&renderer, last_camera.eye);
+    let camera_converged = camera_caught_up(&renderer, last_camera.eye, latest_camera);
     let stream_idle = renderer
         .stream()
         .is_some_and(|stream| !stream.has_pending_work() && stream.queued_revisions() == 0);
@@ -1641,12 +1653,18 @@ fn main() -> Result<(), String> {
     json.push_str(&format!("  \"budget\": {budget},\n"));
     json.push_str(&format!("  \"focus_step_m\": {focus_step:.3},\n"));
     json.push_str(&format!("  \"combine_limit\": {combine_limit},\n"));
+    json.push_str(&format!("  \"split_recenter\": {split_recenter},\n"));
+    json.push_str(&format!("  \"latest_camera\": {latest_camera},\n"));
     json.push_str(&format!(
         "  \"interleave_camera_edits\": {interleave_camera_edits},\n"
     ));
     json.push_str(&format!(
         "  \"camera_pauses\": {},\n  \"camera_rebases\": {},\n",
         stream.camera_pauses, stream.camera_rebases
+    ));
+    json.push_str(&format!(
+        "  \"camera_retargets\": {},\n  \"camera_retained_bricks\": {},\n",
+        stream.camera_retargets, stream.camera_retained_bricks
     ));
     json.push_str(&format!("  \"max_edge\": {max_edge},\n"));
     json.push_str(&format!("  \"edit_plan_chunk\": {edit_plan_chunk},\n"));

@@ -28,10 +28,9 @@ published clipmap + pointer grids + atlas slots   (what the tracer samples)
         └── publish: upload dirty pointer grids, swap focus/origins, retire
 ```
 
-`ClipmapStream` owns the published [`Clipmap`] and at most one in-flight
-`PendingUpdate`; `maybe_recenter` returns `None` while one is in flight. The
-tracer keeps using the published origins and maps, so a frame never sees a
-half-shifted window. `publish` retires leaving slots through the shared
+`ClipmapStream` owns the published [`Clipmap`] and the active
+`PendingUpdate`. The tracer keeps using the published origins and maps until a
+coherent update is ready. `publish` retires leaving slots through the shared
 [`SlotAllocator`], whose two-epoch delay covers frames already in flight.
 
 A brick is keyed by its **world lattice coordinate** on its level, not by a
@@ -52,28 +51,66 @@ cannot restart the same whole-brick shift.
 
 ### What triggers a recenter
 
-Three conditions, checked every frame in `maybe_recenter`:
+When the camera focus moves at least one level-0 brick (25 cm) from the
+published focus, the streamer can start a recenter. Normally it chases at
+most `SDF_STREAM_STEP` metres (1 m by default). Transactions use an entering
+band cap of 60,000 bricks by default. The HUD reports “stream catching up”
+while the published focus closes the gap.
 
-1. no recenter is in flight;
-2. the camera focus has moved at least one level-0 brick (25 cm) from the
-   **published** focus;
-3. the entering band is at most `max_edge` bricks (60,000).
-
-A recenter chases at most `SDF_STREAM_STEP` metres (1 m by default) toward the
-camera. A large lag is therefore published as several small windows instead of
-one multi-second window; the HUD reports “stream catching up” while it closes.
-
-The third condition is why a fast flight can show a stuck recenter counter. At
-the viewer's old distance-scaled fly speed (~63 m/s for the large world) the
+At the viewer's old distance-scaled fly speed (~63 m/s for the large world) the
 band is far over the cap, so the stack is deliberately held on the coarse
 levels. The world now defaults to **8 m/s** (`SDF_FLY_SPEED` overrides it) and
-the per-frame brick budget to **8192** (`SDF_STREAM_BUDGET`), and the renderer
-spends up to 20 ms per frame planning edge cells before submitting the bake.
-Shift multiplies speed by 4, which is expected to exceed the cap. The HUD
+the per-frame brick budget to **8192** (`SDF_STREAM_BUDGET`). The planning loop
+uses a soft **2 ms** budget (`SDF_STREAM_PLAN_MS`).
+Shift multiplies speed by 4, which can still exceed the cap. The HUD
 reports skipped recenters, and `B` does a full rebuild at the current camera.
-Two recovery paths keep a fast camera from being stuck forever: after 30
-consecutive skips the stream allows one oversized catch-up update, and once the
-camera has been still for 45 frames the viewer rebuilds around it.
+The viewer keeps requesting incremental updates even after the camera stops.
+After 30 consecutive skips the streamer allows one oversized catch-up update
+using its per-frame planning and bake budgets. The last published stack stays
+visible while this work runs.
+
+### Latest-camera scheduling
+
+The large-world viewer prioritizes the current camera. If the camera reverses
+or substantially outruns an in-flight camera-only recenter, the scheduler can
+redirect it between acknowledged bake batches. Compatible staged bricks and
+already checked empty regions carry over by world position. Slots from
+discarded work go through normal delayed retirement. Retargeting can happen
+once between publications so ordinary camera movement leaves time to finish a
+batch. Authored edits continue to publish in order.
+
+When the published focus falls substantially behind the camera, the scheduler
+can take a larger step within the entering-band budget. It can publish the
+near levels and their parent seam first while the outer levels keep providing
+coverage. If a preferred outer move exceeds the cap, the streamer can still
+advance the near levels when their seam remains covered. Set
+`SDF_STREAM_LATEST_CAMERA=0` to compare with the previous viewer
+scheduler. The animation benchmark uses the previous scheduler by default.
+Set `SDF_ANIM_LATEST_CAMERA=1` to enable the new mode and compare focus lag,
+frame pacing, retargets, and staged bricks retained in its JSON summary.
+
+### Experimental near-first recenter
+
+Set `SDF_STREAM_SPLIT_RECENTER=1` in the viewer to try smaller camera
+publications. When the camera needs both near and outer levels to move, the
+first publication can move levels 0 and 1 together and update any affected
+level 2 shell cells in the same transaction. The outer origins catch up on the
+next eligible camera turn. The scheduler uses a whole-stack recenter if the
+split would break nesting between neighboring levels.
+
+Set `SDF_ANIM_SPLIT_RECENTER=1` in the animation benchmark to compare against
+the default scheduler. Its summary records the selected mode, and the
+benchmark drains deferred outer work when checking convergence. A split can
+upload the L2 pointer grid twice, so compare time to useful fine coverage
+and overall frame pacing on the same route before enabling it by default.
+
+### Watch brick updates in the viewer
+
+Choose **Debug → Brick updates**, or launch with `SDF_DEBUG=brick-updates`.
+Newly visible bakes share a hue that changes with each publication. The latest
+batch stays bright until another one arrives, the previous three batches dim,
+and the rest of the scene stays gray. This includes fine-detail bakes from
+edits and uses the rendered surface of each brick.
 
 ## 3. Planning and budget
 
@@ -130,7 +167,8 @@ SDF_SCENE=large_world cargo run --release -p sdf-app
 #   SDF_FLY_SPEED=8 sets metres per second (Shift = 4x)
 #   SDF_STREAM_BUDGET=8192 sets the per-frame brick budget
 #   SDF_STREAM_MAX_EDGE=60000 sets the entering-band cap
-#   SDF_STREAM_STEP=1.0 caps how far one recenter chases (metres)
+#   SDF_STREAM_STEP=1.0 sets the normal recenter step (metres)
+#   SDF_STREAM_LATEST_CAMERA=0 uses the previous fixed-step scheduler
 #   SDF_FOCUS_BIAS=0.25 shifts the stack forward by 25% of level 0 (4 m)
 #   B = full rebuild at the current camera
 ```
@@ -251,6 +289,11 @@ cargo test --release -p sdf-core --test clipmap_stream
 
 # GPU streaming equivalence and far-camera no-holes
 cargo test -p sdf-gpu --test clipmap_stream
+
+# Latest-camera benchmark on the 8 m/s walking route
+SDF_ANIM_SCENARIO=capsule_walk_control SDF_ANIM_MODE=realtime \
+  SDF_ANIM_LATEST_CAMERA=1 cargo run --release -p sdf-gpu --example clipmap_animation -- \
+  /tmp/latest-camera.json
 
 # Phase 8 ordered edit transactions (CPU proof + GPU revision publication)
 cargo test -p sdf-core --test clipmap_stream_edits

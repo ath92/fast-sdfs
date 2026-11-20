@@ -112,20 +112,207 @@ fn gpu_streaming_recenter_matches_a_fresh_stack_and_reuses_slots() {
     assert!(update.stream.reused > 0);
     assert!(update.stream.retired > 0 || started.level_moves > 0);
 
+    assert_render_matches_fresh(
+        &ctx,
+        &renderer,
+        &scene,
+        &cam1,
+        Clipmap::around(config(), eye1).expect("fresh clipmap"),
+    );
+}
+
+#[test]
+fn gpu_split_recenter_matches_a_fresh_stack_before_outer_catch_up() {
+    let ctx = context();
+    let scene = Node::intersection([Node::sphere(40.0), Node::plane(Vec3::Y, 0.0)]);
+    let config = ClipmapConfig {
+        levels: 4,
+        ..config()
+    };
+    let eye0 = Vec3::new(0.0, 5.0, 9.0);
+    let initial = Clipmap::around(config, eye0).expect("initial clipmap");
+    let plan =
+        ClipmapPlan::plan(&scene, initial.clone(), atlas_capacity(512)).expect("initial plan");
+    let mut renderer = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &scene,
+        plan,
+        render_config(1.0 / scene.lipschitz().max(1.0) as f32),
+    )
+    .expect("streaming renderer");
+    renderer.set_split_recenter(true);
+    renderer.set_max_focus_step(3.0);
+    renderer.set_stream_max_edge(160_000);
+
+    // Look along the strip the old near cube leaves behind. Rays cross its
+    // boundary at a range of depths as the outer shell takes over.
+    let eye = eye0 + Vec3::new(2.6, 0.0, 0.0);
+    let cam = Camera::new(
+        eye,
+        Vec3::new(-24.0, 0.0, 7.0),
+        Vec3::Y,
+        45.0_f64.to_radians(),
+    );
+    let forward = (cam.target - cam.eye).normalize_or_zero();
+    let update = (0..128)
+        .map(|_| {
+            renderer
+                .stream_step(&scene, eye, forward, cam.fov_y, 4096)
+                .expect("stream step")
+        })
+        .find(|step| step.published.is_some())
+        .expect("near update published");
+    assert!(update.camera_pending);
+    assert_eq!(update.published.unwrap().dirty_levels, [0, 1, 2]);
+    renderer.validate_stream().expect("valid published slots");
+    let mixed = renderer.stream().expect("stream").clipmap();
+    let target = Clipmap::around(config, eye).expect("target clipmap");
+    assert_eq!(&mixed.levels()[..2], &target.levels()[..2]);
+    assert_eq!(&mixed.levels()[2..], &initial.levels()[2..]);
+    assert_render_matches_fresh(&ctx, &renderer, &scene, &cam, mixed.clone());
+}
+
+#[test]
+fn gpu_latest_camera_keeps_overlapping_bakes_and_publishes_the_new_target() {
+    let ctx = context();
+    let scene = Node::intersection([Node::sphere(40.0), Node::plane(Vec3::Y, 0.0)]);
+    let config = ClipmapConfig {
+        levels: 3,
+        ..config()
+    };
+    let initial = Clipmap::around(config, Vec3::ZERO).expect("initial clipmap");
+    let plan =
+        ClipmapPlan::plan(&scene, initial.clone(), atlas_capacity(512)).expect("initial plan");
+    let mut renderer = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &scene,
+        plan,
+        render_config(1.0 / scene.lipschitz().max(1.0) as f32),
+    )
+    .expect("streaming renderer");
+    renderer.set_latest_camera(true);
+    renderer.set_max_focus_step(2.0);
+    renderer.set_stream_max_edge(160_000);
+
+    let cam = camera(Vec3::new(5.5, 5.0, 9.0));
+    let first_eye = Vec3::X * 1.5;
+    let first = (0..32)
+        .map(|_| {
+            renderer
+                .stream_step(&scene, first_eye, Vec3::X, cam.fov_y, 512)
+                .expect("initial stream step")
+        })
+        .find(|step| step.baked > 0 || step.published.is_some())
+        .expect("some bakes submitted");
+    assert!(first.baked > 0 && first.published.is_none());
+    assert_eq!(renderer.focus(), initial.focus());
+
+    let eye = Vec3::X * 5.5;
+    let publication = (0..128)
+        .map(|_| {
+            renderer
+                .stream_step(&scene, eye, Vec3::X, cam.fov_y, 4096)
+                .expect("retargeted stream step")
+        })
+        .find(|step| step.published.is_some())
+        .expect("retarget published");
+    assert_eq!(publication.stream.camera_retargets, 1);
+    assert!(publication.stream.camera_retained_bricks > 0);
+    assert!(renderer.focus().x > 2.0);
+    renderer.validate_stream().expect("valid published slots");
+    let lattice = renderer.stream().expect("stream").clipmap().clone();
+    assert_render_matches_fresh(&ctx, &renderer, &scene, &cam, lattice);
+}
+
+#[test]
+fn gpu_brick_update_colors_follow_publication_and_keep_prior_hues() {
+    let ctx = context();
+    let scene = Node::intersection([Node::sphere(40.0), Node::plane(Vec3::Y, 0.0)]);
+    let plan = ClipmapPlan::plan(
+        &scene,
+        Clipmap::around(config(), Vec3::ZERO).expect("initial clipmap"),
+        atlas_capacity(512),
+    )
+    .expect("initial plan");
+    let mut renderer = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &scene,
+        plan,
+        render_config(1.0 / scene.lipschitz().max(1.0) as f32),
+    )
+    .expect("streaming renderer");
+    // Look down across the old edge of L0 and the next two entering bands.
+    let camera = Camera::new(
+        Vec3::new(9.0, 4.0, 0.0),
+        Vec3::new(9.0, 0.0, 0.0),
+        Vec3::Z,
+        45.0_f64.to_radians(),
+    );
+    let capture = |renderer: &ClipmapRenderer| {
+        renderer
+            .render(&camera, &settings(), DebugView::BrickUpdates)
+            .expect("render brick updates");
+        renderer.read_frame().expect("brick update image").image
+    };
+    let initial = capture(&renderer);
+    assert!(
+        initial
+            .pixels
+            .chunks_exact(3)
+            .all(|rgb| rgb[0] == rgb[1] && rgb[1] == rgb[2])
+    );
+    let eye = Vec3::new(1.25, 0.0, 0.0);
+    let pending = renderer
+        .stream_step(&scene, eye, -Vec3::Y, camera.fov_y, 512)
+        .expect("start recenter");
+    assert!(pending.pending > 0 && pending.published.is_none());
+    assert_eq!(capture(&renderer).pixels, initial.pixels);
+
+    let mut publish = |eye| {
+        assert!((0..128).any(|_| {
+            renderer
+                .stream_step(&scene, eye, -Vec3::Y, camera.fov_y, 4096)
+                .expect("stream step")
+                .published
+                .is_some()
+        }));
+        capture(&renderer)
+    };
+    let first = publish(eye);
+    let second = publish(eye * 2.0);
+    let blue = |rgb: &[u8]| rgb[2] > rgb[1] && rgb[1] > rgb[0];
+    let green = |rgb: &[u8]| rgb[1] > rgb[0] && rgb[0] > rgb[2];
+    assert!(first.pixels.chunks_exact(3).any(blue));
+    assert!(second.pixels.chunks_exact(3).any(green));
+    assert!(
+        first
+            .pixels
+            .chunks_exact(3)
+            .zip(second.pixels.chunks_exact(3))
+            .any(|(before, after)| blue(before) && blue(after) && after[2] < before[2]),
+        "retained bricks should keep the first hue at lower brightness"
+    );
+}
+
+fn assert_render_matches_fresh(
+    ctx: &GpuContext,
+    renderer: &ClipmapRenderer,
+    scene: &Node,
+    camera: &Camera,
+    lattice: Clipmap,
+) {
     renderer
-        .render(&cam1, &settings(), DebugView::Shaded)
+        .render(camera, &settings(), DebugView::Shaded)
         .expect("render streamed");
     let streamed = renderer.read_frame().expect("streamed frame");
 
-    // A fresh stack at the same focus is the reference. The stream must agree
+    // A fresh stack on the published lattice is the reference. The stream must agree
     // on both hit coverage and depth.
-    let fresh_plan = ClipmapPlan::plan(
-        &scene,
-        Clipmap::around(config(), eye1).expect("fresh clipmap"),
-        atlas_capacity(512),
-    )
-    .expect("fresh plan");
-    let fresh_list = sdf_core::EditList::from_node(&scene).expect("fresh list");
+    let fresh_plan = ClipmapPlan::plan(scene, lattice, atlas_capacity(512)).expect("fresh plan");
+    let fresh_list = sdf_core::EditList::from_node(scene).expect("fresh list");
     let fresh_index = sdf_core::EditIndex::build(&fresh_list);
     let mut fresh = ClipmapRenderer::new(
         ctx.device(),
@@ -133,12 +320,12 @@ fn gpu_streaming_recenter_matches_a_fresh_stack_and_reuses_slots() {
         &fresh_list,
         &fresh_index,
         fresh_plan,
-        render_config(step_scale),
+        render_config(1.0 / scene.lipschitz().max(1.0) as f32),
     )
     .expect("fresh renderer");
     fresh.build().expect("fresh bake");
     fresh
-        .render(&cam1, &settings(), DebugView::Shaded)
+        .render(camera, &settings(), DebugView::Shaded)
         .expect("render fresh");
     let reference = fresh.read_frame().expect("fresh frame");
 

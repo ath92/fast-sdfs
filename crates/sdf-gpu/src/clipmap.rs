@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -88,6 +89,8 @@ struct ClipTraceParams {
     step_scale: [f32; 4],
     focus: [f32; 4],
     detail: [f32; 4],
+    /// Latest brick-bearing stream publication, then padding.
+    debug_info: [u32; 4],
 }
 
 #[repr(C)]
@@ -322,6 +325,8 @@ pub struct StreamStep {
     pub baked: usize,
     pub published: Option<PublishStats>,
     pub pending: usize,
+    /// Camera coverage still needs work after this step, even after a skip.
+    pub camera_pending: bool,
     pub stream: StreamStats,
     pub recenter_ms: f64,
     /// Host planning time before level bake submission.
@@ -405,6 +410,10 @@ pub struct ClipmapRenderer {
     stream_ref_base: usize,
     _levels: wgpu::Buffer,
     meta: wgpu::Buffer,
+    brick_update_buffer: wgpu::Buffer,
+    brick_updates: Vec<u32>,
+    brick_update_number: u32,
+    brick_updates_dirty: AtomicBool,
     atlas: wgpu::Texture,
     atlas_staging: wgpu::Buffer,
     /// Per-corner normals written by the bake; a 1³ view unless
@@ -592,6 +601,7 @@ impl ClipmapRenderer {
                 storage_entry(10, true),
                 storage_entry(11, true),
                 sampled_texture_entry_3d(12),
+                storage_entry(13, true),
             ],
         });
         let bake_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -924,6 +934,13 @@ impl ClipmapRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let brick_update_bytes = (meta_count * size_of::<u32>()) as u64;
+        let brick_update_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-clipmap-brick-updates"),
+            size: brick_update_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let output_texture = create_texture(device, config.width, config.height);
         let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_texture =
@@ -1047,6 +1064,10 @@ impl ClipmapRenderer {
                     binding: 12,
                     resource: wgpu::BindingResource::TextureView(&normal_atlas_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: brick_update_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -1057,6 +1078,7 @@ impl ClipmapRenderer {
             + normal_atlas_bytes
             + staging_bytes
             + (meta_count * size_of::<GpuBrickMeta>()) as u64
+            + brick_update_bytes
             + (bake.instrs.len() * size_of::<u32>()) as u64
             + (STREAM_REFS * size_of::<u32>()) as u64
             + (bake.consts.len() * size_of::<f32>()) as u64
@@ -1102,6 +1124,10 @@ impl ClipmapRenderer {
             stream_ref_base,
             _levels: levels,
             meta,
+            brick_update_buffer,
+            brick_updates: Vec::new(),
+            brick_update_number: 0,
+            brick_updates_dirty: AtomicBool::new(false),
             atlas,
             atlas_staging,
             normal_atlas_view,
@@ -1463,6 +1489,18 @@ impl ClipmapRenderer {
     pub fn set_interleave_camera_edits(&mut self, enabled: bool) {
         if let Some(stream) = self.stream.as_mut() {
             stream.set_interleave_camera_edits(enabled);
+        }
+    }
+
+    pub fn set_split_recenter(&mut self, enabled: bool) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_split_recenter(enabled);
+        }
+    }
+
+    pub fn set_latest_camera(&mut self, enabled: bool) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_latest_camera(enabled);
         }
     }
 
@@ -2190,13 +2228,15 @@ impl ClipmapRenderer {
             .as_ref()
             .map(|pending| pending.jobs.len().saturating_sub(self.detail_cursor))
             .unwrap_or(0);
+        let stream = self.stream.as_ref().expect("stream");
         Ok(StreamStep {
             started,
             planned: jobs.len(),
             baked: jobs.len() + detail_baked,
             published,
-            pending: pending + self.stream.as_ref().expect("stream").parked_camera_bricks(),
-            stream: self.stream.as_ref().expect("stream").stats(),
+            pending: pending + stream.parked_camera_bricks(),
+            camera_pending: stream.has_deferred_camera_work(focus),
+            stream: stream.stats(),
             recenter_ms,
             plan_ms,
             bake_ms: self.stats.bake_ms,
@@ -2207,8 +2247,8 @@ impl ClipmapRenderer {
             requested_focus: focus,
             detail_baked,
             detail_remaining,
-            revision: self.stream.as_ref().expect("stream").revision_number(),
-            queued_revisions: self.stream.as_ref().expect("stream").queued_revisions(),
+            revision: stream.revision_number(),
+            queued_revisions: stream.queued_revisions(),
             failed,
         })
     }
@@ -2525,6 +2565,14 @@ impl ClipmapRenderer {
         let descs_started = Instant::now();
         self.upload_level_descs()?;
         let descs_ms = descs_started.elapsed().as_secs_f64() * 1000.0;
+        if !published.baked_slots.is_empty() {
+            self.brick_updates.resize(self.stats.atlas_capacity, 0);
+            self.brick_update_number = self.brick_update_number.wrapping_add(1).max(1);
+            for &slot in &published.baked_slots {
+                self.brick_updates[slot as usize] = self.brick_update_number;
+            }
+            self.brick_updates_dirty.store(true, Ordering::Relaxed);
+        }
         self.refresh_stream_stats();
         if profile {
             eprintln!(
@@ -3109,7 +3157,16 @@ impl ClipmapRenderer {
                 self.detail_nodes as f32,
                 0.0,
             ],
+            debug_info: [self.brick_update_number, 0, 0, 0],
         };
+        if debug == DebugView::BrickUpdates && self.brick_updates_dirty.load(Ordering::Relaxed) {
+            self.queue.write_buffer(
+                &self.brick_update_buffer,
+                0,
+                bytemuck::cast_slice(&self.brick_updates),
+            );
+            self.brick_updates_dirty.store(false, Ordering::Relaxed);
+        }
         self.queue
             .write_buffer(&self.trace_params, 0, bytemuck::bytes_of(&params));
 

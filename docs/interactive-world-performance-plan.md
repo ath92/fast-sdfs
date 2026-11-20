@@ -172,6 +172,13 @@ The cutter milestone can begin without the full instrumentation and streaming ch
 
 ### 2. Publish useful static coverage sooner
 
+The [near-first recenter prototype](clipmap-streaming.md#experimental-near-first-recenter)
+can publish L0/L1 and the affected L2 seam before moving the outer origins.
+It is opt-in pending a live comparison of fine coverage and frame pacing.
+The viewer also [redirects obsolete camera-only work](clipmap-streaming.md#latest-camera-scheduling)
+and reuses compatible staged coverage. Catch-up can use a near-first split
+under the entering-band cap.
+
 1. **Protect near-visible coverage with existing grids.** Keep a fine coverage margin around the current eye and prioritize missing coverage using the current frustum. Reserve a near-visible lane with per-frame CPU and GPU time budgets, and a separate allowance for committed edits and distant coverage. Test coverage during strafes, stops, and reversals. Allow obsolete camera jobs to expire before allocation or bake.
 2. **Reduce the cost and size of each publication.** Keep world lattice keys through planning, bake, and residency. Prototype toroidal addressing, dirty rows or page ranges, incremental 4³ occupancy and interval summaries, and slot reference accounting instead of whole-level regeneration and scans. Coalesce small uploads where calling overhead outweighs bytes saved. Stage compatible level groups or visible regions while holding the coarser coverage needed under them. Measure cost and time-to-first-use with the smallest coherent group. Cap preparation, encode and GPU bake separately, and schedule or split outliers without blocking the next trace.
 3. **Introduce a world-space page table if the atomic ring remains the limiting factor.** Use keys such as `(level, x, y, z)`, a compatible content generation, and compact residency entries with three distinct meanings. Resident surface needs a slot, known empty needs an authoritative empty marker, and missing needs a valid ancestor or an explicit fallback. Preserve a bounded overlap of compatible parent data under fine regions. Existing ring ownership deliberately drops coarse interiors and the tracer clips coarse shells. Turning an unbaked fine entry into an ordinary empty pointer would therefore create holes or reveal removed geometry. Add page-aware traversal and seam tests before enabling partial publication. Pinned fine patches need the same generation and empty-cell rules wherever they replace clipmap coverage.

@@ -274,13 +274,12 @@ fall from 675 to 201 (3.3/s); walk advances fall from 583 to 173 (5.6%), age p95
 and increase the backlog. `4,096` is the better setting; this is not the walk
 fix either.
 
-**Conclusion.** The walk limiter is the serial camera transaction rate, not edit
-scheduling or chunk size. The next code experiment is predictive camera
-coverage (plan §2): prefetch a stable margin before the eye enters it and
-publish smaller *coherent* groups more often, rather than shrinking the plan
-budget. For the fixed eye, the CPU stage (`plan` ~5.9, `detail` ~8.9) plus the
-~6.4 ms render is the remaining budget; frame pipelining is still the untested
-next step there.
+**Conclusion.** The serial camera transaction rate limits walking performance.
+The [current streaming plan](interactive-world-performance-plan.md#2-publish-useful-static-coverage-sooner)
+calls for a stable margin around the eye and more frequent publication of smaller
+coherent groups. At the time of this run, the next fixed-eye experiment was frame
+pipelining to overlap the CPU stage (`plan` ~5.9 ms, `detail` ~8.9 ms) with the
+~6.4 ms render.
 
 ## What dominated the baseline and what changed
 
@@ -409,9 +408,8 @@ camera, no cutter — publishes 675–677 times in 60 s (11.3/s), leaves 15,296
 cells pending, and its camera transactions take 78 ms p50 / 86 ms p95. The
 cutter adds ~1.5 ms to the same transaction but cannot advance faster than the
 camera transaction rate. Edit-first (`COMBINE=1`) and smaller commits
-(`BUDGET=1024`) both regress the cutter share (see the next-experiment section);
-the fix must make camera coverage predictive and more frequent, not reorder the
-existing transaction.
+(`BUDGET=1024`) both regress the cutter share (see the next-experiment section).
+The gate results point to publishing useful camera coverage more often.
 
 ## Decision and next experiment
 

@@ -6,7 +6,8 @@
 use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT};
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
 use sdf_core::clipmap_stream::{ClipmapStream, StreamView};
-use sdf_core::{EditIndex, EditList, Node, Vec3};
+use sdf_core::revision::EditSession;
+use sdf_core::{EditIndex, EditList, EditOp, Node, StreamJob, Vec3};
 
 fn config(levels: u32) -> ClipmapConfig {
     ClipmapConfig {
@@ -149,6 +150,312 @@ fn a_recenter_reuses_bricks_and_matches_a_fresh_stack() {
 }
 
 #[test]
+fn split_recenter_publishes_the_near_ring_before_the_outer_windows() {
+    // Keep terrain across all of the changing ownership boundaries, including
+    // the strip the near windows leave behind in the stationary outer ring.
+    let scene = Node::intersection([
+        Node::sphere(40.0),
+        Node::plane(Vec3::new(0.0, 1.0, 0.0), 0.0),
+    ]);
+    let list = EditList::from_node(&scene).expect("edit list");
+    let index = EditIndex::build(&list);
+    let config = config(4);
+    let capacity = atlas_capacity(512);
+    let initial = Clipmap::around(config, Vec3::ZERO).expect("initial clipmap");
+    let focus = Vec3::new(2.6, 0.0, 0.0);
+    let target = Clipmap::around(config, focus).expect("target clipmap");
+    let plan = ClipmapPlan::plan(&scene, initial.clone(), capacity).expect("initial plan");
+    let new_stream = || {
+        ClipmapStream::from_plan(&plan, capacity)
+            .expect("stream")
+            .with_max_focus_step(3.0)
+            .with_max_edge(160_000)
+    };
+    let full = new_stream().maybe_recenter(focus).expect("full recenter");
+    let mut stream = new_stream();
+    stream.set_split_recenter(true);
+    let initial_cells: Vec<_> = (0..4)
+        .map(|level| stream.published_cells(level).unwrap().to_vec())
+        .collect();
+
+    let started = stream.maybe_recenter(focus).expect("near recenter");
+    assert_eq!(started.level_moves, 2);
+    assert!(
+        started.edge < full.edge,
+        "the near commit must plan less work"
+    );
+    assert!(!stream.ready_to_publish());
+    assert_eq!(stream.clipmap().levels(), initial.levels());
+
+    drain(&mut stream, &scene, &list, &index, 4096);
+    assert_eq!(stream.clipmap().levels(), initial.levels());
+    for (level, cells) in initial_cells.iter().enumerate() {
+        assert_eq!(stream.published_cells(level).unwrap(), cells);
+    }
+    let near = stream.publish().expect("near publication");
+    assert_eq!(near.dirty_levels, [0, 1, 2]);
+    assert_eq!(&stream.clipmap().levels()[..2], &target.levels()[..2]);
+    assert_eq!(&stream.clipmap().levels()[2..], &initial.levels()[2..]);
+    assert!(
+        initial_cells[2]
+            .iter()
+            .zip(stream.published_cells(2).unwrap())
+            .any(|(&old, &new)| old == EMPTY_SLOT && new != EMPTY_SLOT),
+        "the stationary parent must fill terrain uncovered by the near move"
+    );
+    assert!(stream.has_deferred_camera_work(focus));
+
+    let assert_matches_fresh = |stream: &ClipmapStream| {
+        // The fresh oracle must use the actual mixed lattice after the first
+        // publication. A centered build would assign different shell cells.
+        let fresh =
+            ClipmapPlan::plan(&scene, stream.clipmap().clone(), capacity).expect("fresh plan");
+        for (level, expected) in fresh.levels.iter().enumerate() {
+            let cells = stream.published_cells(level).expect("published grid");
+            for (cell, (&actual, &expected)) in cells.iter().zip(&expected.cells).enumerate() {
+                assert_eq!(
+                    actual != EMPTY_SLOT,
+                    expected != EMPTY_SLOT,
+                    "level {level} cell {cell} disagrees with the fresh lattice"
+                );
+            }
+        }
+        stream.validate_published().expect("valid published slots");
+    };
+    assert_matches_fresh(&stream);
+
+    for _ in 0..4 {
+        if !stream.has_deferred_camera_work(focus) {
+            break;
+        }
+        stream.maybe_recenter(focus).expect("deferred recenter");
+        drain(&mut stream, &scene, &list, &index, 4096);
+        stream.publish().expect("outer publication");
+        assert_matches_fresh(&stream);
+    }
+    assert!(!stream.has_deferred_camera_work(focus));
+    assert_eq!(stream.clipmap().levels(), target.levels());
+}
+
+#[test]
+fn split_recenter_keeps_large_unseparable_moves_atomic() {
+    let plan = stack(Vec3::ZERO, 4);
+    let focus = Vec3::new(24.0, 0.0, 0.0);
+    let target = Clipmap::around(config(4), focus).expect("target clipmap");
+    let near = plan.clipmap.level(1).unwrap().aabb();
+    let outer = plan.clipmap.level(2).unwrap().aabb();
+    let target_near = target.level(1).unwrap().aabb();
+    let target_outer = target.level(2).unwrap().aabb();
+    assert!(!outer.contains(target_near.max));
+    assert!(!target_outer.contains(near.min));
+
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512))
+        .expect("stream")
+        .with_max_focus_step(24.0)
+        .with_max_edge(4 * (BRICK_GRID as usize).pow(3));
+    stream.set_split_recenter(true);
+    let started = stream.maybe_recenter(focus).expect("full recenter");
+    assert_eq!(started.level_moves, 4);
+    assert_eq!(stream.pending_clipmap().unwrap().levels(), target.levels());
+    assert_eq!(stream.clipmap().levels(), plan.clipmap.levels());
+}
+
+fn latest_camera_stream(plan: &ClipmapPlan) -> ClipmapStream {
+    let mut stream = ClipmapStream::from_plan(plan, atlas_capacity(512))
+        .expect("stream")
+        .with_max_focus_step(2.0)
+        .with_max_edge(160_000);
+    stream.set_latest_camera(true);
+    stream
+}
+
+fn stage_camera_bricks(
+    stream: &mut ClipmapStream,
+    scene: &Node,
+    list: &EditList,
+    index: &EditIndex,
+) -> Vec<StreamJob> {
+    for _ in 0..32 {
+        let jobs = stream
+            .plan_pending(scene, list, index, view(), 4096)
+            .expect("plan camera work");
+        if !jobs.is_empty() {
+            stream.acknowledge(&jobs).expect("submit camera work");
+            assert!(stream.pending_bricks() > 0, "fixture needs unfinished work");
+            return jobs;
+        }
+    }
+    panic!("fixture needs baked camera bricks");
+}
+
+fn assert_camera_lattice_matches_fresh(stream: &ClipmapStream, scene: &Node) {
+    let fresh = ClipmapPlan::plan(scene, stream.clipmap().clone(), stream.atlas_capacity())
+        .expect("fresh plan");
+    for (level, expected) in fresh.levels.iter().enumerate() {
+        assert!(
+            stream
+                .published_cells(level)
+                .unwrap()
+                .iter()
+                .zip(&expected.cells)
+                .all(|(&actual, &expected)| (actual == EMPTY_SLOT) == (expected == EMPTY_SLOT)),
+            "level {level} occupancy differs from a fresh plan"
+        );
+    }
+    stream.validate_published().expect("valid published slots");
+}
+
+#[test]
+fn latest_camera_reverses_unfinished_work_and_keeps_the_published_grid() {
+    let plan = stack(Vec3::ZERO, 2);
+    let scene = scene();
+    let list = EditList::from_node(&scene).expect("edit list");
+    let index = EditIndex::build(&list);
+    let mut stream = latest_camera_stream(&plan);
+    let original_cells: Vec<_> = (0..stream.level_count())
+        .map(|level| stream.published_cells(level).unwrap().to_vec())
+        .collect();
+    let first_focus = Vec3::X * 1.5;
+    let reverse = -Vec3::X * 2.0;
+
+    stream.maybe_recenter(first_focus).expect("first recenter");
+    let stale = stage_camera_bricks(&mut stream, &scene, &list, &index);
+    assert!(
+        stream
+            .maybe_recenter(first_focus + Vec3::X * 0.125)
+            .is_none()
+    );
+    assert_eq!(stream.stats().camera_retargets, 0);
+    assert_eq!(stream.pending_clipmap().unwrap().focus(), first_focus);
+
+    stream
+        .maybe_recenter(reverse)
+        .expect("replacement recenter");
+    assert_eq!(stream.stats().camera_retargets, 1);
+    assert_eq!(stream.pending_clipmap().unwrap().focus(), reverse);
+    assert_eq!(stream.clipmap(), &plan.clipmap);
+    assert!(stream.atlas_stats().retired > 0);
+    for (level, cells) in original_cells.iter().enumerate() {
+        assert_eq!(stream.published_cells(level).unwrap(), cells);
+    }
+
+    // The replacement gets a chance to finish even if the camera crosses
+    // back again before the replacement has baked its first batch.
+    assert!(stream.maybe_recenter(first_focus).is_none());
+    assert_eq!(stream.stats().camera_retargets, 1);
+    assert_eq!(stream.pending_clipmap().unwrap().focus(), reverse);
+
+    drain(&mut stream, &scene, &list, &index, 4096);
+    let published = stream.publish().expect("publish retargeted camera");
+    assert!(
+        stale
+            .iter()
+            .all(|job| !published.baked_slots.contains(&job.slot))
+    );
+    assert_camera_lattice_matches_fresh(&stream, &scene);
+}
+
+#[test]
+fn latest_camera_retains_acknowledged_bricks_that_the_new_target_needs() {
+    let plan = stack(Vec3::ZERO, 2);
+    let scene = scene();
+    let list = EditList::from_node(&scene).expect("edit list");
+    let index = EditIndex::build(&list);
+    let mut stream = latest_camera_stream(&plan);
+    let first_focus = Vec3::X * 1.5;
+    let advanced = Vec3::X * 5.5;
+    let mut from_scratch = latest_camera_stream(&plan);
+    let full_edge = from_scratch
+        .maybe_recenter(advanced)
+        .expect("recenter without staged work")
+        .edge;
+
+    stream.maybe_recenter(first_focus).expect("first recenter");
+    let staged = stage_camera_bricks(&mut stream, &scene, &list, &index);
+    let replacement = stream.maybe_recenter(advanced).expect("latest recenter");
+    assert_eq!(stream.stats().camera_retargets, 1);
+    let retained = stream.stats().camera_retained_bricks as usize;
+    assert!(
+        retained > 0,
+        "the old entering band overlaps the new target"
+    );
+    assert!(
+        replacement.edge + (retained as u64) < full_edge,
+        "the scheduler also retains checked empty cells"
+    );
+    assert_eq!(stream.clipmap(), &plan.clipmap);
+    let target = stream.pending_clipmap().unwrap().focus();
+    assert!(target.x > 2.0 && target.x <= advanced.x);
+
+    let baked = drain(&mut stream, &scene, &list, &index, 4096);
+    let published = stream.publish().expect("publish retargeted camera");
+    let reused: Vec<_> = staged
+        .iter()
+        .filter(|job| published.baked_slots.contains(&job.slot))
+        .collect();
+    assert_eq!(reused.len(), retained);
+    assert!(
+        reused
+            .iter()
+            .all(|job| !baked.iter().any(|new| new.slot == job.slot))
+    );
+    assert_camera_lattice_matches_fresh(&stream, &scene);
+}
+
+#[test]
+fn latest_camera_shrinks_a_diagonal_recenter_to_the_edge_budget() {
+    let plan = stack(Vec3::ZERO, 3);
+    let mut stream = latest_camera_stream(&plan);
+    let cap = 30_000;
+    stream.set_max_edge(cap);
+    let eye = Vec3::splat(5.0);
+
+    let update = stream
+        .maybe_recenter(eye)
+        .expect("bounded diagonal recenter");
+    assert!(update.edge <= cap as u64);
+    assert_eq!(stream.stats().skipped, 0);
+    let target = stream.pending_clipmap().unwrap().focus();
+    assert!(target.length() < 2.0);
+    assert!(target.dot(eye) > 0.0);
+}
+
+#[test]
+fn latest_camera_preserves_in_flight_and_queued_edit_order() {
+    let plan = stack(Vec3::ZERO, 2);
+    let scene = scene();
+    let list = EditList::from_node(&scene).expect("edit list");
+    let index = EditIndex::build(&list);
+    let mut stream = latest_camera_stream(&plan);
+    stream.set_combine_edit_limit(usize::MAX);
+    let mut edits = EditSession::new(scene.clone()).expect("edit session");
+    stream.set_revision(edits.freeze());
+    edits.add(EditOp::Union, Node::translate(Vec3::Y, Node::sphere(0.5)));
+    let first = edits.freeze();
+    edits.add(EditOp::Subtract, Node::sphere(0.75));
+    let second = edits.freeze();
+    assert!(stream.queue_revision(first.clone()));
+    assert!(stream.queue_revision(second.clone()));
+
+    stream
+        .maybe_recenter(Vec3::X * 1.5)
+        .expect("combined edit and recenter");
+    assert_eq!(stream.pending_revision().unwrap().number, first.number);
+    let reverse = -Vec3::X * 2.0;
+    assert!(stream.maybe_recenter(reverse).is_none());
+    assert_eq!(stream.stats().camera_retargets, 0);
+    assert_eq!(stream.pending_revision().unwrap().number, first.number);
+    assert_eq!(stream.next_queued_revision().unwrap().number, second.number);
+
+    drain(&mut stream, &scene, &list, &index, 4096);
+    assert_eq!(stream.publish().unwrap().revision, first.number);
+    stream.maybe_recenter(reverse).expect("second edit");
+    drain(&mut stream, &scene, &list, &index, 4096);
+    assert_eq!(stream.publish().unwrap().revision, second.number);
+    assert_camera_lattice_matches_fresh(&stream, &second.scene);
+}
+
+#[test]
 fn moving_away_and_back_retires_and_reuses_without_slot_collisions() {
     let scene = scene();
     let list = EditList::from_node(&scene).expect("edit list");
@@ -246,4 +553,60 @@ fn a_jump_beyond_the_edge_cap_keeps_the_published_stack() {
 
     // The same stream still accepts a normal step once the camera slows.
     assert!(stream.maybe_recenter(Vec3::new(0.6, 0.0, 0.0)).is_some());
+}
+
+#[test]
+fn a_stopped_camera_keeps_requesting_work_through_edge_cap_skips() {
+    let plan = stack(Vec3::ZERO, 2);
+    let eye = Vec3::X;
+    let scene = scene();
+    let list = EditList::from_node(&scene).expect("edit list");
+    let index = EditIndex::build(&list);
+    for latest in [false, true] {
+        let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512))
+            .expect("stream")
+            // Even one entering slab exceeds this cap.
+            .with_max_edge(1024);
+        stream.set_latest_camera(latest);
+        stream.set_force_after_skips(3);
+        for _ in 0..2 {
+            assert!(stream.maybe_recenter(eye).is_none());
+            assert_eq!(stream.pending_bricks(), 0);
+            assert!(stream.has_deferred_camera_work(eye));
+            assert_eq!(stream.clipmap(), &plan.clipmap);
+            stream.tick();
+        }
+        stream.maybe_recenter(eye).expect("forced catch-up");
+        assert_eq!(stream.stats().forced, 1);
+        drain(&mut stream, &scene, &list, &index, 4096);
+        assert_eq!(stream.clipmap(), &plan.clipmap);
+        stream.publish().expect("publish recovered coverage");
+        assert_eq!(stream.clipmap().focus(), eye);
+        assert!(!stream.has_deferred_camera_work(eye));
+        assert_camera_lattice_matches_fresh(&stream, &scene);
+    }
+}
+
+#[test]
+fn a_far_camera_keeps_taking_near_turns_when_the_outer_band_exceeds_the_cap() {
+    let start = Vec3::new(0.0, 1.7, 12.0);
+    let direction = (Vec3::new(0.0, 8.0, -30.0) - start).normalize();
+    let eye = start + direction * 48.0;
+    let plan = stack(start, 9);
+    let scene = scene();
+    let list = EditList::from_node(&scene).expect("edit list");
+    let index = EditIndex::build(&list);
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512))
+        .expect("stream")
+        .with_max_focus_step(1.0);
+    stream.set_latest_camera(true);
+
+    for turn in 0..10 {
+        let started = stream.maybe_recenter(eye).expect("budgeted catch-up");
+        assert!(started.edge <= 60_000, "turn {turn} exceeded the cap");
+        drain(&mut stream, &scene, &list, &index, 4096);
+        stream.publish().expect("publish recovered coverage");
+    }
+    assert_eq!(stream.stats().skipped, 0);
+    assert!((eye - stream.clipmap().focus()).length() < 40.0);
 }

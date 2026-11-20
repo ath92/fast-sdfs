@@ -24,6 +24,8 @@ struct TraceParams {
     step_scale: vec4<f32>,
     focus: vec4<f32>,
     detail: vec4<f32>,
+    // Latest brick-bearing stream publication.
+    debug_info: vec4<u32>,
 };
 
 struct LevelDesc {
@@ -50,6 +52,7 @@ struct Hit {
     steps: u32,
     d: f32,
     level: u32,
+    slot: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;
@@ -75,6 +78,7 @@ struct DetailNode {
 // Per-corner normals, RGB = n * 0.5 + 0.5. Only sampled when
 // params.step_scale.y selects the atlas; the texture is 1^3 otherwise.
 @group(0) @binding(12) var normal_atlas: texture_3d<f32>;
+@group(0) @binding(13) var<storage, read> brick_updates: array<u32>;
 
 const EMPTY: u32 = 0xffffffffu;
 override COUNT_TRACE_WORK: bool = false;
@@ -283,11 +287,11 @@ fn lossy_hit(
 ) -> Hit {
     let p = ro + rd * t;
     let field = sample_normal_brick(p, desc, cell, slot, m.scale);
-    return Hit(true, t, p, field.normal, steps, field.d, desc.info.y);
+    return Hit(true, t, p, field.normal, steps, field.d, desc.info.y, slot);
 }
 
 fn miss(steps: u32) -> Hit {
-    return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), steps, 0.0, 0u);
+    return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), steps, 0.0, 0u, EMPTY);
 }
 
 fn march_brick(
@@ -647,6 +651,22 @@ fn level_color(level: u32) -> vec3<f32> {
     return 0.15 + 0.85 * bits;
 }
 
+fn brick_update_color(hit: Hit) -> vec3<f32> {
+    let publication = brick_updates[hit.slot];
+    let age = params.debug_info.x - publication;
+    let gray = vec3<f32>(0.13);
+    var color = gray;
+    if (publication != 0u && age < 4u) {
+        // Spread successive publication hues around the color wheel.
+        let hue = fract(f32(publication % 16u) * 0.618034);
+        let rgb = clamp(abs(fract(hue + vec3<f32>(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0,
+            vec3<f32>(0.0), vec3<f32>(1.0));
+        let tint = mix(vec3<f32>(0.045), vec3<f32>(0.95), rgb);
+        color = mix(gray, tint, 1.0 - f32(age) * 0.22);
+    }
+    return color * (0.55 + 0.45 * max(dot(hit.normal, params.light.xyz), 0.0));
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = params.resolution.xy;
@@ -680,10 +700,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             color = vec3<f32>(1.0);
         } else if (debug == 5u) {
             color = vec3<f32>(abs(hit.d) / max(params.misc.z, 1e-8));
+        } else if (debug == 7u) {
+            color = brick_update_color(hit);
         } else {
             color = level_color(hit.level) * (0.35 + 0.65 * max(hit.normal.y, 0.0));
         }
-    } else if (debug == 4u || debug == 6u) {
+    } else if (debug == 4u || debug == 6u || debug == 7u) {
         color = vec3<f32>(0.0);
     }
     let hit_flag = select(0.0, 1.0, hit.hit);

@@ -372,6 +372,18 @@ impl Renderer {
         }
     }
 
+    pub fn set_split_recenter(&mut self, enabled: bool) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_split_recenter(enabled);
+        }
+    }
+
+    pub fn set_latest_camera(&mut self, enabled: bool) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_latest_camera(enabled);
+        }
+    }
+
     /// Largest focus chase step for the streaming clipmap, in metres.
     pub fn set_stream_focus_step(&mut self, step: f64) {
         if let Kind::Clipmap(renderer) = &mut self.kind {
