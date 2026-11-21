@@ -1,0 +1,188 @@
+# Clipmap edit performance: where the edit frame goes
+
+**Status:** measured and fixed 2026-11-21 on `perf-improvments`, Apple M4 Pro
+(Metal), Large World with `SDF_STREAM_REGION_LEVELS=9`. The window is the
+viewer's default 1280×720, `SDF_DEBUG=brick-updates`, unchanged camera routes
+and edit inputs. Raw traces: `/tmp/sdf-edit-perf/final` (frame CSV, edit event
+CSV). Reproduction commands are at the end.
+
+The prompt this answers is
+[`clipmap-edit-performance-prompt.md`](clipmap-edit-performance-prompt.md).
+
+## 1. The edit frame, measured
+
+Before any change, one Add Sphere (r = 0.5 m at y = 7 m) took **292 ms** from
+the stamp to the first presented image. Opt-in instrumentation splits it:
+
+| Stage | Time | How measured |
+|---|---:|---|
+| stamp → planning worker joined | **193 ms** | edit event log, worker spawn to join |
+| … of which the worker thread itself | 173–178 ms | `EditWorkerReport` wall clock |
+| worker joined → revision published | 9 ms | host bake submission + publication |
+| publication → first presented image | **115 ms** | frame trace `present_submit` − `publish` |
+| … of which GPU bake + atlas copies | 110 + 4.5 ms | GPU timestamps |
+| **total** | **≈ 307 ms** | |
+
+The same edit re-bakes **847 bricks carrying 24,832 active edit references**,
+all in the publication redraw. GPU bake by level, from
+`SDF_GPU_TIMESTAMPS=1`:
+
+| level | bricks | active refs | bake ms | copies ms |
+|---:|---:|---:|---:|---:|
+| 0 | 160 | 643 | 0.00 | 0.83 |
+| 1 | 119 | 542 | 1.00 | 0.29 |
+| 2 | 109 | 560 | 1.48 | 0.29 |
+| 3 | 76 | 443 | 1.55 | 0.21 |
+| 4 | 64 | 514 | 2.25 | 0.17 |
+| 5 | 66 | 751 | 2.61 | 0.80 |
+| 6 | 60 | 1,286 | 5.89 | 0.16 |
+| 7 | 85 | 5,293 | 24.27 | 0.55 |
+| 8 | 54 | 7,400 | 33.65 | 0.15 |
+| **9 (fixed fallback)** | **54** | **7,400** | **33.75** | **0.15** |
+
+Three findings drive everything below:
+
+1. **Tracing is not the bottleneck.** The trace pass is 1.1 ms p50 in this
+   configuration; the costs above are planning and baking.
+2. **Coarse levels dominate the bake.** Levels 7–9 are 22 % of the bricks and
+   84 % of the GPU bake time. An added sphere floating in mid-air becomes the
+   nearest surface over a wide radius, so a 64 m brick's stored distances
+   really do change; the per-brick scalar published bounds cannot exclude it.
+3. **The fixed fallback duplicates the coarsest moving level exactly.** When
+   the fallback fits the scene bounds at the coarsest moving level's brick size
+   (Large World at nine levels), both grids snap to the same world lattice, so
+   the same 54 bricks with the same 7,400 active references are baked twice —
+   once for level 8 and once for the fallback.
+
+## 2. The fix: copy a coincident-lattice brick instead of baking it twice
+
+A brick whose world AABB another level baked **against the same revision** has
+identical R8 samples by construction: same sample lattice, same active list,
+same corpus. So the planning worker records the world brick
+(`brick size, world cell`) of every brick it prepares; when the fixed fallback
+reaches a brick with the same key, it reuses that brick's field bounds, skips
+the active-list and field-bound work, and the renderer copies the 8³ staging
+block into the fallback's atlas slot instead of dispatching the fold.
+
+Guards: same brick size, same world cell, same revision, same transaction. The
+copy runs after the source level's submission in the same queue, so the source
+staging bytes are already written. The fallback keeps its own slot, its own
+pointer grid, and its own retirement, so slot lifetime and copy-on-write are
+unchanged. `SDF_EDIT_ALIAS=0` restores the duplicate bake for A/B runs.
+
+## 3. Result
+
+Median of three interleaved runs per configuration, same binary.
+
+### Isolated Add Sphere, nine independent levels
+
+| | p50 | p95 | p99 | worst hitch | stamp → present | refs baked |
+|---|---:|---:|---:|---:|---:|---:|
+| before | 13.25 | 15.26 | 65.92 | **121.30 ms** | **292 ms** | 24,832 |
+| after | 13.70 | 14.60 | 69.45 | **88.50 ms** | **255 ms** | 17,432 |
+
+Worst hitch −27 %, input-to-present −13 %, p50 unchanged within 0.5 ms (the
+single publication frame is still the tail; its GPU work drops from 110 ms to
+around 76 ms).
+
+### Held Add Sphere, nine independent levels
+
+| | p50 | p95 | p99 | worst hitch | edit latency p50 / p95 | pubs |
+|---|---:|---:|---:|---:|---:|---:|
+| before | 10.52 | **113.63** | 117.00 | **118.12** | **957 / 1597 ms** | 11 |
+| after | 10.50 | **81.66** | 83.42 | **85.20** | **783 / 1320 ms** | 11 |
+
+Redraw p95 −28 %, p99 −29 %, worst hitch −28 %, per-stamp latency −18 %, frame
+median unchanged, same number of publications. Edit references per run fall
+from 286,470 to 200,532 (−30 %), and the planning worker drops from 143 ms to
+132 ms per transaction at the median.
+
+### Camera regression route (sprint and turn, nine levels)
+
+p50 15.2 ms, p95 19.0 ms, worst 61.5 ms, 223–238 publications per run — inside
+the pre-change band. One repetition recorded a single 982 ms stall with no
+rebuild and no queued stream work, which points at the host rather than the
+renderer.
+
+## 4. Scheduling change that was measured and rejected
+
+Streaming the planning worker's prepared bricks to the bake while it keeps
+working (with an optional per-redraw budget weighted by active references) was
+implemented and measured with the same matrix. It cuts the publication spike but
+redistributes the same GPU work across every redraw:
+
+| held brush | p50 | p95 | worst | stamp → present p50 / p95 |
+|---|---:|---:|---:|---:|
+| no change | 10.52 | 113.63 | 118.12 | 957 / 1597 ms |
+| worker streaming | 18.39 | 78.39 | 80.26 | 1387 / 2575 ms |
+| worker streaming + alias | 17.63 | 57.28 | 64.61 | 980 / 1590 ms |
+
+The tail improves, but the median frame rises above the 16.7 ms budget and the
+per-stamp latency gets worse because each edit now competes with camera work on
+every frame. A per-redraw budget below the worker's production rate (≈1,800
+references per redraw here) makes it much worse: it piles the transaction up and
+raised the isolated edit to 547 ms. The code is not part of this change.
+
+## 5. What is still unresolved
+
+The remaining cost is genuine bake work: 793 bricks and 17,432 references for a
+0.5 m sphere, with coarse levels at 84 % of the GPU bake. In order of expected
+return:
+
+1. **Coalesce consecutive hard-union stamps into one revision.** The streamer
+   already has `RevisionScope::Batch` for "several bounded hard changes in one
+   trailing run of the same operator". The held-brush run publishes 11–23
+   revisions for 15 stamps whose dirty sets overlap heavily; one batch revision
+   per stroke segment should cut work per stamp by 2–3× without changing the
+   published result.
+2. **Parallelize the planning worker across levels.** It is one thread doing
+   ~130 ms of occupancy, active-list, and field-bound work; levels are
+   independent and the coarsest three dominate.
+3. **Reuse the previous bake per 4³ sample block** where the changed operand
+   provably cannot win, instead of re-evaluating the whole brick.
+4. Tighten the published field bounds used by the edit proof at coarse bricks;
+   today a single scalar `[lo, hi]` per 64 m brick makes the proof accept almost
+   the whole 4³-brick block around the edit.
+
+## 6. Instrumentation added
+
+All of it is opt-in and off by default; the normal path is unchanged.
+
+- `SDF_VIEWER_TRACE` frame CSV is unchanged, so existing analyses keep working.
+- `SDF_EDIT_TRACE=<csv>`: one row per edit event (`stamp`, `queued`, `worker`,
+  `bake`, `publish`, `present`, `rejected`) with stamp id, revision, level,
+  bricks, active references, chunks, copied bricks, host and GPU time, backlog,
+  and atlas slots.
+- `SDF_GPU_TIMESTAMPS=1` with `SDF_GPU_SPANS=<jsonl>`: GPU spans per level for
+  the bake dispatch and the atlas copies, plus the trace pass. Timestamps are
+  resolved once per frame and read back asynchronously, so a profiling run never
+  waits on a mapped buffer.
+- `SDF_BRUSH_FIXED=1` (`SDF_BRUSH_EVERY`, `SDF_BRUSH_STAMPS`): deterministic
+  held-brush stamp sequence, so two configurations author the same stamps even
+  when their redraw rates differ.
+- `scripts/edit_perf.py`: summarizes frame and event CSVs (percentiles, edit
+  latency, per-level bake table, GPU spans) and writes JSON.
+
+## 7. Reproduce
+
+```sh
+# Isolated edit, nine independent levels, with attribution
+SDF_SCENE=large_world SDF_DEBUG=brick-updates SDF_STREAM_REGION_LEVELS=9 \
+SDF_EDIT_AT=15 SDF_EDITS=add:0,0,7,0.5 SDF_EXIT_AFTER_FRAMES=80 \
+SDF_VIEWER_TRACE=/tmp/iso-frames.csv SDF_EDIT_TRACE=/tmp/iso-events.csv \
+SDF_GPU_TIMESTAMPS=1 SDF_GPU_SPANS=/tmp/iso-spans.jsonl \
+cargo run --offline --release -p sdf-app
+
+# Held brush
+SDF_SCENE=large_world SDF_DEBUG=brick-updates SDF_STREAM_REGION_LEVELS=9 \
+SDF_AUTOPILOT=8 SDF_AUTOPILOT_BRUSH=1 SDF_AUTOPILOT_FRAMES=135 \
+SDF_EXIT_AFTER_FRAMES=175 SDF_VIEWER_TRACE=/tmp/brush-frames.csv \
+SDF_EDIT_TRACE=/tmp/brush-events.csv cargo run --offline --release -p sdf-app
+
+# A/B the fix with one binary
+SDF_EDIT_ALIAS=0 <same command>      # duplicate bake, previous behavior
+SDF_EDIT_ALIAS=1 <same command>      # copy the coincident fallback bricks
+
+# Summary
+python3 scripts/edit_perf.py --frames /tmp/iso-frames.csv --events /tmp/iso-events.csv
+```

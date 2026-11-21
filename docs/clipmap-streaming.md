@@ -383,6 +383,22 @@ thread and the renderer creates new bake bind groups without touching the atlas
 or trace pipeline; compiled tapes are cached by structural node hash so an
 appended brush edit compiles one tape, not the whole world.
 
+### Edit bake attribution and coincident-lattice copies
+
+`SDF_EDIT_TRACE`, `SDF_GPU_TIMESTAMPS` and `SDF_GPU_SPANS` attribute an edit's
+stamp-to-present latency across planning, bake, copies, publication, and the
+presented image; see the
+[edit performance findings](clipmap-edit-performance-findings.md#6-instrumentation-added).
+
+A nine-level Large World add sphere re-bakes about 850 bricks and 25,000 active
+edit references, and the fixed fallback duplicates the coarsest moving level's
+lattice exactly: when the scene fits at that brick size, both grids snap to the
+same world bricks. Their stored samples are identical for the same revision, so
+the fallback copies the moving level's baked samples instead of evaluating the
+same fold twice. That removed 7,400 references and about 34 ms of GPU bake per
+edit: held-brush redraw p95 fell from 114 ms to 82 ms and stamp-to-present from
+957 ms to 783 ms at the median. `SDF_EDIT_ALIAS=0` restores the duplicate bake.
+
 ## 9. Reproduce
 
 ```bash
@@ -400,6 +416,10 @@ SDF_ANIM_SCENARIO=capsule_walk_control SDF_ANIM_MODE=realtime \
 # Phase 8 ordered edit transactions (CPU proof + GPU revision publication)
 cargo test -p sdf-core --test clipmap_stream_edits
 cargo test -p sdf-gpu --test clipmap_edits
+
+# Coincident fixed-fallback copies and edit-latency traces
+cargo test -p sdf-gpu --test clipmap_stream gpu_coincident
+python3 scripts/edit_perf.py --frames /tmp/iso-frames.csv --events /tmp/iso-events.csv
 
 # Full flythrough (default 1200 frames at 1920x1080; see env in the example)
 cargo run --release -p sdf-gpu --example clipmap_flythrough -- \

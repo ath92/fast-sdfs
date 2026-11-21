@@ -474,6 +474,8 @@ struct State {
     stream_budget: usize,
     /// Soft CPU planning slice, in milliseconds.
     stream_plan_budget_ms: f64,
+    /// Copy coincident-lattice bricks instead of baking them twice.
+    edit_alias_coincident: bool,
     camera_work_budget_ms: Option<f64>,
     /// Metres per second for WASD flight; `None` scales with orbit distance.
     fly_speed: Option<f64>,
@@ -625,6 +627,7 @@ fn record_edit_step(trace: &mut Option<EditTrace>, frame: u64, step: &sdf_gpu::S
                 bricks: Some(stats.bricks as u64),
                 active_refs: Some(stats.active_refs as u64),
                 chunks: Some(stats.chunks as u32),
+                copied: Some(stats.copied),
                 host_us: Some(stats.host_submit_us),
                 backlog: Some(step.queued_revisions),
                 note: "level",
@@ -820,6 +823,8 @@ impl State {
             .filter(|budget| budget.is_finite())
             .map(|budget| budget.clamp(0.0, 60_000.0));
         let stream_plan_budget_ms = plan_budget_override.unwrap_or(2.0);
+        // Copy a coincident-lattice level's bricks instead of baking them twice.
+        let edit_alias_coincident = std::env::var("SDF_EDIT_ALIAS").as_deref() != Ok("0");
         let camera_work_budget_ms = (std::env::var("SDF_STREAM_CAMERA_WORK_BUDGET").as_deref()
             != Ok("0"))
         .then_some(plan_budget_override.unwrap_or(4.0));
@@ -959,6 +964,7 @@ impl State {
             clipmap_streaming,
             stream_budget,
             stream_plan_budget_ms,
+            edit_alias_coincident,
             camera_work_budget_ms,
             fly_speed,
             focus_bias,
@@ -1731,6 +1737,7 @@ impl State {
                 renderer.set_stream_focus_step(self.stream_focus_step);
                 renderer.set_stream_plan_budget_ms(self.stream_plan_budget_ms);
                 renderer.set_plan_timing(self.trace.is_some());
+                renderer.set_edit_alias_coincident(self.edit_alias_coincident);
                 renderer.set_camera_work_budget(self.camera_work_budget_ms);
                 self.last_stream_skipped = 0;
                 if let Some(old) = self.texture_id.take() {

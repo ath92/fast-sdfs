@@ -540,6 +540,31 @@ Both completed without stream or surface failures. The viewer timestamps
 application submissions. Actual refresh cadence and pixel-visible fine
 coverage remain unmeasured.
 
+### Clipmap edit bake: coincident fixed-fallback copies (nine levels)
+
+Instrumented with GPU timestamps and an edit event log; see
+[`docs/clipmap-edit-performance-findings.md`](docs/clipmap-edit-performance-findings.md).
+One Add Sphere (r = 0.5 m, y = 7 m) at `SDF_STREAM_REGION_LEVELS=9` re-bakes
+847 bricks and 24,832 active edit references: 193 ms of CPU planning, then
+110 ms of GPU bake, of which levels 7–9 are 84 % and the fixed fallback alone is
+34 ms. The fallback shares the coarsest moving level's world lattice, so those
+54 bricks were baked twice with an identical active list. Copying the moving
+level's staged samples instead removes 7,400 references and ~34 ms of bake.
+
+Median of three interleaved runs per configuration, 1280×720 on Metal:
+
+| Run | p50 | p95 | worst hitch | stamp → present |
+| --- | ---: | ---: | ---: | ---: |
+| Isolated edit, before | 13.25 ms | 15.26 ms | 121.3 ms | 292 ms |
+| Isolated edit, after | 13.70 ms | 14.60 ms | 88.5 ms | 255 ms |
+| Held brush, before | 10.52 ms | 113.63 ms | 118.1 ms | 957 ms median |
+| Held brush, after | 10.50 ms | 81.66 ms | 85.2 ms | 783 ms median |
+
+Spread-the-bake scheduling (worker streaming with a per-redraw reference budget)
+was measured and rejected: it lowers the tail but raises the median frame above
+budget and worsens per-stamp latency. `SDF_EDIT_ALIAS=0` restores the duplicate
+bake for A/B.
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |

@@ -155,6 +155,14 @@ pub struct StreamJob {
     pub active: Vec<u32>,
     /// Revision the active ids and tapes belong to.
     pub revision: u64,
+    /// Copy this brick's samples from another slot instead of baking it.
+    ///
+    /// Set when another level's brick covers the same world AABB against the
+    /// same revision: the R8 samples are identical by construction, so the bake
+    /// is a copy. The fixed world fallback shares the coarsest moving level's
+    /// lattice whenever it fits the scene at that brick size, which makes this
+    /// a third of the coarse bake work in Large World.
+    pub copy_from: Option<u32>,
 }
 
 impl StreamJob {
@@ -480,6 +488,9 @@ struct PendingUpdate {
     regions: Option<RegionBatch>,
     edit_worker: Option<EditWorker>,
     prepared_edit: VecDeque<PreparedBrick>,
+    /// Slots assigned to this transaction's edit bricks, keyed by world brick,
+    /// so a coincident-lattice level can copy instead of baking.
+    edit_slots: HashMap<WorldBrick, u32>,
 }
 
 struct PreparedBrick {
@@ -487,6 +498,25 @@ struct PreparedBrick {
     cell: u32,
     active: Vec<u32>,
     bounds: (f64, f64),
+    /// World brick this one duplicates, when another level covers the same AABB
+    /// at the same brick size.
+    alias_of: Option<WorldBrick>,
+}
+
+/// One world brick on a given brick size, independent of the level window.
+type WorldBrick = (u64, [i64; 3]);
+
+fn world_brick(domain: &crate::brickmap::BrickmapDomain, cell: u32) -> WorldBrick {
+    let brick = domain.brick_size();
+    let origin = domain.brick_origin(cell);
+    (
+        brick.to_bits(),
+        [
+            (origin.x / brick).round() as i64,
+            (origin.y / brick).round() as i64,
+            (origin.z / brick).round() as i64,
+        ],
+    )
 }
 
 struct PreparedEdit {
@@ -711,6 +741,9 @@ pub struct ClipmapStream {
     /// conservative default; a continuous animation raises it so one pose can
     /// publish without a dozen frame-sized chunks.
     edit_plan_chunk: usize,
+    /// Copy samples for a brick whose world AABB another level baked in the
+    /// same revision instead of evaluating the same fold twice.
+    edit_alias_coincident: bool,
     /// An edit deferred camera work; the next oversized combined request gives
     /// the camera its own transaction without consuming the queued edit.
     camera_deferred: bool,
@@ -806,6 +839,7 @@ impl ClipmapStream {
             edit_headroom: 2048,
             combine_edit_limit: 4096,
             edit_plan_chunk: MAX_EDIT_PLAN_CHUNK,
+            edit_alias_coincident: true,
             camera_deferred: false,
             skipped_run: 0,
             failed: None,
@@ -1155,6 +1189,16 @@ impl ClipmapStream {
     /// several chunks otherwise publishes too late to be useful.
     pub fn set_edit_plan_chunk(&mut self, chunk: usize) {
         self.edit_plan_chunk = chunk.max(1);
+    }
+
+    /// Reuse a coincident-lattice level's brick instead of baking it twice.
+    ///
+    /// Large World's fixed fallback is planned on the coarsest moving level's
+    /// brick size, so an edit dirties the same world bricks at both. Their R8
+    /// samples are identical for the same revision, so the fallback brick can
+    /// be copied. `false` restores the duplicate bake, for A/B runs.
+    pub fn set_edit_alias_coincident(&mut self, enabled: bool) {
+        self.edit_alias_coincident = enabled;
     }
 
     pub fn max_edge(&self) -> usize {
@@ -2007,6 +2051,7 @@ impl ClipmapStream {
             regions: None,
             edit_worker: None,
             prepared_edit: VecDeque::new(),
+            edit_slots: HashMap::new(),
         };
 
         if let Some(mutation) = mutation {
@@ -2352,6 +2397,7 @@ impl ClipmapStream {
                 active_refs: result
                     .bricks
                     .iter()
+                    .filter(|brick| brick.alias_of.is_none())
                     .map(|brick| brick.active.len() as u64)
                     .sum(),
             });
@@ -2399,12 +2445,20 @@ impl ClipmapStream {
             }
             let planner = self.edit_planner.take();
             let base_active = std::mem::take(&mut self.base_active);
+            let alias_duplicates = self.edit_alias_coincident;
             let cancelled = Arc::new(AtomicBool::new(false));
             let worker_cancelled = cancelled.clone();
             let handle = std::thread::Builder::new()
                 .name("sdf-edit-plan".into())
                 .spawn(move || {
-                    prepare_local_edit(planner, base_active, revision, targets, &worker_cancelled)
+                    prepare_local_edit(
+                        planner,
+                        base_active,
+                        revision,
+                        targets,
+                        &worker_cancelled,
+                        alias_duplicates,
+                    )
                 })
                 .map_err(|error| ClipmapError::EditRejected {
                     reason: error.to_string(),
@@ -2440,12 +2494,25 @@ impl ClipmapStream {
             self.slot_bounds[slot as usize] = Some(brick.bounds);
             update.allocations.push(slot);
             update.outstanding.insert(slot);
+            let key = update
+                .clipmap
+                .level(brick.level as u32)
+                .and_then(|level| level.domain().ok())
+                .map(|domain| world_brick(&domain, brick.cell));
+            let copy_from = brick
+                .alias_of
+                .as_ref()
+                .and_then(|alias| update.edit_slots.get(alias).copied());
+            if let Some(key) = key {
+                update.edit_slots.insert(key, slot);
+            }
             jobs.push(StreamJob {
                 level: brick.level as u32,
                 cell: brick.cell,
                 slot,
                 active: brick.active,
                 revision: update.revision_number,
+                copy_from,
             });
         }
         self.stats.baked += count as u64;
@@ -2652,6 +2719,7 @@ impl ClipmapStream {
                         slot,
                         active,
                         revision: update.revision_number,
+                        copy_from: None,
                     });
                 }
             }
@@ -2818,6 +2886,7 @@ impl ClipmapStream {
                         slot,
                         active,
                         revision: update.revision_number,
+                        copy_from: None,
                     });
                 }
                 if let (Some(camera), Some(piece)) = (&mut update.camera, completed_region) {
@@ -2936,6 +3005,7 @@ impl ClipmapStream {
             regions: _,
             edit_worker: _,
             prepared_edit: _,
+            edit_slots: _,
         } = update;
         let grid = next_clipmap
             .level(0)
@@ -3431,6 +3501,7 @@ fn prepare_local_edit(
     revision: RevisionRef,
     targets: Vec<(usize, crate::brickmap::BrickmapDomain, Vec<u32>)>,
     cancelled: &AtomicBool,
+    alias_duplicates: bool,
 ) -> Result<Option<PreparedEdit>, ClipmapError> {
     let mut stats = StreamStats::default();
     let mut planner = match planner {
@@ -3447,6 +3518,11 @@ fn prepare_local_edit(
         }
     };
     let mut bricks = VecDeque::new();
+    // World bricks already prepared for this revision. The fixed world fallback
+    // sits on the coarsest moving level's lattice whenever it fits the scene at
+    // that brick size, so its bricks duplicate that level's exactly: same AABB,
+    // same active list, same samples. Prepare and bake them once.
+    let mut prepared_world: HashMap<WorldBrick, (f64, f64)> = HashMap::new();
     let base_len = revision.base_len.min(revision.list.len());
     for (level, domain, cells) in targets {
         planner.reseat(domain)?;
@@ -3461,26 +3537,46 @@ fn prepare_local_edit(
                     stats.empty += 1;
                     continue;
                 }
-                let active = base_active_for(
-                    &mut base_active,
-                    &revision.list,
-                    &domain,
-                    cell,
-                    base_len,
-                    &mut stats,
-                );
-                let bounds = field_bounds(
-                    &revision.list,
-                    &active,
-                    &domain.brick_aabb(cell),
-                    revision.lipschitz,
-                );
-                bricks.push_back(PreparedBrick {
-                    level,
-                    cell,
-                    active,
-                    bounds,
-                });
+                let key = world_brick(&domain, cell);
+                let alias = alias_duplicates
+                    .then(|| prepared_world.get(&key).copied())
+                    .flatten();
+                if let Some(bounds) = alias {
+                    // Occupancy still costs the exact test above; the active
+                    // list and field bounds are identical to the prepared brick,
+                    // and the copy reproduces its samples exactly. The published
+                    // bounds must be inherited too: they gate later proofs.
+                    bricks.push_back(PreparedBrick {
+                        level,
+                        cell,
+                        active: Vec::new(),
+                        bounds,
+                        alias_of: Some(key),
+                    });
+                } else {
+                    let active = base_active_for(
+                        &mut base_active,
+                        &revision.list,
+                        &domain,
+                        cell,
+                        base_len,
+                        &mut stats,
+                    );
+                    let bounds = field_bounds(
+                        &revision.list,
+                        &active,
+                        &domain.brick_aabb(cell),
+                        revision.lipschitz,
+                    );
+                    prepared_world.insert(key, bounds);
+                    bricks.push_back(PreparedBrick {
+                        level,
+                        cell,
+                        active,
+                        bounds,
+                        alias_of: None,
+                    });
+                }
             }
         }
     }

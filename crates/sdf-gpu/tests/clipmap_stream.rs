@@ -303,6 +303,111 @@ fn gpu_fixed_world_fallback_tracks_edits_and_yields_to_resolved_regions() {
 }
 
 #[test]
+fn gpu_coincident_fixed_fallback_bricks_are_copied_not_rebaked() {
+    // Large World's fixed fallback is planned on the coarsest moving level's
+    // brick size whenever the scene fits at that size, so an edit dirties the
+    // same world bricks twice. The fallback must copy those samples instead of
+    // evaluating the same fold again, and the copy must be byte-identical.
+    let ctx = context();
+    let scene = scene();
+    let cfg = ClipmapConfig {
+        coverage: Coverage::RingRegions(2),
+        ..config()
+    };
+    let plan = ClipmapPlan::plan(
+        &scene,
+        Clipmap::around(cfg, Vec3::ZERO).unwrap(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    let fallback = *plan.clipmap.world_fallback().expect("fixed fallback");
+    let coarsest = *plan.clipmap.level(1).expect("coarsest moving level");
+    assert_eq!(
+        fallback.brick_size(),
+        coarsest.brick_size(),
+        "fixture needs a coincident fallback lattice"
+    );
+    let fallback_level = plan.clipmap.levels().len() as u32 - 1;
+    let mut renderer =
+        ClipmapRenderer::new_streaming(ctx.device(), ctx.queue(), &scene, plan, render_config(1.0))
+            .unwrap();
+    renderer
+        .stream_step(&scene, Vec3::ZERO, Vec3::Y, 0.8, 8192)
+        .unwrap();
+
+    let list = sdf_core::EditList::from_node(&scene).unwrap();
+    let mut edits = sdf_core::revision::EditSession::from_edit_list(list);
+    edits.add(
+        sdf_core::EditOp::Union,
+        Node::translate(Vec3::new(0.0, 3.0, 0.0), Node::sphere(1.0)),
+    );
+    let revision = edits.freeze();
+    assert!(renderer.queue_revision(revision));
+
+    let mut copied = 0usize;
+    let mut published = false;
+    for _ in 0..200 {
+        let step = renderer
+            .stream_step(&scene, Vec3::ZERO, Vec3::Y, 0.8, 8192)
+            .unwrap();
+        assert!(step.failed.is_none(), "{:?}", step.failed);
+        copied += step
+            .bake_levels
+            .iter()
+            .filter(|stats| stats.level == fallback_level)
+            .map(|stats| stats.copied)
+            .sum::<usize>();
+        if step.published.is_some() {
+            published = true;
+            break;
+        }
+        if step.baked == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert!(published, "edit never published");
+    assert!(copied > 0, "the fixed fallback rebaked coincident bricks");
+
+    // Both levels use the same brick size and origin here, so a cell index names
+    // the same world AABB in each. Every resident pair must hold identical
+    // samples: the fallback's were copied from the moving level's bake.
+    let clipmap = renderer.stream().unwrap().clipmap();
+    let fallback = clipmap.level(fallback_level).unwrap();
+    let moving = clipmap.level(1).unwrap();
+    assert_eq!(fallback.origin(), moving.origin());
+    assert_eq!(fallback.brick_size(), moving.brick_size());
+    let grid = moving.grid();
+    let mut compared = 0usize;
+    for z in 0..grid {
+        for y in 0..grid {
+            for x in 0..grid {
+                let (Some(moving_slot), Some(fallback_slot)) = (
+                    renderer.slot_of(1, (x, y, z)),
+                    renderer.slot_of(fallback_level, (x, y, z)),
+                ) else {
+                    continue;
+                };
+                let (moving_samples, moving_scale) = renderer.read_brick(moving_slot).unwrap();
+                let (copied_samples, copied_scale) = renderer.read_brick(fallback_slot).unwrap();
+                assert_eq!(
+                    moving_scale, copied_scale,
+                    "scale differs at ({x}, {y}, {z})"
+                );
+                assert_eq!(
+                    moving_samples, copied_samples,
+                    "copied samples differ from the moving brick at ({x}, {y}, {z})"
+                );
+                compared += 1;
+                if compared >= 64 {
+                    return;
+                }
+            }
+        }
+    }
+    panic!("no resident pair shared by the moving level and the fixed fallback");
+}
+
+#[test]
 fn gpu_streaming_recenter_matches_a_fresh_stack_and_reuses_slots() {
     let ctx = context();
     let scene = scene();

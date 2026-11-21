@@ -448,6 +448,12 @@ impl Renderer {
     }
 
     /// Edit cells one planning call may schedule.
+    pub fn set_edit_alias_coincident(&mut self, enabled: bool) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_edit_alias_coincident(enabled);
+        }
+    }
+
     pub fn set_edit_plan_chunk(&mut self, chunk: usize) {
         if let Kind::Clipmap(renderer) = &mut self.kind {
             renderer.set_edit_plan_chunk(chunk);

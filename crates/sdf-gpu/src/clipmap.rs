@@ -373,6 +373,8 @@ pub struct LevelBakeStats {
     pub bricks: usize,
     pub active_refs: usize,
     pub chunks: usize,
+    /// Bricks copied from a coincident-lattice slot instead of baked.
+    pub copied: usize,
     pub host_submit_us: u64,
 }
 
@@ -461,6 +463,8 @@ pub struct ClipmapRenderer {
     focus_bias: f64,
     /// Soft CPU planning slice; preparation, bake, and publication are separate.
     stream_plan_budget_ms: f64,
+    /// Copy coincident-lattice bricks instead of baking them twice.
+    edit_alias_coincident: bool,
     measure_plan_timings: bool,
     profile_box_occupancy: bool,
     camera_work_budget_ms: Option<f64>,
@@ -1182,6 +1186,7 @@ impl ClipmapRenderer {
             timers: GpuTimers::new(device, queue).map(Mutex::new),
             focus_bias: 0.0,
             stream_plan_budget_ms: 2.0,
+            edit_alias_coincident: true,
             measure_plan_timings: false,
             profile_box_occupancy: false,
             camera_work_budget_ms: None,
@@ -1246,6 +1251,7 @@ impl ClipmapRenderer {
         stream
             .seed_bounds()
             .map_err(|error| format!("clipmap seed bounds: {error}"))?;
+        stream.set_edit_alias_coincident(self.edit_alias_coincident);
         self.stream = Some(stream);
         self.revision = Some(revision.clone());
         self.detail_revision = revision.number;
@@ -1375,6 +1381,7 @@ impl ClipmapRenderer {
                         sdf_core::ActivePolicy::Interval,
                     ),
                     revision: 0,
+                    copy_from: None,
                 })
                 .collect();
             let refs: Vec<_> = jobs.iter().collect();
@@ -1539,6 +1546,14 @@ impl ClipmapRenderer {
     pub fn set_edit_plan_chunk(&mut self, chunk: usize) {
         if let Some(stream) = self.stream.as_mut() {
             stream.set_edit_plan_chunk(chunk);
+        }
+    }
+
+    /// Copy a coincident-lattice level's bricks instead of baking them twice.
+    pub fn set_edit_alias_coincident(&mut self, enabled: bool) {
+        self.edit_alias_coincident = enabled;
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_edit_alias_coincident(enabled);
         }
     }
 
@@ -2382,6 +2397,17 @@ impl ClipmapRenderer {
         let mut level_refs = 0usize;
         let mut level_chunks = 0usize;
         self.bake_cells_repurposed |= !level_jobs.is_empty();
+        // A brick whose world AABB another level baked against the same revision
+        // has identical samples, so it is copied instead of evaluated again.
+        let mut compute_jobs: Vec<&StreamJob> = Vec::with_capacity(level_jobs.len());
+        let mut copy_jobs: Vec<(u32, u32)> = Vec::new();
+        for job in level_jobs {
+            match job.copy_from {
+                Some(from) => copy_jobs.push((from, job.slot)),
+                None => compute_jobs.push(job),
+            }
+        }
+        let copied = copy_jobs.len();
         // The revision corpus owns the instruction arena and bind group when the
         // renderer streams; the startup corpus serves the static build.
         let (instrs, ref_base, info_slots, bind_group, opk_table) = match &self.stream_bake {
@@ -2410,7 +2436,7 @@ impl ClipmapRenderer {
                 self.edit_opk.clone(),
             ),
         };
-        for chunk in level_jobs.chunks(STREAM_JOBS) {
+        for chunk in compute_jobs.chunks(STREAM_JOBS) {
             level_chunks += 1;
             level_bricks += chunk.len();
             let mut job_words: Vec<u32> = Vec::with_capacity(chunk.len() * 4);
@@ -2495,13 +2521,80 @@ impl ClipmapRenderer {
             // chunk, so the writes and this dispatch must be ordered.
             self.queue.submit(Some(encoder.finish()));
         }
+        if !copy_jobs.is_empty() {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sdf-clipmap-stream-copies"),
+                });
+            self.gpu_begin_span(
+                &mut encoder,
+                GpuSpanKind::BakeCopies { level: level_index },
+                copied as u32,
+            );
+            self.copy_slot_bricks(&mut encoder, copy_jobs.iter().copied());
+            self.gpu_end_span(&mut encoder, GpuSpanKind::BakeCopies { level: level_index });
+            self.queue.submit(Some(encoder.finish()));
+        }
         Ok(LevelBakeStats {
             level: level_index,
             bricks: level_bricks,
             active_refs: level_refs,
             chunks: level_chunks,
+            copied,
             host_submit_us: level_started.elapsed().as_micros() as u64,
         })
+    }
+
+    /// Copy one slot's 8³ samples into another slot's atlas region.
+    ///
+    /// The source samples are still in the staging buffer, which is what the
+    /// per-slot buffer-to-texture upload reads, so a duplicate brick costs one
+    /// copy command instead of a full fold evaluation.
+    fn copy_slot_bricks(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slots: impl Iterator<Item = (u32, u32)>,
+    ) {
+        let per_axis = self.atlas_side / 8;
+        let side = self.atlas_side;
+        let position = |slot: u32| {
+            (
+                (slot % per_axis) * 8,
+                ((slot / per_axis) % per_axis) * 8,
+                (slot / (per_axis * per_axis)) * 8,
+            )
+        };
+        for (from, to) in slots {
+            let (fx, fy, fz) = position(from);
+            let (tx, ty, tz) = position(to);
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.atlas_staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: u64::from(fx)
+                            + u64::from(side) * (u64::from(fy) + u64::from(side) * u64::from(fz)),
+                        bytes_per_row: Some(side),
+                        rows_per_image: Some(side),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: &self.atlas,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: tx,
+                        y: ty,
+                        z: tz,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 8,
+                },
+            );
+        }
     }
 
     /// Swap the stream's pending revision in, upload its pointer grids, and
