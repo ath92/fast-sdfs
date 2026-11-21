@@ -463,6 +463,7 @@ struct State {
     stream_budget: usize,
     /// Soft CPU planning slice, in milliseconds.
     stream_plan_budget_ms: f64,
+    camera_work_budget_ms: Option<f64>,
     /// Metres per second for WASD flight; `None` scales with orbit distance.
     fly_speed: Option<f64>,
     /// Forward focus bias as a fraction of the world's level-0 extent.
@@ -484,6 +485,10 @@ struct State {
     autopilot: Option<f64>,
     /// Stop the autopilot after this many frames.
     autopilot_stop: Option<u64>,
+    autopilot_look_back: bool,
+    autopilot_brush: bool,
+    next_autopilot_spray: Option<Instant>,
+    brush_trace: Option<(Duration, Option<Duration>)>,
     renderer: Option<Renderer>,
     texture_id: Option<egui::TextureId>,
     /// Texture ids freed after the current frame's egui pass is submitted.
@@ -683,12 +688,15 @@ impl State {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|budget| *budget > 0)
             .unwrap_or(8192);
-        let stream_plan_budget_ms = std::env::var("SDF_STREAM_PLAN_MS")
+        let plan_budget_override = std::env::var("SDF_STREAM_PLAN_MS")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|budget| budget.is_finite())
-            .unwrap_or(2.0)
-            .clamp(0.0, 60_000.0);
+            .map(|budget| budget.clamp(0.0, 60_000.0));
+        let stream_plan_budget_ms = plan_budget_override.unwrap_or(2.0);
+        let camera_work_budget_ms = (std::env::var("SDF_STREAM_CAMERA_WORK_BUDGET").as_deref()
+            != Ok("0"))
+        .then_some(plan_budget_override.unwrap_or(4.0));
         // The world is 2 km across; the old distance-scaled fly speed crossed
         // it at ~63 m/s, far faster than the edge bake can follow.
         let fly_speed = std::env::var("SDF_FLY_SPEED")
@@ -707,6 +715,14 @@ impl State {
         let autopilot_stop = std::env::var("SDF_AUTOPILOT_FRAMES")
             .ok()
             .and_then(|value| value.parse::<u64>().ok());
+        let autopilot_look_back = std::env::var("SDF_AUTOPILOT_LOOK_BACK").as_deref() == Ok("1");
+        let autopilot_brush = std::env::var("SDF_AUTOPILOT_BRUSH").as_deref() == Ok("1");
+        if autopilot_brush && autopilot.is_some() {
+            let eye = camera.eye();
+            let forward = camera.forward();
+            let aim = Vec3::new(forward.x, -0.32, forward.z).normalize();
+            camera.look_from(eye, eye + aim * camera.distance);
+        }
         let focus_bias = std::env::var("SDF_FOCUS_BIAS")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
@@ -802,6 +818,7 @@ impl State {
             clipmap_streaming,
             stream_budget,
             stream_plan_budget_ms,
+            camera_work_budget_ms,
             fly_speed,
             focus_bias,
             stream_focus_step,
@@ -813,6 +830,10 @@ impl State {
             last_stream_skipped: 0,
             autopilot,
             autopilot_stop,
+            autopilot_look_back,
+            autopilot_brush,
+            next_autopilot_spray: None,
+            brush_trace: None,
             renderer: None,
             texture_id: None,
             retired_textures: Vec::new(),
@@ -1528,6 +1549,7 @@ impl State {
                 brickmap_domain: domain,
                 clipmap_focus,
                 clipmap_streaming: self.clipmap_streaming,
+                clipmap_coverage: clipmap_coverage(self.scene_id, self.clipmap_streaming),
                 detail_regions: &detail_regions,
                 edit_list: Some(&composed),
             },
@@ -1557,6 +1579,8 @@ impl State {
                 renderer.set_focus_bias(self.focus_bias);
                 renderer.set_stream_focus_step(self.stream_focus_step);
                 renderer.set_stream_plan_budget_ms(self.stream_plan_budget_ms);
+                renderer.set_plan_timing(self.trace.is_some());
+                renderer.set_camera_work_budget(self.camera_work_budget_ms);
                 self.last_stream_skipped = 0;
                 if let Some(old) = self.texture_id.take() {
                     self.retired_textures.push(old);
@@ -2041,17 +2065,30 @@ impl State {
                 ((v as f64 * height as f64) as usize).min(height as usize - 1),
             )
         };
-        if let Some(depth) = self.renderer.as_ref().and_then(|r| r.depth_at(px, py)) {
+        self.place_brush_pixel(px, py, width, height, self.tool == EditTool::Difference);
+    }
+
+    fn place_brush_pixel(&mut self, px: usize, py: usize, width: u32, height: u32, subtract: bool) {
+        let started = Instant::now();
+        let depth = self.renderer.as_ref().and_then(|r| r.depth_at(px, py));
+        let pick = started.elapsed();
+        let mut authored = None;
+        if let Some(depth) = depth {
+            let started = Instant::now();
             let ray = self.last_camera.ray(
                 (px as f64 + 0.5) / width as f64,
                 (py as f64 + 0.5) / height as f64,
                 width as f64 / height as f64,
             );
             let centre = ray.at(f64::from(depth));
-            self.apply_edit(self.tool == EditTool::Difference, centre, self.brush);
+            self.apply_edit(subtract, centre, self.brush);
             self.window.request_redraw();
+            authored = Some(started.elapsed());
         } else {
             self.status = "edit: the brush ray missed".to_string();
+        }
+        if self.trace.is_some() {
+            self.brush_trace = Some((pick, authored));
         }
     }
 
@@ -2448,8 +2485,41 @@ impl State {
                 .autopilot_stop
                 .is_none_or(|stop| self.frame_index < stop);
             if moving {
-                self.camera.translate(speed / 60.0, 0.0, 0.0);
+                if self.autopilot_brush {
+                    let forward = self.camera.forward();
+                    self.camera.target +=
+                        Vec3::new(forward.x, 0.0, forward.z).normalize() * (speed / 60.0);
+                    let now = Instant::now();
+                    if self.frame_index >= 15
+                        && self.next_autopilot_spray.is_none_or(|next| now >= next)
+                    {
+                        self.next_autopilot_spray = Some(now + SPRAY_INTERVAL);
+                        let (width, height) = self.output.dims();
+                        self.place_brush_pixel(
+                            width as usize / 2,
+                            height as usize / 2,
+                            width,
+                            height,
+                            false,
+                        );
+                    }
+                } else {
+                    self.camera.translate(speed / 60.0, 0.0, 0.0);
+                }
                 self.camera_dirty = true;
+            } else if self.autopilot_look_back && self.autopilot_stop == Some(self.frame_index) {
+                let eye = self.camera.eye();
+                let forward = self.camera.forward();
+                let behind = Vec3::new(-forward.x, forward.y, -forward.z);
+                self.camera
+                    .look_from(eye, eye + behind * self.camera.distance);
+                self.camera_dirty = true;
+            }
+        }
+        if let Some((pick, authored)) = self.brush_trace.take() {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.brush_pick_us = Some(pick.as_micros());
+                trace.brush_authored_us = authored.map(|time| time.as_micros());
             }
         }
         // A queued scenario change waits for the previous removals to drain, so
@@ -2568,6 +2638,9 @@ impl State {
                     trace.stream_end = Some(trace.now());
                     trace.stream = result.as_ref().ok().map(Into::into);
                     trace.stream_error = result.is_err();
+                    if let Ok(step) = result {
+                        trace.stream_plan_budget_ms = step.plan_budget_ms;
+                    }
                     trace.requested_focus_offset = result
                         .as_ref()
                         .ok()
@@ -3014,6 +3087,23 @@ fn paint_crosshair(painter: &egui::Painter, centre: egui::Pos2) {
     ] {
         painter.line_segment([a, b], shadow);
         painter.line_segment([a, b], line);
+    }
+}
+
+fn clipmap_coverage(scene: SceneId, streaming: bool) -> sdf_core::Coverage {
+    let enabled = match std::env::var("SDF_STREAM_L0_REGIONS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => scene == SceneId::LargeWorld,
+    };
+    if streaming && enabled {
+        if std::env::var("SDF_STREAM_L1_REGIONS").as_deref() == Ok("1") {
+            sdf_core::Coverage::RingL1Regions
+        } else {
+            sdf_core::Coverage::RingL0Regions
+        }
+    } else {
+        sdf_core::Coverage::Ring
     }
 }
 

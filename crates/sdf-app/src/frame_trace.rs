@@ -44,7 +44,10 @@ impl ViewerTrace {
              present_image_frame,present_image_revision,present_cutter_sequence,\
              trace_width,trace_height,surface_width,surface_height,\
              stream_cell_budget,stream_plan_budget_ms,stream_focus_step_m,\
-             pipelined,prior_gpu_frame,prior_wait_us,prior_gpu_completion_observed_us"
+             pipelined,prior_gpu_frame,prior_wait_us,prior_gpu_completion_observed_us,\
+             stream_plan_occupancy_ms,stream_plan_active_edits_ms,stream_plan_field_bounds_ms,\
+             stream_l0_regions,stream_visible_bakes,stream_upload_bytes,\
+             stream_atlas_in_use,brush_pick_us,brush_authored_us,stream_l1_regions"
         )?;
         Ok(Self {
             start: Instant::now(),
@@ -92,6 +95,8 @@ pub struct FrameTrace {
     pub stream_end: Option<u128>,
     pub stream: Option<StreamTrace>,
     pub stream_error: bool,
+    pub brush_pick_us: Option<u128>,
+    pub brush_authored_us: Option<u128>,
     pub requested_focus_offset: Option<f64>,
     pub render_start: Option<u128>,
     pub render_submitted: Option<u128>,
@@ -134,6 +139,8 @@ impl Default for FrameTrace {
             stream_end: None,
             stream: None,
             stream_error: false,
+            brush_pick_us: None,
+            brush_authored_us: None,
             requested_focus_offset: None,
             render_start: None,
             render_submitted: None,
@@ -186,6 +193,9 @@ impl FrameTrace {
             Cell(self.stream_start),
             Cell(self.stream_end),
         )?;
+        let plan_timings = self.stream.as_ref().and_then(|stream| stream.plan_timings);
+        let publication = self.stream.as_ref().and_then(|stream| stream.publication);
+        let atlas_in_use = self.stream.as_ref().map(|stream| stream.atlas_in_use);
         if let Some(stream) = self.stream {
             write!(
                 output,
@@ -209,7 +219,7 @@ impl FrameTrace {
         let image = self.present_image;
         writeln!(
             output,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{},{},{},{},{},{},{}",
             Cell(self.render_start),
             Cell(self.render_submitted),
             Cell(self.render_completed),
@@ -235,20 +245,41 @@ impl FrameTrace {
             Cell(self.prior_gpu_frame),
             Cell(self.prior_wait_us),
             Cell(self.prior_gpu_completion_observed),
+            Cell(plan_timings.map(|t| t.occupancy.as_secs_f64() * 1000.0)),
+            Cell(plan_timings.map(|t| t.active_edits.as_secs_f64() * 1000.0)),
+            Cell(plan_timings.map(|t| t.field_bounds.as_secs_f64() * 1000.0)),
+            Cell(publication.map(|p| p.l0_regions)),
+            Cell(publication.map(|p| p.bakes)),
+            Cell(publication.map(|p| p.bytes)),
+            Cell(atlas_in_use),
+            Cell(self.brush_pick_us),
+            Cell(self.brush_authored_us),
+            Cell(publication.map(|p| p.l1_regions)),
         )
     }
+}
+
+#[derive(Clone, Copy)]
+struct PublicationTrace {
+    l0_regions: usize,
+    l1_regions: usize,
+    bakes: usize,
+    bytes: u64,
 }
 
 pub struct StreamTrace {
     recenter_ms: f64,
     corpus_ms: f64,
     plan_ms: f64,
+    plan_timings: Option<sdf_core::clipmap_stream::PlanTimings>,
     detail_ms: f64,
     bake_ms: f64,
     publish_ms: f64,
     planned: usize,
     pending: usize,
     published_revision: Option<u64>,
+    publication: Option<PublicationTrace>,
+    atlas_in_use: usize,
     failed: bool,
     focus_lag: f64,
 }
@@ -259,15 +290,32 @@ impl From<&sdf_gpu::StreamStep> for StreamTrace {
             recenter_ms: step.recenter_ms,
             corpus_ms: step.corpus_ms,
             plan_ms: step.plan_ms,
+            plan_timings: step.plan_timings,
             detail_ms: step.detail_ms,
             bake_ms: step.bake_ms,
             publish_ms: step.publish_ms,
             planned: step.planned,
+            atlas_in_use: step.atlas_in_use,
             pending: step.pending,
             published_revision: step
                 .published
                 .as_ref()
                 .map(|publication| publication.revision),
+            publication: step.published.as_ref().map(|published| {
+                let region_count = |level| {
+                    published
+                        .regions
+                        .as_ref()
+                        .filter(|regions| regions.level == level)
+                        .map_or(0, |regions| regions.bounds.len())
+                };
+                PublicationTrace {
+                    l0_regions: region_count(0),
+                    l1_regions: region_count(1),
+                    bakes: published.baked_slots.len(),
+                    bytes: published.upload_bytes,
+                }
+            }),
             failed: step.failed.is_some(),
             focus_lag: step.focus_lag,
         }

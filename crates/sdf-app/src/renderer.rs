@@ -100,6 +100,7 @@ pub struct BuildRequest<'a> {
     /// Follow the camera with the budgeted incremental clipmap update instead of
     /// making `B` the only way to move the stack.
     pub clipmap_streaming: bool,
+    pub clipmap_coverage: Coverage,
     pub detail_regions: &'a [sdf_core::Aabb],
     /// The composed ordered edit list when the caller already owns it (the
     /// viewer's edit session). Using it avoids re-flattening the scene.
@@ -141,6 +142,7 @@ impl Renderer {
             brickmap_domain,
             clipmap_focus,
             clipmap_streaming,
+            clipmap_coverage,
             detail_regions,
             edit_list,
         } = request;
@@ -186,7 +188,7 @@ impl Renderer {
                     &scene.aabb(),
                     clipmap_focus,
                     sdf_core::clipmap::DEFAULT_LEVEL_COUNT,
-                    Coverage::Ring,
+                    clipmap_coverage,
                 );
                 let clipmap = Clipmap::around(clipmap_config, focus)
                     .map_err(|error| format!("clipmap: {error}"))?;
@@ -384,6 +386,18 @@ impl Renderer {
         }
     }
 
+    pub fn set_plan_timing(&mut self, enabled: bool) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_plan_timing(enabled);
+        }
+    }
+
+    pub fn set_camera_work_budget(&mut self, budget_ms: Option<f64>) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_camera_work_budget(budget_ms);
+        }
+    }
+
     /// Largest focus chase step for the streaming clipmap, in metres.
     pub fn set_stream_focus_step(&mut self, step: f64) {
         if let Kind::Clipmap(renderer) = &mut self.kind {
@@ -496,7 +510,7 @@ impl Renderer {
     pub fn depth_at(&self, x: usize, y: usize) -> Option<f32> {
         let gbuffer = match &self.kind {
             Kind::Brickmap(renderer) => renderer.read_frame().ok()?.gbuffer,
-            Kind::Clipmap(renderer) => renderer.read_frame().ok()?.gbuffer,
+            Kind::Clipmap(renderer) => return renderer.read_depth_at(x, y).ok().flatten(),
             Kind::Dense(renderer) => renderer.read_frame().ok()?.gbuffer,
             Kind::Teacher(teacher) => teacher.read_gbuffer().ok()?,
         };

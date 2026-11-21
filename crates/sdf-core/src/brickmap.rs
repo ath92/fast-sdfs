@@ -28,6 +28,8 @@
 
 use std::collections::HashMap;
 
+use std::time::{Duration, Instant};
+
 use crate::atlas::SlotAllocator;
 use crate::error::CompileError;
 use crate::interval::Interval;
@@ -632,6 +634,85 @@ pub struct CellPlanner {
     rebinds: u32,
 }
 
+/// Breakdown of box occupancy descent. A large rejection clears at least
+/// 64 candidate cells inside the requested box, after clipping to its edges.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BoxOccupancyProfile {
+    pub candidate_cells: u64,
+    pub surviving_cells: u64,
+    pub rejected_blocks: u64,
+    pub large_rejected_blocks: u64,
+    pub large_rejected_cells: u64,
+    pub rejected_time: Duration,
+    pub large_rejected_time: Duration,
+    pub surviving_interval_time: Duration,
+    pub prune_time: Duration,
+}
+
+/// An unfinished depth-first scan of one camera box, on one planner lattice.
+pub(crate) struct BoxCursor {
+    min: [u32; 3],
+    max: [u32; 3],
+    frontier: Vec<BoxNode>,
+    remaining: usize,
+}
+
+struct BoxNode {
+    parent: usize,
+    min: [u32; 3],
+    size: u32,
+}
+
+impl BoxCursor {
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    pub(crate) fn pending_regions(&self) -> impl Iterator<Item = ([u32; 3], [u32; 3])> + '_ {
+        self.frontier.iter().map(|node| {
+            (
+                std::array::from_fn(|axis| node.min[axis].max(self.min[axis])),
+                std::array::from_fn(|axis| (node.min[axis] + node.size - 1).min(self.max[axis])),
+            )
+        })
+    }
+
+    fn push_children(&mut self, parent: usize, min: [u32; 3], size: u32) {
+        let half = size / 2;
+        // Reverse insertion to visit children in the same order as descend_box.
+        for z in (0..2).rev() {
+            for y in (0..2).rev() {
+                for x in (0..2).rev() {
+                    let child = [min[0] + x * half, min[1] + y * half, min[2] + z * half];
+                    if (0..3).all(|axis| {
+                        child[axis] <= self.max[axis] && child[axis] + half > self.min[axis]
+                    }) {
+                        self.frontier.push(BoxNode {
+                            parent,
+                            min: child,
+                            size: half,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl std::ops::AddAssign for BoxOccupancyProfile {
+    fn add_assign(&mut self, rhs: Self) {
+        self.candidate_cells += rhs.candidate_cells;
+        self.surviving_cells += rhs.surviving_cells;
+        self.rejected_blocks += rhs.rejected_blocks;
+        self.large_rejected_blocks += rhs.large_rejected_blocks;
+        self.large_rejected_cells += rhs.large_rejected_cells;
+        self.rejected_time += rhs.rejected_time;
+        self.large_rejected_time += rhs.large_rejected_time;
+        self.surviving_interval_time += rhs.surviving_interval_time;
+        self.prune_time += rhs.prune_time;
+    }
+}
+
 /// What a scene rebind did, for the planner-reuse counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RebindStats {
@@ -832,6 +913,15 @@ impl CellPlanner {
         min: [u32; 3],
         max: [u32; 3],
     ) -> Result<Vec<u32>, BrickmapError> {
+        self.occupied_in_box_with_profile(min, max, None)
+    }
+
+    pub fn occupied_in_box_with_profile(
+        &mut self,
+        min: [u32; 3],
+        max: [u32; 3],
+        profile: Option<&mut BoxOccupancyProfile>,
+    ) -> Result<Vec<u32>, BrickmapError> {
         if min.iter().zip(max.iter()).any(|(lo, hi)| lo > hi) {
             return Err(BrickmapError::InvalidDomain("empty cell box"));
         }
@@ -845,19 +935,105 @@ impl CellPlanner {
             ));
         }
         let mut out = Vec::new();
-        self.descend_box(
-            self.root,
-            [0, 0, 0],
-            self.domain.cells(),
-            min,
-            max,
-            &mut out,
-        )?;
+        let size = self.domain.cells();
+        if let Some(profile) = profile {
+            self.descend_box::<true>(self.root, [0, 0, 0], size, min, max, &mut out, profile)?;
+            profile.candidate_cells += (0..3)
+                .map(|axis| u64::from(max[axis] - min[axis] + 1))
+                .product::<u64>();
+            profile.surviving_cells += out.len() as u64;
+        } else {
+            self.descend_box::<false>(
+                self.root,
+                [0, 0, 0],
+                size,
+                min,
+                max,
+                &mut out,
+                &mut BoxOccupancyProfile::default(),
+            )?;
+        }
         Ok(out)
     }
 
+    pub(crate) fn start_box_cursor(&self, min: [u32; 3], max: [u32; 3]) -> BoxCursor {
+        let mut cursor = BoxCursor {
+            min,
+            max,
+            frontier: Vec::new(),
+            remaining: (0..3)
+                .map(|axis| (max[axis] - min[axis] + 1) as usize)
+                .product(),
+        };
+        cursor.push_children(self.root, [0; 3], self.domain.cells());
+        cursor
+    }
+
+    pub(crate) fn advance_box_cursor(
+        &mut self,
+        cursor: &mut BoxCursor,
+        work: &mut usize,
+        profile: Option<&mut BoxOccupancyProfile>,
+    ) -> Result<Vec<u32>, BrickmapError> {
+        if let Some(profile) = profile {
+            self.advance_box_cursor_inner::<true>(cursor, work, profile)
+        } else {
+            self.advance_box_cursor_inner::<false>(
+                cursor,
+                work,
+                &mut BoxOccupancyProfile::default(),
+            )
+        }
+    }
+
+    fn advance_box_cursor_inner<const PROFILE: bool>(
+        &mut self,
+        cursor: &mut BoxCursor,
+        work: &mut usize,
+        profile: &mut BoxOccupancyProfile,
+    ) -> Result<Vec<u32>, BrickmapError> {
+        let before = cursor.remaining;
+        let mut occupied = Vec::new();
+        while *work > 0 {
+            let Some(node) = cursor.frontier.pop() else {
+                break;
+            };
+            *work -= 1;
+            let pruned = self.classify_box_child::<PROFILE>(
+                node.parent,
+                node.min,
+                node.size,
+                cursor.min,
+                cursor.max,
+                profile,
+            )?;
+            match pruned {
+                Some(root) if node.size > 1 => cursor.push_children(root, node.min, node.size),
+                Some(_) => {
+                    occupied.push(self.domain.index(node.min[0], node.min[1], node.min[2]));
+                    cursor.remaining -= 1;
+                }
+                None => {
+                    cursor.remaining -= (0..3)
+                        .map(|axis| {
+                            let lo = node.min[axis].max(cursor.min[axis]);
+                            let hi = (node.min[axis] + node.size).min(cursor.max[axis] + 1);
+                            (hi - lo) as usize
+                        })
+                        .product::<usize>();
+                }
+            }
+        }
+        if PROFILE {
+            profile.candidate_cells += (before - cursor.remaining) as u64;
+            profile.surviving_cells += occupied.len() as u64;
+        }
+        debug_assert_eq!(cursor.frontier.is_empty(), cursor.remaining == 0);
+        Ok(occupied)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn descend_box(
+    fn descend_box<const PROFILE: bool>(
         &mut self,
         index: usize,
         block_min: [u32; 3],
@@ -865,6 +1041,7 @@ impl CellPlanner {
         target_min: [u32; 3],
         target_max: [u32; 3],
         out: &mut Vec<u32>,
+        profile: &mut BoxOccupancyProfile,
     ) -> Result<(), BrickmapError> {
         for axis in 0..3 {
             if block_min[axis] > target_max[axis] || block_min[axis] + size <= target_min[axis] {
@@ -876,9 +1053,6 @@ impl CellPlanner {
             return Ok(());
         }
 
-        let margin = self.domain.h() * PRUNE_MARGIN_H;
-        let h = self.domain.h();
-        let brick_size = self.domain.brick_size();
         let half = size / 2;
         for dz in 0..2 {
             for dy in 0..2 {
@@ -893,25 +1067,73 @@ impl CellPlanner {
                     }) {
                         continue;
                     }
-                    let block = self.planner.block_aabb(child, half);
-                    let interval = self.planner.interval(index, &block)?;
-                    if !interval_touches_zero(&interval, h) {
-                        continue;
+                    if let Some(pruned) = self.classify_box_child::<PROFILE>(
+                        index, child, half, target_min, target_max, profile,
+                    )? {
+                        self.descend_box::<PROFILE>(
+                            pruned, child, half, target_min, target_max, out, profile,
+                        )?;
                     }
-                    let key = world_block_key(index, half, &block, brick_size);
-                    let pruned = match self.cache.get(&key) {
-                        Some(&pruned) => pruned,
-                        None => {
-                            let pruned = self.planner.prune(index, &block.expand(margin))?;
-                            self.cache.insert(key, pruned);
-                            pruned
-                        }
-                    };
-                    self.descend_box(pruned, child, half, target_min, target_max, out)?;
                 }
             }
         }
         Ok(())
+    }
+
+    fn classify_box_child<const PROFILE: bool>(
+        &mut self,
+        index: usize,
+        child: [u32; 3],
+        half: u32,
+        target_min: [u32; 3],
+        target_max: [u32; 3],
+        profile: &mut BoxOccupancyProfile,
+    ) -> Result<Option<usize>, BrickmapError> {
+        let h = self.domain.h();
+        let margin = h * PRUNE_MARGIN_H;
+        let brick_size = self.domain.brick_size();
+        let started = PROFILE.then(Instant::now);
+        let block = self.planner.block_aabb(child, half);
+        let interval = self.planner.interval(index, &block)?;
+        let survives = interval_touches_zero(&interval, h);
+        if let Some(started) = started {
+            let elapsed = started.elapsed();
+            if survives {
+                profile.surviving_interval_time += elapsed;
+            } else {
+                profile.rejected_blocks += 1;
+                profile.rejected_time += elapsed;
+                let cells = (0..3)
+                    .map(|axis| {
+                        let lo = child[axis].max(target_min[axis]);
+                        let hi = (child[axis] + half).min(target_max[axis] + 1);
+                        u64::from(hi - lo)
+                    })
+                    .product::<u64>();
+                if cells >= 64 {
+                    profile.large_rejected_blocks += 1;
+                    profile.large_rejected_cells += cells;
+                    profile.large_rejected_time += elapsed;
+                }
+            }
+        }
+        if !survives {
+            return Ok(None);
+        }
+        let prune_started = PROFILE.then(Instant::now);
+        let key = world_block_key(index, half, &block, brick_size);
+        let pruned = match self.cache.get(&key) {
+            Some(&pruned) => pruned,
+            None => {
+                let pruned = self.planner.prune(index, &block.expand(margin))?;
+                self.cache.insert(key, pruned);
+                pruned
+            }
+        };
+        if let Some(started) = prune_started {
+            profile.prune_time += started.elapsed();
+        }
+        Ok(Some(pruned))
     }
 
     /// `Planner::descend` restricted to the blocks that contain a target cell.

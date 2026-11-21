@@ -60,8 +60,9 @@ while the published focus closes the gap.
 At the viewer's old distance-scaled fly speed (~63 m/s for the large world) the
 band is far over the cap, so the stack is deliberately held on the coarse
 levels. The world now defaults to **8 m/s** (`SDF_FLY_SPEED` overrides it) and
-the per-frame brick budget to **8192** (`SDF_STREAM_BUDGET`). The planning loop
-uses a soft **2 ms** budget (`SDF_STREAM_PLAN_MS`).
+the per-frame work limit to **8192** (`SDF_STREAM_BUDGET`). In the viewer,
+camera-only planning uses a soft **4 ms** time slice and edit planning uses
+**2 ms**. Set `SDF_STREAM_PLAN_MS` to override both.
 Shift multiplies speed by 4, which can still exceed the cap. The HUD
 reports skipped recenters, and `B` does a full rebuild at the current camera.
 The viewer keeps requesting incremental updates even after the camera stops.
@@ -83,9 +84,13 @@ When the published focus falls substantially behind the camera, the scheduler
 can take a larger step within the entering-band budget. It can publish the
 near levels and their parent seam first while the outer levels keep providing
 coverage. If a preferred outer move exceeds the cap, the streamer can still
-advance the near levels when their seam remains covered. Set
-`SDF_STREAM_LATEST_CAMERA=0` to compare with the previous viewer
-scheduler. The animation benchmark uses the previous scheduler by default.
+advance the near levels when their seam remains covered. When the eye leaves
+the published L0 cube, the default camera scheduler stages the finest windows
+directly at the eye. It moves only the levels needed to keep the new windows
+nested, with the previous coverage visible until publication. If the eye
+also leaves the replacement's fine window, that replacement can be retargeted.
+Set `SDF_STREAM_LATEST_CAMERA=0` to disable camera retargeting and direct
+recentering. The animation benchmark uses the previous scheduler by default.
 Set `SDF_ANIM_LATEST_CAMERA=1` to enable the new mode and compare focus lag,
 frame pacing, retargets, and staged bricks retained in its JSON summary.
 
@@ -104,6 +109,51 @@ benchmark drains deferred outer work when checking convergence. A split can
 upload the L2 pointer grid twice, so compare time to useful fine coverage
 and overall frame pacing on the same route before enabling it by default.
 
+### Independent near regions
+
+Large World enables independent L0 regions when streaming is enabled.
+Use `SDF_STREAM_L0_REGIONS=0` for the original ring streamer or `=1` to
+enable regions in another streaming scene. L1 keeps its full map so it can supply the field for unresolved L0
+cells. Known-empty L0 cells still own their space. Recenters preserve resolved
+world cells in the overlap and move only the origins needed to keep the
+stack nested. Entering L0 cells can use L1 as soon as those origins publish.
+
+L0 work is divided into world-aligned regions of up to 8³ bricks. The
+scheduler admits nearby regions in the current view first. Completed regions
+become visible after their bake submissions and upload only the corresponding
+2 KiB or smaller pointer boxes. Edits can interrupt a region batch, update
+the L1 fallback and resident L0 at the same revision, then resume filling L0
+against that revision. Parent origin changes still use coherent transactions.
+
+Set `SDF_STREAM_L1_REGIONS=1` to try independent L1 as well. It retains a
+full L2 map. After L1 moves, the streamer admits an L1 batch near the camera
+and gives L0 a turn after the first part of that batch publishes. Unresolved L0
+can draw from L1 or L2. L2 and higher still commit origin changes together
+when the nesting requires it.
+
+To reproduce a sprint followed by a turn without moving the eye, run
+
+```sh
+SDF_SCENE=large_world SDF_DEBUG=brick-updates \
+SDF_AUTOPILOT=32 SDF_AUTOPILOT_FRAMES=90 SDF_AUTOPILOT_LOOK_BACK=1 \
+SDF_EXIT_AFTER_FRAMES=280 SDF_VIEWER_TRACE=/tmp/l0-regions.csv \
+cargo run --offline --release -p sdf-app
+```
+
+For the held Add Sphere route, the autopilot walks level, aims down and
+uses the normal center-pixel pick and edit path at the usual 100 ms cadence
+after frame 15.
+
+```sh
+SDF_SCENE=large_world SDF_DEBUG=brick-updates \
+SDF_AUTOPILOT=8 SDF_AUTOPILOT_BRUSH=1 SDF_AUTOPILOT_FRAMES=135 \
+SDF_EXIT_AFTER_FRAMES=175 SDF_VIEWER_TRACE=/tmp/held-brush.csv \
+cargo run --offline --release -p sdf-app
+```
+
+The CSV records L0 and L1 region counts, allocated atlas slots, brush pick
+and authoring times, and the stream planning, bake and publication times.
+
 ### Watch brick updates in the viewer
 
 Choose **Debug → Brick updates**, or launch with `SDF_DEBUG=brick-updates`.
@@ -121,9 +171,28 @@ the expensive case; the cache makes later edge batches cheap.
 
 `ClipmapStream::plan_pending` takes a bounded sample of the finest pending
 levels, sorts only that sample by front-facing/distance, and returns the
-occupied bricks as `StreamJob`s. The renderer loops the call until its 8 ms CPU
-budget or `max_bricks` is reached. Empty edge cells are planned but never
-allocated a slot or baked.
+occupied bricks as `StreamJob`s. With the cell-volume budget, the renderer
+checks its soft 2 ms CPU budget between planning calls. Empty edge cells
+consume the cell budget without receiving an atlas slot or bake job.
+
+For camera-only work, the viewer budgets octree checks and resumes the same
+traversal on the next frame. Each check costs one unit even if it proves a
+large region surface-free. The clock is checked between batches of at most
+64 checks and their bake preparation. Set `SDF_STREAM_CAMERA_WORK_BUDGET=0`
+to compare with the old cell budget and capped camera steps. The benchmark
+enables the new mode with `SDF_ANIM_CAMERA_WORK_BUDGET=1`; set
+`SDF_ANIM_PLAN_MS=4` to match the viewer's time slice. Transactions carrying
+edits, and streams using camera/edit interleaving, use the cell budget.
+
+`SDF_VIEWER_TRACE` records CPU time spent on occupancy descent, active-edit
+selection, and field-bound sampling. Set `SDF_ANIM_PLAN_TIMINGS=1` to collect
+the same breakdown in the animation benchmark. Its summary reports totals
+over the measured frames, and the JSONL records each frame.
+For deeper measurements, `SDF_ANIM_OCCUPANCY_PROFILE=1` adds a summary of the
+CPU time for rejected and surviving interval checks and subtree pruning. It
+counts a rejection as large when it clears at least 64 candidate cells inside
+the requested box. Run this separately from frame-pacing measurements because
+it times individual checks inside the descent.
 
 If the entering band exceeds `max_edge` (60,000 bricks by default), the recenter
 is **not started** and the published stack keeps rendering. This is the plan's

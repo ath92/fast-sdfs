@@ -60,6 +60,7 @@ pub use clipmap::{
 };
 pub use clipmap_stream::{
     BrickLattice, ClipmapStream, PublishStats, RecenterStats, StreamJob, StreamStats, StreamView,
+    UNRESOLVED_SLOT,
 };
 pub use detail::{
     DetailBakeJob, DetailDelta, DetailPatch, DetailPatchState, DetailPlan, DetailRuntime,

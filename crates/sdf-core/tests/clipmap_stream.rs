@@ -5,9 +5,10 @@
 
 use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT};
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
-use sdf_core::clipmap_stream::{ClipmapStream, StreamView};
+use sdf_core::clipmap_stream::{ClipmapStream, PlanBudget, StreamView};
 use sdf_core::revision::EditSession;
-use sdf_core::{EditIndex, EditList, EditOp, Node, StreamJob, Vec3};
+use sdf_core::{EditIndex, EditList, EditOp, Node, StreamJob, UNRESOLVED_SLOT, Vec3};
+use std::time::{Duration, Instant};
 
 fn config(levels: u32) -> ClipmapConfig {
     ClipmapConfig {
@@ -99,6 +100,134 @@ fn adopting_a_plan_keeps_the_same_windows_and_slots() {
         assert_eq!(stream.resident_count(level), expected);
         assert_eq!(stream.published_cells(level).unwrap().len(), 262_144);
     }
+}
+
+#[test]
+fn l0_regions_publish_before_the_rest_and_keep_world_overlap() {
+    let scene = Node::intersection([Node::sphere(24.0), Node::plane(Vec3::Y, 0.0)]);
+    let list = EditList::from_node(&scene).unwrap();
+    let index = EditIndex::build(&list);
+    let config = ClipmapConfig {
+        coverage: Coverage::RingL0Regions,
+        ..config(3)
+    };
+    let plan = ClipmapPlan::plan(
+        &scene,
+        Clipmap::around(config, Vec3::ZERO).unwrap(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    let mut stream = latest_camera_stream(&plan);
+    let grid = BRICK_GRID as usize;
+    let cell = |x, y, z| x + grid * (y + grid * z);
+    let before = stream.published_cells(0).unwrap()[cell(24, 31, 32)];
+    assert!(before < UNRESOLVED_SLOT);
+
+    let focus = Vec3::X * 2.0;
+    let origins = stream.maybe_recenter(focus).unwrap();
+    assert_eq!(origins.level_moves, 1);
+    assert_eq!(origins.edge, 0);
+    let move_publication = stream.publish().unwrap();
+    assert!(move_publication.regions.is_none());
+    let fine = stream.published_cells(0).unwrap();
+    assert_eq!(fine[cell(16, 31, 32)], before);
+    assert_eq!(fine[cell(16, 45, 32)], EMPTY_SLOT);
+    assert_eq!(fine[cell(63, 31, 32)], UNRESOLVED_SLOT);
+
+    let look = StreamView::new(Vec3::new(8.0, 0.2, 0.0), Vec3::X, 1.0, 1.0);
+    stream.update_camera(look, focus).unwrap();
+    let first = stream
+        .plan_pending(&scene, &list, &index, look, 512)
+        .unwrap();
+    assert!(!first.is_empty());
+    assert!(!stream.ready_to_publish());
+    stream.acknowledge(&first).unwrap();
+    let partial = stream.publish().unwrap();
+    assert_eq!(partial.regions.as_ref().unwrap().bounds.len(), 1);
+    assert_eq!(partial.upload_bytes, 2048);
+    assert_eq!(partial.baked_slots.len(), first.len());
+    assert!(stream.pending_bricks() > 0);
+
+    let missing = stream
+        .published_cells(0)
+        .unwrap()
+        .iter()
+        .filter(|&&slot| slot == UNRESOLVED_SLOT)
+        .count();
+    assert_eq!(missing, 8 * grid * grid - 512);
+    // Reversing back to the original focus abandons the unfinished batch,
+    // remapping the retained L0 cells without rebaking the whole window.
+    let reverse = StreamView::new(Vec3::ZERO, -Vec3::X, 1.0, 1.0);
+    stream.update_camera(reverse, Vec3::ZERO).unwrap();
+    stream.publish().unwrap();
+    assert_eq!(stream.published_cells(0).unwrap()[cell(24, 31, 32)], before);
+    stream.validate_published().unwrap();
+}
+
+#[test]
+fn an_edit_replaces_the_l1_fallback_before_missing_l0_is_filled() {
+    let base = scene();
+    let config = ClipmapConfig {
+        coverage: Coverage::RingL0Regions,
+        ..config(2)
+    };
+    let capacity = atlas_capacity(512);
+    let plan = ClipmapPlan::plan(
+        &base,
+        Clipmap::around(config, Vec3::ZERO).unwrap(),
+        capacity,
+    )
+    .unwrap();
+    let mut session = EditSession::new(base).unwrap();
+    let mut stream = latest_camera_stream(&plan);
+    stream.set_revision(session.freeze());
+    stream.seed_bounds().unwrap();
+
+    let focus = Vec3::X * 2.0;
+    stream.maybe_recenter(focus).unwrap();
+    stream.publish().unwrap();
+    let look = StreamView::new(Vec3::new(8.0, 2.0, 0.0), Vec3::X, 1.0, 1.0);
+    stream.update_camera(look, focus).unwrap();
+
+    let centre = Vec3::new(9.0, 2.0, 0.0);
+    session.add(EditOp::Union, Node::translate(centre, Node::sphere(0.5)));
+    let revision = session.freeze();
+    assert!(stream.queue_revision(revision.clone()));
+    stream.update_camera(look, focus).unwrap();
+    let jobs = drain(
+        &mut stream,
+        &revision.scene,
+        &revision.list,
+        &revision.index,
+        4096,
+    );
+    assert!(jobs.iter().any(|job| job.level == 1));
+    let published = stream.publish().unwrap();
+    assert!(published.edited);
+    assert!(published.regions.is_none());
+    assert!(
+        stream
+            .published_cells(0)
+            .unwrap()
+            .contains(&UNRESOLVED_SLOT)
+    );
+    assert_eq!(stream.revision_number(), revision.number);
+
+    stream.update_camera(look, focus).unwrap();
+    let jobs = drain(
+        &mut stream,
+        &revision.scene,
+        &revision.list,
+        &revision.index,
+        4096,
+    );
+    assert!(!jobs.is_empty());
+    assert!(
+        jobs.iter()
+            .all(|job| job.level == 0 && job.revision == revision.number)
+    );
+    assert!(stream.publish().unwrap().regions.is_some());
+    stream.validate_published().unwrap();
 }
 
 #[test]
@@ -609,4 +738,99 @@ fn a_far_camera_keeps_taking_near_turns_when_the_outer_band_exceeds_the_cap() {
     }
     assert_eq!(stream.stats().skipped, 0);
     assert!((eye - stream.clipmap().focus()).length() < 40.0);
+}
+
+#[test]
+fn one_camera_check_can_clear_a_large_surface_free_region() {
+    let scene = Node::translate(Vec3::splat(1000.0), Node::sphere(1.0));
+    let list = EditList::from_node(&scene).unwrap();
+    let index = EditIndex::build(&list);
+    let clipmap = Clipmap::around(config(1), Vec3::ZERO).unwrap();
+    let plan = ClipmapPlan::plan(&scene, clipmap, atlas_capacity(512)).unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).unwrap();
+    stream.set_camera_work_budget(true);
+    stream
+        .maybe_recenter(Vec3::X * 0.25)
+        .expect("camera update");
+    let before = stream.pending_bricks();
+    let plan = |stream: &mut ClipmapStream, deadline| {
+        stream
+            .plan_pending_with_budget(
+                &scene,
+                &list,
+                &index,
+                view(),
+                PlanBudget::CameraWork {
+                    checks: 1,
+                    deadline,
+                },
+                None,
+            )
+            .unwrap()
+    };
+    assert!(plan(&mut stream, Instant::now()).is_empty());
+    assert_eq!(stream.pending_bricks(), before);
+    assert!(plan(&mut stream, Instant::now() + Duration::from_secs(1)).is_empty());
+    assert_eq!(before - stream.pending_bricks(), 1024);
+    assert!(!stream.ready_to_publish());
+    assert_eq!(stream.clipmap().focus(), Vec3::ZERO);
+}
+
+#[test]
+fn a_sprint_redirects_an_unfinished_camera_scan_to_the_eye() {
+    let scene = Node::intersection([Node::sphere(40.0), Node::plane(Vec3::Y, 0.0)]);
+    let list = EditList::from_node(&scene).unwrap();
+    let index = EditIndex::build(&list);
+    let clipmap = Clipmap::around(config(4), Vec3::ZERO).unwrap();
+    let plan = ClipmapPlan::plan(&scene, clipmap.clone(), atlas_capacity(512)).unwrap();
+    let mut stream = latest_camera_stream(&plan);
+    stream.set_camera_work_budget(true);
+    stream.set_max_edge(60_000);
+    stream.maybe_recenter(Vec3::X * 1.5).expect("near update");
+    let stage = |stream: &mut ClipmapStream| {
+        let jobs = stream
+            .plan_pending_with_budget(
+                &scene,
+                &list,
+                &index,
+                view(),
+                PlanBudget::CameraWork {
+                    checks: 256,
+                    deadline: Instant::now() + Duration::from_secs(1),
+                },
+                None,
+            )
+            .unwrap();
+        stream.acknowledge(&jobs).unwrap();
+        jobs.len()
+    };
+    assert!((0..32).any(|_| stage(&mut stream) > 0));
+    assert!(!stream.ready_to_publish());
+
+    let first_anchor = Vec3::X * 24.0;
+    let started = stream
+        .maybe_recenter(first_anchor)
+        .expect("redirect to the eye");
+    assert!(started.edge > 60_000);
+    assert_eq!(stream.stats().camera_retargets, 1);
+    let pending = stream.pending_clipmap().unwrap();
+    assert_eq!(pending.focus(), first_anchor);
+    assert_eq!(pending.level(3), clipmap.level(3));
+    assert_eq!(stream.clipmap(), &clipmap);
+    stage(&mut stream);
+
+    let eye = Vec3::X * 36.0;
+    stream
+        .maybe_recenter(eye)
+        .expect("discard obsolete fine window");
+    assert_eq!(stream.stats().camera_retargets, 2);
+    assert_eq!(stream.pending_clipmap().unwrap().focus(), eye);
+    assert_eq!(stream.clipmap(), &clipmap);
+    assert!((0..3000).any(|_| {
+        stage(&mut stream);
+        stream.ready_to_publish()
+    }));
+    stream.publish().expect("publish at the eye");
+    assert_eq!(stream.clipmap().focus(), eye);
+    assert_camera_lattice_matches_fresh(&stream, &scene);
 }

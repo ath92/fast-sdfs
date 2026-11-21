@@ -58,15 +58,26 @@ pub enum Coverage {
     /// bricks there are never planned or baked. This is the memory-efficient
     /// geometry-clipmap form.
     Ring,
+    /// Ring ownership with a complete L1 backing independently streamed L0 regions.
+    RingL0Regions,
+    /// L0 and L1 stream independently, with complete L2 coverage underneath.
+    RingL1Regions,
 }
 
 impl Coverage {
-    pub const ALL: [Self; 2] = [Self::FullNested, Self::Ring];
+    pub const ALL: [Self; 4] = [
+        Self::FullNested,
+        Self::Ring,
+        Self::RingL0Regions,
+        Self::RingL1Regions,
+    ];
 
     pub fn short(self) -> &'static str {
         match self {
             Self::FullNested => "full",
             Self::Ring => "ring",
+            Self::RingL0Regions => "ring-l0-regions",
+            Self::RingL1Regions => "ring-l1-regions",
         }
     }
 
@@ -74,6 +85,8 @@ impl Coverage {
         match self {
             Self::FullNested => "Full nested grids",
             Self::Ring => "Ring ownership",
+            Self::RingL0Regions => "Ring with independent L0 regions",
+            Self::RingL1Regions => "Ring with independent L0 and L1 regions",
         }
     }
 
@@ -81,8 +94,29 @@ impl Coverage {
         match name {
             "full" | "nested" => Some(Self::FullNested),
             "ring" | "annulus" | "shell" => Some(Self::Ring),
+            "ring-l0-regions" => Some(Self::RingL0Regions),
+            "ring-l1-regions" => Some(Self::RingL1Regions),
             _ => None,
         }
+    }
+
+    /// Whether the planner can omit cells covered by the next finer level.
+    pub(crate) fn culls_inner(self, index: usize) -> bool {
+        match self {
+            Self::FullNested => false,
+            Self::Ring => index > 0,
+            Self::RingL0Regions => index > 1,
+            Self::RingL1Regions => index > 2,
+        }
+    }
+
+    pub(crate) fn region_levels(self, levels: usize) -> usize {
+        let requested = match self {
+            Self::RingL0Regions => 1,
+            Self::RingL1Regions => 2,
+            _ => 0,
+        };
+        requested.min(levels.saturating_sub(1))
     }
 }
 
@@ -433,7 +467,7 @@ impl Clipmap {
             Coverage::FullNested => self
                 .level(level)
                 .is_some_and(|level| level.aabb().contains(p)),
-            Coverage::Ring => self
+            Coverage::Ring | Coverage::RingL0Regions | Coverage::RingL1Regions => self
                 .level_for_point(p)
                 .is_some_and(|owner| owner.level == level),
         }
@@ -629,7 +663,7 @@ impl ClipmapPlan {
             let domain = level.domain()?;
             planner.reseat(domain)?;
             let plan = planner.plan_all()?;
-            let plan = if clipmap.config.coverage == Coverage::Ring && index > 0 {
+            let plan = if clipmap.config.coverage.culls_inner(index) {
                 let inner = clipmap.levels[index - 1].aabb();
                 restrict_to_shell(plan, &inner)
             } else {

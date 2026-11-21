@@ -81,6 +81,7 @@ struct DetailNode {
 @group(0) @binding(13) var<storage, read> brick_updates: array<u32>;
 
 const EMPTY: u32 = 0xffffffffu;
+const UNRESOLVED: u32 = 0xfffffffeu;
 override COUNT_TRACE_WORK: bool = false;
 // Per-ray counters used only by the diagnostic pipeline.
 var<private> trace_work: vec4<u32>;
@@ -432,13 +433,29 @@ fn trace_level(
         }
 
         let map_z = i32(desc.info.x + u32(cell.z));
-        let slot = textureLoad(brick_maps, vec3<i32>(cell.x, cell.y, map_z), 0).r;
-        if (slot != EMPTY) {
+        var slot = textureLoad(brick_maps, vec3<i32>(cell.x, cell.y, map_z), 0).r;
+        var sample_desc = desc;
+        var sample_cell = cell;
+        let cell_min = brick_min(desc, vec3<u32>(cell));
+        if (slot == UNRESOLVED) {
+            // Each finer cell lies inside one brick per ancestor lattice.
+            // Keep the original cell's ray interval as the ownership bound.
+            let centre = cell_min + vec3<f32>(0.5 * cell_size);
+            for (var ancestor = level_index + 1u; ancestor < params.atlas_info.z; ancestor++) {
+                sample_desc = levels[ancestor];
+                sample_cell = vec3<i32>(floor(
+                    (centre - sample_desc.origin_extent.xyz) / sample_desc.cell.x
+                ));
+                let parent_z = i32(sample_desc.info.x) + sample_cell.z;
+                slot = textureLoad(brick_maps, vec3<i32>(sample_cell.xy, parent_z), 0).r;
+                if (slot != UNRESOLVED) { break; }
+            }
+        }
+        if (slot < UNRESOLVED) {
             let m = brick_meta[slot];
             // The level grid is focus-relative but the baked metadata is in
             // world coordinates. The brick AABB is exactly the cell box, so
             // derive it from the level descriptor instead of mixing frames.
-            let cell_min = brick_min(desc, vec3<u32>(cell));
             let bb = intersect_aabb(ro, rd, cell_min, cell_min + vec3<f32>(desc.cell.z));
             if (bb.x <= bb.y && bb.y >= 0.0) {
                 let bt = max(bb.x, t_enter);
@@ -448,8 +465,8 @@ fn trace_level(
                     let hit = march_brick(
                         ro,
                         rd,
-                        desc,
-                        vec3<u32>(cell),
+                        sample_desc,
+                        vec3<u32>(sample_cell),
                         slot,
                         m,
                         bt,

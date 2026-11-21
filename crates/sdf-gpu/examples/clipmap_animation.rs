@@ -26,6 +26,9 @@
 //!   (default 0, centred on the eye)
 //! - `SDF_ANIM_SPLIT_RECENTER=1` — publish the near camera levels first
 //! - `SDF_ANIM_LATEST_CAMERA=1` — redirect stale camera work and adapt catch-up steps
+//! - `SDF_ANIM_PLAN_TIMINGS=1` — time occupancy, active-edit selection and field bounds
+//! - `SDF_ANIM_OCCUPANCY_PROFILE=1` — time block rejection and pruning inside box occupancy
+//! - `SDF_ANIM_CAMERA_WORK_BUDGET=1` — budget camera work by octree checks instead of cell volume
 //! - `SDF_ANIM_CAPTURE` — write a PPM every `SDF_ANIM_CAPTURE_EVERY` frames
 //!
 //! Replay samples a fixed `frame / 60` simulation clock and reports throughput;
@@ -48,7 +51,9 @@ use sdf_core::animation_workload::{
     AnimationInstance, AnimationScenario, CameraSample, FIXED_STEP_S, recenter_crossings,
     sample_time, sequence_at,
 };
+use sdf_core::brickmap::BoxOccupancyProfile;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
+use sdf_core::clipmap_stream::PlanTimings;
 use sdf_core::large_world::{LargeWorld, LargeWorldParams};
 use sdf_core::revision::{EditHandle, RevisionScope};
 use sdf_core::{Camera, Node, RenderSettings, Vec3};
@@ -175,6 +180,7 @@ struct FrameTrace {
     corpus_ms: f64,
     detail_ms: f64,
     plan_ms: f64,
+    plan_timings: Option<PlanTimings>,
     bake_ms: f64,
     publish_ms: f64,
     recenter_levels: u32,
@@ -310,6 +316,7 @@ fn json_line(trace: &FrameTrace) -> String {
          \"prepare_ms\":{:.3},\"admit_ms\":{:.3},\"update_cpu_ms\":{:.3},\
          \"update_gpu_ms\":{:.3},\"recenter_ms\":{:.3},\"corpus_ms\":{:.3},\
          \"detail_ms\":{:.3},\"plan_ms\":{:.3},\
+         \"plan_occupancy_ms\":{},\"plan_active_edits_ms\":{},\"plan_field_bounds_ms\":{},\
          \"bake_ms\":{:.3},\"publish_ms\":{:.3},\"recenter_levels\":{},\
          \"recenter_edge\":{},\"recenter_edit_changes\":{},\"recenter_dirty_cells\":{},\
          \"conservative_admission\":{},\"render_ms\":{:.3},\"frame_ms\":{:.3},\
@@ -354,6 +361,21 @@ fn json_line(trace: &FrameTrace) -> String {
         trace.corpus_ms,
         trace.detail_ms,
         trace.plan_ms,
+        optional_number(
+            trace
+                .plan_timings
+                .map(|t| t.occupancy.as_secs_f64() * 1000.0)
+        ),
+        optional_number(
+            trace
+                .plan_timings
+                .map(|t| t.active_edits.as_secs_f64() * 1000.0)
+        ),
+        optional_number(
+            trace
+                .plan_timings
+                .map(|t| t.field_bounds.as_secs_f64() * 1000.0)
+        ),
         trace.bake_ms,
         trace.publish_ms,
         trace.recenter_levels,
@@ -607,6 +629,10 @@ fn main() -> Result<(), String> {
     println!("{}", world.summary);
 
     let plan_deadline_ms = env_f64("SDF_ANIM_PLAN_MS", 2.0).max(0.1);
+    let profile_box_occupancy = std::env::var("SDF_ANIM_OCCUPANCY_PROFILE").as_deref() == Ok("1");
+    let camera_work_budget = std::env::var("SDF_ANIM_CAMERA_WORK_BUDGET").as_deref() == Ok("1");
+    let measure_plan_timings =
+        profile_box_occupancy || std::env::var("SDF_ANIM_PLAN_TIMINGS").as_deref() == Ok("1");
     let focus_step = env_f64("SDF_ANIM_FOCUS_STEP", 0.5).max(0.01);
     let combine_limit = env_usize("SDF_ANIM_COMBINE", 65_536).max(1);
     let split_recenter = std::env::var("SDF_ANIM_SPLIT_RECENTER").as_deref() == Ok("1");
@@ -696,6 +722,9 @@ fn main() -> Result<(), String> {
     );
     renderer.set_plan_ms(plan_ms);
     renderer.set_stream_plan_budget_ms(plan_deadline_ms);
+    renderer.set_plan_timing(measure_plan_timings);
+    renderer.set_box_occupancy_profile(profile_box_occupancy);
+    renderer.set_camera_work_budget(camera_work_budget.then_some(plan_deadline_ms));
     renderer.set_max_focus_step(focus_step);
     renderer.set_focus_bias(focus_bias);
     renderer.set_combine_edit_limit(combine_limit);
@@ -788,6 +817,9 @@ fn main() -> Result<(), String> {
     let mut corpus_times = Vec::with_capacity(config.frames);
     let mut detail_times = Vec::with_capacity(config.frames);
     let mut plan_times = Vec::with_capacity(config.frames);
+    let mut plan_totals = PlanTimings::default();
+    let mut occupancy_totals = BoxOccupancyProfile::default();
+    let mut plan_total_ms = 0.0;
     let mut bake_times = Vec::with_capacity(config.frames);
     let mut publish_times_ms = Vec::with_capacity(config.frames);
     let mut publish_to_render_times = Vec::with_capacity(config.frames);
@@ -1021,6 +1053,15 @@ fn main() -> Result<(), String> {
         corpus_times.push(step.corpus_ms);
         detail_times.push(step.detail_ms);
         plan_times.push(step.plan_ms);
+        if let Some(times) = step.plan_timings {
+            plan_total_ms += step.plan_ms;
+            plan_totals.occupancy += times.occupancy;
+            plan_totals.active_edits += times.active_edits;
+            plan_totals.field_bounds += times.field_bounds;
+            if let Some(profile) = times.box_occupancy {
+                occupancy_totals += profile;
+            }
+        }
         bake_times.push(step.bake_ms);
         publish_times_ms.push(step.publish_ms);
         // Cutter latency: from the source sample emission to render completion.
@@ -1174,6 +1215,7 @@ fn main() -> Result<(), String> {
             corpus_ms: step.corpus_ms,
             detail_ms: step.detail_ms,
             plan_ms: step.plan_ms,
+            plan_timings: step.plan_timings,
             bake_ms: step.bake_ms,
             publish_ms: step.publish_ms,
             recenter_levels: step.started.map(|started| started.level_moves).unwrap_or(0),
@@ -1724,6 +1766,36 @@ fn main() -> Result<(), String> {
          \"bake_p99\": {bk99:.3}, \"publish_p50\": {pb50:.3}, \"publish_p95\": {pb95:.3}, \
          \"publish_p99\": {pb99:.3}}},\n"
     ));
+    json.push_str(&format!(
+        "  \"camera_work_budget\": {camera_work_budget},\n"
+    ));
+    if measure_plan_timings {
+        json.push_str(&format!(
+            "  \"plan_breakdown_ms\": {{\"total\": {plan_total_ms:.3}, \"occupancy\": {:.3}, \
+             \"active_edits\": {:.3}, \"field_bounds\": {:.3}}},\n",
+            plan_totals.occupancy.as_secs_f64() * 1000.0,
+            plan_totals.active_edits.as_secs_f64() * 1000.0,
+            plan_totals.field_bounds.as_secs_f64() * 1000.0,
+        ));
+    }
+    if profile_box_occupancy {
+        let profile = occupancy_totals;
+        json.push_str(&format!(
+            "  \"box_occupancy\": {{\"candidate_cells\": {}, \"surviving_cells\": {}, \
+             \"rejected_blocks\": {}, \"large_rejected_blocks\": {}, \"large_rejected_cells\": {}, \
+             \"rejected_ms\": {:.3}, \"large_rejected_ms\": {:.3}, \
+             \"surviving_interval_ms\": {:.3}, \"prune_ms\": {:.3}}},\n",
+            profile.candidate_cells,
+            profile.surviving_cells,
+            profile.rejected_blocks,
+            profile.large_rejected_blocks,
+            profile.large_rejected_cells,
+            profile.rejected_time.as_secs_f64() * 1000.0,
+            profile.large_rejected_time.as_secs_f64() * 1000.0,
+            profile.surviving_interval_time.as_secs_f64() * 1000.0,
+            profile.prune_time.as_secs_f64() * 1000.0,
+        ));
+    }
     let gates = gate_counts
         .iter()
         .map(|(gate, count)| format!("\"{gate}\": {count}"))

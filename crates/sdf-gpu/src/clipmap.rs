@@ -19,10 +19,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use sdf_core::brickmap::EMPTY_SLOT;
+use sdf_core::UNRESOLVED_SLOT;
+use sdf_core::brickmap::{BoxOccupancyProfile, EMPTY_SLOT};
 use sdf_core::clipmap::{ClipmapPlan, Coverage};
 use sdf_core::clipmap_stream::{
-    ClipmapStream, PublishStats, RecenterStats, StreamJob, StreamStats, StreamView,
+    ClipmapStream, PlanBudget, PlanTimings, PublishStats, RecenterStats, StreamJob, StreamStats,
+    StreamView,
 };
 use sdf_core::detail::{DetailBakeJob, DetailPlan, DetailRuntime, PendingDetail};
 use sdf_core::revision::{RevisionRef, RevisionScope, SceneRevision};
@@ -325,6 +327,7 @@ pub struct StreamStep {
     pub baked: usize,
     pub published: Option<PublishStats>,
     pub pending: usize,
+    pub atlas_in_use: usize,
     /// Camera coverage still needs work after this step, even after a skip.
     pub camera_pending: bool,
     pub stream: StreamStats,
@@ -333,6 +336,8 @@ pub struct StreamStep {
     pub plan_ms: f64,
     /// Host encoding and submission time for the level bakes.
     pub bake_ms: f64,
+    pub plan_timings: Option<PlanTimings>,
+    pub plan_budget_ms: f64,
     /// Admission corpus preparation.
     pub corpus_ms: f64,
     /// Fine-patch preparation and bake submission.
@@ -440,6 +445,9 @@ pub struct ClipmapRenderer {
     focus_bias: f64,
     /// Soft CPU planning slice; preparation, bake, and publication are separate.
     stream_plan_budget_ms: f64,
+    measure_plan_timings: bool,
+    profile_box_occupancy: bool,
+    camera_work_budget_ms: Option<f64>,
     /// Set for a renderer built by [`Self::new_streaming`].
     stream: Option<ClipmapStream>,
     /// Revision-bound corpus and bind groups; `None` for the static build.
@@ -1155,6 +1163,9 @@ impl ClipmapRenderer {
             stream_update_started: None,
             focus_bias: 0.0,
             stream_plan_budget_ms: 2.0,
+            measure_plan_timings: false,
+            profile_box_occupancy: false,
+            camera_work_budget_ms: None,
             plan,
             atlas_side: atlas_width,
             width: config.width,
@@ -1983,6 +1994,7 @@ impl ClipmapRenderer {
             level.extent()
         });
         let focus = eye + forward * (self.focus_bias * base_extent);
+        let view = StreamView::new(eye, forward, fov_y, self.width as f64 / self.height as f64);
 
         let recenter_started = Instant::now();
         let queued_before = self
@@ -1995,7 +2007,7 @@ impl ClipmapRenderer {
             .stream
             .as_mut()
             .expect("checked above")
-            .maybe_recenter(focus);
+            .update_camera(view, focus);
         let recenter_ms = recenter_started.elapsed().as_secs_f64() * 1000.0;
         if std::env::var_os("SDF_STREAM_LOG").is_some() {
             if started.is_some() {
@@ -2058,10 +2070,23 @@ impl ClipmapRenderer {
         let detail_bake_ms = detail_bake_started.elapsed().as_secs_f64() * 1000.0;
 
         let plan_started = Instant::now();
-        let deadline =
-            plan_started + std::time::Duration::from_secs_f64(self.stream_plan_budget_ms / 1000.0);
+        let camera_work_budget_ms = self.camera_work_budget_ms.filter(|_| {
+            self.stream
+                .as_ref()
+                .expect("stream")
+                .can_budget_camera_work()
+        });
+        let plan_budget_ms = camera_work_budget_ms.unwrap_or(self.stream_plan_budget_ms);
+        let deadline = plan_started + std::time::Duration::from_secs_f64(plan_budget_ms / 1000.0);
         let mut jobs: Vec<StreamJob> = Vec::new();
         let mut plan_ms = 0.0;
+        let mut plan_timings =
+            (self.measure_plan_timings || self.profile_box_occupancy).then(|| PlanTimings {
+                box_occupancy: self
+                    .profile_box_occupancy
+                    .then(BoxOccupancyProfile::default),
+                ..Default::default()
+            });
         if failed.is_none() && self.stream.as_ref().expect("stream").has_pending_update() {
             let revision = self
                 .stream
@@ -2072,6 +2097,7 @@ impl ClipmapRenderer {
                 .or_else(|| self.revision.clone())
                 .ok_or_else(|| "streaming renderer has no scene revision".to_string())?;
             let mut remaining = max_bricks;
+            let budget_camera_work = camera_work_budget_ms.is_some();
             let mut plan_calls = 0usize;
             let mut plan_consumed = 0usize;
             let mut plan_call_ms = 0.0_f64;
@@ -2081,7 +2107,14 @@ impl ClipmapRenderer {
                 .expect("checked above")
                 .pending_bricks();
             while remaining > 0 && Instant::now() < deadline {
-                let chunk = remaining.min(4096);
+                let budget = if budget_camera_work {
+                    PlanBudget::CameraWork {
+                        checks: remaining,
+                        deadline,
+                    }
+                } else {
+                    PlanBudget::Cells(remaining.min(4096))
+                };
                 let before = self
                     .stream
                     .as_ref()
@@ -2090,18 +2123,13 @@ impl ClipmapRenderer {
                 let call_started = Instant::now();
                 let planned = {
                     let stream = self.stream.as_mut().expect("checked above");
-                    let view = StreamView::new(
-                        eye,
-                        forward,
-                        fov_y,
-                        self.width as f64 / self.height as f64,
-                    );
-                    stream.plan_pending(
+                    stream.plan_pending_with_budget(
                         &revision.scene,
                         &revision.list,
                         &revision.index,
                         view,
-                        chunk,
+                        budget,
+                        plan_timings.as_mut(),
                     )
                 };
                 plan_call_ms += call_started.elapsed().as_secs_f64() * 1000.0;
@@ -2121,7 +2149,7 @@ impl ClipmapRenderer {
                 plan_consumed += before.saturating_sub(after);
                 remaining = remaining.saturating_sub(before.saturating_sub(after));
                 jobs.extend(batch);
-                if after == before {
+                if budget_camera_work || after == before {
                     break;
                 }
             }
@@ -2235,10 +2263,13 @@ impl ClipmapRenderer {
             baked: jobs.len() + detail_baked,
             published,
             pending: pending + stream.parked_camera_bricks(),
+            atlas_in_use: stream.atlas_in_use(),
             camera_pending: stream.has_deferred_camera_work(focus),
             stream: stream.stats(),
             recenter_ms,
             plan_ms,
+            plan_timings,
+            plan_budget_ms,
             bake_ms: self.stats.bake_ms,
             corpus_ms,
             detail_ms,
@@ -2444,6 +2475,47 @@ impl ClipmapRenderer {
                     continue;
                 };
                 let upload_started = Instant::now();
+                if let Some(regions) = &published.regions {
+                    debug_assert_eq!(regions.level, level);
+                    let mut words = Vec::new();
+                    for &(min, max) in &regions.bounds {
+                        let [width, height, depth] =
+                            std::array::from_fn(|axis| max[axis] - min[axis] + 1);
+                        words.clear();
+                        for z in min[2]..=max[2] {
+                            for y in min[1]..=max[1] {
+                                let start = (min[0] + grid * (y + grid * z)) as usize;
+                                words.extend_from_slice(&cells[start..start + width as usize]);
+                            }
+                        }
+                        self.queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture: &self._maps,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d {
+                                    x: min[0],
+                                    y: min[1],
+                                    z: level * grid + min[2],
+                                },
+                                aspect: wgpu::TextureAspect::All,
+                            },
+                            bytemuck::cast_slice(&words),
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(width * 4),
+                                rows_per_image: Some(height),
+                            },
+                            wgpu::Extent3d {
+                                width,
+                                height,
+                                depth_or_array_layers: depth,
+                            },
+                        );
+                    }
+                    upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
+                    // The trace only samples occupancy summaries from L2 out.
+                    continue;
+                }
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &self._maps,
@@ -2563,7 +2635,9 @@ impl ClipmapRenderer {
             self.revision = Some(revision.clone());
         }
         let descs_started = Instant::now();
-        self.upload_level_descs()?;
+        if published.regions.is_none() {
+            self.upload_level_descs()?;
+        }
         let descs_ms = descs_started.elapsed().as_secs_f64() * 1000.0;
         if !published.baked_slots.is_empty() {
             self.brick_updates.resize(self.stats.atlas_capacity, 0);
@@ -2741,6 +2815,23 @@ impl ClipmapRenderer {
         }
     }
 
+    pub fn set_plan_timing(&mut self, enabled: bool) {
+        self.measure_plan_timings = enabled;
+    }
+
+    pub fn set_box_occupancy_profile(&mut self, enabled: bool) {
+        self.profile_box_occupancy = enabled;
+    }
+
+    pub fn set_camera_work_budget(&mut self, budget_ms: Option<f64>) {
+        self.camera_work_budget_ms = budget_ms
+            .filter(|ms| ms.is_finite())
+            .map(|ms| ms.clamp(0.0, 60_000.0));
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_camera_work_budget(self.camera_work_budget_ms.is_some());
+        }
+    }
+
     /// Record the plan time the caller measured (planning happens before `new`).
     pub fn set_plan_ms(&mut self, plan_ms: f64) {
         self.stats.plan_ms = plan_ms;
@@ -2829,7 +2920,7 @@ impl ClipmapRenderer {
         let cell = clip.brick_index(coords) as usize;
         if let Some(stream) = &self.stream {
             let slot = *stream.published_cells(level as usize)?.get(cell)?;
-            return (slot != EMPTY_SLOT).then_some(slot);
+            return (slot < UNRESOLVED_SLOT).then_some(slot);
         }
         let plan = self.plan.levels.get(level as usize)?;
         let local = *plan.cells.get(cell)?;
@@ -3199,6 +3290,52 @@ impl ClipmapRenderer {
         })
     }
 
+    /// Read the hit and ray distance for one pixel of the last trace.
+    pub fn read_depth_at(&self, x: usize, y: usize) -> Result<Option<f32>, String> {
+        if x >= self.width as usize || y >= self.height as usize {
+            return Ok(None);
+        }
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-clipmap-pick"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-clipmap-pick"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.depth_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: x as u32,
+                    y: y as u32,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout::default(),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let data = self.map_buffer(&buffer)?;
+        let depth = f32::from_le_bytes(data[0..4].try_into().expect("depth word"));
+        let hit = f32::from_le_bytes(data[4..8].try_into().expect("hit word"));
+        drop(data);
+        buffer.unmap();
+        Ok((hit > 0.5 && depth > 0.0).then_some(depth))
+    }
+
     fn read_rgb(&self) -> Result<Image, String> {
         let bytes_per_row = (self.width * 4 + 255) & !255;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -3343,7 +3480,7 @@ fn occupancy_of(cells: &[u32], grid: usize) -> Vec<u32> {
         for y in 0..grid {
             let row = grid * (y + grid * z);
             for x in 0..grid {
-                if cells[row + x] == EMPTY_SLOT {
+                if cells[row + x] >= UNRESOLVED_SLOT {
                     continue;
                 }
                 let block = (x / OCCUPANCY_BLOCK)
