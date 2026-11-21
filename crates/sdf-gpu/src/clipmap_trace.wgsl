@@ -18,7 +18,7 @@ struct TraceParams {
     resolution: vec4<u32>,
     // tan(fov/2), aspect, epsilon, max distance
     misc: vec4<f32>,
-    // atlas side in texels, atlas bricks per axis, level count, ring flag
+    // atlas side in texels, atlas bricks per axis, level count, regional level count
     atlas_info: vec4<u32>,
     // 1 / Lipschitz scale factor, atlas normals, skip counter writes, 0
     step_scale: vec4<f32>,
@@ -399,9 +399,9 @@ fn trace_level(
         if (COUNT_TRACE_WORK) { trace_work.x++; }
 
         // Skip an empty 4³ block outright on the coarse levels. On levels 0–1
-        // the ground fills most traversed blocks, so the extra load costs more
-        // than the skip saves; the far levels are where empty space dominates.
-        if (level_index >= 2u) {
+        // the extra load costs more than the skip saves. Regional levels may
+        // also contain unresolved cells and publish without refreshing this map.
+        if (level_index >= max(2u, params.atlas_info.w)) {
             let block = cell / 4;
             let blocks = grid / 4;
             let occ_z = i32(desc.info.y) * blocks + block.z;

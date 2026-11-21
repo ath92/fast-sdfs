@@ -61,7 +61,7 @@ fn gpu_l0_regions_replace_l1_fallback_without_dropping_the_surface() {
     let ctx = context();
     let scene = scene();
     let cfg = ClipmapConfig {
-        coverage: Coverage::RingL0Regions,
+        coverage: Coverage::RingRegions(1),
         ..config()
     };
     let plan = ClipmapPlan::plan(
@@ -116,11 +116,20 @@ fn gpu_l0_regions_replace_l1_fallback_without_dropping_the_surface() {
 
 #[test]
 fn gpu_l0_resolves_while_l1_is_still_using_l2_fallback() {
+    assert_regional_fallback(2, 11.0, 17.0, 25.0);
+}
+
+#[test]
+fn gpu_l0_through_l2_resolve_over_l3_fallback() {
+    assert_regional_fallback(3, 27.0, 33.0, 50.0);
+}
+
+fn assert_regional_fallback(independent: u32, shift: f64, sample_x: f64, radius: f64) {
     let ctx = context();
-    let scene = Node::intersection([Node::sphere(25.0), Node::plane(Vec3::Y, 0.0)]);
+    let scene = Node::intersection([Node::sphere(radius), Node::plane(Vec3::Y, 0.0)]);
     let cfg = ClipmapConfig {
-        levels: 3,
-        coverage: Coverage::RingL1Regions,
+        levels: independent + 1,
+        coverage: Coverage::RingRegions(independent),
         ..config()
     };
     let plan = ClipmapPlan::plan(
@@ -132,50 +141,65 @@ fn gpu_l0_resolves_while_l1_is_still_using_l2_fallback() {
     let mut renderer =
         ClipmapRenderer::new_streaming(ctx.device(), ctx.queue(), &scene, plan, render_config(1.0))
             .unwrap();
-    let focus = Vec3::X * 11.0;
+    let focus = Vec3::X * shift;
     let first = renderer
         .stream_step(&scene, focus, Vec3::X, 0.8, 8192)
         .unwrap();
     let publication = first.published.unwrap();
-    assert_eq!(publication.dirty_levels, vec![0, 1]);
+    assert_eq!(
+        publication.dirty_levels,
+        (0..independent).collect::<Vec<_>>()
+    );
     assert!(publication.baked_slots.is_empty());
-    let cam = Camera {
-        eye: Vec3::new(17.0, 3.0, 2.0),
-        target: Vec3::new(17.0, 0.0, 0.0),
+    let camera_at = |x| Camera {
+        eye: Vec3::new(x, 3.0, 2.0),
+        target: Vec3::new(x, 0.0, 0.0),
         up: Vec3::Y,
         fov_y: 0.35,
     };
-    renderer
-        .render(&cam, &settings(), DebugView::Level)
-        .unwrap();
-    let frame = renderer.read_frame().unwrap();
-    let [red, green, blue] = frame.image.pixel(80, 60);
-    assert!(green > red && green > blue, "expected green L2 fallback");
-    let fallback_depth = renderer.read_depth_at(80, 60).unwrap().unwrap();
+    let sample = |renderer: &ClipmapRenderer, x| {
+        renderer
+            .render(&camera_at(x), &settings(), DebugView::Level)
+            .unwrap();
+        let color = renderer.read_frame().unwrap().image.pixel(80, 60);
+        let depth = renderer
+            .read_depth_at(80, 60)
+            .unwrap()
+            .expect("visible surface");
+        (color, depth)
+    };
+    let ([red, green, blue], fallback_depth) = sample(&renderer, sample_x);
+    assert!(green > blue);
+    if independent == 2 {
+        assert!(green > red, "expected green L2 fallback");
+    } else {
+        assert_eq!(red, green, "expected yellow L3 fallback");
+        // This ray hits outside L1 and enters through the L2 DDA itself.
+        // Its unresolved cells must survive the empty-block optimization.
+        let ([red, green, blue], _) = sample(&renderer, 44.0);
+        assert!(
+            red == green && green > blue,
+            "expected L3 fallback from the L2 shell"
+        );
+    }
 
-    let mut saw_parent = false;
+    let mut seen_levels = vec![false; independent as usize];
     let mut saw_fine = false;
-    for _ in 0..100 {
+    for _ in 0..240 {
         let step = renderer
             .stream_step(&scene, focus, Vec3::X, 0.8, 8192)
             .unwrap();
         if let Some(regions) = step.published.and_then(|p| p.regions) {
-            if regions.level == 1 {
-                saw_parent = true;
-            } else if !saw_fine {
-                assert!(saw_parent);
+            seen_levels[regions.level as usize] = true;
+            if regions.level == 0 && !saw_fine {
+                assert!(seen_levels[1..].iter().all(|seen| *seen));
                 let parent = renderer.stream().unwrap().published_cells(1).unwrap();
                 assert!(parent.contains(&sdf_core::UNRESOLVED_SLOT));
                 saw_fine = true;
             }
-            renderer
-                .render(&cam, &settings(), DebugView::Level)
-                .unwrap();
-            let frame = renderer.read_frame().unwrap();
-            let depth = renderer.read_depth_at(80, 60).unwrap().unwrap();
+            let (color, depth) = sample(&renderer, sample_x);
             assert!((depth - fallback_depth).abs() < 0.02);
-            let color = frame.image.pixel(80, 60);
-            if color[0] == color[1] {
+            if color[0] == color[1] && color[1] == color[2] {
                 assert!(saw_fine);
                 renderer.validate_stream().unwrap();
                 return;

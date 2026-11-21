@@ -58,26 +58,26 @@ pub enum Coverage {
     /// bricks there are never planned or baked. This is the memory-efficient
     /// geometry-clipmap form.
     Ring,
-    /// Ring ownership with a complete L1 backing independently streamed L0 regions.
-    RingL0Regions,
-    /// L0 and L1 stream independently, with complete L2 coverage underneath.
-    RingL1Regions,
+    /// Stream this many finest levels independently. The next level keeps
+    /// complete fallback coverage, and coarser levels use ring ownership.
+    RingRegions(u32),
 }
 
 impl Coverage {
     pub const ALL: [Self; 4] = [
         Self::FullNested,
         Self::Ring,
-        Self::RingL0Regions,
-        Self::RingL1Regions,
+        Self::RingRegions(1),
+        Self::RingRegions(2),
     ];
 
-    pub fn short(self) -> &'static str {
+    pub fn short(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::FullNested => "full",
-            Self::Ring => "ring",
-            Self::RingL0Regions => "ring-l0-regions",
-            Self::RingL1Regions => "ring-l1-regions",
+            Self::FullNested => "full".into(),
+            Self::Ring => "ring".into(),
+            Self::RingRegions(1) => "ring-l0-regions".into(),
+            Self::RingRegions(2) => "ring-l1-regions".into(),
+            Self::RingRegions(count) => format!("ring-regions-{count}").into(),
         }
     }
 
@@ -85,8 +85,7 @@ impl Coverage {
         match self {
             Self::FullNested => "Full nested grids",
             Self::Ring => "Ring ownership",
-            Self::RingL0Regions => "Ring with independent L0 regions",
-            Self::RingL1Regions => "Ring with independent L0 and L1 regions",
+            Self::RingRegions(_) => "Ring with independent near regions",
         }
     }
 
@@ -94,9 +93,13 @@ impl Coverage {
         match name {
             "full" | "nested" => Some(Self::FullNested),
             "ring" | "annulus" | "shell" => Some(Self::Ring),
-            "ring-l0-regions" => Some(Self::RingL0Regions),
-            "ring-l1-regions" => Some(Self::RingL1Regions),
-            _ => None,
+            "ring-l0-regions" => Some(Self::RingRegions(1)),
+            "ring-l1-regions" => Some(Self::RingRegions(2)),
+            _ => name
+                .strip_prefix("ring-regions-")?
+                .parse()
+                .ok()
+                .map(Self::RingRegions),
         }
     }
 
@@ -105,15 +108,13 @@ impl Coverage {
         match self {
             Self::FullNested => false,
             Self::Ring => index > 0,
-            Self::RingL0Regions => index > 1,
-            Self::RingL1Regions => index > 2,
+            Self::RingRegions(count) => index > count as usize,
         }
     }
 
     pub(crate) fn region_levels(self, levels: usize) -> usize {
         let requested = match self {
-            Self::RingL0Regions => 1,
-            Self::RingL1Regions => 2,
+            Self::RingRegions(count) => count as usize,
             _ => 0,
         };
         requested.min(levels.saturating_sub(1))
@@ -374,6 +375,11 @@ impl Clipmap {
         self.config.coverage
     }
 
+    /// Number of independently streamed levels, leaving one complete fallback.
+    pub fn region_levels(&self) -> usize {
+        self.config.coverage.region_levels(self.levels.len())
+    }
+
     pub fn focus(&self) -> Vec3 {
         self.focus
     }
@@ -467,7 +473,7 @@ impl Clipmap {
             Coverage::FullNested => self
                 .level(level)
                 .is_some_and(|level| level.aabb().contains(p)),
-            Coverage::Ring | Coverage::RingL0Regions | Coverage::RingL1Regions => self
+            Coverage::Ring | Coverage::RingRegions(_) => self
                 .level_for_point(p)
                 .is_some_and(|owner| owner.level == level),
         }

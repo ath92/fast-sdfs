@@ -2513,7 +2513,7 @@ impl ClipmapRenderer {
                         );
                     }
                     upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
-                    // The trace only samples occupancy summaries from L2 out.
+                    // The trace skips occupancy summaries on regional levels.
                     continue;
                 }
                 self.queue.write_texture(
@@ -3232,7 +3232,7 @@ impl ClipmapRenderer {
                 self.atlas_side,
                 self.atlas_side / 8,
                 self.plan.levels.len() as u32,
-                u32::from(self.plan.clipmap.coverage() == Coverage::Ring),
+                self.plan.clipmap.region_levels() as u32,
             ],
             // y selects atlas normals. z suppresses the counter texture write.
             step_scale: [

@@ -486,6 +486,7 @@ struct State {
     /// Stop the autopilot after this many frames.
     autopilot_stop: Option<u64>,
     autopilot_look_back: bool,
+    autopilot_level: bool,
     autopilot_brush: bool,
     next_autopilot_spray: Option<Instant>,
     brush_trace: Option<(Duration, Option<Duration>)>,
@@ -717,7 +718,9 @@ impl State {
             .and_then(|value| value.parse::<u64>().ok());
         let autopilot_look_back = std::env::var("SDF_AUTOPILOT_LOOK_BACK").as_deref() == Ok("1");
         let autopilot_brush = std::env::var("SDF_AUTOPILOT_BRUSH").as_deref() == Ok("1");
-        if autopilot_brush && autopilot.is_some() {
+        let autopilot_level =
+            autopilot_brush || std::env::var("SDF_AUTOPILOT_LEVEL").as_deref() == Ok("1");
+        if autopilot_level && autopilot.is_some() {
             let eye = camera.eye();
             let forward = camera.forward();
             let aim = Vec3::new(forward.x, -0.32, forward.z).normalize();
@@ -831,6 +834,7 @@ impl State {
             autopilot,
             autopilot_stop,
             autopilot_look_back,
+            autopilot_level,
             autopilot_brush,
             next_autopilot_spray: None,
             brush_trace: None,
@@ -2485,10 +2489,14 @@ impl State {
                 .autopilot_stop
                 .is_none_or(|stop| self.frame_index < stop);
             if moving {
-                if self.autopilot_brush {
+                if self.autopilot_level {
                     let forward = self.camera.forward();
                     self.camera.target +=
                         Vec3::new(forward.x, 0.0, forward.z).normalize() * (speed / 60.0);
+                } else {
+                    self.camera.translate(speed / 60.0, 0.0, 0.0);
+                }
+                if self.autopilot_brush {
                     let now = Instant::now();
                     if self.frame_index >= 15
                         && self.next_autopilot_spray.is_none_or(|next| now >= next)
@@ -2503,8 +2511,6 @@ impl State {
                             false,
                         );
                     }
-                } else {
-                    self.camera.translate(speed / 60.0, 0.0, 0.0);
                 }
                 self.camera_dirty = true;
             } else if self.autopilot_look_back && self.autopilot_stop == Some(self.frame_index) {
@@ -3091,16 +3097,26 @@ fn paint_crosshair(painter: &egui::Painter, centre: egui::Pos2) {
 }
 
 fn clipmap_coverage(scene: SceneId, streaming: bool) -> sdf_core::Coverage {
+    if !streaming {
+        return sdf_core::Coverage::Ring;
+    }
+    if let Ok(value) = std::env::var("SDF_STREAM_REGION_LEVELS") {
+        match value.parse::<u32>() {
+            Ok(0) => return sdf_core::Coverage::Ring,
+            Ok(count) => return sdf_core::Coverage::RingRegions(count),
+            Err(_) => log::warn!("SDF_STREAM_REGION_LEVELS expects a nonnegative level count"),
+        }
+    }
     let enabled = match std::env::var("SDF_STREAM_L0_REGIONS").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
         _ => scene == SceneId::LargeWorld,
     };
-    if streaming && enabled {
+    if enabled {
         if std::env::var("SDF_STREAM_L1_REGIONS").as_deref() == Ok("1") {
-            sdf_core::Coverage::RingL1Regions
+            sdf_core::Coverage::RingRegions(2)
         } else {
-            sdf_core::Coverage::RingL0Regions
+            sdf_core::Coverage::RingRegions(1)
         }
     } else {
         sdf_core::Coverage::Ring

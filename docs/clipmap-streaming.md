@@ -125,11 +125,15 @@ become visible after their bake submissions and upload only the corresponding
 the L1 fallback and resident L0 at the same revision, then resume filling L0
 against that revision. Parent origin changes still use coherent transactions.
 
-Set `SDF_STREAM_L1_REGIONS=1` to try independent L1 as well. It retains a
-full L2 map. After L1 moves, the streamer admits an L1 batch near the camera
-and gives L0 a turn after the first part of that batch publishes. Unresolved L0
-can draw from L1 or L2. L2 and higher still commit origin changes together
-when the nesting requires it.
+Set `SDF_STREAM_REGION_LEVELS` to the number of finest levels that can
+publish regions independently. Use `0` for the original rings, `2` for
+L0–L1 backed by L2, or `3` for L0–L2 backed by L3. The streamer starts
+with the coarsest moved regional level, then gives finer levels a turn as
+batches publish. Unresolved cells can fall back through multiple levels.
+The configured count leaves at least one complete fallback level. Retaining
+more parent coverage uses more atlas slots, and levels outside this count
+still group origin updates when nesting requires it. The count takes
+precedence over the earlier L0 and L1 environment flags.
 
 To reproduce a sprint followed by a turn without moving the eye, run
 
@@ -139,6 +143,13 @@ SDF_AUTOPILOT=32 SDF_AUTOPILOT_FRAMES=90 SDF_AUTOPILOT_LOOK_BACK=1 \
 SDF_EXIT_AFTER_FRAMES=280 SDF_VIEWER_TRACE=/tmp/l0-regions.csv \
 cargo run --offline --release -p sdf-app
 ```
+
+For a longer stress route that reaches the outer rings, set
+`SDF_AUTOPILOT_LEVEL=1` to hold altitude and aim down, and use
+`SDF_AUTOPILOT=192 SDF_AUTOPILOT_FRAMES=315 SDF_EXIT_AFTER_FRAMES=465`.
+This route covers about 1 km. The autopilot advances a fixed distance per
+redraw, so these settings specify distance and route rather than wall-clock
+speed.
 
 For the held Add Sphere route, the autopilot walks level, aims down and
 uses the normal center-pixel pick and edit path at the usual 100 ms cadence
@@ -151,8 +162,9 @@ SDF_EXIT_AFTER_FRAMES=175 SDF_VIEWER_TRACE=/tmp/held-brush.csv \
 cargo run --offline --release -p sdf-app
 ```
 
-The CSV records L0 and L1 region counts, allocated atlas slots, brush pick
-and authoring times, and the stream planning, bake and publication times.
+The CSV records which level published regions and how many, allocated atlas
+slots, brush pick and authoring times, and the stream planning, bake and
+publication times.
 
 ### Watch brick updates in the viewer
 

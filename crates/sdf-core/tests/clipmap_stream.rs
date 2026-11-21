@@ -103,12 +103,32 @@ fn adopting_a_plan_keeps_the_same_windows_and_slots() {
 }
 
 #[test]
+fn regional_level_count_leaves_a_complete_fallback() {
+    let cfg = |count| ClipmapConfig {
+        coverage: Coverage::RingRegions(count),
+        ..config(4)
+    };
+    assert_eq!(Clipmap::new(cfg(0)).unwrap().region_levels(), 0);
+    assert_eq!(Clipmap::new(cfg(2)).unwrap().region_levels(), 2);
+    assert_eq!(Clipmap::new(cfg(u32::MAX)).unwrap().region_levels(), 3);
+    assert_eq!(
+        Clipmap::new(ClipmapConfig {
+            levels: 1,
+            ..cfg(3)
+        })
+        .unwrap()
+        .region_levels(),
+        0
+    );
+}
+
+#[test]
 fn l0_regions_publish_before_the_rest_and_keep_world_overlap() {
     let scene = Node::intersection([Node::sphere(24.0), Node::plane(Vec3::Y, 0.0)]);
     let list = EditList::from_node(&scene).unwrap();
     let index = EditIndex::build(&list);
     let config = ClipmapConfig {
-        coverage: Coverage::RingL0Regions,
+        coverage: Coverage::RingRegions(1),
         ..config(3)
     };
     let plan = ClipmapPlan::plan(
@@ -168,7 +188,7 @@ fn l0_regions_publish_before_the_rest_and_keep_world_overlap() {
 fn an_edit_replaces_the_l1_fallback_before_missing_l0_is_filled() {
     let base = scene();
     let config = ClipmapConfig {
-        coverage: Coverage::RingL0Regions,
+        coverage: Coverage::RingRegions(1),
         ..config(2)
     };
     let capacity = atlas_capacity(512);

@@ -629,7 +629,7 @@ pub struct ClipmapStream {
     split_recenter: bool,
     latest_camera: bool,
     camera_work_budget: bool,
-    missing_regions: [Vec<CellBox>; 2],
+    missing_regions: Vec<Vec<CellBox>>,
     prefer_regions: bool,
     next_region_level: usize,
     /// An outer update gets the next turn when both groups need to move.
@@ -728,7 +728,7 @@ impl ClipmapStream {
             split_recenter: false,
             latest_camera: false,
             camera_work_budget: false,
-            missing_regions: [Vec::new(), Vec::new()],
+            missing_regions: vec![Vec::new(); plan.clipmap.region_levels()],
             prefer_regions: false,
             next_region_level: 0,
             prefer_outer_recenter: false,
@@ -1263,7 +1263,7 @@ impl ClipmapStream {
     }
 
     fn region_levels(&self) -> usize {
-        self.published.coverage().region_levels(self.levels.len())
+        self.missing_regions.len()
     }
 
     fn bounded_camera_split(&self, target: Vec3, prefer_outer: bool) -> Option<(Clipmap, bool)> {
@@ -1384,7 +1384,9 @@ impl ClipmapStream {
                         && (self
                             .camera_target(focus, self.prefer_outer_recenter)
                             .is_some()
-                            || (batch.level > 0 && !self.missing_regions[0].is_empty())))
+                            || self.missing_regions[..batch.level]
+                                .iter()
+                                .any(|regions| !regions.is_empty())))
             })
         {
             let region = self.pending.take().expect("region is pending");
@@ -1483,8 +1485,12 @@ impl ClipmapStream {
     }
 
     fn start_regions(&mut self, view: StreamView) -> Option<RecenterStats> {
-        let index = [self.next_region_level, 1 - self.next_region_level]
-            .into_iter()
+        // Start with the coarsest level affected by the move. Then descend
+        // toward L0 and cycle back to fill the remaining fallback regions.
+        let index = (0..=self.next_region_level)
+            .rev()
+            .chain((self.next_region_level + 1..self.region_levels()).rev())
+            .take(self.region_levels())
             .find(|&index| !self.missing_regions[index].is_empty())?;
         let level = &self.published.levels()[index];
         let frustum = Frustum::new(view);
@@ -1524,7 +1530,7 @@ impl ClipmapStream {
             boxes: regions,
             published_some: false,
         });
-        self.next_region_level = 1 - index;
+        self.next_region_level = index.checked_sub(1).unwrap_or(self.region_levels() - 1);
         self.record_update(&stats);
         self.pending = Some(update);
         Some(stats)

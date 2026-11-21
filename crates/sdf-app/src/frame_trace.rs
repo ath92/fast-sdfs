@@ -47,7 +47,8 @@ impl ViewerTrace {
              pipelined,prior_gpu_frame,prior_wait_us,prior_gpu_completion_observed_us,\
              stream_plan_occupancy_ms,stream_plan_active_edits_ms,stream_plan_field_bounds_ms,\
              stream_l0_regions,stream_visible_bakes,stream_upload_bytes,\
-             stream_atlas_in_use,brush_pick_us,brush_authored_us,stream_l1_regions"
+             stream_atlas_in_use,brush_pick_us,brush_authored_us,stream_l1_regions,\
+             stream_region_level,stream_region_count"
         )?;
         Ok(Self {
             start: Instant::now(),
@@ -219,7 +220,7 @@ impl FrameTrace {
         let image = self.present_image;
         writeln!(
             output,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{}",
             Cell(self.render_start),
             Cell(self.render_submitted),
             Cell(self.render_completed),
@@ -248,23 +249,35 @@ impl FrameTrace {
             Cell(plan_timings.map(|t| t.occupancy.as_secs_f64() * 1000.0)),
             Cell(plan_timings.map(|t| t.active_edits.as_secs_f64() * 1000.0)),
             Cell(plan_timings.map(|t| t.field_bounds.as_secs_f64() * 1000.0)),
-            Cell(publication.map(|p| p.l0_regions)),
+            Cell(publication.map(|p| p.regions_at(0))),
             Cell(publication.map(|p| p.bakes)),
             Cell(publication.map(|p| p.bytes)),
             Cell(atlas_in_use),
             Cell(self.brush_pick_us),
             Cell(self.brush_authored_us),
-            Cell(publication.map(|p| p.l1_regions)),
+            Cell(publication.map(|p| p.regions_at(1))),
+            Cell(publication.and_then(|p| p.region_level)),
+            Cell(publication.map(|p| p.region_count)),
         )
     }
 }
 
 #[derive(Clone, Copy)]
 struct PublicationTrace {
-    l0_regions: usize,
-    l1_regions: usize,
+    region_level: Option<u32>,
+    region_count: usize,
     bakes: usize,
     bytes: u64,
+}
+
+impl PublicationTrace {
+    fn regions_at(self, level: u32) -> usize {
+        if self.region_level == Some(level) {
+            self.region_count
+        } else {
+            0
+        }
+    }
 }
 
 pub struct StreamTrace {
@@ -301,20 +314,14 @@ impl From<&sdf_gpu::StreamStep> for StreamTrace {
                 .published
                 .as_ref()
                 .map(|publication| publication.revision),
-            publication: step.published.as_ref().map(|published| {
-                let region_count = |level| {
-                    published
-                        .regions
-                        .as_ref()
-                        .filter(|regions| regions.level == level)
-                        .map_or(0, |regions| regions.bounds.len())
-                };
-                PublicationTrace {
-                    l0_regions: region_count(0),
-                    l1_regions: region_count(1),
-                    bakes: published.baked_slots.len(),
-                    bytes: published.upload_bytes,
-                }
+            publication: step.published.as_ref().map(|published| PublicationTrace {
+                region_level: published.regions.as_ref().map(|regions| regions.level),
+                region_count: published
+                    .regions
+                    .as_ref()
+                    .map_or(0, |regions| regions.bounds.len()),
+                bakes: published.baked_slots.len(),
+                bytes: published.upload_bytes,
             }),
             failed: step.failed.is_some(),
             focus_lag: step.focus_lag,
