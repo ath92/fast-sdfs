@@ -499,6 +499,30 @@ struct PreparedEdit {
 struct EditWorker {
     handle: Option<JoinHandle<Result<Option<PreparedEdit>, ClipmapError>>>,
     cancelled: Arc<AtomicBool>,
+    /// Revision the worker is classifying bricks for.
+    revision: u64,
+    /// When the worker thread was spawned.
+    started: Instant,
+}
+
+/// A finished CPU edit-planning worker.
+///
+/// The viewer times a brush stamp through the off-thread occupancy and
+/// active-list pass; the stream reports the worker once so that stage is
+/// measurable without polling.
+#[derive(Clone, Debug, Default)]
+pub struct EditWorkerReport {
+    pub revision: u64,
+    /// Wall time of the worker thread, from spawn to join.
+    pub ms: f64,
+    /// Bricks the worker handed to the bake.
+    pub bricks: usize,
+    /// Distinct levels those bricks belong to, including the fixed fallback.
+    pub levels: usize,
+    /// Cells the occupancy descent proved empty.
+    pub empty: u64,
+    /// Active edit references summed over the prepared bricks.
+    pub active_refs: u64,
 }
 
 impl Drop for EditWorker {
@@ -694,6 +718,8 @@ pub struct ClipmapStream {
     /// Incremental edit revisions the last transaction could not start.
     failed: Option<(RevisionRef, String)>,
     stats: StreamStats,
+    /// The last worker report, taken by the renderer once.
+    edit_worker_report: Option<EditWorkerReport>,
 }
 
 impl ClipmapStream {
@@ -784,6 +810,7 @@ impl ClipmapStream {
             skipped_run: 0,
             failed: None,
             stats: StreamStats::default(),
+            edit_worker_report: None,
         })
     }
 
@@ -937,6 +964,11 @@ impl ClipmapStream {
 
     pub fn queued_revisions(&self) -> usize {
         self.queued.len()
+    }
+
+    /// Take the last finished CPU edit-planning worker report, if any.
+    pub fn take_edit_worker_report(&mut self) -> Option<EditWorkerReport> {
+        self.edit_worker_report.take()
     }
 
     /// The next queued revision. A transaction applies exactly this one.
@@ -2295,6 +2327,8 @@ impl ClipmapStream {
                 return Ok(Some(Vec::new()));
             }
             let mut worker = update.edit_worker.take().expect("finished worker");
+            let worker_revision = worker.revision;
+            let worker_ms = worker.started.elapsed().as_secs_f64() * 1000.0;
             let result = worker
                 .handle
                 .take()
@@ -2304,6 +2338,23 @@ impl ClipmapStream {
                     reason: "edit planning worker stopped".into(),
                 })??
                 .expect("an active edit was not cancelled");
+            self.edit_worker_report = Some(EditWorkerReport {
+                revision: worker_revision,
+                ms: worker_ms,
+                bricks: result.bricks.len(),
+                levels: result
+                    .bricks
+                    .iter()
+                    .map(|brick| brick.level)
+                    .collect::<BTreeSet<_>>()
+                    .len(),
+                empty: result.stats.empty,
+                active_refs: result
+                    .bricks
+                    .iter()
+                    .map(|brick| brick.active.len() as u64)
+                    .sum(),
+            });
             update.prepared_edit = result.bricks;
             for level in &mut update.levels {
                 level.direct_cells.clear();
@@ -2329,6 +2380,7 @@ impl ClipmapStream {
             })
         {
             let revision = update.revision.clone().expect("edit has a revision");
+            let revision_number = revision.number;
             let base_len = revision.base_len.min(revision.list.len());
             if self.base_active_len != Some(base_len) {
                 self.base_active.clear();
@@ -2360,6 +2412,8 @@ impl ClipmapStream {
             update.edit_worker = Some(EditWorker {
                 handle: Some(handle),
                 cancelled,
+                revision: revision_number,
+                started: Instant::now(),
             });
             return Ok(Some(Vec::new()));
         } else if update.prepared_edit.is_empty() {

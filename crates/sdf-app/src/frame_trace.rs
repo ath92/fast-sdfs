@@ -339,3 +339,87 @@ impl<T: fmt::Display> fmt::Display for Cell<T> {
         Ok(())
     }
 }
+
+/// Opt-in CSV of edit-pipeline events (`SDF_EDIT_TRACE`).
+///
+/// One row per event, so a brush stamp can be followed from the redraw that
+/// issued it through the CPU planning worker, the per-level bake, publication,
+/// and the first presented image that shows it. Frame pacing stays in
+/// [`ViewerTrace`]; this file is small and only written when the variable is
+/// set.
+pub struct EditTrace {
+    start: Instant,
+    output: BufWriter<File>,
+}
+
+/// One edit-pipeline event.
+#[derive(Default)]
+pub struct EditEvent {
+    /// `stamp`, `queued`, `worker`, `bake`, `publish`, `present`, `rejected`,
+    /// or `conservative`.
+    pub event: &'static str,
+    pub frame: u64,
+    /// Microseconds since the event trace opened.
+    pub t_us: u128,
+    /// Viewer-side stamp sequence (edit attempts).
+    pub stamp: Option<u64>,
+    pub revision: Option<u64>,
+    pub level: Option<u32>,
+    pub bricks: Option<u64>,
+    pub active_refs: Option<u64>,
+    pub chunks: Option<u32>,
+    /// Host-side time for this stage.
+    pub host_us: Option<u64>,
+    /// GPU time for this stage, when timestamps are enabled.
+    pub gpu_us: Option<u64>,
+    pub bytes: Option<u64>,
+    /// Revisions waiting behind the in-flight transaction.
+    pub backlog: Option<usize>,
+    pub atlas_in_use: Option<usize>,
+    pub note: &'static str,
+}
+
+impl EditTrace {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let mut output = BufWriter::with_capacity(16 * 1024, File::create(path)?);
+        writeln!(
+            output,
+            "event,frame,t_us,stamp,revision,level,bricks,active_refs,chunks,host_us,gpu_us,\
+             bytes,backlog,atlas_in_use,note"
+        )?;
+        Ok(Self {
+            start: Instant::now(),
+            output,
+        })
+    }
+
+    pub fn now(&self) -> u128 {
+        self.start.elapsed().as_micros()
+    }
+
+    pub fn write(&mut self, event: EditEvent) -> io::Result<()> {
+        writeln!(
+            self.output,
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            event.event,
+            event.frame,
+            event.t_us,
+            Cell(event.stamp),
+            Cell(event.revision),
+            Cell(event.level),
+            Cell(event.bricks),
+            Cell(event.active_refs),
+            Cell(event.chunks),
+            Cell(event.host_us),
+            Cell(event.gpu_us),
+            Cell(event.bytes),
+            Cell(event.backlog),
+            Cell(event.atlas_in_use),
+            event.note,
+        )
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}

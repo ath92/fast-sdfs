@@ -14,8 +14,8 @@
 
 use std::collections::BTreeMap;
 use std::mem::size_of;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -23,11 +23,13 @@ use sdf_core::UNRESOLVED_SLOT;
 use sdf_core::brickmap::{BoxOccupancyProfile, EMPTY_SLOT};
 use sdf_core::clipmap::{ClipmapPlan, Coverage};
 use sdf_core::clipmap_stream::{
-    ClipmapStream, PlanBudget, PlanTimings, PublishStats, RecenterStats, StreamJob, StreamStats,
-    StreamView,
+    ClipmapStream, EditWorkerReport, PlanBudget, PlanTimings, PublishStats, RecenterStats,
+    StreamJob, StreamStats, StreamView,
 };
 use sdf_core::detail::{DetailBakeJob, DetailPlan, DetailRuntime, PendingDetail};
 use sdf_core::revision::{RevisionRef, RevisionScope, SceneRevision};
+
+use crate::gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
 use sdf_core::{Aabb, Camera, EditIndex, EditList, GBuffer, Image, Node, RenderSettings, Vec3};
 
 use crate::brickmap::BakeParams;
@@ -358,6 +360,20 @@ pub struct StreamStep {
     pub queued_revisions: usize,
     /// An edit revision was refused; the published stack is still rendering.
     pub failed: Option<String>,
+    /// Bricks baked by this step, split by level for cost attribution.
+    pub bake_levels: Vec<LevelBakeStats>,
+    /// A CPU edit-planning worker finished during this step.
+    pub edit_worker: Option<EditWorkerReport>,
+}
+
+/// Work this step baked on one level (the fixed fallback is a level too).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LevelBakeStats {
+    pub level: u32,
+    pub bricks: usize,
+    pub active_refs: usize,
+    pub chunks: usize,
+    pub host_submit_us: u64,
 }
 
 /// Per-frame clipmap traversal counters.
@@ -468,6 +484,8 @@ pub struct ClipmapRenderer {
     detail_revision: u64,
     /// When the in-flight recenter started, for latency diagnostics.
     stream_update_started: Option<Instant>,
+    /// Opt-in GPU timestamp pool (`SDF_GPU_TIMESTAMPS`).
+    timers: Option<Mutex<GpuTimers>>,
     atlas_side: u32,
     width: u32,
     height: u32,
@@ -1161,6 +1179,7 @@ impl ClipmapRenderer {
             detail_cursor: 0,
             detail_revision: 0,
             stream_update_started: None,
+            timers: GpuTimers::new(device, queue).map(Mutex::new),
             focus_bias: 0.0,
             stream_plan_budget_ms: 2.0,
             measure_plan_timings: false,
@@ -2083,6 +2102,7 @@ impl ClipmapRenderer {
         let plan_budget_ms = camera_work_budget_ms.unwrap_or(self.stream_plan_budget_ms);
         let deadline = plan_started + std::time::Duration::from_secs_f64(plan_budget_ms / 1000.0);
         let mut jobs: Vec<StreamJob> = Vec::new();
+        let mut bake_levels: Vec<LevelBakeStats> = Vec::new();
         let mut plan_ms = 0.0;
         let mut plan_timings =
             (self.measure_plan_timings || self.profile_box_occupancy).then(|| PlanTimings {
@@ -2180,7 +2200,8 @@ impl ClipmapRenderer {
             let bake_wall_started = Instant::now();
             if failed.is_none() && !jobs.is_empty() {
                 match self.bake_stream_jobs(&jobs) {
-                    Ok(()) => {
+                    Ok(levels) => {
+                        bake_levels.extend(levels);
                         if let Some(stream) = self.stream.as_mut() {
                             if let Err(error) = stream.acknowledge(&jobs) {
                                 failed = Some(format!("clipmap acknowledge: {error}"));
@@ -2271,6 +2292,10 @@ impl ClipmapRenderer {
             .as_ref()
             .map(|pending| pending.jobs.len().saturating_sub(self.detail_cursor))
             .unwrap_or(0);
+        let edit_worker = self
+            .stream
+            .as_mut()
+            .and_then(ClipmapStream::take_edit_worker_report);
         let stream = self.stream.as_ref().expect("stream");
         Ok(StreamStep {
             started,
@@ -2296,6 +2321,8 @@ impl ClipmapRenderer {
             revision: stream.revision_number(),
             queued_revisions: stream.queued_revisions(),
             failed,
+            bake_levels,
+            edit_worker,
         })
     }
 
@@ -2304,7 +2331,7 @@ impl ClipmapRenderer {
     /// One dispatch per level batch, then an 8³ buffer-to-texture copy per
     /// brick. The copy is what lets reused bricks stay put: only the entering
     /// band and edited bricks touch the atlas.
-    fn bake_stream_jobs(&mut self, jobs: &[StreamJob]) -> Result<(), String> {
+    fn bake_stream_jobs(&mut self, jobs: &[StreamJob]) -> Result<Vec<LevelBakeStats>, String> {
         let pending_origins: Vec<Vec3> = {
             let clipmap = self
                 .stream
@@ -2318,6 +2345,7 @@ impl ClipmapRenderer {
                 .collect()
         };
         let started = Instant::now();
+        let mut bake_stats: Vec<LevelBakeStats> = Vec::new();
         let mut by_level: BTreeMap<u32, Vec<&StreamJob>> = BTreeMap::new();
         for job in jobs {
             by_level.entry(job.level).or_default().push(job);
@@ -2333,10 +2361,12 @@ impl ClipmapRenderer {
                 .get(level_index as usize)
                 .copied()
                 .ok_or_else(|| format!("clipmap has no pending level {level_index}"))?;
-            self.bake_jobs_in_domain(level_index, origin, level.extent(), grid, &level_jobs)?;
+            let stats =
+                self.bake_jobs_in_domain(level_index, origin, level.extent(), grid, &level_jobs)?;
+            bake_stats.push(stats);
         }
         self.stats.bake_ms = started.elapsed().as_secs_f64() * 1000.0;
-        Ok(())
+        Ok(bake_stats)
     }
 
     fn bake_jobs_in_domain(
@@ -2346,7 +2376,11 @@ impl ClipmapRenderer {
         extent: f64,
         grid: u32,
         level_jobs: &[&StreamJob],
-    ) -> Result<(), String> {
+    ) -> Result<LevelBakeStats, String> {
+        let level_started = Instant::now();
+        let mut level_bricks = 0usize;
+        let mut level_refs = 0usize;
+        let mut level_chunks = 0usize;
         self.bake_cells_repurposed |= !level_jobs.is_empty();
         // The revision corpus owns the instruction arena and bind group when the
         // renderer streams; the startup corpus serves the static build.
@@ -2377,6 +2411,8 @@ impl ClipmapRenderer {
             ),
         };
         for chunk in level_jobs.chunks(STREAM_JOBS) {
+            level_chunks += 1;
+            level_bricks += chunk.len();
             let mut job_words: Vec<u32> = Vec::with_capacity(chunk.len() * 4);
             let mut refs: Vec<u32> = Vec::new();
             for job in chunk {
@@ -2400,6 +2436,7 @@ impl ClipmapRenderer {
                     refs.len()
                 ));
             }
+            level_refs += refs.len() / 2;
             self.queue.write_buffer(
                 &self._cells[level_index as usize],
                 0,
@@ -2431,6 +2468,12 @@ impl ClipmapRenderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("sdf-clipmap-stream-bake"),
                 });
+            let jobs_here = chunk.len() as u32;
+            self.gpu_begin_span(
+                &mut encoder,
+                GpuSpanKind::Bake { level: level_index },
+                jobs_here,
+            );
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("sdf-clipmap-stream-bake-pass"),
@@ -2438,15 +2481,27 @@ impl ClipmapRenderer {
                 });
                 pass.set_pipeline(&self.bake_pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
-                let count = chunk.len() as u32;
-                pass.dispatch_workgroups(count.min(65535), count.div_ceil(65535), 1);
+                pass.dispatch_workgroups(jobs_here.min(65535), jobs_here.div_ceil(65535), 1);
             }
+            self.gpu_end_span(&mut encoder, GpuSpanKind::Bake { level: level_index });
+            self.gpu_begin_span(
+                &mut encoder,
+                GpuSpanKind::BakeCopies { level: level_index },
+                jobs_here,
+            );
             self.copy_bricks(&mut encoder, chunk.iter().map(|job| job.slot));
+            self.gpu_end_span(&mut encoder, GpuSpanKind::BakeCopies { level: level_index });
             // One submit per chunk: the job/ref buffers are reused by the next
             // chunk, so the writes and this dispatch must be ordered.
             self.queue.submit(Some(encoder.finish()));
         }
-        Ok(())
+        Ok(LevelBakeStats {
+            level: level_index,
+            bricks: level_bricks,
+            active_refs: level_refs,
+            chunks: level_chunks,
+            host_submit_us: level_started.elapsed().as_micros() as u64,
+        })
     }
 
     /// Swap the stream's pending revision in, upload its pointer grids, and
@@ -2860,6 +2915,51 @@ impl ClipmapRenderer {
     pub fn set_stream_plan_budget_ms(&mut self, budget_ms: f64) {
         if budget_ms.is_finite() {
             self.stream_plan_budget_ms = budget_ms.clamp(0.0, 60_000.0);
+        }
+    }
+
+    /// True when `SDF_GPU_TIMESTAMPS` enabled this renderer's timestamp pool.
+    pub fn gpu_timers_enabled(&self) -> bool {
+        self.timers.is_some()
+    }
+
+    /// Start GPU timestamp collection for a redraw. The trace submit resolves
+    /// the batch; a later frame reads it back asynchronously.
+    pub fn begin_gpu_frame(&self, frame: u64, revision: u64) {
+        let Some(timers) = &self.timers else {
+            return;
+        };
+        if let Ok(mut timers) = timers.lock() {
+            timers.begin_frame(frame, revision);
+        }
+    }
+
+    /// Resolved GPU spans since the previous call, in nanoseconds.
+    pub fn poll_gpu_spans(&self) -> Vec<GpuSpan> {
+        let Some(timers) = &self.timers else {
+            return Vec::new();
+        };
+        match timers.lock() {
+            Ok(mut timers) => timers.poll(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn gpu_begin_span(&self, encoder: &mut wgpu::CommandEncoder, kind: GpuSpanKind, jobs: u32) {
+        let Some(timers) = &self.timers else {
+            return;
+        };
+        if let Ok(mut timers) = timers.lock() {
+            timers.begin_span(encoder, kind, jobs);
+        }
+    }
+
+    fn gpu_end_span(&self, encoder: &mut wgpu::CommandEncoder, kind: GpuSpanKind) {
+        let Some(timers) = &self.timers else {
+            return;
+        };
+        if let Ok(mut timers) = timers.lock() {
+            timers.end_span(encoder, kind);
         }
     }
 
@@ -3321,6 +3421,7 @@ impl ClipmapRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("sdf-clipmap-trace"),
             });
+        self.gpu_begin_span(&mut encoder, GpuSpanKind::Trace, 0);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sdf-clipmap-trace-pass"),
@@ -3334,7 +3435,18 @@ impl ClipmapRenderer {
                 1,
             );
         }
+        self.gpu_end_span(&mut encoder, GpuSpanKind::Trace);
+        if let Some(timers) = &self.timers {
+            if let Ok(mut timers) = timers.lock() {
+                timers.finish(&mut encoder);
+            }
+        }
         self.queue.submit(Some(encoder.finish()));
+        if let Some(timers) = &self.timers {
+            if let Ok(mut timers) = timers.lock() {
+                timers.after_submit();
+            }
+        }
         Ok(())
     }
 

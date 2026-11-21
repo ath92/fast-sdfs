@@ -294,6 +294,22 @@ impl Renderer {
     }
 
     /// Revision the streaming clipmap now renders.
+    /// Start GPU timestamp collection for this redraw (no-op unless
+    /// `SDF_GPU_TIMESTAMPS` enabled it).
+    pub fn begin_gpu_frame(&self, frame: u64, revision: u64) {
+        if let Kind::Clipmap(renderer) = &self.kind {
+            renderer.begin_gpu_frame(frame, revision);
+        }
+    }
+
+    /// Resolved GPU timestamp spans since the previous call.
+    pub fn poll_gpu_spans(&self) -> Vec<sdf_gpu::GpuSpan> {
+        match &self.kind {
+            Kind::Clipmap(renderer) => renderer.poll_gpu_spans(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn clipmap_revision(&self) -> Option<u64> {
         match &self.kind {
             Kind::Clipmap(renderer) if renderer.is_streaming() => Some(renderer.revision_number()),

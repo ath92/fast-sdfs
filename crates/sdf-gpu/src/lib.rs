@@ -15,15 +15,17 @@ mod clipmap;
 mod clipmap_bake;
 mod dense;
 pub(crate) mod edit_bake;
+mod gpu_timers;
 pub use brickmap::{
     BakeSource, BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, BrickmapStats, RebakeStats,
     TraceCounters,
 };
 pub use clipmap::{
     ClipmapCounters, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, ClipmapStats,
-    ClipmapTraceWork, StreamStep,
+    ClipmapTraceWork, LevelBakeStats, StreamStep,
 };
 pub use dense::DenseRenderer;
+pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
 
 /// Pack one tape instruction into two `u32` words for the GPU.
 ///
@@ -729,6 +731,19 @@ pub struct GpuContext {
     adapter_info: wgpu::AdapterInfo,
 }
 
+/// Device features that let the renderer record GPU timestamps.
+///
+/// Empty unless `SDF_GPU_TIMESTAMPS` is set, and limited to what the adapter
+/// actually offers, so a device request never fails because profiling was asked
+/// for on hardware without timestamp support.
+pub fn timestamp_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    if std::env::var_os("SDF_GPU_TIMESTAMPS").is_none() {
+        return wgpu::Features::empty();
+    }
+    let needed = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    adapter.features() & needed
+}
+
 impl GpuContext {
     pub fn new() -> Result<Self, String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
@@ -764,7 +779,7 @@ impl GpuContext {
         let adapter_info = adapter.get_info();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("sdf-gpu"),
-            required_features: wgpu::Features::empty(),
+            required_features: timestamp_features(&adapter),
             required_limits: wgpu::Limits::default(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
