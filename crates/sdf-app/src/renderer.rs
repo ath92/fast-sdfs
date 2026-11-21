@@ -454,6 +454,12 @@ impl Renderer {
         }
     }
 
+    pub fn set_edit_worker_threads(&mut self, threads: usize) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_edit_worker_threads(threads);
+        }
+    }
+
     pub fn set_edit_plan_chunk(&mut self, chunk: usize) {
         if let Kind::Clipmap(renderer) = &mut self.kind {
             renderer.set_edit_plan_chunk(chunk);

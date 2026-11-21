@@ -524,6 +524,22 @@ struct PreparedEdit {
     planner: CellPlanner,
     base_active: HashMap<BaseActiveKey, BaseActiveEntry>,
     stats: StreamStats,
+    timings: WorkerTimings,
+}
+
+/// Wall-clock breakdown of one edit-planning worker run.
+///
+/// The worker is the foreground-adjacent cost of an edit, so its phases are
+/// reported next to the bake: planner setup, the occupancy descent, the active
+/// edit list per brick, and the field bounds that gate later proofs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WorkerTimings {
+    pub planner_ms: f64,
+    pub occupancy_ms: f64,
+    pub active_ms: f64,
+    pub bounds_ms: f64,
+    /// Parallelism actually used for the per-brick phase.
+    pub threads: usize,
 }
 
 struct EditWorker {
@@ -553,6 +569,8 @@ pub struct EditWorkerReport {
     pub empty: u64,
     /// Active edit references summed over the prepared bricks.
     pub active_refs: u64,
+    /// Where the worker spent its time.
+    pub timings: WorkerTimings,
 }
 
 impl Drop for EditWorker {
@@ -744,6 +762,8 @@ pub struct ClipmapStream {
     /// Copy samples for a brick whose world AABB another level baked in the
     /// same revision instead of evaluating the same fold twice.
     edit_alias_coincident: bool,
+    /// Threads the edit-planning worker may use; `0` picks from the machine.
+    edit_worker_threads: usize,
     /// An edit deferred camera work; the next oversized combined request gives
     /// the camera its own transaction without consuming the queued edit.
     camera_deferred: bool,
@@ -840,6 +860,7 @@ impl ClipmapStream {
             combine_edit_limit: 4096,
             edit_plan_chunk: MAX_EDIT_PLAN_CHUNK,
             edit_alias_coincident: true,
+            edit_worker_threads: 0,
             camera_deferred: false,
             skipped_run: 0,
             failed: None,
@@ -1199,6 +1220,12 @@ impl ClipmapStream {
     /// be copied. `false` restores the duplicate bake, for A/B runs.
     pub fn set_edit_alias_coincident(&mut self, enabled: bool) {
         self.edit_alias_coincident = enabled;
+    }
+
+    /// Threads the edit-planning worker may use; `0` picks from the machine
+    /// (at most eight). `1` restores the single-threaded worker, for A/B runs.
+    pub fn set_edit_worker_threads(&mut self, threads: usize) {
+        self.edit_worker_threads = threads;
     }
 
     pub fn max_edge(&self) -> usize {
@@ -2400,6 +2427,7 @@ impl ClipmapStream {
                     .filter(|brick| brick.alias_of.is_none())
                     .map(|brick| brick.active.len() as u64)
                     .sum(),
+                timings: result.timings,
             });
             update.prepared_edit = result.bricks;
             for level in &mut update.levels {
@@ -2446,6 +2474,7 @@ impl ClipmapStream {
             let planner = self.edit_planner.take();
             let base_active = std::mem::take(&mut self.base_active);
             let alias_duplicates = self.edit_alias_coincident;
+            let worker_threads = self.edit_worker_threads;
             let cancelled = Arc::new(AtomicBool::new(false));
             let worker_cancelled = cancelled.clone();
             let handle = std::thread::Builder::new()
@@ -2458,6 +2487,7 @@ impl ClipmapStream {
                         targets,
                         &worker_cancelled,
                         alias_duplicates,
+                        worker_threads,
                     )
                 })
                 .map_err(|error| ClipmapError::EditRejected {
@@ -3495,96 +3525,345 @@ fn base_active_for(
     active
 }
 
+/// One dirty cell that no earlier level has claimed.
+struct PrimaryCell {
+    level: usize,
+    domain: crate::brickmap::BrickmapDomain,
+    cell: u32,
+}
+
+/// A dirty cell whose world brick another level already plans.
+struct AliasCell {
+    level: usize,
+    cell: u32,
+    /// Position in the primary list whose brick this one reuses.
+    source: usize,
+    key: WorldBrick,
+}
+
+/// One thread's accumulated results.
+struct PlannedSlice {
+    /// Planned bricks with their position in the primary list.
+    bricks: Vec<(usize, PreparedBrick)>,
+    stats: StreamStats,
+    planner: CellPlanner,
+    base_active: HashMap<BaseActiveKey, BaseActiveEntry>,
+    timings: WorkerTimings,
+}
+
+/// A unit of occupancy work: one level's dirty cells, at most
+/// [`EDIT_WORK_TASK_CELLS`] at a time.
+struct PlannerTask {
+    level: usize,
+    domain: crate::brickmap::BrickmapDomain,
+    /// Global primary position and window cell.
+    cells: Vec<(usize, u32)>,
+}
+
+/// Cells per work task. Small enough that the newest coarse level cannot leave
+/// most threads idle, large enough that a cursor descent stays batched.
+const EDIT_WORK_TASK_CELLS: usize = 32;
+
+/// Plan one task on the thread's planner, returning bricks by primary position.
+///
+/// Split out of the worker so a thread can pull tasks from the shared queue
+/// while keeping one planner (and one base-active cache) for its own use.
+#[allow(clippy::too_many_arguments)]
+fn plan_task(
+    revision: &RevisionRef,
+    planner: &mut CellPlanner,
+    base_active: &mut HashMap<BaseActiveKey, BaseActiveEntry>,
+    task: &PlannerTask,
+    stats: &mut StreamStats,
+    timings: &mut WorkerTimings,
+    cancelled: &AtomicBool,
+    bricks: &mut Vec<(usize, PreparedBrick)>,
+) -> Result<Option<()>, ClipmapError> {
+    let reseat_started = Instant::now();
+    planner.reseat(task.domain)?;
+    stats.planner_reuses += 1;
+    timings.planner_ms += reseat_started.elapsed().as_secs_f64() * 1000.0;
+    let mut position: HashMap<u32, usize> = HashMap::with_capacity(task.cells.len());
+    let cells: Vec<u32> = task
+        .cells
+        .iter()
+        .map(|&(slot, cell)| {
+            position.insert(cell, slot);
+            cell
+        })
+        .collect();
+    let mut cursor = planner.start_target_cursor(&cells)?;
+    let base_len = revision.base_len.min(revision.list.len());
+    while cursor.remaining() > 0 {
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let occupancy_started = Instant::now();
+        let resolved = planner.advance_target_cursor(&mut cursor, 8)?;
+        timings.occupancy_ms += occupancy_started.elapsed().as_secs_f64() * 1000.0;
+        for (cell, occupied) in resolved {
+            let slot = position
+                .get(&cell)
+                .copied()
+                .ok_or_else(|| ClipmapError::EditRejected {
+                    reason: "occupancy descent returned an unknown cell".into(),
+                })?;
+            if !occupied {
+                stats.empty += 1;
+                continue;
+            }
+            let active_started = Instant::now();
+            let active = base_active_for(
+                base_active,
+                &revision.list,
+                &task.domain,
+                cell,
+                base_len,
+                stats,
+            );
+            timings.active_ms += active_started.elapsed().as_secs_f64() * 1000.0;
+            let bounds_started = Instant::now();
+            let bounds = field_bounds(
+                &revision.list,
+                &active,
+                &task.domain.brick_aabb(cell),
+                revision.lipschitz,
+            );
+            timings.bounds_ms += bounds_started.elapsed().as_secs_f64() * 1000.0;
+            bricks.push((
+                slot,
+                PreparedBrick {
+                    level: task.level,
+                    cell,
+                    active,
+                    bounds,
+                    alias_of: None,
+                },
+            ));
+        }
+    }
+    Ok(Some(()))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_local_edit(
     planner: Option<CellPlanner>,
-    mut base_active: HashMap<BaseActiveKey, BaseActiveEntry>,
+    base_active: HashMap<BaseActiveKey, BaseActiveEntry>,
     revision: RevisionRef,
     targets: Vec<(usize, crate::brickmap::BrickmapDomain, Vec<u32>)>,
     cancelled: &AtomicBool,
     alias_duplicates: bool,
+    threads: usize,
 ) -> Result<Option<PreparedEdit>, ClipmapError> {
-    let mut stats = StreamStats::default();
-    let mut planner = match planner {
-        Some(mut planner) => {
-            let rebind = planner.rebind_scene(&revision.scene)?;
-            stats.planner_builds += u64::from(rebind.rebuilt);
-            stats.planner_rebinds += u64::from(!rebind.rebuilt);
-            stats.planner_tape_compiles += rebind.tape_compiles;
-            planner
-        }
-        None => {
-            stats.planner_builds += 1;
-            CellPlanner::new(&revision.scene, targets[0].1)?
-        }
-    };
-    let mut bricks = VecDeque::new();
-    // World bricks already prepared for this revision. The fixed world fallback
-    // sits on the coarsest moving level's lattice whenever it fits the scene at
-    // that brick size, so its bricks duplicate that level's exactly: same AABB,
-    // same active list, same samples. Prepare and bake them once.
-    let mut prepared_world: HashMap<WorldBrick, (f64, f64)> = HashMap::new();
-    let base_len = revision.base_len.min(revision.list.len());
-    for (level, domain, cells) in targets {
-        planner.reseat(domain)?;
-        stats.planner_reuses += 1;
-        let mut cursor = planner.start_target_cursor(&cells)?;
-        while cursor.remaining() > 0 {
-            if cancelled.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            for (cell, occupied) in planner.advance_target_cursor(&mut cursor, 8)? {
-                if !occupied {
-                    stats.empty += 1;
-                    continue;
-                }
-                let key = world_brick(&domain, cell);
-                let alias = alias_duplicates
-                    .then(|| prepared_world.get(&key).copied())
-                    .flatten();
-                if let Some(bounds) = alias {
-                    // Occupancy still costs the exact test above; the active
-                    // list and field bounds are identical to the prepared brick,
-                    // and the copy reproduces its samples exactly. The published
-                    // bounds must be inherited too: they gate later proofs.
-                    bricks.push_back(PreparedBrick {
-                        level,
+    // Group dirty cells by world brick first: the fixed world fallback repeats
+    // the coarsest moving level's lattice whenever it fits the scene at that
+    // brick size, and those cells share one descent, one active list, and one
+    // bake. The first level to claim a world brick plans it.
+    let mut primaries: Vec<PrimaryCell> = Vec::new();
+    let mut aliases: Vec<AliasCell> = Vec::new();
+    let mut known: HashMap<WorldBrick, usize> = HashMap::new();
+    for (level, domain, cells) in &targets {
+        for &cell in cells {
+            let key = world_brick(domain, cell);
+            match alias_duplicates.then(|| known.get(&key).copied()).flatten() {
+                Some(source) => aliases.push(AliasCell {
+                    level: *level,
+                    cell,
+                    source,
+                    key,
+                }),
+                None => {
+                    known.insert(key, primaries.len());
+                    primaries.push(PrimaryCell {
+                        level: *level,
+                        domain: *domain,
                         cell,
-                        active: Vec::new(),
-                        bounds,
-                        alias_of: Some(key),
-                    });
-                } else {
-                    let active = base_active_for(
-                        &mut base_active,
-                        &revision.list,
-                        &domain,
-                        cell,
-                        base_len,
-                        &mut stats,
-                    );
-                    let bounds = field_bounds(
-                        &revision.list,
-                        &active,
-                        &domain.brick_aabb(cell),
-                        revision.lipschitz,
-                    );
-                    prepared_world.insert(key, bounds);
-                    bricks.push_back(PreparedBrick {
-                        level,
-                        cell,
-                        active,
-                        bounds,
-                        alias_of: None,
                     });
                 }
             }
         }
     }
+    // Split the work into level-aligned tasks so a thread reseats its planner
+    // once per task and the coarse levels cannot leave most threads idle.
+    let mut tasks: Vec<PlannerTask> = Vec::new();
+    let mut index = 0;
+    while index < primaries.len() {
+        let level = primaries[index].level;
+        let domain = primaries[index].domain;
+        let mut end = index + 1;
+        while end < primaries.len() && primaries[end].level == level {
+            end += 1;
+        }
+        let mut base = index;
+        for run in primaries[index..end].chunks(EDIT_WORK_TASK_CELLS) {
+            tasks.push(PlannerTask {
+                level,
+                domain,
+                cells: run
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, primary)| (base + offset, primary.cell))
+                    .collect(),
+            });
+            base += run.len();
+        }
+        index = end;
+    }
+    let available = if threads == 0 {
+        std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(8)
+    } else {
+        threads
+    };
+    let thread_count = available.min(tasks.len()).max(1);
+    let mut warm_planner = planner;
+    let mut warm_cache = Some(base_active);
+    let mut outcomes: Vec<Option<PlannedSlice>> = Vec::with_capacity(thread_count);
+    let next_task = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| -> Result<(), ClipmapError> {
+        let mut handles: Vec<
+            std::thread::ScopedJoinHandle<'_, Result<Option<PlannedSlice>, ClipmapError>>,
+        > = Vec::with_capacity(thread_count);
+        for _ in 0..thread_count {
+            // The first thread inherits the warm planner and base-active cache;
+            // take() leaves them for nobody else, so later threads start cold.
+            let planner = warm_planner.take();
+            let cache = warm_cache.take().unwrap_or_default();
+            let revision = &revision;
+            let tasks = &tasks;
+            let next_task = &next_task;
+            handles.push(scope.spawn(move || {
+                let mut stats = StreamStats::default();
+                let mut timings = WorkerTimings::default();
+                let mut base_active = cache;
+                let planner_started = Instant::now();
+                let mut planner = match planner {
+                    Some(mut planner) => {
+                        let rebind = planner.rebind_scene(&revision.scene)?;
+                        stats.planner_builds += u64::from(rebind.rebuilt);
+                        stats.planner_rebinds += u64::from(!rebind.rebuilt);
+                        stats.planner_tape_compiles += rebind.tape_compiles;
+                        planner
+                    }
+                    None => {
+                        let domain = tasks.first().map(|task| task.domain).ok_or_else(|| {
+                            ClipmapError::EditRejected {
+                                reason: "edit planning has no tasks".into(),
+                            }
+                        })?;
+                        stats.planner_builds += 1;
+                        CellPlanner::new(&revision.scene, domain)?
+                    }
+                };
+                timings.planner_ms += planner_started.elapsed().as_secs_f64() * 1000.0;
+                let mut bricks: Vec<(usize, PreparedBrick)> = Vec::new();
+                loop {
+                    let task_index = next_task.fetch_add(1, Ordering::Relaxed);
+                    let Some(task) = tasks.get(task_index) else {
+                        break;
+                    };
+                    let planned = plan_task(
+                        revision,
+                        &mut planner,
+                        &mut base_active,
+                        task,
+                        &mut stats,
+                        &mut timings,
+                        cancelled,
+                        &mut bricks,
+                    )?;
+                    if planned.is_none() {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(PlannedSlice {
+                    bricks,
+                    stats,
+                    planner,
+                    base_active,
+                    timings,
+                }))
+            }));
+        }
+        for handle in handles {
+            let outcome = handle.join().map_err(|_| ClipmapError::EditRejected {
+                reason: "edit planning worker stopped".into(),
+            })??;
+            outcomes.push(outcome);
+        }
+        Ok(())
+    })?;
+
+    let mut stats = StreamStats::default();
+    let mut timings = WorkerTimings {
+        threads: outcomes.len(),
+        ..Default::default()
+    };
+    let mut planner = None;
+    let mut cache: HashMap<BaseActiveKey, BaseActiveEntry> = HashMap::new();
+    let mut planned: Vec<Option<PreparedBrick>> = (0..primaries.len()).map(|_| None).collect();
+    for (index, outcome) in outcomes.into_iter().enumerate() {
+        let Some(slice) = outcome else {
+            // A thread observed the transaction being cancelled.
+            return Ok(None);
+        };
+        stats.empty += slice.stats.empty;
+        stats.planner_builds += slice.stats.planner_builds;
+        stats.planner_reuses += slice.stats.planner_reuses;
+        stats.planner_rebinds += slice.stats.planner_rebinds;
+        stats.planner_tape_compiles += slice.stats.planner_tape_compiles;
+        stats.base_active_hits += slice.stats.base_active_hits;
+        stats.base_active_misses += slice.stats.base_active_misses;
+        stats.base_active_evictions += slice.stats.base_active_evictions;
+        timings.planner_ms += slice.timings.planner_ms;
+        timings.occupancy_ms += slice.timings.occupancy_ms;
+        timings.active_ms += slice.timings.active_ms;
+        timings.bounds_ms += slice.timings.bounds_ms;
+        if index == 0 {
+            planner = Some(slice.planner);
+        }
+        if cache.is_empty() {
+            cache = slice.base_active;
+        } else {
+            cache.extend(slice.base_active);
+        }
+        for (position, brick) in slice.bricks {
+            planned[position] = Some(brick);
+        }
+    }
+    if cache.len() > MAX_BASE_ACTIVE_ENTRIES {
+        cache.clear();
+    }
+    let planner = planner.ok_or_else(|| ClipmapError::EditRejected {
+        reason: "edit planning produced no planner".into(),
+    })?;
+
+    // Alias bricks copy the planned brick's samples, so they take its published
+    // bounds (they gate later proofs) and go after every primary brick: the
+    // conversion assigns the source slot before the copy needs it.
+    let alias_bricks: Vec<PreparedBrick> = aliases
+        .iter()
+        .filter_map(|alias| {
+            planned[alias.source].as_ref().map(|source| PreparedBrick {
+                level: alias.level,
+                cell: alias.cell,
+                active: Vec::new(),
+                bounds: source.bounds,
+                alias_of: Some(alias.key),
+            })
+        })
+        .collect();
+    let mut bricks = VecDeque::with_capacity(primaries.len() + alias_bricks.len());
+    bricks.extend(planned.into_iter().flatten());
+    bricks.extend(alias_bricks);
     Ok(Some(PreparedEdit {
         bricks,
         planner,
-        base_active,
+        base_active: cache,
         stats,
+        timings,
     }))
 }
 

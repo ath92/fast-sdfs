@@ -368,6 +368,8 @@ pub struct EditEvent {
     pub bricks: Option<u64>,
     pub active_refs: Option<u64>,
     pub chunks: Option<u32>,
+    /// Planning threads used by a worker event.
+    pub threads: Option<usize>,
     /// Bricks copied from a coincident-lattice slot instead of baked.
     pub copied: Option<usize>,
     /// Host-side time for this stage.
@@ -386,8 +388,8 @@ impl EditTrace {
         let mut output = BufWriter::with_capacity(16 * 1024, File::create(path)?);
         writeln!(
             output,
-            "event,frame,t_us,stamp,revision,level,bricks,active_refs,chunks,copied,host_us,\
-             gpu_us,bytes,backlog,atlas_in_use,note"
+            "event,frame,t_us,stamp,revision,level,bricks,active_refs,chunks,threads,copied,\
+             host_us,gpu_us,bytes,backlog,atlas_in_use,note"
         )?;
         Ok(Self {
             start: Instant::now(),
@@ -402,7 +404,7 @@ impl EditTrace {
     pub fn write(&mut self, event: EditEvent) -> io::Result<()> {
         writeln!(
             self.output,
-            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             event.event,
             event.frame,
             event.t_us,
@@ -412,6 +414,7 @@ impl EditTrace {
             Cell(event.bricks),
             Cell(event.active_refs),
             Cell(event.chunks),
+            Cell(event.threads),
             Cell(event.copied),
             Cell(event.host_us),
             Cell(event.gpu_us),

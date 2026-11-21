@@ -465,6 +465,8 @@ pub struct ClipmapRenderer {
     stream_plan_budget_ms: f64,
     /// Copy coincident-lattice bricks instead of baking them twice.
     edit_alias_coincident: bool,
+    /// Threads the edit-planning worker may use; `0` picks from the machine.
+    edit_worker_threads: usize,
     measure_plan_timings: bool,
     profile_box_occupancy: bool,
     camera_work_budget_ms: Option<f64>,
@@ -1187,6 +1189,7 @@ impl ClipmapRenderer {
             focus_bias: 0.0,
             stream_plan_budget_ms: 2.0,
             edit_alias_coincident: true,
+            edit_worker_threads: 0,
             measure_plan_timings: false,
             profile_box_occupancy: false,
             camera_work_budget_ms: None,
@@ -1252,6 +1255,7 @@ impl ClipmapRenderer {
             .seed_bounds()
             .map_err(|error| format!("clipmap seed bounds: {error}"))?;
         stream.set_edit_alias_coincident(self.edit_alias_coincident);
+        stream.set_edit_worker_threads(self.edit_worker_threads);
         self.stream = Some(stream);
         self.revision = Some(revision.clone());
         self.detail_revision = revision.number;
@@ -1554,6 +1558,14 @@ impl ClipmapRenderer {
         self.edit_alias_coincident = enabled;
         if let Some(stream) = self.stream.as_mut() {
             stream.set_edit_alias_coincident(enabled);
+        }
+    }
+
+    /// Threads the edit-planning worker may use; `0` picks from the machine.
+    pub fn set_edit_worker_threads(&mut self, threads: usize) {
+        self.edit_worker_threads = threads;
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_edit_worker_threads(threads);
         }
     }
 

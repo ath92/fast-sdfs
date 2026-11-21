@@ -565,6 +565,23 @@ was measured and rejected: it lowers the tail but raises the median frame above
 budget and worsens per-stamp latency. `SDF_EDIT_ALIAS=0` restores the duplicate
 bake for A/B.
 
+The planning worker itself was the other half of the latency: 193 ms, of which
+the occupancy descent is 73 %. It now runs level-aligned 32-cell tasks on a
+shared work queue, one planner and base-active cache per thread, assembling the
+schedule by brick position so the result is identical. Median of three runs per
+thread count, same binary:
+
+| Threads | Worker ms | Isolated edit latency | Held-brush latency p50 / p95 | Publishes/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 132 | 230 ms | 809 / 1437 ms | 4.6 |
+| 4 | 68 | 166 ms | 160 / 166 ms | 15.3 |
+| 8 | 55 | 152 ms | 157 / 174 ms | 17.5 |
+
+Redraw pacing is unchanged (held-brush p50 12.0 → 12.9 ms, p95 86.7 → 87.8 ms);
+the held-brush route now keeps up with its 10 Hz stamp cadence instead of
+queueing. `SDF_EDIT_WORKER_THREADS` selects the count, `0` picks from the
+machine (at most eight).
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |

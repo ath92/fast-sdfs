@@ -476,6 +476,8 @@ struct State {
     stream_plan_budget_ms: f64,
     /// Copy coincident-lattice bricks instead of baking them twice.
     edit_alias_coincident: bool,
+    /// Threads for the edit-planning worker; `0` picks from the machine.
+    edit_worker_threads: usize,
     camera_work_budget_ms: Option<f64>,
     /// Metres per second for WASD flight; `None` scales with orbit distance.
     fly_speed: Option<f64>,
@@ -538,6 +540,9 @@ struct State {
     stamp_seq: u64,
     /// Most recent revision already reported as presented.
     last_presented_revision: u64,
+    /// Revision the last successful render traced, for the edit event log when
+    /// no frame trace is enabled.
+    last_rendered_revision: u64,
     /// Deterministic held-brush sequence (`SDF_BRUSH_FIXED=1`).
     fixed_brush: Option<FixedBrush>,
     pipelined: bool,
@@ -606,10 +611,29 @@ fn record_edit_step(trace: &mut Option<EditTrace>, frame: u64, step: &sdf_gpu::S
                 bricks: Some(worker.bricks as u64),
                 active_refs: Some(worker.active_refs),
                 host_us: Some((worker.ms * 1000.0) as u64),
+                threads: Some(worker.timings.threads),
                 note: "cpu plan",
                 ..Default::default()
             },
         );
+        for (note, ms) in [
+            ("planner", worker.timings.planner_ms),
+            ("occupancy", worker.timings.occupancy_ms),
+            ("active", worker.timings.active_ms),
+            ("bounds", worker.timings.bounds_ms),
+        ] {
+            write_trace_event(
+                trace,
+                EditEvent {
+                    event: "worker",
+                    frame,
+                    revision: Some(worker.revision),
+                    host_us: Some((ms * 1000.0) as u64),
+                    note,
+                    ..Default::default()
+                },
+            );
+        }
     }
     let revision = step
         .published
@@ -825,6 +849,11 @@ impl State {
         let stream_plan_budget_ms = plan_budget_override.unwrap_or(2.0);
         // Copy a coincident-lattice level's bricks instead of baking them twice.
         let edit_alias_coincident = std::env::var("SDF_EDIT_ALIAS").as_deref() != Ok("0");
+        // Threads for the edit-planning worker; 0 picks from the machine.
+        let edit_worker_threads = std::env::var("SDF_EDIT_WORKER_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
         let camera_work_budget_ms = (std::env::var("SDF_STREAM_CAMERA_WORK_BUDGET").as_deref()
             != Ok("0"))
         .then_some(plan_budget_override.unwrap_or(4.0));
@@ -965,6 +994,7 @@ impl State {
             stream_budget,
             stream_plan_budget_ms,
             edit_alias_coincident,
+            edit_worker_threads,
             camera_work_budget_ms,
             fly_speed,
             focus_bias,
@@ -1005,6 +1035,7 @@ impl State {
             gpu_span_trace,
             stamp_seq: 0,
             last_presented_revision: 0,
+            last_rendered_revision: 0,
             fixed_brush: None,
             pipelined: std::env::var("SDF_VIEWER_PIPELINED").as_deref() == Ok("1"),
             pending_gpu_frame: None,
@@ -1738,6 +1769,7 @@ impl State {
                 renderer.set_stream_plan_budget_ms(self.stream_plan_budget_ms);
                 renderer.set_plan_timing(self.trace.is_some());
                 renderer.set_edit_alias_coincident(self.edit_alias_coincident);
+                renderer.set_edit_worker_threads(self.edit_worker_threads);
                 renderer.set_camera_work_budget(self.camera_work_budget_ms);
                 self.last_stream_skipped = 0;
                 if let Some(old) = self.texture_id.take() {
@@ -1839,6 +1871,7 @@ impl State {
                     .as_ref()
                     .and_then(|demo| demo.published_cutter_sequence);
             }
+            self.last_rendered_revision = renderer.clipmap_revision().unwrap_or(0);
             self.last_camera = camera;
             let mut image_valid = true;
             if !self.pipelined {
@@ -3185,37 +3218,47 @@ impl State {
             trace.present_call = Some(trace.now());
         }
         frame.present();
-        if let Some(trace) = trace {
-            trace.present_submitted = Some(trace.now());
-            // Egui composed the old texture if it built its viewport before a
-            // rebuild during this redraw. Attribute the submitted image by
-            // texture id, or leave it empty when this frame only painted UI.
+        // Egui composed the old texture if it built its viewport before a
+        // rebuild during this redraw. Attribute the submitted image by texture
+        // id, or leave it empty when this frame only painted UI.
+        let presented_image = {
             let current = self.trace.as_ref().and_then(|trace| trace.image);
             let retired = previous_image.filter(|image| Some(image.texture) != self.texture_id);
-            trace.present_image = current.into_iter().chain(retired).find(|image| {
+            current.into_iter().chain(retired).find(|image| {
                 clipped.iter().any(|primitive| {
                     matches!(&primitive.primitive, egui::epaint::Primitive::Mesh(mesh)
                         if mesh.texture_id == image.texture)
                 })
+            })
+        };
+        if let Some(trace) = trace {
+            trace.present_submitted = Some(trace.now());
+            trace.present_image = presented_image;
+        }
+        // The first presented image showing a new revision is the edit's
+        // visible latency endpoint. Recorded even without a frame trace, where
+        // the last rendered revision stands in for the attributed image.
+        let presented_revision = presented_image
+            .and_then(|image| image.revision)
+            .or_else(|| {
+                self.trace
+                    .is_none()
+                    .then_some(self.last_rendered_revision)
+                    .filter(|revision| *revision > 0)
             });
-            // The first presented image showing a new revision is the edit's
-            // visible latency endpoint.
-            if let Some(revision) = trace.present_image.and_then(|image| image.revision) {
-                if revision > self.last_presented_revision {
-                    self.last_presented_revision = revision;
-                    let t_us = trace.present_submitted.unwrap_or_else(|| trace.now());
-                    write_trace_event(
-                        &mut self.edit_trace,
-                        EditEvent {
-                            event: "present",
-                            frame: trace.frame,
-                            t_us,
-                            revision: Some(revision),
-                            note: "first",
-                            ..Default::default()
-                        },
-                    );
-                }
+        if let Some(revision) = presented_revision {
+            if revision > self.last_presented_revision {
+                self.last_presented_revision = revision;
+                write_trace_event(
+                    &mut self.edit_trace,
+                    EditEvent {
+                        event: "present",
+                        frame: self.frame_index,
+                        revision: Some(revision),
+                        note: "first",
+                        ..Default::default()
+                    },
+                );
             }
         }
 

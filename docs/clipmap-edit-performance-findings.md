@@ -40,6 +40,18 @@ all in the publication redraw. GPU bake by level, from
 | 8 | 54 | 7,400 | 33.65 | 0.15 |
 | **9 (fixed fallback)** | **54** | **7,400** | **33.75** | **0.15** |
 
+Where the 193 ms of planning goes (single-threaded worker, one Add Sphere):
+
+| Worker phase | Time | Share |
+|---|---:|---:|
+| occupancy descent (847 dirty cells) | 117.1 ms | 73 % |
+| per-brick field bounds | 16.6 ms | 10 % |
+| per-brick active edit list | 12.3 ms | 8 % |
+| planner rebind and reseats | 5.3 ms | 3 % |
+
+The occupancy descent is independent per cell, so it is the part worth
+parallelising; the active-list and field-bound work is a third of the cost.
+
 Three findings drive everything below:
 
 1. **Tracing is not the bottleneck.** The trace pass is 1.1 ms p50 in this
@@ -104,7 +116,40 @@ the pre-change band. One repetition recorded a single 982 ms stall with no
 rebuild and no queued stream work, which points at the host rather than the
 renderer.
 
-## 4. Scheduling change that was measured and rejected
+## 4. Parallel planning worker
+
+The worker now splits the dirty cells into level-aligned tasks of at most 32
+cells and runs them on a shared work queue, so a coarse level's expensive cells
+cannot leave most threads idle. Each thread owns a planner (the descent mutates
+the interned prune cache, so a planner cannot be shared) and a base-active
+cache; the first thread inherits the warm planner and cache from the previous
+transaction and the rest start cold. Alias cells are grouped out before the
+descent, so the fixed fallback's duplicate cells never reach it. Output is
+assembled by primary position, so the schedule is identical to the
+single-threaded worker; `a_parallel_planning_worker_schedules_the_same_bricks_as_a_serial_one`
+pins that, and `SDF_EDIT_WORKER_THREADS` selects the count (`0` picks from the
+machine, at most eight).
+
+Median of three interleaved runs per thread count, same binary:
+
+| | thread ms | worker ms (wall) | isolated edit latency | held-brush latency p50 / p95 | held-brush pubs |
+|---|---:|---:|---:|---:|---:|
+| 1 thread | 1 | 132 | 230 ms | 809 / 1437 ms | 4.6 /s |
+| 4 threads | 4 | 68 | 166 ms | 160 / 166 ms | 15.3 /s |
+| 8 threads | 8 | 55 | **152 ms** | **157 / 174 ms** | **17.5 /s** |
+
+Redraw pacing is unchanged within the matrix (isolated p50 13.3 → 13.3,
+p95 14.6 → 15.5; held-brush p50 12.0 → 12.9, p95 86.7 → 87.8), so the change
+buys latency and throughput without buying frame time. The held-brush route now
+keeps up with the 10 Hz stamp cadence instead of queueing: publications go from
+4.6 to 17.5 per second and the stamp-to-present latency drops by about 5×. The
+camera sprint-and-turn route, which runs no edits, is unchanged (p50 15.1 ms,
+p95 19.2 ms, worst 44 ms).
+
+The worker's phase times in the event log are summed CPU time across threads;
+the `ms` field of the `worker` row is wall time and stays the number to compare.
+
+## 5. Scheduling change that was measured and rejected
 
 Streaming the planning worker's prepared bricks to the bake while it keeps
 working (with an optional per-redraw budget weighted by active references) was
@@ -123,7 +168,7 @@ every frame. A per-redraw budget below the worker's production rate (≈1,800
 references per redraw here) makes it much worse: it piles the transaction up and
 raised the isolated edit to 547 ms. The code is not part of this change.
 
-## 5. What is still unresolved
+## 6. What is still unresolved
 
 The remaining cost is genuine bake work: 793 bricks and 17,432 references for a
 0.5 m sphere, with coarse levels at 84 % of the GPU bake. In order of expected
@@ -135,16 +180,16 @@ return:
    revisions for 15 stamps whose dirty sets overlap heavily; one batch revision
    per stroke segment should cut work per stamp by 2–3× without changing the
    published result.
-2. **Parallelize the planning worker across levels.** It is one thread doing
-   ~130 ms of occupancy, active-list, and field-bound work; levels are
-   independent and the coarsest three dominate.
-3. **Reuse the previous bake per 4³ sample block** where the changed operand
+2. **Reuse the previous bake per 4³ sample block** where the changed operand
    provably cannot win, instead of re-evaluating the whole brick.
-4. Tighten the published field bounds used by the edit proof at coarse bricks;
+3. Tighten the published field bounds used by the edit proof at coarse bricks;
    today a single scalar `[lo, hi]` per 64 m brick makes the proof accept almost
    the whole 4³-brick block around the edit.
+4. Share one interned scene arena between worker threads with per-thread prune
+   caches. Each cold planner costs 5–8 ms to build, which is most of what is
+   left of the worker's fixed cost.
 
-## 6. Instrumentation added
+## 7. Instrumentation added
 
 All of it is opt-in and off by default; the normal path is unchanged.
 
@@ -160,10 +205,14 @@ All of it is opt-in and off by default; the normal path is unchanged.
 - `SDF_BRUSH_FIXED=1` (`SDF_BRUSH_EVERY`, `SDF_BRUSH_STAMPS`): deterministic
   held-brush stamp sequence, so two configurations author the same stamps even
   when their redraw rates differ.
+- `SDF_EDIT_WORKER_THREADS=n`: planning threads (`0` picks from the machine).
+- The edit log records `worker` rows for the planner, occupancy, active-list and
+  field-bound phases plus the thread count, and presentation events do not need
+  a frame trace.
 - `scripts/edit_perf.py`: summarizes frame and event CSVs (percentiles, edit
   latency, per-level bake table, GPU spans) and writes JSON.
 
-## 7. Reproduce
+## 8. Reproduce
 
 ```sh
 # Isolated edit, nine independent levels, with attribution
@@ -179,9 +228,9 @@ SDF_AUTOPILOT=8 SDF_AUTOPILOT_BRUSH=1 SDF_AUTOPILOT_FRAMES=135 \
 SDF_EXIT_AFTER_FRAMES=175 SDF_VIEWER_TRACE=/tmp/brush-frames.csv \
 SDF_EDIT_TRACE=/tmp/brush-events.csv cargo run --offline --release -p sdf-app
 
-# A/B the fix with one binary
-SDF_EDIT_ALIAS=0 <same command>      # duplicate bake, previous behavior
-SDF_EDIT_ALIAS=1 <same command>      # copy the coincident fallback bricks
+# A/B the fixes with one binary
+SDF_EDIT_ALIAS=0 <same command>          # duplicate bake, previous behavior
+SDF_EDIT_WORKER_THREADS=1 <same command> # serial planning worker
 
 # Summary
 python3 scripts/edit_perf.py --frames /tmp/iso-frames.csv --events /tmp/iso-events.csv

@@ -139,6 +139,69 @@ fn apply_revision(
 }
 
 #[test]
+fn a_parallel_planning_worker_schedules_the_same_bricks_as_a_serial_one() {
+    // The edit-planning worker splits its occupancy descent across threads. The
+    // split is scheduling only: the same cells, levels, and active lists must be
+    // scheduled, in the same deterministic order.
+    let scene = Node::intersection([
+        Node::sphere(12.0),
+        Node::plane(Vec3::new(0.0, 1.0, 0.0), 0.0),
+    ]);
+    let mut session = EditSession::new(scene.clone()).expect("session");
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(1.0, 0.5, 1.0), Node::sphere(0.4)),
+    );
+    let revision = session.freeze();
+
+    let schedule = |threads: usize| -> Vec<(u32, u32, Vec<u32>)> {
+        let mut stream = stream_at(&scene, Vec3::ZERO, 2, 16.0);
+        stream.set_edit_worker_threads(threads);
+        assert!(stream.queue_revision(revision.clone()));
+        stream.maybe_recenter(Vec3::ZERO).expect("edit transaction");
+        let mut jobs: Vec<StreamJob> = Vec::new();
+        for _ in 0..4000 {
+            if stream.ready_to_publish() {
+                break;
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+            let batch = stream
+                .plan_pending_with_budget(
+                    &scene,
+                    &revision.list,
+                    &revision.index,
+                    view(),
+                    sdf_core::clipmap_stream::PlanBudget::TimedCells {
+                        cells: 512,
+                        deadline,
+                    },
+                    None,
+                )
+                .expect("plan pending");
+            stream.acknowledge(&batch).expect("acknowledge");
+            if batch.is_empty() {
+                // The worker thread is still classifying.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            jobs.extend(batch);
+        }
+        assert!(stream.ready_to_publish(), "edit transaction never drained");
+        stream.publish().expect("publish edit");
+        let mut scheduled: Vec<(u32, u32, Vec<u32>)> = jobs
+            .into_iter()
+            .map(|job| (job.level, job.cell, job.active))
+            .collect();
+        scheduled.sort_unstable();
+        scheduled
+    };
+
+    let serial = schedule(1);
+    let parallel = schedule(4);
+    assert!(!serial.is_empty(), "the edit dirtied nothing");
+    assert_eq!(parallel, serial, "the parallel worker changed the schedule");
+}
+
+#[test]
 fn a_local_add_rebakes_only_its_region_and_matches_a_fresh_plan() {
     let scene = Node::intersection([
         Node::sphere(12.0),

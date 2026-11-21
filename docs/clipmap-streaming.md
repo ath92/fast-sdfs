@@ -399,6 +399,15 @@ same fold twice. That removed 7,400 references and about 34 ms of GPU bake per
 edit: held-brush redraw p95 fell from 114 ms to 82 ms and stamp-to-present from
 957 ms to 783 ms at the median. `SDF_EDIT_ALIAS=0` restores the duplicate bake.
 
+The planning worker, which was the other half of the latency, splits its dirty
+cells into level-aligned 32-cell tasks on a shared work queue. Each thread owns a
+planner and a base-active cache; the schedule is assembled by brick position, so
+it matches the single-threaded worker exactly. On eight threads the worker drops
+from 132 ms to 55 ms and stamp-to-present from 230 ms to 152 ms for an isolated
+edit; a held brush (10 Hz stamps) drops from 809/1437 ms to 157/174 ms at
+p50/p95 because it stops queueing. `SDF_EDIT_WORKER_THREADS` sets the count, `0`
+picks from the machine (at most eight).
+
 ## 9. Reproduce
 
 ```bash
@@ -417,8 +426,9 @@ SDF_ANIM_SCENARIO=capsule_walk_control SDF_ANIM_MODE=realtime \
 cargo test -p sdf-core --test clipmap_stream_edits
 cargo test -p sdf-gpu --test clipmap_edits
 
-# Coincident fixed-fallback copies and edit-latency traces
+# Coincident fixed-fallback copies, edit-latency traces, worker equivalence
 cargo test -p sdf-gpu --test clipmap_stream gpu_coincident
+cargo test -p sdf-core --test clipmap_stream_edits a_parallel_planning_worker
 python3 scripts/edit_perf.py --frames /tmp/iso-frames.csv --events /tmp/iso-events.csv
 
 # Full flythrough (default 1200 frames at 1920x1080; see env in the example)
