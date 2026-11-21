@@ -140,9 +140,16 @@ def load_events(path: str) -> dict[str, Any]:
             entry = stamps.setdefault(int(stamp), {"t_us": None, "t_queued": None})
             entry["t_queued"] = number(row["t_us"])
             entry["revision"] = int(revision) if revision is not None else None
-        elif event == "worker" and revision is not None:
+        elif (
+            event == "worker"
+            and revision is not None
+            and row.get("note") == "cpu plan"
+        ):
+            # Phase rows share the event name; only the summary row is the wall
+            # time of the whole worker.
             revisions.setdefault(int(revision), {})["worker_us"] = number(row["host_us"])
             revisions[int(revision)]["worker_bricks"] = number(row.get("bricks"))
+            revisions[int(revision)]["worker_threads"] = number(row.get("threads"))
         elif event == "bake" and revision is not None:
             level = int(number(row["level"]) or 0)
             bakes[(int(revision), level)] = {
