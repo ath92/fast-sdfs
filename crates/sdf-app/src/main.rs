@@ -2563,19 +2563,12 @@ impl State {
                 }
             }
         }
-        if self.backend == Backend::Clipmap {
-            // Safety net: if the camera outruns the published stack, rebuild
-            // around it rather than rendering past the stack's draw distance.
-            let eye = self.camera.eye();
-            if let Some(renderer) = self.renderer.as_ref() {
-                if let (Some(focus), Some(reach)) =
-                    (renderer.clipmap_focus(), renderer.clipmap_draw_distance())
-                {
-                    if (eye - focus).length() > reach * 0.75 {
-                        self.needs_rebuild = true;
-                    }
-                }
-            }
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.clipmap_needs_camera_rebuild(self.camera.eye()))
+        {
+            self.needs_rebuild = true;
         }
         if self.needs_rebuild {
             self.needs_rebuild = false;

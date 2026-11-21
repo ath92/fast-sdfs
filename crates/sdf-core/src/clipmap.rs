@@ -60,6 +60,8 @@ pub enum Coverage {
     Ring,
     /// Stream this many finest levels independently. The next level keeps
     /// complete fallback coverage, and coarser levels use ring ownership.
+    /// A bounded scene can use a fixed world map as the fallback for every
+    /// camera-following level.
     RingRegions(u32),
 }
 
@@ -380,6 +382,60 @@ impl Clipmap {
         self.config.coverage.region_levels(self.levels.len())
     }
 
+    /// Coarse world grid, if this plan gives every moving level its own regions.
+    pub fn world_fallback(&self) -> Option<&ClipmapLevel> {
+        self.level(self.config.levels)
+    }
+
+    /// Add a fixed grid on the same world lattice as the moving levels.
+    /// Its brick size starts at the coarsest moving brick size and grows by
+    /// powers of two until the full scene and a one-brick margin fit.
+    fn fit_world_fallback(&mut self, bounds: Aabb) -> Result<(), ClipmapError> {
+        if !bounds.is_finite() && !bounds.is_empty() {
+            self.levels.truncate(self.config.levels as usize);
+            return Ok(());
+        }
+        if self
+            .world_fallback()
+            .is_some_and(|fallback| fallback_covers(fallback, bounds))
+        {
+            return Ok(());
+        }
+        let coarsest = &self.levels[self.config.levels as usize - 1];
+        let mut extent = coarsest.extent();
+        let centre = if bounds.is_empty() {
+            Vec3::ZERO
+        } else {
+            bounds.center()
+        };
+        while extent.is_finite() {
+            let fallback = ClipmapLevel {
+                level: self.config.levels,
+                origin: ClipmapLevel::snap_origin(
+                    centre,
+                    extent,
+                    extent / f64::from(coarsest.grid()),
+                ),
+                extent,
+                grid: coarsest.grid(),
+            };
+            if fallback.origin().is_finite() && fallback_covers(&fallback, bounds) {
+                self.levels.truncate(self.config.levels as usize);
+                self.levels.push(fallback);
+                return Ok(());
+            }
+            extent *= 2.0;
+        }
+        Err(ClipmapError::InvalidConfig(
+            "fixed fallback could not fit the scene bounds",
+        ))
+    }
+
+    pub(crate) fn world_fallback_covers(&self, bounds: Aabb) -> bool {
+        self.world_fallback()
+            .is_none_or(|fallback| fallback_covers(fallback, bounds))
+    }
+
     pub fn focus(&self) -> Vec3 {
         self.focus
     }
@@ -399,7 +455,7 @@ impl Clipmap {
     /// Ray distance the stack covers: half the coarsest level's extent.
     pub fn draw_distance(&self) -> f64 {
         self.levels
-            .last()
+            .get(self.config.levels as usize - 1)
             .map(|level| level.extent * 0.5)
             .unwrap_or(0.0)
     }
@@ -420,7 +476,7 @@ impl Clipmap {
     /// reuses them, while this phase rebuilds the stack.
     pub fn recenter(&mut self, focus: Vec3) -> bool {
         let mut moved = false;
-        for level in &mut self.levels {
+        for level in &mut self.levels[..self.config.levels as usize] {
             let origin = ClipmapLevel::snap_origin(
                 focus,
                 level.extent,
@@ -437,10 +493,12 @@ impl Clipmap {
 
     /// True when `focus` would move at least one level to a different origin.
     pub fn needs_recenter(&self, focus: Vec3) -> bool {
-        self.levels.iter().any(|level| {
-            ClipmapLevel::snap_origin(focus, level.extent, level.extent / f64::from(level.grid))
-                != level.origin
-        })
+        self.levels[..self.config.levels as usize]
+            .iter()
+            .any(|level| {
+                ClipmapLevel::snap_origin(focus, level.extent, level.extent / f64::from(level.grid))
+                    != level.origin
+            })
     }
 
     /// Combine this stack's finer levels and focus with another recenter's
@@ -548,6 +606,12 @@ impl Clipmap {
     }
 }
 
+fn fallback_covers(fallback: &ClipmapLevel, bounds: Aabb) -> bool {
+    let domain = fallback.aabb();
+    let bounds = bounds.expand(fallback.brick_size());
+    bounds.is_empty() || (domain.contains(bounds.min) && domain.contains(bounds.max))
+}
+
 /// Scenes no larger than this get a scene-fitted stack instead of the 32 m
 /// world stack. Two metres of geometry on a 32 m base would be 0.5 m bricks,
 /// while the single-cascade brickmap fits the same scene at 3 cm; the clipmap
@@ -649,9 +713,13 @@ impl ClipmapPlan {
     /// atlas side). Exceeding it is an error, never a silent drop.
     pub fn plan(
         scene: &Node,
-        clipmap: Clipmap,
+        mut clipmap: Clipmap,
         atlas_capacity: usize,
     ) -> Result<Self, ClipmapError> {
+        if matches!(clipmap.coverage(), Coverage::RingRegions(count) if count >= clipmap.config.levels)
+        {
+            clipmap.fit_world_fallback(scene.aabb())?;
+        }
         let mut levels = Vec::with_capacity(clipmap.levels.len());
         let mut slot_base = Vec::with_capacity(clipmap.levels.len());
         let mut total = 0usize;

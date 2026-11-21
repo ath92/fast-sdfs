@@ -116,6 +116,10 @@ fn publish(
         }
         if worked {
             idle = 0;
+            if step.pending > 0 && step.baked == 0 && step.published.is_none() {
+                // Headless polling has no redraw pacing while the CPU worker runs.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         } else {
             idle += 1;
             assert!(idle < 4, "edit {} made no progress", revision.number);
@@ -573,6 +577,17 @@ fn gpu_add_and_undo_match_a_fresh_build_at_the_same_pose() {
     let step = publish(&mut renderer, &add, eye, target, 4096);
     assert!(step.stream.rebaked > 0, "the add rebaked no brick");
     assert_eq!(step.detail_remaining, 0);
+    let publication = step.published.as_ref().expect("add publication");
+    assert!(!publication.edit_patches.is_empty());
+    assert!(publication.upload_bytes < u64::from(BRICK_GRID.pow(3) * 4));
+    let gpu_maps = renderer.read_maps().expect("GPU pointer maps");
+    let stream = renderer.stream().unwrap();
+    for (level, gpu_level) in gpu_maps
+        .chunks_exact(BRICK_GRID.pow(3) as usize)
+        .enumerate()
+    {
+        assert_eq!(gpu_level, stream.published_cells(level).unwrap());
+    }
     renderer
         .render(&cam, &settings(width, height), DebugView::Shaded)
         .expect("render add");

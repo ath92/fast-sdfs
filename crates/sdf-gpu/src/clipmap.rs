@@ -1574,6 +1574,10 @@ impl ClipmapRenderer {
             .unwrap_or_else(|| self.plan.clipmap.draw_distance())
     }
 
+    pub fn has_world_fallback(&self) -> bool {
+        self.plan.clipmap.world_fallback().is_some()
+    }
+
     /// Advance the camera-following update by at most `max_bricks` edge bricks.
     ///
     /// The published stack keeps rendering until every edge brick of the new
@@ -2098,6 +2102,12 @@ impl ClipmapRenderer {
                 .ok_or_else(|| "streaming renderer has no scene revision".to_string())?;
             let mut remaining = max_bricks;
             let budget_camera_work = camera_work_budget_ms.is_some();
+            let timed_edit = self
+                .stream
+                .as_ref()
+                .expect("stream")
+                .pending_revision()
+                .is_some();
             let mut plan_calls = 0usize;
             let mut plan_consumed = 0usize;
             let mut plan_call_ms = 0.0_f64;
@@ -2110,6 +2120,11 @@ impl ClipmapRenderer {
                 let budget = if budget_camera_work {
                     PlanBudget::CameraWork {
                         checks: remaining,
+                        deadline,
+                    }
+                } else if timed_edit {
+                    PlanBudget::TimedCells {
+                        cells: remaining.min(4096),
                         deadline,
                     }
                 } else {
@@ -2475,45 +2490,44 @@ impl ClipmapRenderer {
                     continue;
                 };
                 let upload_started = Instant::now();
-                if let Some(regions) = &published.regions {
+                let edit_patch = published
+                    .edit_patches
+                    .iter()
+                    .find(|patch| patch.level == level);
+                if let Some(regions) = published.regions.as_ref().or(edit_patch) {
                     debug_assert_eq!(regions.level, level);
                     let mut words = Vec::new();
                     for &(min, max) in &regions.bounds {
-                        let [width, height, depth] =
-                            std::array::from_fn(|axis| max[axis] - min[axis] + 1);
                         words.clear();
+                        let width = (max[0] - min[0] + 1) as usize;
                         for z in min[2]..=max[2] {
                             for y in min[1]..=max[1] {
                                 let start = (min[0] + grid * (y + grid * z)) as usize;
-                                words.extend_from_slice(&cells[start..start + width as usize]);
+                                words.extend_from_slice(&cells[start..start + width]);
                             }
                         }
-                        self.queue.write_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &self._maps,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d {
-                                    x: min[0],
-                                    y: min[1],
-                                    z: level * grid + min[2],
-                                },
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            bytemuck::cast_slice(&words),
-                            wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(width * 4),
-                                rows_per_image: Some(height),
-                            },
-                            wgpu::Extent3d {
-                                width,
-                                height,
-                                depth_or_array_layers: depth,
-                            },
-                        );
+                        self.write_map_box(&self._maps, level * grid, min, max, &words);
                     }
                     upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
-                    // The trace skips occupancy summaries on regional levels.
+                    if edit_patch.is_some() {
+                        let occupancy_started = Instant::now();
+                        let side = OCCUPANCY_BLOCK as u32;
+                        let blocks = grid / side;
+                        for &(min, max) in &regions.bounds {
+                            let min = min.map(|coord| coord / side);
+                            let max = max.map(|coord| coord / side);
+                            words.clear();
+                            for z in min[2]..=max[2] {
+                                for y in min[1]..=max[1] {
+                                    for x in min[0]..=max[0] {
+                                        words.push(occupancy_at(cells, grid as usize, [x, y, z]));
+                                    }
+                                }
+                            }
+                            self.write_map_box(&self.occupancy, level * blocks, min, max, &words);
+                        }
+                        occupancy_ms += occupancy_started.elapsed().as_secs_f64() * 1000.0;
+                    }
                     continue;
                 }
                 self.queue.write_texture(
@@ -2657,6 +2671,40 @@ impl ClipmapRenderer {
             );
         }
         Ok(published)
+    }
+
+    fn write_map_box(
+        &self,
+        texture: &wgpu::Texture,
+        z_offset: u32,
+        min: [u32; 3],
+        max: [u32; 3],
+        words: &[u32],
+    ) {
+        let [width, height, depth] = std::array::from_fn(|axis| max[axis] - min[axis] + 1);
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: min[0],
+                    y: min[1],
+                    z: z_offset + min[2],
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(words),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: depth,
+            },
+        );
     }
 
     fn upload_level_descs(&mut self) -> Result<(), String> {
@@ -3213,7 +3261,14 @@ impl ClipmapRenderer {
         // The stack is a radius around the focus, but the eye may sit outside
         // it (compact scenes focus on their own bounds). Let rays reach the far
         // side of the stack from the eye, then cap by the caller's distance.
-        let reach = (camera.eye - focus).length() + self.plan.clipmap.draw_distance();
+        let mut reach = (camera.eye - focus).length() + self.plan.clipmap.draw_distance();
+        if let Some(fallback) = self.plan.clipmap.world_fallback() {
+            let bounds = fallback.aabb();
+            let far_corner = (bounds.min - camera.eye)
+                .abs()
+                .max((bounds.max - camera.eye).abs());
+            reach = reach.max(far_corner.length());
+        }
         let max_distance = settings.max_distance.min(reach).max(1.0);
         let params = ClipTraceParams {
             eye: [eye.x as f32, eye.y as f32, eye.z as f32, 1.0],
@@ -3467,6 +3522,22 @@ impl ClipmapRenderer {
             .map(|_| ())
             .map_err(|e| format!("clipmap poll failed: {e:?}"))
     }
+}
+
+fn occupancy_at(cells: &[u32], grid: usize, block: [u32; 3]) -> u32 {
+    let [x, y, z] = block.map(|coord| coord as usize * OCCUPANCY_BLOCK);
+    for z in z..z + OCCUPANCY_BLOCK {
+        for y in y..y + OCCUPANCY_BLOCK {
+            let start = x + grid * (y + grid * z);
+            if cells[start..start + OCCUPANCY_BLOCK]
+                .iter()
+                .any(|&slot| slot < UNRESOLVED_SLOT)
+            {
+                return 1;
+            }
+        }
+    }
+    0
 }
 
 /// One word per 4³ block of bricks: 1 when any cell in the block is occupied.

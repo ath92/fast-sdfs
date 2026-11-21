@@ -123,6 +123,64 @@ fn regional_level_count_leaves_a_complete_fallback() {
 }
 
 #[test]
+fn nine_moving_levels_leave_the_world_fallback_fixed() {
+    let scene = Node::sphere(3.0);
+    let capacity = atlas_capacity(512);
+    let cfg = ClipmapConfig {
+        coverage: Coverage::RingRegions(9),
+        ..config(9)
+    };
+    let lattice = Clipmap::around(cfg, Vec3::X * -5000.0).unwrap();
+    let plan = ClipmapPlan::plan(&scene, lattice, capacity).unwrap();
+    let backing = *plan.clipmap.world_fallback().unwrap();
+    assert_eq!(plan.clipmap.region_levels(), 9);
+    assert!(backing.aabb().contains(scene.aabb().min));
+    assert!(backing.aabb().contains(scene.aabb().max));
+    assert!(plan.levels[9].slots() > 0);
+    assert!(plan.levels[9].slots() < BRICK_GRID.pow(3) as usize);
+    let mut stream = latest_camera_stream(&plan);
+    let fallback_grid = stream.published_cells(9).unwrap().to_vec();
+    let mut session = EditSession::new(scene).unwrap();
+    stream.set_revision(session.freeze());
+
+    let focus = Vec3::X * 5000.0;
+    let started = stream.maybe_recenter(focus).unwrap();
+    assert_eq!(started.level_moves, 9);
+    assert_eq!(started.edge, 0);
+    let publication = stream.publish().unwrap();
+    assert_eq!(publication.dirty_levels, (0..9).collect::<Vec<_>>());
+    assert_eq!(stream.clipmap().world_fallback(), Some(&backing));
+    assert_eq!(stream.published_cells(9), Some(fallback_grid.as_slice()));
+    assert!(
+        stream
+            .published_cells(8)
+            .unwrap()
+            .contains(&UNRESOLVED_SLOT)
+    );
+
+    session.add(EditOp::Union, Node::translate(focus, Node::sphere(3.0)));
+    let revision = session.freeze();
+    stream.queue_revision(revision.clone());
+    assert!(stream.maybe_recenter(focus).is_none());
+    assert!(
+        stream
+            .failed_reason()
+            .unwrap()
+            .contains("scene bounds grew")
+    );
+    assert_eq!(stream.published_cells(9), Some(fallback_grid.as_slice()));
+    let rebuilt = ClipmapPlan::plan(&revision.scene, stream.clipmap().clone(), capacity).unwrap();
+    assert!(
+        rebuilt
+            .clipmap
+            .world_fallback()
+            .unwrap()
+            .aabb()
+            .contains(focus)
+    );
+}
+
+#[test]
 fn l0_regions_publish_before_the_rest_and_keep_world_overlap() {
     let scene = Node::intersection([Node::sphere(24.0), Node::plane(Vec3::Y, 0.0)]);
     let list = EditList::from_node(&scene).unwrap();

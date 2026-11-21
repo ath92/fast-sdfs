@@ -663,6 +663,55 @@ struct BoxNode {
     size: u32,
 }
 
+pub(crate) struct TargetCursor {
+    targets: Vec<(u32, u32)>,
+    frontier: Vec<(BoxNode, std::ops::Range<usize>)>,
+    remaining: usize,
+}
+
+impl TargetCursor {
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    fn push_children(
+        &mut self,
+        parent: usize,
+        min: [u32; 3],
+        size: u32,
+        mut targets: std::ops::Range<usize>,
+    ) {
+        let half = size / 2;
+        let base = morton_cell(min);
+        for octant in (0..8).rev() {
+            let start = base + octant * half.pow(3);
+            let split = targets.start
+                + self.targets[targets.clone()].partition_point(|&(key, _)| key < start);
+            if split < targets.end {
+                let child = std::array::from_fn(|axis| min[axis] + ((octant >> axis) & 1) * half);
+                self.frontier.push((
+                    BoxNode {
+                        parent,
+                        min: child,
+                        size: half,
+                    },
+                    split..targets.end,
+                ));
+            }
+            targets.end = split;
+        }
+    }
+}
+
+fn morton_cell(coord: [u32; 3]) -> u32 {
+    let spread = |v: u32| {
+        let v = (v | (v << 8)) & 0x0000_f00f;
+        let v = (v | (v << 4)) & 0x000c_30c3;
+        (v | (v << 2)) & 0x0024_9249
+    };
+    spread(coord[0]) | (spread(coord[1]) << 1) | (spread(coord[2]) << 2)
+}
+
 impl BoxCursor {
     pub(crate) fn remaining(&self) -> usize {
         self.remaining
@@ -729,14 +778,12 @@ const MAX_ARENA_GROWTH: usize = 4096;
 /// Rebinds allowed before a rebuild, even if the arena stayed small.
 const MAX_PLANNER_REBINDS: u32 = 2048;
 
-/// World-space identity of a pruned block: `(node, block size in cells,
-/// brick size bits, min corner in brick units)`.
+/// World-space identity of a pruned block, including its pruning margin.
 ///
 /// A clipmap level's origin is snapped to whole bricks, so the same world block
 /// has the same key in every window; only its window-local cell index changes.
-/// The brick size is part of the key because one planner can serve several
-/// levels (different brick sizes) in a full build.
-type WorldBlockKey = (usize, u32, u64, [i64; 3]);
+/// Exact bounds also distinguish domains with origins off the brick lattice.
+type WorldBlockKey = (usize, u64, IntervalBoxKey);
 
 impl CellPlanner {
     pub fn new(scene: &Node, domain: BrickmapDomain) -> Result<Self, BrickmapError> {
@@ -869,6 +916,16 @@ impl CellPlanner {
 
     /// Which of `cells` contain a surface, in the same order.
     pub fn occupied(&mut self, cells: &[u32]) -> Result<Vec<bool>, BrickmapError> {
+        let mut cursor = self.start_target_cursor(cells)?;
+        let occupied: std::collections::HashSet<_> = self
+            .advance_target_cursor(&mut cursor, usize::MAX)?
+            .into_iter()
+            .filter_map(|(cell, occupied)| occupied.then_some(cell))
+            .collect();
+        Ok(cells.iter().map(|cell| occupied.contains(cell)).collect())
+    }
+
+    pub(crate) fn start_target_cursor(&self, cells: &[u32]) -> Result<TargetCursor, BrickmapError> {
         if cells
             .iter()
             .any(|cell| *cell as usize >= self.domain.capacity())
@@ -877,27 +934,70 @@ impl CellPlanner {
                 "cell index is outside the domain",
             ));
         }
-        // Plan the whole batch through one shared octree descent. Doing a
-        // separate path per cell re-prunes every ancestor; a batch of 64 edge
-        // bricks instead shares all the blocks they have in common, which is
-        // what keeps a streaming update inside a frame budget.
-        let targets: Vec<(u32, [u32; 3], usize)> = cells
+        // Morton order makes every octant a contiguous range of targets.
+        // Keep the ranges in a frontier so a deadline can pause the shared
+        // descent without repeating any ancestor work.
+        let mut targets: Vec<_> = cells
             .iter()
-            .enumerate()
-            .map(|(position, &cell)| {
+            .map(|&cell| {
                 let (x, y, z) = self.domain.coords(cell);
-                (cell, [x, y, z], position)
+                (morton_cell([x, y, z]), cell)
             })
             .collect();
-        let mut out = vec![false; cells.len()];
-        self.descend_targets(
-            self.root,
-            [0, 0, 0],
-            self.domain.cells(),
-            &targets,
-            &mut out,
-        )?;
-        Ok(out)
+        targets.sort_unstable();
+        let mut cursor = TargetCursor {
+            targets,
+            frontier: Vec::new(),
+            remaining: cells.len(),
+        };
+        cursor.push_children(self.root, [0; 3], self.domain.cells(), 0..cells.len());
+        Ok(cursor)
+    }
+
+    pub(crate) fn advance_target_cursor(
+        &mut self,
+        cursor: &mut TargetCursor,
+        checks: usize,
+    ) -> Result<Vec<(u32, bool)>, BrickmapError> {
+        self.planner.cache_leaf_intervals = self.planner.leaves.len() <= 4096;
+        let result = self.advance_target_cursor_inner(cursor, checks);
+        self.planner.cache_leaf_intervals = false;
+        result
+    }
+
+    fn advance_target_cursor_inner(
+        &mut self,
+        cursor: &mut TargetCursor,
+        checks: usize,
+    ) -> Result<Vec<(u32, bool)>, BrickmapError> {
+        let mut resolved = Vec::new();
+        for _ in 0..checks {
+            let Some((node, targets)) = cursor.frontier.pop() else {
+                break;
+            };
+            match self.classify_box_child::<false>(
+                node.parent,
+                node.min,
+                node.size,
+                node.min,
+                node.min,
+                &mut BoxOccupancyProfile::default(),
+            )? {
+                Some(root) if node.size > 1 => {
+                    cursor.push_children(root, node.min, node.size, targets)
+                }
+                result => {
+                    cursor.remaining -= targets.len();
+                    resolved.extend(
+                        cursor.targets[targets]
+                            .iter()
+                            .map(|&(_, cell)| (cell, result.is_some())),
+                    );
+                }
+            }
+        }
+        debug_assert_eq!(cursor.frontier.is_empty(), cursor.remaining == 0);
+        Ok(resolved)
     }
 
     /// Every occupied cell in the inclusive cell box `[min, max]`, found by
@@ -1094,6 +1194,12 @@ impl CellPlanner {
         let brick_size = self.domain.brick_size();
         let started = PROFILE.then(Instant::now);
         let block = self.planner.block_aabb(child, half);
+        let key = (index, brick_size.to_bits(), interval_box_key(&block));
+        if !PROFILE {
+            if let Some(&pruned) = self.cache.get(&key) {
+                return Ok(Some(pruned));
+            }
+        }
         let interval = self.planner.interval(index, &block)?;
         let survives = interval_touches_zero(&interval, h);
         if let Some(started) = started {
@@ -1121,7 +1227,6 @@ impl CellPlanner {
             return Ok(None);
         }
         let prune_started = PROFILE.then(Instant::now);
-        let key = world_block_key(index, half, &block, brick_size);
         let pruned = match self.cache.get(&key) {
             Some(&pruned) => pruned,
             None => {
@@ -1134,70 +1239,6 @@ impl CellPlanner {
             profile.prune_time += started.elapsed();
         }
         Ok(Some(pruned))
-    }
-
-    /// `Planner::descend` restricted to the blocks that contain a target cell.
-    /// A block that cannot touch zero marks none of its targets; a size-one
-    /// block is the cell itself and was checked by its parent.
-    fn descend_targets(
-        &mut self,
-        index: usize,
-        min: [u32; 3],
-        size: u32,
-        targets: &[(u32, [u32; 3], usize)],
-        out: &mut [bool],
-    ) -> Result<(), BrickmapError> {
-        if targets.is_empty() {
-            return Ok(());
-        }
-        if size == 1 {
-            for (_, _, position) in targets {
-                out[*position] = true;
-            }
-            return Ok(());
-        }
-
-        let margin = self.domain.h() * PRUNE_MARGIN_H;
-        let h = self.domain.h();
-        let half = size / 2;
-        for dz in 0..2 {
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    let child = [min[0] + dx * half, min[1] + dy * half, min[2] + dz * half];
-                    let subset: Vec<(u32, [u32; 3], usize)> = targets
-                        .iter()
-                        .filter(|(_, [x, y, z], _)| {
-                            *x >= child[0]
-                                && *x < child[0] + half
-                                && *y >= child[1]
-                                && *y < child[1] + half
-                                && *z >= child[2]
-                                && *z < child[2] + half
-                        })
-                        .copied()
-                        .collect();
-                    if subset.is_empty() {
-                        continue;
-                    }
-                    let block = self.planner.block_aabb(child, half);
-                    let interval = self.planner.interval(index, &block)?;
-                    if !interval_touches_zero(&interval, h) {
-                        continue;
-                    }
-                    let key = world_block_key(index, half, &block, self.domain.brick_size());
-                    let pruned = match self.cache.get(&key) {
-                        Some(&pruned) => pruned,
-                        None => {
-                            let pruned = self.planner.prune(index, &block.expand(margin))?;
-                            self.cache.insert(key, pruned);
-                            pruned
-                        }
-                    };
-                    self.descend_targets(pruned, child, half, &subset, out)?;
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1467,19 +1508,6 @@ fn block_key(level: u32, min: [u32; 3]) -> u64 {
 /// Clipmap origins are snapped to whole bricks, so a world block has the same
 /// key before and after a recenter even though its window-local coordinates
 /// change. `block.min / brick_size` is an exact integer for a snapped origin.
-fn world_block_key(node: usize, size: u32, block: &Aabb, brick_size: f64) -> WorldBlockKey {
-    (
-        node,
-        size,
-        brick_size.to_bits(),
-        [
-            (block.min.x / brick_size).round() as i64,
-            (block.min.y / brick_size).round() as i64,
-            (block.min.z / brick_size).round() as i64,
-        ],
-    )
-}
-
 /// Rewrite `scene` into a value-exact form over `domain`.
 ///
 /// The returned node evaluates to exactly the same distance as the input for
@@ -1551,6 +1579,56 @@ struct Memo {
     interval: Interval,
 }
 
+// Brush stamps revisit the same coarse boxes with a new CSG root. A leaf
+// keeps its ID on rebind, so its exact interval for a given box is reusable.
+// The bounded box cache lives with the arena and is dropped when it is rebuilt.
+type IntervalBoxKey = [u64; 6];
+fn interval_box_key(bounds: &Aabb) -> IntervalBoxKey {
+    [
+        bounds.min.x,
+        bounds.min.y,
+        bounds.min.z,
+        bounds.max.x,
+        bounds.max.y,
+        bounds.max.z,
+    ]
+    .map(f64::to_bits)
+}
+
+const EDIT_INTERVAL_BOXES: usize = 64;
+
+#[derive(Default)]
+struct LeafIntervals {
+    index: HashMap<IntervalBoxKey, usize>,
+    boxes: Vec<(IntervalBoxKey, Vec<Option<Interval>>)>,
+    next: usize,
+    active: Option<usize>,
+}
+
+impl LeafIntervals {
+    fn select(&mut self, bounds: &Aabb) {
+        let key = interval_box_key(bounds);
+        let slot = match self.index.get(&key) {
+            Some(&slot) => slot,
+            None => {
+                let slot = self.next;
+                if slot == self.boxes.len() {
+                    self.boxes.push((key, Vec::new()));
+                } else {
+                    let (old_key, values) = &mut self.boxes[slot];
+                    self.index.remove(old_key);
+                    *old_key = key;
+                    values.clear();
+                }
+                self.index.insert(key, slot);
+                self.next = (slot + 1) % EDIT_INTERVAL_BOXES;
+                slot
+            }
+        };
+        self.active = Some(slot);
+    }
+}
+
 /// The planner: an interned, transform-free CSG arena plus a per-brick pruner.
 struct Planner {
     nodes: Vec<CsgNode>,
@@ -1563,6 +1641,8 @@ struct Planner {
     memo: Vec<Memo>,
     generation: u32,
     domain: Option<Aabb>,
+    cache_leaf_intervals: bool,
+    leaf_intervals: LeafIntervals,
     regs: Vec<Interval>,
     /// When false, `tape_of` records the node index instead of compiling a tape.
     /// Used by [`plan_bricks_only`] to measure the descent on its own.
@@ -1588,6 +1668,8 @@ impl Planner {
             memo: Vec::new(),
             generation: 0,
             domain: None,
+            cache_leaf_intervals: false,
+            leaf_intervals: LeafIntervals::default(),
             regs: Vec::new(),
             compile_tapes: true,
             grid_domain,
@@ -1770,6 +1852,10 @@ impl Planner {
         if self.domain.as_ref() != Some(domain) {
             self.generation = self.generation.wrapping_add(1);
             self.domain = Some(*domain);
+            self.leaf_intervals.active = None;
+        }
+        if self.cache_leaf_intervals && self.leaf_intervals.active.is_none() {
+            self.leaf_intervals.select(domain);
         }
     }
 
@@ -1788,7 +1874,7 @@ impl Planner {
         }
         let key = self.nodes[index].key.clone();
         let interval = match key {
-            CsgKey::Leaf(_) => self.leaf_interval(index, domain)?,
+            CsgKey::Leaf(id) => self.cached_leaf_interval(id as usize, index, domain)?,
             CsgKey::Union(children) => {
                 let mut acc: Option<Interval> = None;
                 for child in children {
@@ -1856,6 +1942,33 @@ impl Planner {
         }
         let bounds = interval_bounds(domain);
         Ok(self.tapes[tape_index].eval_interval_into(bounds, &mut self.regs))
+    }
+
+    fn cached_leaf_interval(
+        &mut self,
+        leaf: usize,
+        index: usize,
+        domain: &Aabb,
+    ) -> Result<Interval, CompileError> {
+        if let Some(slot) = self
+            .leaf_intervals
+            .active
+            .filter(|_| self.cache_leaf_intervals)
+        {
+            let values = &self.leaf_intervals.boxes[slot].1;
+            if let Some(Some(interval)) = values.get(leaf) {
+                return Ok(*interval);
+            }
+            let interval = self.leaf_interval(index, domain)?;
+            let values = &mut self.leaf_intervals.boxes[slot].1;
+            if values.len() <= leaf {
+                values.resize(leaf + 1, None);
+            }
+            values[leaf] = Some(interval);
+            Ok(interval)
+        } else {
+            self.leaf_interval(index, domain)
+        }
     }
 
     // --- pruning -----------------------------------------------------------

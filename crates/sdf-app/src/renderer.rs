@@ -438,12 +438,11 @@ impl Renderer {
         }
     }
 
-    /// Radius the clipmap can still cover from its published focus.
-    pub fn clipmap_draw_distance(&self) -> Option<f64> {
-        match &self.kind {
-            Kind::Clipmap(renderer) => Some(renderer.draw_distance()),
-            _ => None,
-        }
+    /// Whether the camera has outrun a clipmap without fixed world coverage.
+    pub fn clipmap_needs_camera_rebuild(&self, eye: Vec3) -> bool {
+        matches!(&self.kind, Kind::Clipmap(renderer)
+            if !renderer.has_world_fallback()
+                && (eye - renderer.focus()).length() > renderer.draw_distance() * 0.75)
     }
 
     /// Focus the clipmap was built around, or `None` for other backends.
@@ -547,9 +546,13 @@ impl Renderer {
             }
             Kind::Clipmap(r) => {
                 let stats = r.stats();
+                let levels = if r.has_world_fallback() {
+                    format!("{} moving levels + fixed world map", stats.levels - 1)
+                } else {
+                    format!("{} levels", stats.levels)
+                };
                 format!(
-                    "{} levels · {} bricks · atlas {:.1}% · ring · plan {:.0} ms · bake {:.0} ms ·                      {:.0} MiB",
-                    stats.levels,
+                    "{levels} · {} bricks · atlas {:.1}% · plan {:.0} ms · bake {:.0} ms · {:.0} MiB",
                     stats.total_slots,
                     stats.occupancy() * 100.0,
                     stats.plan_ms,

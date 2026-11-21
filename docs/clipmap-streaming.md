@@ -130,10 +130,23 @@ publish regions independently. Use `0` for the original rings, `2` for
 L0–L1 backed by L2, or `3` for L0–L2 backed by L3. The streamer starts
 with the coarsest moved regional level, then gives finer levels a turn as
 batches publish. Unresolved cells can fall back through multiple levels.
-The configured count leaves at least one complete fallback level. Retaining
-more parent coverage uses more atlas slots, and levels outside this count
-still group origin updates when nesting requires it. The count takes
-precedence over the earlier L0 and L1 environment flags.
+Retaining more parent coverage uses more atlas slots, and coarser moving
+levels outside this count still group origin updates when nesting requires
+it. The count takes precedence over the earlier L0 and L1 environment flags.
+
+In Large World, `SDF_STREAM_REGION_LEVELS=9` makes all nine moving levels
+independent. This mode builds a separate fixed grid over the scene bounds.
+Its world-space brick lattice starts at L8's resolution and grows coarser
+only as needed to fit the bounds. It allocates atlas slots only for
+occupied bricks, with a 64³ pointer grid for lookup. Camera moves leave the
+fixed map in place. Rays use it where no moving level covers them or where
+every covering level is unresolved. A resolved empty cell still owns its
+region.
+
+In-bounds edits update affected fallback bricks in the same revision
+publication as the moving levels. If an edit expands the scene beyond the
+fixed grid's bounds, the viewer refits the map through its rebuild path.
+Scenes with unbounded bounds use a complete moving fallback instead.
 
 To reproduce a sprint followed by a turn without moving the eye, run
 
@@ -165,6 +178,14 @@ cargo run --offline --release -p sdf-app
 The CSV records which level published regions and how many, allocated atlas
 slots, brush pick and authoring times, and the stream planning, bake and
 publication times.
+
+Local edits can prepare occupancy and brick bake inputs on a CPU worker.
+The viewer keeps tracing the published revision while the worker classifies
+the dirty cells. Other edit planning can pause between occupancy checks
+and resume on a later redraw. After the bakes are queued, edits on stable
+origins publish changed 4³ pointer blocks and their occupancy summaries
+atomically across the affected levels. Moved maps and broad edits still
+upload full grids.
 
 ### Watch brick updates in the viewer
 

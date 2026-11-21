@@ -27,6 +27,11 @@
 //! reuse proof are unit-testable without an adapter.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::atlas::SlotAllocator;
@@ -36,6 +41,7 @@ use crate::bake::{
 };
 use crate::brickmap::{
     BRICK_GRID, BoxCursor, BoxOccupancyProfile, CellPlanner, EMPTY_SLOT, PRUNE_MARGIN_H,
+    TargetCursor,
 };
 use crate::clipmap::{Clipmap, ClipmapError, ClipmapLevel, ClipmapPlan};
 use crate::dirty_region::project_dirty_regions;
@@ -255,6 +261,7 @@ pub struct PlanTimings {
 
 pub enum PlanBudget {
     Cells(usize),
+    TimedCells { cells: usize, deadline: Instant },
     CameraWork { checks: usize, deadline: Instant },
 }
 
@@ -290,6 +297,8 @@ pub struct PublishStats {
     pub baked_slots: Vec<u32>,
     /// Regions from one level, if this publication updated part of a map.
     pub regions: Option<RegionPublication>,
+    /// Local pointer and occupancy patches published atomically with an edit.
+    pub edit_patches: Vec<RegionPublication>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -411,9 +420,11 @@ struct PendingLevel {
     /// interval test. These bypass the box planner's occupancy descent: their
     /// new field bounds decide whether they still hold a surface.
     direct_cells: Vec<u32>,
+    edit_scan: Option<TargetCursor>,
     /// Which next-window cells have already been scheduled. Present whenever
     /// edit boxes can overlap each other or the entering band.
     planned: Option<Vec<bool>>,
+    edit_patch_blocks: Option<Vec<bool>>,
     /// Regenerated resident cells, capped for the overlay.
     dirty_cells: Vec<[u32; 3]>,
     /// Resident cells invalidated on this level, including the capped portion.
@@ -425,6 +436,10 @@ impl PendingLevel {
         self.camera_scan.is_some() || !self.boxes.is_empty()
     }
 
+    fn has_edit_work(&self) -> bool {
+        self.edit_scan.is_some() || !self.direct_cells.is_empty() || !self.edit_boxes.is_empty()
+    }
+
     fn pending_cells(&self) -> usize {
         let unstarted: usize = self
             .boxes
@@ -434,6 +449,7 @@ impl PendingLevel {
             .sum();
         unstarted
             + self.direct_cells.len()
+            + self.edit_scan.as_ref().map_or(0, TargetCursor::remaining)
             + self
                 .camera_scan
                 .as_ref()
@@ -462,6 +478,33 @@ struct PendingUpdate {
     scope: RevisionScope,
     camera: Option<CameraWork>,
     regions: Option<RegionBatch>,
+    edit_worker: Option<EditWorker>,
+    prepared_edit: VecDeque<PreparedBrick>,
+}
+
+struct PreparedBrick {
+    level: usize,
+    cell: u32,
+    active: Vec<u32>,
+    bounds: (f64, f64),
+}
+
+struct PreparedEdit {
+    bricks: VecDeque<PreparedBrick>,
+    planner: CellPlanner,
+    base_active: HashMap<BaseActiveKey, BaseActiveEntry>,
+    stats: StreamStats,
+}
+
+struct EditWorker {
+    handle: Option<JoinHandle<Result<Option<PreparedEdit>, ClipmapError>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for EditWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
 }
 
 struct RegionBatch {
@@ -604,6 +647,7 @@ pub struct ClipmapStream {
     /// recenter. Reset when the scene revision changes, because the CSG arena
     /// belongs to the scene that created it.
     planners: Vec<Option<RevisionPlanner>>,
+    edit_planner: Option<CellPlanner>,
     allocator: SlotAllocator,
     /// The revision the published stack bakes against.
     revision: Option<RevisionRef>,
@@ -711,6 +755,7 @@ impl ClipmapStream {
         Ok(Self {
             published: plan.clipmap.clone(),
             planners: (0..levels.len()).map(|_| None).collect(),
+            edit_planner: None,
             levels,
             pending: None,
             parked_camera: None,
@@ -817,7 +862,12 @@ impl ClipmapStream {
     /// Edge cells still waiting for planning, summed over the pending boxes.
     pub fn pending_bricks(&self) -> usize {
         self.pending.as_ref().map_or(0, |update| {
-            update.levels.iter().map(PendingLevel::pending_cells).sum()
+            update
+                .levels
+                .iter()
+                .map(PendingLevel::pending_cells)
+                .sum::<usize>()
+                + update.prepared_edit.len()
         })
     }
 
@@ -986,11 +1036,13 @@ impl ClipmapStream {
                         .iter()
                         .any(|&region| update.region_ready(batch.level, region));
             }
-            update.levels.iter().all(|level| {
-                !level.has_camera_work()
-                    && level.edit_boxes.is_empty()
-                    && level.direct_cells.is_empty()
-            }) && update.outstanding.is_empty()
+            update.edit_worker.is_none()
+                && update.prepared_edit.is_empty()
+                && update
+                    .levels
+                    .iter()
+                    .all(|level| !level.has_camera_work() && !level.has_edit_work())
+                && update.outstanding.is_empty()
         })
     }
 
@@ -1199,7 +1251,7 @@ impl ClipmapStream {
             }
             // A parent can stay put as long as it contains its child.
             // Recentering unrelated outer rings would delay fine coverage.
-            let mixed = (1..near.levels().len())
+            let mixed = (1..near.config().levels as usize)
                 .find_map(|split| near.with_outer_levels(&self.published, split));
             return Some((mixed.unwrap_or(near), false));
         }
@@ -1768,6 +1820,17 @@ impl ClipmapStream {
         next: Clipmap,
         mutation: Option<Mutation>,
     ) -> Result<(PendingUpdate, RecenterStats), ClipmapError> {
+        if next.world_fallback().is_some()
+            && mutation.as_ref().is_some_and(|mutation| {
+                mutation.scope != RevisionScope::Unchanged
+                    && !next.world_fallback_covers(mutation.revision.scene.aabb())
+            })
+        {
+            return Err(ClipmapError::EditRejected {
+                reason: "scene bounds grew beyond the fixed world fallback; rebuild the clipmap"
+                    .into(),
+            });
+        }
         let grid = self
             .published
             .level(0)
@@ -1816,7 +1879,9 @@ impl ClipmapStream {
                     camera_scan: None,
                     edit_boxes: Vec::new(),
                     direct_cells: Vec::new(),
+                    edit_scan: None,
                     planned: None,
+                    edit_patch_blocks: None,
                     dirty_cells: Vec::new(),
                     dirty_cells_total: 0,
                 });
@@ -1889,7 +1954,9 @@ impl ClipmapStream {
                 camera_scan: None,
                 edit_boxes: Vec::new(),
                 direct_cells: Vec::new(),
+                edit_scan: None,
                 planned: None,
+                edit_patch_blocks: None,
                 dirty_cells: Vec::new(),
                 dirty_cells_total: 0,
             });
@@ -1906,6 +1973,8 @@ impl ClipmapStream {
             scope: RevisionScope::Unchanged,
             camera: None,
             regions: None,
+            edit_worker: None,
+            prepared_edit: VecDeque::new(),
         };
 
         if let Some(mutation) = mutation {
@@ -1913,30 +1982,6 @@ impl ClipmapStream {
             update.edited = mutation.scope != RevisionScope::Unchanged;
             update.scope = mutation.scope;
             if update.edited {
-                // While the camera is parked, avoid re-lowering all the
-                // planners its edge work warmed. plan_pending binds the
-                // planners that the current batch actually uses.
-                if self.parked_camera.is_none() {
-                    for planner in &mut self.planners {
-                        let Some(live) = planner else {
-                            continue;
-                        };
-                        match live.planner.rebind_scene(&mutation.revision.scene) {
-                            Ok(rebind) => {
-                                live.revision = Some(mutation.revision.clone());
-                                stats.planner_tape_compiles += rebind.tape_compiles;
-                                if rebind.rebuilt {
-                                    stats.planner_rebuilds += 1;
-                                    self.stats.planner_builds += 1;
-                                } else {
-                                    stats.planner_rebinds += 1;
-                                    self.stats.planner_rebinds += 1;
-                                }
-                            }
-                            Err(_) => *planner = None,
-                        }
-                    }
-                }
                 let proof_edits = proof_edits_for(
                     self.revision.as_ref().map(|revision| revision.as_ref()),
                     &mutation.revision,
@@ -2124,6 +2169,8 @@ impl ClipmapStream {
             // region can be resolved against this same authored revision.
             direct_cells.retain(|&cell| cells[cell as usize] != UNRESOLVED_SLOT);
             let mut marked = vec![false; cells_per_level];
+            let mut patch_blocks = (!had_pending_grid && scope != RevisionScope::Conservative)
+                .then(|| vec![false; blocks.pow(3)]);
             let mut dirty_here = 0u64;
             for box_ in &boxes {
                 for z in box_.min[2]..=box_.max[2] {
@@ -2134,6 +2181,9 @@ impl ClipmapStream {
                                 continue;
                             }
                             marked[cell] = true;
+                            if let Some(blocks_to_patch) = &mut patch_blocks {
+                                blocks_to_patch[proof_block_index(cell, grid, blocks)] = true;
+                            }
                             dirty_here += 1;
                             let slot = cells[cell];
                             if slot < UNRESOLVED_SLOT {
@@ -2153,6 +2203,9 @@ impl ClipmapStream {
                     continue;
                 }
                 marked[cell as usize] = true;
+                if let Some(blocks_to_patch) = &mut patch_blocks {
+                    blocks_to_patch[proof_block_index(cell as usize, grid, blocks)] = true;
+                }
                 dirty_here += 1;
                 let slot = cells[cell as usize];
                 if slot != EMPTY_SLOT {
@@ -2184,6 +2237,7 @@ impl ClipmapStream {
                 );
             }
             levels[index].planned = Some(vec![false; cells_per_level]);
+            levels[index].edit_patch_blocks = patch_blocks;
             levels[index].edit_boxes.extend(boxes);
             levels[index].direct_cells.extend(direct_cells);
         }
@@ -2221,6 +2275,130 @@ impl ClipmapStream {
         self.plan_pending_with_budget(scene, list, index, view, PlanBudget::Cells(budget), timings)
     }
 
+    /// Prepare local edits away from the redraw thread. Only the caller owns
+    /// the atlas, queue, and published maps.
+    fn plan_local_edit(
+        &mut self,
+        timed: bool,
+        budget: usize,
+    ) -> Result<Option<Vec<StreamJob>>, ClipmapError> {
+        let Some(update) = self.pending.as_mut() else {
+            return Ok(None);
+        };
+        if let Some(worker) = &update.edit_worker {
+            if !worker
+                .handle
+                .as_ref()
+                .expect("running worker")
+                .is_finished()
+            {
+                return Ok(Some(Vec::new()));
+            }
+            let mut worker = update.edit_worker.take().expect("finished worker");
+            let result = worker
+                .handle
+                .take()
+                .unwrap()
+                .join()
+                .map_err(|_| ClipmapError::EditRejected {
+                    reason: "edit planning worker stopped".into(),
+                })??
+                .expect("an active edit was not cancelled");
+            update.prepared_edit = result.bricks;
+            for level in &mut update.levels {
+                level.direct_cells.clear();
+            }
+            self.edit_planner = Some(result.planner);
+            self.base_active = result.base_active;
+            self.stats.empty += result.stats.empty;
+            self.stats.planner_builds += result.stats.planner_builds;
+            self.stats.planner_reuses += result.stats.planner_reuses;
+            self.stats.planner_rebinds += result.stats.planner_rebinds;
+            self.stats.planner_tape_compiles += result.stats.planner_tape_compiles;
+            self.stats.base_active_hits += result.stats.base_active_hits;
+            self.stats.base_active_misses += result.stats.base_active_misses;
+            self.stats.base_active_evictions += result.stats.base_active_evictions;
+        } else if timed
+            && update.edited
+            && update
+                .levels
+                .iter()
+                .any(|level| !level.direct_cells.is_empty())
+            && update.levels.iter().all(|level| {
+                !level.has_camera_work() && level.edit_boxes.is_empty() && level.edit_scan.is_none()
+            })
+        {
+            let revision = update.revision.clone().expect("edit has a revision");
+            let base_len = revision.base_len.min(revision.list.len());
+            if self.base_active_len != Some(base_len) {
+                self.base_active.clear();
+                self.base_active_len = Some(base_len);
+            }
+            let mut targets = Vec::new();
+            for (index, level) in update.levels.iter().enumerate() {
+                if !level.direct_cells.is_empty() {
+                    let domain = update
+                        .clipmap
+                        .level(index as u32)
+                        .expect("edit level")
+                        .domain()?;
+                    targets.push((index, domain, level.direct_cells.clone()));
+                }
+            }
+            let planner = self.edit_planner.take();
+            let base_active = std::mem::take(&mut self.base_active);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let worker_cancelled = cancelled.clone();
+            let handle = std::thread::Builder::new()
+                .name("sdf-edit-plan".into())
+                .spawn(move || {
+                    prepare_local_edit(planner, base_active, revision, targets, &worker_cancelled)
+                })
+                .map_err(|error| ClipmapError::EditRejected {
+                    reason: error.to_string(),
+                })?;
+            update.edit_worker = Some(EditWorker {
+                handle: Some(handle),
+                cancelled,
+            });
+            return Ok(Some(Vec::new()));
+        } else if update.prepared_edit.is_empty() {
+            return Ok(None);
+        }
+
+        let count = budget
+            .min(self.edit_plan_chunk)
+            .min(update.prepared_edit.len());
+        let slots =
+            self.allocator
+                .allocate_many(count)
+                .map_err(|_| ClipmapError::AtlasCapacity {
+                    needed: self.allocator.in_use() + count,
+                    capacity: self.allocator.capacity(),
+                })?;
+        let mut jobs = Vec::with_capacity(count);
+        for (brick, slot) in update.prepared_edit.drain(..count).zip(slots) {
+            let cells = update.levels[brick.level]
+                .cells
+                .as_mut()
+                .expect("edit grid");
+            cells[brick.cell as usize] = slot;
+            self.slot_bounds[slot as usize] = Some(brick.bounds);
+            update.allocations.push(slot);
+            update.outstanding.insert(slot);
+            jobs.push(StreamJob {
+                level: brick.level as u32,
+                cell: brick.cell,
+                slot,
+                active: brick.active,
+                revision: update.revision_number,
+            });
+        }
+        self.stats.baked += count as u64;
+        self.stats.rebaked += count as u64;
+        Ok(Some(jobs))
+    }
+
     #[allow(clippy::needless_range_loop)]
     pub fn plan_pending_with_budget(
         &mut self,
@@ -2231,14 +2409,19 @@ impl ClipmapStream {
         budget: PlanBudget,
         mut timings: Option<&mut PlanTimings>,
     ) -> Result<Vec<StreamJob>, ClipmapError> {
-        let (budget, deadline) = match budget {
-            PlanBudget::Cells(cells) => (cells, None),
+        let (budget, deadline, camera_checks) = match budget {
+            PlanBudget::Cells(cells) => (cells, None, false),
+            PlanBudget::TimedCells { cells, deadline } => (cells, Some(deadline), false),
             PlanBudget::CameraWork { checks, deadline } => {
-                (checks, self.can_budget_camera_work().then_some(deadline))
+                let camera_checks = self.can_budget_camera_work();
+                (checks, camera_checks.then_some(deadline), camera_checks)
             }
         };
-        if budget == 0 {
+        if budget == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
             return Ok(Vec::new());
+        }
+        if let Some(jobs) = self.plan_local_edit(deadline.is_some() && !camera_checks, budget)? {
+            return Ok(jobs);
         }
         let frustum = Frustum::new(view);
         let Self {
@@ -2284,8 +2467,7 @@ impl ClipmapStream {
                 break;
             }
             if !update.levels[level_index].has_camera_work()
-                && update.levels[level_index].edit_boxes.is_empty()
-                && update.levels[level_index].direct_cells.is_empty()
+                && !update.levels[level_index].has_edit_work()
             {
                 continue;
             }
@@ -2341,25 +2523,36 @@ impl ClipmapStream {
             // `field_bounds` is conservative. Splitting resident cells out of
             // this batch was measured on 2026-11-19 and disagreed with a fresh
             // plan, so keep every proven cell in the occupancy batch.
-            // Proven edit cells are tested in one batched planner descent.
-            // `occupied` shares ancestor work across the batch, so a moving
-            // capsule costs one descent over its dirty set instead of one
-            // descent per 4³ block or per brick.
-            let take = remaining
-                .min(edit_remaining)
-                .min(update.levels[level_index].direct_cells.len());
-            if take > 0 {
-                let batch: Vec<u32> = update.levels[level_index]
-                    .direct_cells
-                    .drain(..take)
-                    .collect();
-                remaining -= take;
-                edit_remaining -= take;
-                let occupied = measure_plan_work(
+            while remaining > 0
+                && edit_remaining > 0
+                && deadline.is_none_or(|end| Instant::now() < end)
+            {
+                let pending = &mut update.levels[level_index];
+                let take = remaining
+                    .min(edit_remaining)
+                    .min(pending.direct_cells.len());
+                if pending.edit_scan.is_none() && take == 0 {
+                    break;
+                }
+                let resolved = measure_plan_work(
                     timings.as_deref_mut().map(|time| &mut time.occupancy),
-                    || planner.occupied(&batch),
+                    || {
+                        if pending.edit_scan.is_none() {
+                            let cells: Vec<_> = pending.direct_cells.drain(..take).collect();
+                            pending.edit_scan = Some(planner.start_target_cursor(&cells)?);
+                        }
+                        let cursor = pending.edit_scan.as_mut().expect("edit cursor started");
+                        let checks = if deadline.is_some() { 1 } else { usize::MAX };
+                        let resolved = planner.advance_target_cursor(cursor, checks)?;
+                        if cursor.remaining() == 0 {
+                            pending.edit_scan = None;
+                        }
+                        Ok::<_, crate::brickmap::BrickmapError>(resolved)
+                    },
                 )?;
-                for (cell, is_occupied) in batch.into_iter().zip(occupied) {
+                remaining = remaining.saturating_sub(resolved.len());
+                edit_remaining = edit_remaining.saturating_sub(resolved.len());
+                for (cell, is_occupied) in resolved {
                     if update.levels[level_index]
                         .planned
                         .as_ref()
@@ -2429,7 +2622,7 @@ impl ClipmapStream {
                 .sort_unstable_by(by_priority);
 
             while remaining > 0 && deadline.is_none_or(|end| Instant::now() < end) {
-                let (volume, occupied, completed_region) = if deadline.is_some()
+                let (volume, occupied, completed_region) = if camera_checks
                     || update.levels[level_index].camera_scan.is_some()
                 {
                     let level = &mut update.levels[level_index];
@@ -2473,11 +2666,14 @@ impl ClipmapStream {
                         };
                         queued
                     };
-                    let limit = if from_edit {
+                    let mut limit = if from_edit {
                         remaining.min(edit_remaining)
                     } else {
                         remaining
                     };
+                    if deadline.is_some() {
+                        limit = limit.min(8);
+                    }
                     let Some((piece, rest)) = take_prefix(queued, limit) else {
                         break;
                     };
@@ -2632,11 +2828,13 @@ impl ClipmapStream {
             }
             return Ok(self.publish_regions());
         }
-        if update.levels.iter().any(|level| {
-            level.has_camera_work()
-                || !level.edit_boxes.is_empty()
-                || !level.direct_cells.is_empty()
-        }) {
+        if update.edit_worker.is_some()
+            || !update.prepared_edit.is_empty()
+            || update
+                .levels
+                .iter()
+                .any(|level| level.has_camera_work() || level.has_edit_work())
+        {
             return Err(ClipmapError::InvalidConfig(
                 "publishing a transaction with edge cells unplanned",
             ));
@@ -2682,6 +2880,8 @@ impl ClipmapStream {
             scope: _,
             camera: _,
             regions: _,
+            edit_worker: _,
+            prepared_edit: _,
         } = update;
         let grid = next_clipmap
             .level(0)
@@ -2713,6 +2913,41 @@ impl ClipmapStream {
                 }
             }
             if let Some(next_cells) = pending.cells {
+                if let Some(patch_blocks) = pending.edit_patch_blocks.as_deref() {
+                    // A broad edit is cheaper as one upload than hundreds of
+                    // texture writes. This path never includes a moved map.
+                    if patch_blocks.iter().filter(|&&dirty| dirty).count() <= blocks.pow(3) / 8 {
+                        debug_assert!(!moved);
+                        let patches = apply_edit_patch_blocks(
+                            state,
+                            &next_cells,
+                            &self.slot_bounds,
+                            grid,
+                            blocks,
+                            patch_blocks,
+                        );
+                        state.published_cells = next_cells;
+                        if !patches.is_empty() {
+                            let words = patches
+                                .iter()
+                                .map(|patch| {
+                                    patch.volume() + patch.volume() / PROOF_BLOCK_BRICKS.pow(3)
+                                })
+                                .sum::<usize>();
+                            upload_bytes += (words * size_of::<u32>()) as u64;
+                            dirty.push(index as u32);
+                            stats.edit_patches.push(RegionPublication {
+                                level: index as u32,
+                                bounds: patches
+                                    .into_iter()
+                                    .map(|patch| (patch.min, patch.max))
+                                    .collect(),
+                            });
+                        }
+                        leaving.extend(pending.leaving);
+                        continue;
+                    }
+                }
                 let count = next_cells
                     .iter()
                     .filter(|slot| **slot < UNRESOLVED_SLOT)
@@ -3136,6 +3371,73 @@ fn base_active_for(
     active
 }
 
+fn prepare_local_edit(
+    planner: Option<CellPlanner>,
+    mut base_active: HashMap<BaseActiveKey, BaseActiveEntry>,
+    revision: RevisionRef,
+    targets: Vec<(usize, crate::brickmap::BrickmapDomain, Vec<u32>)>,
+    cancelled: &AtomicBool,
+) -> Result<Option<PreparedEdit>, ClipmapError> {
+    let mut stats = StreamStats::default();
+    let mut planner = match planner {
+        Some(mut planner) => {
+            let rebind = planner.rebind_scene(&revision.scene)?;
+            stats.planner_builds += u64::from(rebind.rebuilt);
+            stats.planner_rebinds += u64::from(!rebind.rebuilt);
+            stats.planner_tape_compiles += rebind.tape_compiles;
+            planner
+        }
+        None => {
+            stats.planner_builds += 1;
+            CellPlanner::new(&revision.scene, targets[0].1)?
+        }
+    };
+    let mut bricks = VecDeque::new();
+    let base_len = revision.base_len.min(revision.list.len());
+    for (level, domain, cells) in targets {
+        planner.reseat(domain)?;
+        stats.planner_reuses += 1;
+        let mut cursor = planner.start_target_cursor(&cells)?;
+        while cursor.remaining() > 0 {
+            if cancelled.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            for (cell, occupied) in planner.advance_target_cursor(&mut cursor, 8)? {
+                if !occupied {
+                    stats.empty += 1;
+                    continue;
+                }
+                let active = base_active_for(
+                    &mut base_active,
+                    &revision.list,
+                    &domain,
+                    cell,
+                    base_len,
+                    &mut stats,
+                );
+                let bounds = field_bounds(
+                    &revision.list,
+                    &active,
+                    &domain.brick_aabb(cell),
+                    revision.lipschitz,
+                );
+                bricks.push_back(PreparedBrick {
+                    level,
+                    cell,
+                    active,
+                    bounds,
+                });
+            }
+        }
+    }
+    Ok(Some(PreparedEdit {
+        bricks,
+        planner,
+        base_active,
+        stats,
+    }))
+}
+
 fn compute_block_bounds(
     cells: &[u32],
     slot_bounds: &[Option<(f64, f64)>],
@@ -3180,6 +3482,63 @@ fn extend_block_bounds(
         Some((prev_lo, prev_hi)) => (prev_lo.min(lo), prev_hi.max(hi)),
         None => (lo, hi),
     });
+}
+
+fn proof_block_index(cell: usize, grid: usize, blocks: usize) -> usize {
+    grid_index(
+        cell % grid / PROOF_BLOCK_BRICKS,
+        cell / grid % grid / PROOF_BLOCK_BRICKS,
+        cell / (grid * grid) / PROOF_BLOCK_BRICKS,
+        blocks,
+    )
+}
+
+fn apply_edit_patch_blocks(
+    state: &mut LevelState,
+    next: &[u32],
+    slot_bounds: &[Option<(f64, f64)>],
+    grid: usize,
+    blocks: usize,
+    patch_blocks: &[bool],
+) -> Vec<CellBox> {
+    let side = PROOF_BLOCK_BRICKS as u32;
+    let mut patches: Vec<CellBox> = Vec::new();
+    for (block, _) in patch_blocks.iter().enumerate().filter(|&(_, dirty)| *dirty) {
+        let min = [
+            (block % blocks) as u32 * side,
+            (block / blocks % blocks) as u32 * side,
+            (block / (blocks * blocks)) as u32 * side,
+        ];
+        let region = CellBox {
+            min,
+            max: min.map(|coord| coord + side - 1),
+        };
+        let mut changed = false;
+        let mut bounds = None;
+        for row in region_rows(region, grid) {
+            for (&old, &new) in state.published_cells[row.clone()].iter().zip(&next[row]) {
+                if new < UNRESOLVED_SLOT {
+                    extend_block_bounds(&mut bounds, slot_bounds, new);
+                }
+                if old != new {
+                    changed = true;
+                    state.published_count -= usize::from(old < UNRESOLVED_SLOT);
+                    state.published_count += usize::from(new < UNRESOLVED_SLOT);
+                }
+            }
+        }
+        if changed {
+            state.block_bounds[block] = bounds;
+            if let Some(previous) = patches.last_mut() {
+                if previous.min[1..] == region.min[1..] && previous.max[0] + 1 == region.min[0] {
+                    previous.max[0] = region.max[0];
+                    continue;
+                }
+            }
+            patches.push(region);
+        }
+    }
+    patches
 }
 
 fn region_rows(region: CellBox, grid: usize) -> impl Iterator<Item = std::ops::Range<usize>> {

@@ -210,6 +210,99 @@ fn assert_regional_fallback(independent: u32, shift: f64, sample_x: f64, radius:
 }
 
 #[test]
+fn gpu_fixed_world_fallback_tracks_edits_and_yields_to_resolved_regions() {
+    let ctx = context();
+    let scene = Node::intersection([Node::sphere(44.0), Node::plane(Vec3::Y, 0.0)]);
+    let cfg = ClipmapConfig {
+        coverage: Coverage::RingRegions(2),
+        ..config()
+    };
+    let plan = ClipmapPlan::plan(
+        &scene,
+        Clipmap::around(cfg, Vec3::X * -48.0).unwrap(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    let fallback = *plan.clipmap.world_fallback().unwrap();
+    let mut renderer =
+        ClipmapRenderer::new_streaming(ctx.device(), ctx.queue(), &scene, plan, render_config(1.0))
+            .unwrap();
+    let focus = Vec3::X * 32.0;
+    let camera = Camera {
+        eye: Vec3::new(32.0, 15.0, 2.0),
+        target: focus,
+        up: Vec3::Y,
+        fov_y: 0.35,
+    };
+    let sample = |renderer: &ClipmapRenderer| {
+        renderer
+            .render(&camera, &settings(), DebugView::Level)
+            .unwrap();
+        let color = renderer.read_frame().unwrap().image.pixel(80, 60);
+        (color, renderer.read_depth_at(80, 60).unwrap().unwrap())
+    };
+    let (outside_color, original_depth) = sample(&renderer);
+    assert!(
+        outside_color[1] > outside_color[0],
+        "fixed map draws outside the moving stack"
+    );
+    let first = renderer
+        .stream_step(&scene, focus, -Vec3::Y, 0.8, 8192)
+        .unwrap();
+    assert_eq!(first.published.unwrap().dirty_levels, vec![0, 1]);
+    assert_eq!(sample(&renderer), (outside_color, original_depth));
+
+    let list = sdf_core::EditList::from_node(&scene).unwrap();
+    let mut edits = sdf_core::revision::EditSession::from_edit_list(list);
+    edits.add(
+        sdf_core::EditOp::Union,
+        Node::translate(focus + Vec3::Y * 3.0, Node::sphere(4.0)),
+    );
+    let revision = edits.freeze();
+    assert!(renderer.queue_revision(revision.clone()));
+    let publication = (0..100)
+        .find_map(|_| {
+            let step = renderer
+                .stream_step(&scene, focus, -Vec3::Y, 0.8, 8192)
+                .unwrap();
+            assert!(step.failed.is_none(), "{:?}", step.failed);
+            if step.published.is_none() && step.baked == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            step.published
+        })
+        .expect("edit publication");
+    assert!(publication.edited);
+    assert!(publication.dirty_levels.contains(&2));
+    assert_eq!(
+        renderer.stream().unwrap().clipmap().world_fallback(),
+        Some(&fallback)
+    );
+    let (edited_color, edited_depth) = sample(&renderer);
+    assert!(
+        edited_color[1] > edited_color[0],
+        "edit appears on the fixed fallback"
+    );
+    assert!(edited_depth < original_depth - 3.0);
+
+    for _ in 0..160 {
+        let step = renderer
+            .stream_step(&scene, focus, -Vec3::Y, 0.8, 8192)
+            .unwrap();
+        if step.published.is_none() {
+            continue;
+        }
+        let (color, depth) = sample(&renderer);
+        if color[0] == color[1] && color[1] == color[2] {
+            assert!((depth - edited_depth).abs() < 0.5);
+            renderer.validate_stream().unwrap();
+            return;
+        }
+    }
+    panic!("moving fine levels did not replace the edited fixed fallback");
+}
+
+#[test]
 fn gpu_streaming_recenter_matches_a_fresh_stack_and_reuses_slots() {
     let ctx = context();
     let scene = scene();

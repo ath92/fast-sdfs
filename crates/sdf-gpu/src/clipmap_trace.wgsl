@@ -446,6 +446,12 @@ fn trace_level(
                 sample_cell = vec3<i32>(floor(
                     (centre - sample_desc.origin_extent.xyz) / sample_desc.cell.x
                 ));
+                // The last map can be fixed to the scene instead of following
+                // the camera, so it need not contain the moving coarsest cube.
+                if (any(sample_cell < vec3<i32>(0)) ||
+                    any(sample_cell >= vec3<i32>(i32(sample_desc.info.z)))) {
+                    continue;
+                }
                 let parent_z = i32(sample_desc.info.x) + sample_cell.z;
                 slot = textureLoad(brick_maps, vec3<i32>(sample_cell.xy, parent_z), 0).r;
                 if (slot != UNRESOLVED) { break; }
