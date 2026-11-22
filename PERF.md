@@ -791,6 +791,12 @@ The animation summary now reports admission→publication directly:
 the baseline any incremental-planner change must beat. Summary:
 [`ac_streaming_2026-11-22/txlat.json`](harness/perf/experiments/ac_streaming_2026-11-22/txlat.json).
 
+Worker parallelism does not move it: 1/2/4/8 edit workers all measured
+admission→publication p50 **42.4–42.9 ms** and p95 **45.8–46.2 ms**, with
+99–103 cutter advances. The transaction rate is set by the publish pipeline and
+frame cadence, not by worker throughput. Summaries:
+[`ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
+
 ### Separate fine-detail frame budget — reverted
 
 Capping fine-patch bakes per stream step at 256/512/1024/4096 jobs left frame
