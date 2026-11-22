@@ -1037,7 +1037,7 @@ impl State {
             stream_max_edge,
             stream_combine_limit,
             interleave_camera_edits: std::env::var("SDF_STREAM_INTERLEAVE").as_deref() == Ok("1"),
-            split_recenter: std::env::var("SDF_STREAM_SPLIT_RECENTER").as_deref() == Ok("1"),
+            split_recenter: std::env::var("SDF_STREAM_SPLIT_RECENTER").as_deref() != Ok("0"),
             latest_camera: std::env::var("SDF_STREAM_LATEST_CAMERA").as_deref() != Ok("0"),
             last_stream_skipped: 0,
             autopilot,

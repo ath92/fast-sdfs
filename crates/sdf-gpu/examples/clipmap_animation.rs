@@ -24,7 +24,8 @@
 //! - `SDF_ANIM_SPEED` — realtime playback speed multiplier (default 1.0)
 //! - `SDF_ANIM_FOCUS_BIAS` — gaze bias as a fraction of the L0 extent
 //!   (default 0, centred on the eye)
-//! - `SDF_ANIM_SPLIT_RECENTER=1` — publish the near camera levels first
+//! - `SDF_ANIM_SPLIT_RECENTER` — publish near camera levels first (default 1;
+//!   set `0` for a whole-stack recenter)
 //! - `SDF_ANIM_LATEST_CAMERA=1` — redirect stale camera work and adapt catch-up steps
 //! - `SDF_ANIM_PLAN_TIMINGS=1` — time occupancy, active-edit selection and field bounds
 //! - `SDF_ANIM_OCCUPANCY_PROFILE=1` — time block rejection and pruning inside box occupancy
@@ -635,7 +636,7 @@ fn main() -> Result<(), String> {
         profile_box_occupancy || std::env::var("SDF_ANIM_PLAN_TIMINGS").as_deref() == Ok("1");
     let focus_step = env_f64("SDF_ANIM_FOCUS_STEP", 0.5).max(0.01);
     let combine_limit = env_usize("SDF_ANIM_COMBINE", 65_536).max(1);
-    let split_recenter = std::env::var("SDF_ANIM_SPLIT_RECENTER").as_deref() == Ok("1");
+    let split_recenter = std::env::var("SDF_ANIM_SPLIT_RECENTER").as_deref() != Ok("0");
     let latest_camera = std::env::var("SDF_ANIM_LATEST_CAMERA").as_deref() == Ok("1");
     let interleave_camera_edits = std::env::var("SDF_ANIM_INTERLEAVE").as_deref() == Ok("1");
     let max_edge = env_usize("SDF_ANIM_MAX_EDGE", 32_768).max(1);
@@ -1434,6 +1435,8 @@ fn main() -> Result<(), String> {
             }
             if step.started.is_none()
                 && step.pending == 0
+                && step.detail_remaining == 0
+                && !step.pending_work
                 && step.queued_revisions == 0
                 && step.published.as_ref().is_none()
             {

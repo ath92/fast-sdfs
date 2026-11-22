@@ -420,6 +420,9 @@ pub struct StreamStep {
     pub revision: u64,
     /// Revisions waiting behind the in-flight transaction.
     pub queued_revisions: usize,
+    /// A transaction is still staged, even if it currently has no visible
+    /// bricks or fine-patch jobs left to report.
+    pub pending_work: bool,
     /// An edit revision was refused; the published stack is still rendering.
     pub failed: Option<String>,
     /// Bricks baked by this step, split by level for cost attribution.
@@ -2492,6 +2495,7 @@ impl ClipmapRenderer {
             detail_remaining,
             revision: stream.revision_number(),
             queued_revisions: stream.queued_revisions(),
+            pending_work: stream.has_pending_work(),
             failed,
             bake_levels,
             edit_worker,

@@ -540,6 +540,29 @@ Both completed without stream or surface failures. The viewer timestamps
 application submissions. Actual refresh cadence and pixel-visible fine
 coverage remain unmeasured.
 
+### 15. Near-first camera publications (default, 2026-11-22)
+
+The near-first recenter publishes L0/L1 and the affected L2 seam before moving
+the outer origins; the outer levels catch up on a later camera turn. It had
+been opt-in. Three interleaved runs per mode on `capsule_walk_control` (720p,
+300 realtime frames, 4 ms camera lane, latest-camera scheduler, 4096-brick
+budget) made it the default:
+
+| Mode | Publications | Rate | Frame p50 / p95 / p99 | Update CPU p95 |
+|---|---:|---:|---:|---:|
+| whole-stack | 76 (74–77) | 14.0/s (13.6–14.2) | 10.82 / 14.99 / 17.65 ms | 9.79 ms |
+| near-first | **88 (87–90)** | **16.2/s (16.0–16.5)** | **10.68 / 13.99 / 16.28 ms** | **8.71 ms** |
+
+The split raises camera-publication throughput by ~16% and lowers the frame
+and update tails; peak pending rises slightly (28.6–29.2k to 30.2k). It can
+upload the L2 pointer grid twice, so `SDF_STREAM_SPLIT_RECENTER=0` and
+`SDF_ANIM_SPLIT_RECENTER=0` remain for A/B. Raw summaries and traces:
+[`harness/perf/experiments/near_first_split_2026-11-22`](harness/perf/experiments/near_first_split_2026-11-22).
+
+`StreamStep.pending_work` was added while validating this change so the
+animation benchmark's teardown waits for staged work even when no bricks or
+detail jobs are currently countable.
+
 ### Clipmap edit bake: coincident fixed-fallback copies (nine levels)
 
 Instrumented with GPU timestamps and an edit event log; see

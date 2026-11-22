@@ -94,20 +94,31 @@ recentering. The animation benchmark uses the previous scheduler by default.
 Set `SDF_ANIM_LATEST_CAMERA=1` to enable the new mode and compare focus lag,
 frame pacing, retargets, and staged bricks retained in its JSON summary.
 
-### Experimental near-first recenter
+### Near-first recenter (default)
 
-Set `SDF_STREAM_SPLIT_RECENTER=1` in the viewer to try smaller camera
-publications. When the camera needs both near and outer levels to move, the
-first publication can move levels 0 and 1 together and update any affected
-level 2 shell cells in the same transaction. The outer origins catch up on the
-next eligible camera turn. The scheduler uses a whole-stack recenter if the
-split would break nesting between neighboring levels.
+When the camera needs both near and outer levels to move, the first publication
+moves levels 0 and 1 together and updates any affected level 2 shell cells in
+the same transaction. The outer origins catch up on the next eligible camera
+turn. The scheduler uses a whole-stack recenter if the split would break
+nesting between neighboring levels.
 
-Set `SDF_ANIM_SPLIT_RECENTER=1` in the animation benchmark to compare against
-the default scheduler. Its summary records the selected mode, and the
-benchmark drains deferred outer work when checking convergence. A split can
-upload the L2 pointer grid twice, so compare time to useful fine coverage
-and overall frame pacing on the same route before enabling it by default.
+This is the default for the viewer and the animation benchmark. Set
+`SDF_STREAM_SPLIT_RECENTER=0` or `SDF_ANIM_SPLIT_RECENTER=0` to compare against
+a whole-stack recenter. The benchmark summary records the selected mode, and
+the benchmark drains deferred outer work when checking convergence.
+
+The three-run A/B on `capsule_walk_control` (720p, 300 realtime frames, 4 ms
+camera lane, latest-camera scheduler) is in
+[`harness/perf/experiments/near_first_split_2026-11-22`](../harness/perf/experiments/near_first_split_2026-11-22):
+
+| Mode | Publications | Rate | Frame p50 / p95 / p99 | Update CPU p95 |
+|---|---:|---:|---:|---:|
+| whole-stack | 74–77 | 13.6–14.2/s | 10.69–10.82 / 14.85–15.10 / 17.20–17.85 ms | 9.55–9.92 ms |
+| near-first (default) | **87–90** | **16.0–16.5/s** | **10.58–10.71 / 13.76–14.03 / 15.86–16.88 ms** | **8.62–8.76 ms** |
+
+The split publishes ~16% more camera updates and lowers the frame and planning
+tails on this route. It can upload the L2 pointer grid twice, so keep the
+opt-out for A/B and for routes where whole-stack publication is cheaper.
 
 ### Independent near regions
 

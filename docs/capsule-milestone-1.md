@@ -432,6 +432,11 @@ Next experiment, in this order:
    and smaller commits both regress. Prefetch a stable margin before the eye
    enters it and publish smaller coherent camera groups more often. This is now
    the walk fix, not another cutter-proof or edit-scheduling change.
+   *Progress 2026-11-22:* the near-first split half of this item is now the
+   default. On `capsule_walk_control` it raised publications from 76 (74–77)
+   to 88 (87–90) per 300 frames and lowered frame p95 from 14.99 to 13.99 ms
+   ([A/B](../harness/perf/experiments/near_first_split_2026-11-22)). The
+   stable-margin prefetch remains open.
 2. **Frame pipelining plus the per-pose CPU stage** for the fixed eye (plan's
    frame-pipelining note). The 60 s p95 is 42.5–44.2 ms; overlapping the ~6.4 ms
    render with the next CPU update is necessary but not sufficient — `detail`

@@ -94,6 +94,16 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > streaming priority is now smaller coherent camera updates (§2). Live
 > display timing remains outstanding, so the refresh gate is not claimed.
 
+> **Progress 2026-11-22 — near-first camera publications.** The near-first
+> recenter from §2 is now the default (`SDF_STREAM_SPLIT_RECENTER=0` opts out).
+> A three-run A/B on `capsule_walk_control` (720p, 300 realtime frames, 4 ms
+> camera lane, latest-camera scheduler) raised camera publications from 76
+> (74–77) to 88 (87–90), or 14.0 to 16.2 per second, and lowered frame p95
+> from 14.99 to 13.99 ms and update CPU p95 from 9.79 to 8.71 ms. This is the
+> first step of §2.2 "smaller coherent commits"; the protected near-eye margin,
+> dirty-row/toroidal publication and page-table items remain open. Evidence:
+> [`harness/perf/experiments/near_first_split_2026-11-22`](../harness/perf/experiments/near_first_split_2026-11-22).
+
 **Deliverable.** Add a reproducible benchmark and a live-viewer route for one moving hard-subtraction capsule on the existing seed-0 world. While it moves, the ground must cut at the new location and restore at the old location. Start with the existing revision, atlas and bake path and measure the unmodified streaming behavior on the new workload. Use the measurements to make one targeted improvement at a time. This is a rendering milestone. Physics, persistent brush/undo integration, simultaneous cutters, smooth CSG, and arbitrary edit-order acceleration belong to later milestones. The reference target is native 1280×720 on M4 Pro / Metal with default atlas normals, nine ring levels, selective detail and a 512³ atlas. The static 1080p control runs in parallel as a separate measurement.
 
 #### A. Implement the deterministic workload
@@ -172,9 +182,10 @@ The cutter milestone can begin without the full instrumentation and streaming ch
 
 ### 2. Publish useful static coverage sooner
 
-The [near-first recenter prototype](clipmap-streaming.md#experimental-near-first-recenter)
-can publish L0/L1 and the affected L2 seam before moving the outer origins.
-It is opt-in pending a live comparison of fine coverage and frame pacing.
+The [near-first recenter](clipmap-streaming.md#near-first-recenter-default)
+publishes L0/L1 and the affected L2 seam before moving the outer origins. It is
+now the default after a three-run camera-only A/B showed ~16% more publications
+with lower frame and planning tails (see the progress note above).
 The viewer also [redirects obsolete camera-only work](clipmap-streaming.md#latest-camera-scheduling)
 and reuses compatible staged coverage. Catch-up can use a near-first split
 under the entering-band cap.
