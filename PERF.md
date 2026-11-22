@@ -753,6 +753,14 @@ extra shell of empty bricks — the exact regression the plan calls out for
 wrong direction, so it is reverted. A correct version needs the smooth-interval
 rule tightened first.
 
+### Separate fine-detail frame budget — reverted
+
+Capping fine-patch bakes per stream step at 256/512/1024/4096 jobs left frame
+p95 at roughly 19 ms and the walking cutter at 99 advances / ~97 ms p95 in all
+four cases. Disabling detail entirely lowered frame p95 from 18.6 to 11.5 ms but
+did not change cutter freshness, confirming the cutter is transaction-latency
+bound rather than detail-bake bound. The knob was reverted.
+
 ### Dense publication bitset — reverted
 
 Replacing the per-publication `BTreeSet` slot bookkeeping with `Vec<bool>`

@@ -150,6 +150,11 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > run and a 240-frame ring run both exited 0 and validated removal. The live
 > viewer stop path uses the redraw loop and was not re-timed.
 
+> **Detail budget probe 2026-11-22.** Capping fine-patch jobs per step at
+> 256–4096 did not change frame p95 (~19 ms) or cutter freshness (99 advances,
+> ~97 ms p95). Detail off lowered p95 to 11.5 ms but not cutter age. Reverted;
+> the cutter is transaction-latency bound, not detail-bound.
+
 > **Rejected probes.** A gated camera-velocity lead and a dense publication
 > bitset were tried and reverted; neither improved camera throughput. The lead
 > and bitset probes ran during a battery-degraded session, so their numbers are
