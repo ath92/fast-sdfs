@@ -48,7 +48,7 @@ use crate::edit::{EditList, EditOp};
 use crate::edit_index::EditIndex;
 use crate::interval::Interval;
 use crate::math::{Aabb, Vec3};
-use crate::platform::{Instant, Task, now, platform};
+use crate::platform::{Clock, Executor, Instant, Platform, SERIAL, Task};
 use crate::revision::{
     ChangeKind, EditChange, EditProof, PublishedBounds, RevisionRef, RevisionScope,
     proof_edits_for, scope_for_list,
@@ -270,15 +270,27 @@ pub struct PlanTimings {
 
 pub enum PlanBudget {
     Cells(usize),
-    TimedCells { cells: usize, deadline: Instant },
-    CameraWork { checks: usize, deadline: Instant },
+    /// Limit dirty cells and, on a single-threaded platform, occupancy checks.
+    EditWork {
+        cells: usize,
+        deadline: Option<Instant>,
+    },
+    /// Limit camera occupancy checks and optionally stop at a deadline.
+    CameraWork {
+        checks: usize,
+        deadline: Option<Instant>,
+    },
 }
 
-fn measure_plan_work<T>(total: Option<&mut Duration>, work: impl FnOnce() -> T) -> T {
-    if let Some(total) = total {
-        let started = now();
+fn measure_plan_work<T>(
+    clock: Option<&dyn Clock>,
+    total: Option<&mut Duration>,
+    work: impl FnOnce() -> T,
+) -> T {
+    if let (Some(clock), Some(total)) = (clock, total) {
+        let started = clock.now();
         let result = work();
-        *total += started.elapsed();
+        *total += clock.elapsed_since(started);
         result
     } else {
         work()
@@ -547,15 +559,14 @@ type EditWorkerResult = Result<Option<PreparedEdit>, ClipmapError>;
 type WorkerOutcome = Result<Option<PlannedSlice>, ClipmapError>;
 
 struct EditWorker {
-    /// `None` when the platform ran the worker inline.
     handle: Option<Box<dyn Task>>,
-    /// Filled by the worker body, whichever thread ran it.
+    /// Filled by the worker body.
     result: Arc<Mutex<Option<EditWorkerResult>>>,
     cancelled: Arc<AtomicBool>,
     /// Revision the worker is classifying bricks for.
     revision: u64,
     /// When the worker was spawned.
-    started: Instant,
+    started: Option<Instant>,
 }
 
 /// A finished CPU edit-planning worker.
@@ -715,6 +726,7 @@ struct RevisionPlanner {
 
 /// A clipmap with an atomic, budgeted recenter and edit transaction.
 pub struct ClipmapStream {
+    platform: &'static dyn Platform,
     published: Clipmap,
     levels: Vec<LevelState>,
     pending: Option<PendingUpdate>,
@@ -788,6 +800,15 @@ impl ClipmapStream {
     /// This keeps the proven full build as the initial state instead of paying
     /// a second, subtly different planner at startup.
     pub fn from_plan(plan: &ClipmapPlan, atlas_capacity: usize) -> Result<Self, ClipmapError> {
+        Self::from_plan_with_platform(plan, atlas_capacity, &SERIAL)
+    }
+
+    /// Adopt a planned stack with clock and execution services from the host.
+    pub fn from_plan_with_platform(
+        plan: &ClipmapPlan,
+        atlas_capacity: usize,
+        platform: &'static dyn Platform,
+    ) -> Result<Self, ClipmapError> {
         if plan.total_slots > atlas_capacity {
             return Err(ClipmapError::AtlasCapacity {
                 needed: plan.total_slots,
@@ -837,6 +858,7 @@ impl ClipmapStream {
         }
 
         Ok(Self {
+            platform,
             published: plan.clipmap.clone(),
             planners: (0..levels.len()).map(|_| None).collect(),
             edit_planner: None,
@@ -872,6 +894,11 @@ impl ClipmapStream {
             stats: StreamStats::default(),
             edit_worker_report: None,
         })
+    }
+
+    /// Clock for constructing deadlines in this stream’s time domain.
+    pub fn clock(&self) -> Option<&'static dyn Clock> {
+        self.platform.clock()
     }
 
     pub fn clipmap(&self) -> &Clipmap {
@@ -2385,9 +2412,11 @@ impl ClipmapStream {
     /// the atlas, queue, and published maps.
     fn plan_local_edit(
         &mut self,
-        timed: bool,
+        executor: &'static dyn Executor,
+        start_worker: bool,
         budget: usize,
     ) -> Result<Option<Vec<StreamJob>>, ClipmapError> {
+        let clock = self.clock();
         let Some(update) = self.pending.as_mut() else {
             return Ok(None);
         };
@@ -2401,7 +2430,7 @@ impl ClipmapStream {
             }
             let mut worker = update.edit_worker.take().expect("finished worker");
             let worker_revision = worker.revision;
-            let worker_ms = worker.started.elapsed().as_secs_f64() * 1000.0;
+            let worker_ms = elapsed_ms(clock, worker.started);
             if let Some(handle) = worker.handle.take() {
                 handle.join().map_err(|_| ClipmapError::EditRejected {
                     reason: "edit planning worker stopped".into(),
@@ -2449,7 +2478,7 @@ impl ClipmapStream {
             self.stats.base_active_hits += result.stats.base_active_hits;
             self.stats.base_active_misses += result.stats.base_active_misses;
             self.stats.base_active_evictions += result.stats.base_active_evictions;
-        } else if timed
+        } else if start_worker
             && update.edited
             && update
                 .levels
@@ -2485,7 +2514,8 @@ impl ClipmapStream {
             let worker_cancelled = cancelled.clone();
             let result: Arc<Mutex<Option<EditWorkerResult>>> = Arc::new(Mutex::new(None));
             let worker_result = Arc::clone(&result);
-            let handle = platform()
+            let started = clock.map(Clock::now);
+            let handle = executor
                 .spawn(
                     "sdf-edit-plan",
                     Box::new(move || {
@@ -2497,17 +2527,19 @@ impl ClipmapStream {
                             &worker_cancelled,
                             alias_duplicates,
                             worker_threads,
+                            executor,
+                            clock,
                         );
                         *worker_result.lock().expect("edit worker result") = Some(planned);
                     }),
                 )
                 .map_err(|reason| ClipmapError::EditRejected { reason })?;
             update.edit_worker = Some(EditWorker {
-                handle,
+                handle: Some(handle),
                 result,
                 cancelled,
                 revision: revision_number,
-                started: now(),
+                started,
             });
             return Ok(Some(Vec::new()));
         } else if update.prepared_edit.is_empty() {
@@ -2571,19 +2603,27 @@ impl ClipmapStream {
         budget: PlanBudget,
         mut timings: Option<&mut PlanTimings>,
     ) -> Result<Vec<StreamJob>, ClipmapError> {
+        let executor = self.platform.executor();
+        let clock = self.clock();
+        let edit_work = matches!(budget, PlanBudget::EditWork { .. });
+        let cooperative_edit = edit_work && executor.is_none();
         let (budget, deadline, camera_checks) = match budget {
             PlanBudget::Cells(cells) => (cells, None, false),
-            PlanBudget::TimedCells { cells, deadline } => (cells, Some(deadline), false),
+            PlanBudget::EditWork { cells, deadline } => (cells, deadline, false),
             PlanBudget::CameraWork { checks, deadline } => {
                 let camera_checks = self.can_budget_camera_work();
-                (checks, camera_checks.then_some(deadline), camera_checks)
+                (checks, deadline.filter(|_| camera_checks), camera_checks)
             }
         };
-        if budget == 0 || deadline.is_some_and(|end| now() >= end) {
+        let deadline = clock.zip(deadline);
+        let deadline_reached = || deadline.is_some_and(|(clock, end)| clock.now() >= end);
+        if budget == 0 || deadline_reached() {
             return Ok(Vec::new());
         }
-        if let Some(jobs) = self.plan_local_edit(deadline.is_some() && !camera_checks, budget)? {
-            return Ok(jobs);
+        if let Some(executor) = executor {
+            if let Some(jobs) = self.plan_local_edit(executor, edit_work, budget)? {
+                return Ok(jobs);
+            }
         }
         let frustum = Frustum::new(view);
         let Self {
@@ -2623,9 +2663,16 @@ impl ClipmapStream {
         // transaction take dozens of frames.
         let mut remaining = budget;
         let mut edit_remaining = self.edit_plan_chunk;
+        // A serial edit spends this budget on cursor advances even when an
+        // advance only descends the tree and resolves no dirty cells.
+        let mut edit_checks = if cooperative_edit {
+            budget.min(edit_remaining)
+        } else {
+            usize::MAX
+        };
         let mut jobs = Vec::new();
         for level_index in 0..update.levels.len() {
-            if remaining == 0 || deadline.is_some_and(|end| now() >= end) {
+            if remaining == 0 || deadline_reached() {
                 break;
             }
             if !update.levels[level_index].has_camera_work()
@@ -2670,7 +2717,7 @@ impl ClipmapStream {
                 None => {
                     *planner_slot = Some(RevisionPlanner {
                         revision: revision.clone(),
-                        planner: CellPlanner::new(scene, domain)?,
+                        planner: CellPlanner::new(scene, domain)?.with_clock(clock),
                     });
                     stats.planner_builds += 1;
                 }
@@ -2685,7 +2732,7 @@ impl ClipmapStream {
             // `field_bounds` is conservative. Splitting resident cells out of
             // this batch was measured on 2026-11-19 and disagreed with a fresh
             // plan, so keep every proven cell in the occupancy batch.
-            while remaining > 0 && edit_remaining > 0 && deadline.is_none_or(|end| now() < end) {
+            while remaining > 0 && edit_remaining > 0 && edit_checks > 0 && !deadline_reached() {
                 let pending = &mut update.levels[level_index];
                 let take = remaining
                     .min(edit_remaining)
@@ -2694,6 +2741,7 @@ impl ClipmapStream {
                     break;
                 }
                 let resolved = measure_plan_work(
+                    clock,
                     timings.as_deref_mut().map(|time| &mut time.occupancy),
                     || {
                         if pending.edit_scan.is_none() {
@@ -2701,7 +2749,14 @@ impl ClipmapStream {
                             pending.edit_scan = Some(planner.start_target_cursor(&cells)?);
                         }
                         let cursor = pending.edit_scan.as_mut().expect("edit cursor started");
-                        let checks = if deadline.is_some() { 1 } else { usize::MAX };
+                        let checks = if cooperative_edit || deadline.is_some() {
+                            1
+                        } else {
+                            usize::MAX
+                        };
+                        if cooperative_edit {
+                            edit_checks -= 1;
+                        }
                         let resolved = planner.advance_target_cursor(cursor, checks)?;
                         if cursor.remaining() == 0 {
                             pending.edit_scan = None;
@@ -2727,10 +2782,12 @@ impl ClipmapStream {
                         continue;
                     }
                     let active = measure_plan_work(
+                        clock,
                         timings.as_deref_mut().map(|time| &mut time.active_edits),
                         || base_active_for(base_active, list, &domain, cell, base_len, stats),
                     );
                     let (lo, hi) = measure_plan_work(
+                        clock,
                         timings.as_deref_mut().map(|time| &mut time.field_bounds),
                         || field_bounds(list, &active, &domain.brick_aabb(cell), lipschitz),
                     );
@@ -2781,7 +2838,7 @@ impl ClipmapStream {
                 .boxes
                 .sort_unstable_by(by_priority);
 
-            while remaining > 0 && deadline.is_none_or(|end| now() < end) {
+            while remaining > 0 && !deadline_reached() {
                 let (volume, occupied, completed_region) = if camera_checks
                     || update.levels[level_index].camera_scan.is_some()
                 {
@@ -2801,7 +2858,7 @@ impl ClipmapStream {
                     let (elapsed, profile) = timings.as_deref_mut().map_or((None, None), |time| {
                         (Some(&mut time.occupancy), time.box_occupancy.as_mut())
                     });
-                    let occupied = measure_plan_work(elapsed, || {
+                    let occupied = measure_plan_work(clock, elapsed, || {
                         planner.advance_box_cursor(cursor, &mut checks, profile)
                     })?;
                     remaining -= quantum - checks;
@@ -2850,7 +2907,7 @@ impl ClipmapStream {
                     let (elapsed, profile) = timings.as_deref_mut().map_or((None, None), |time| {
                         (Some(&mut time.occupancy), time.box_occupancy.as_mut())
                     });
-                    let occupied = measure_plan_work(elapsed, || {
+                    let occupied = measure_plan_work(clock, elapsed, || {
                         planner.occupied_in_box_with_profile(piece.min, piece.max, profile)
                     })?;
                     (volume, occupied, Some(piece))
@@ -2892,6 +2949,7 @@ impl ClipmapStream {
                 for (cell, slot) in needed_cells.into_iter().zip(slots) {
                     next_cells[cell as usize] = slot;
                     let active = measure_plan_work(
+                        clock,
                         timings.as_deref_mut().map(|time| &mut time.active_edits),
                         || base_active_for(base_active, list, &domain, cell, base_len, stats),
                     );
@@ -2900,6 +2958,7 @@ impl ClipmapStream {
                         .map(|revision| revision.lipschitz)
                         .unwrap_or(1.0);
                     let (lo, hi) = measure_plan_work(
+                        clock,
                         timings.as_deref_mut().map(|time| &mut time.field_bounds),
                         || field_bounds(list, &active, &domain.brick_aabb(cell), lipschitz),
                     );
@@ -3567,6 +3626,12 @@ struct PlannerTask {
 /// most threads idle, large enough that a cursor descent stays batched.
 const EDIT_WORK_TASK_CELLS: usize = 32;
 
+fn elapsed_ms(clock: Option<&dyn Clock>, started: Option<Instant>) -> f64 {
+    clock.zip(started).map_or(0.0, |(clock, started)| {
+        clock.elapsed_since(started).as_secs_f64() * 1000.0
+    })
+}
+
 /// Plan one task on the thread's planner, returning bricks by primary position.
 ///
 /// Split out of the worker so a thread can pull tasks from the shared queue
@@ -3581,11 +3646,12 @@ fn plan_task(
     timings: &mut WorkerTimings,
     cancelled: &AtomicBool,
     bricks: &mut Vec<(usize, PreparedBrick)>,
+    clock: Option<&dyn Clock>,
 ) -> Result<Option<()>, ClipmapError> {
-    let reseat_started = now();
+    let reseat_started = clock.map(Clock::now);
     planner.reseat(task.domain)?;
     stats.planner_reuses += 1;
-    timings.planner_ms += reseat_started.elapsed().as_secs_f64() * 1000.0;
+    timings.planner_ms += elapsed_ms(clock, reseat_started);
     let mut position: HashMap<u32, usize> = HashMap::with_capacity(task.cells.len());
     let cells: Vec<u32> = task
         .cells
@@ -3601,9 +3667,9 @@ fn plan_task(
         if cancelled.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let occupancy_started = now();
+        let occupancy_started = clock.map(Clock::now);
         let resolved = planner.advance_target_cursor(&mut cursor, 8)?;
-        timings.occupancy_ms += occupancy_started.elapsed().as_secs_f64() * 1000.0;
+        timings.occupancy_ms += elapsed_ms(clock, occupancy_started);
         for (cell, occupied) in resolved {
             let slot = position
                 .get(&cell)
@@ -3615,7 +3681,7 @@ fn plan_task(
                 stats.empty += 1;
                 continue;
             }
-            let active_started = now();
+            let active_started = clock.map(Clock::now);
             let active = base_active_for(
                 base_active,
                 &revision.list,
@@ -3624,15 +3690,15 @@ fn plan_task(
                 base_len,
                 stats,
             );
-            timings.active_ms += active_started.elapsed().as_secs_f64() * 1000.0;
-            let bounds_started = now();
+            timings.active_ms += elapsed_ms(clock, active_started);
+            let bounds_started = clock.map(Clock::now);
             let bounds = field_bounds(
                 &revision.list,
                 &active,
                 &task.domain.brick_aabb(cell),
                 revision.lipschitz,
             );
-            timings.bounds_ms += bounds_started.elapsed().as_secs_f64() * 1000.0;
+            timings.bounds_ms += elapsed_ms(clock, bounds_started);
             bricks.push((
                 slot,
                 PreparedBrick {
@@ -3657,6 +3723,8 @@ fn prepare_local_edit(
     cancelled: &AtomicBool,
     alias_duplicates: bool,
     threads: usize,
+    executor: &dyn Executor,
+    clock: Option<&dyn Clock>,
 ) -> Result<Option<PreparedEdit>, ClipmapError> {
     // Group dirty cells by world brick first: the fixed world fallback repeats
     // the coarsest moving level's lattice whenever it fits the scene at that
@@ -3713,28 +3781,31 @@ fn prepare_local_edit(
         index = end;
     }
     let available = if threads == 0 {
-        platform().available_parallelism().clamp(1, 8)
+        executor.available_parallelism().clamp(1, 8)
     } else {
         threads
     };
     let thread_count = available.min(tasks.len()).max(1);
-    // The first worker inherits the warm planner and base-active cache;
-    // take() leaves them for nobody else, so later workers start cold.
-    let warm = Mutex::new((planner, Some(base_active)));
+    // Worker zero also supplies the planner saved for the next edit.
+    let warm = Mutex::new(Some((planner, base_active)));
     let outcome_slots: Mutex<Vec<Option<WorkerOutcome>>> =
         Mutex::new((0..thread_count).map(|_| None).collect());
     let next_task = std::sync::atomic::AtomicUsize::new(0);
-    platform()
+    executor
         .run_workers(thread_count, &|worker| {
-            let (planner, cache) = {
-                let mut warm = warm.lock().expect("warm planner");
-                (warm.0.take(), warm.1.take().unwrap_or_default())
+            let (planner, cache) = if worker == 0 {
+                warm.lock()
+                    .expect("warm planner")
+                    .take()
+                    .expect("worker zero")
+            } else {
+                (None, HashMap::new())
             };
             let outcome = (|| -> WorkerOutcome {
                 let mut stats = StreamStats::default();
                 let mut timings = WorkerTimings::default();
                 let mut base_active = cache;
-                let planner_started = now();
+                let planner_started = clock.map(Clock::now);
                 let mut planner = match planner {
                     Some(mut planner) => {
                         let rebind = planner.rebind_scene(&revision.scene)?;
@@ -3753,7 +3824,7 @@ fn prepare_local_edit(
                         CellPlanner::new(&revision.scene, domain)?
                     }
                 };
-                timings.planner_ms += planner_started.elapsed().as_secs_f64() * 1000.0;
+                timings.planner_ms += elapsed_ms(clock, planner_started);
                 let mut bricks: Vec<(usize, PreparedBrick)> = Vec::new();
                 loop {
                     let task_index = next_task.fetch_add(1, Ordering::Relaxed);
@@ -3769,6 +3840,7 @@ fn prepare_local_edit(
                         &mut timings,
                         cancelled,
                         &mut bricks,
+                        clock,
                     )?;
                     if planned.is_none() {
                         return Ok(None);

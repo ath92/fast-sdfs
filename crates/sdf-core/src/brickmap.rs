@@ -30,7 +30,7 @@ use std::collections::HashMap;
 
 use std::time::Duration;
 
-use crate::platform::now;
+use crate::platform::Clock;
 
 use crate::atlas::SlotAllocator;
 use crate::error::CompileError;
@@ -620,6 +620,7 @@ pub fn plan_cells_in_domain(
 /// interned arena alive makes each cell one octant path instead of one full
 /// scene lowering.
 pub struct CellPlanner {
+    clock: Option<&'static dyn Clock>,
     planner: Planner,
     root: usize,
     domain: BrickmapDomain,
@@ -796,6 +797,7 @@ impl CellPlanner {
         let root = planner.intern_scene(scene)?;
         let base_leaves = planner.leaves.len();
         Ok(Self {
+            clock: None,
             planner,
             root,
             domain,
@@ -804,6 +806,12 @@ impl CellPlanner {
             base_leaves,
             rebinds: 0,
         })
+    }
+
+    /// Provide a host clock for occupancy profiling.
+    pub fn with_clock(mut self, clock: Option<&'static dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Re-lower a revised scene into the existing arena.
@@ -821,7 +829,7 @@ impl CellPlanner {
             || self.rebinds >= MAX_PLANNER_REBINDS
         {
             let domain = self.domain;
-            *self = Self::new(scene, domain)?;
+            *self = Self::new(scene, domain)?.with_clock(self.clock);
             return Ok(RebindStats {
                 rebuilt: true,
                 tape_compiles: 0,
@@ -1194,7 +1202,8 @@ impl CellPlanner {
         let h = self.domain.h();
         let margin = h * PRUNE_MARGIN_H;
         let brick_size = self.domain.brick_size();
-        let started = PROFILE.then(now);
+        let clock = if PROFILE { self.clock } else { None };
+        let started = clock.map(Clock::now);
         let block = self.planner.block_aabb(child, half);
         let key = (index, brick_size.to_bits(), interval_box_key(&block));
         if !PROFILE {
@@ -1204,8 +1213,12 @@ impl CellPlanner {
         }
         let interval = self.planner.interval(index, &block)?;
         let survives = interval_touches_zero(&interval, h);
-        if let Some(started) = started {
-            let elapsed = started.elapsed();
+        if PROFILE {
+            let elapsed = clock
+                .zip(started)
+                .map_or(Duration::ZERO, |(clock, started)| {
+                    clock.elapsed_since(started)
+                });
             if survives {
                 profile.surviving_interval_time += elapsed;
             } else {
@@ -1228,7 +1241,7 @@ impl CellPlanner {
         if !survives {
             return Ok(None);
         }
-        let prune_started = PROFILE.then(now);
+        let prune_started = clock.map(Clock::now);
         let pruned = match self.cache.get(&key) {
             Some(&pruned) => pruned,
             None => {
@@ -1237,8 +1250,8 @@ impl CellPlanner {
                 pruned
             }
         };
-        if let Some(started) = prune_started {
-            profile.prune_time += started.elapsed();
+        if let Some((clock, started)) = clock.zip(prune_started) {
+            profile.prune_time += clock.elapsed_since(started);
         }
         Ok(Some(pruned))
     }

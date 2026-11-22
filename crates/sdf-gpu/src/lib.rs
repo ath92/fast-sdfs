@@ -770,9 +770,6 @@ impl GpuContext {
     }
 
     fn from_instance(instance: &wgpu::Instance) -> Result<Self, String> {
-        // The core's clock and worker pool are injected here: every GPU path
-        // goes through a context, and the portable core must not call them.
-        sdf_platform_native::install();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,

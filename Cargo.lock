@@ -1612,6 +1612,7 @@ dependencies = [
  "pollster",
  "sdf-core",
  "sdf-gpu",
+ "sdf-platform-native",
  "wgpu",
  "winit",
 ]

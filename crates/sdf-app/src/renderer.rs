@@ -130,6 +130,7 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         request: BuildRequest<'_>,
+        platform: &'static dyn sdf_core::platform::Platform,
     ) -> Result<Self, String> {
         let BuildRequest {
             scene,
@@ -210,7 +211,7 @@ impl Renderer {
                         .unwrap_or_default(),
                 };
                 let mut renderer = if !detail_regions.is_empty() {
-                    ClipmapRenderer::new_refined_list(
+                    ClipmapRenderer::new_refined_list_with_platform(
                         device,
                         queue,
                         scene,
@@ -219,10 +220,13 @@ impl Renderer {
                         config,
                         detail_regions,
                         clipmap_streaming,
+                        platform,
                     )?
                 } else if clipmap_streaming {
-                    ClipmapRenderer::new_streaming_list(device, queue, &list, plan, config)
-                        .map_err(|error| format!("clipmap stream: {error}"))?
+                    ClipmapRenderer::new_streaming_list_with_platform(
+                        device, queue, &list, plan, config, platform,
+                    )
+                    .map_err(|error| format!("clipmap stream: {error}"))?
                 } else {
                     let mut renderer =
                         ClipmapRenderer::new(device, queue, &list, &index, plan, config)

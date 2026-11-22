@@ -1812,6 +1812,7 @@ impl State {
                 detail_regions: &detail_regions,
                 edit_list: Some(&composed),
             },
+            &sdf_platform_native::NATIVE,
         ) {
             Ok(mut renderer) => {
                 let revision = match self.animation.as_mut() {

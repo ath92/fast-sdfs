@@ -27,6 +27,7 @@ use sdf_core::clipmap_stream::{
     StreamJob, StreamStats, StreamView,
 };
 use sdf_core::detail::{DetailBakeJob, DetailPlan, DetailRuntime, PendingDetail};
+use sdf_core::platform::{Clock, Platform};
 use sdf_core::revision::{RevisionRef, RevisionScope, SceneRevision};
 
 use crate::gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
@@ -35,6 +36,13 @@ use sdf_core::{Aabb, Camera, EditIndex, EditList, GBuffer, Image, Node, RenderSe
 use crate::brickmap::BakeParams;
 use crate::clipmap_bake::{ClipmapBake, CorpusCache, EditCorpus, StreamingLimits};
 use crate::{DebugView, GpuFrame, create_gbuffer_texture, create_texture};
+
+fn default_platform() -> &'static dyn Platform {
+    #[cfg(not(target_arch = "wasm32"))]
+    return &sdf_platform_native::NATIVE;
+    #[cfg(target_arch = "wasm32")]
+    return &sdf_core::platform::SERIAL;
+}
 
 const ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
@@ -1241,10 +1249,30 @@ impl ClipmapRenderer {
         plan: ClipmapPlan,
         config: ClipmapRenderConfig,
     ) -> Result<Self, String> {
+        Self::new_streaming_list_with_platform(
+            device,
+            queue,
+            list,
+            plan,
+            config,
+            default_platform(),
+        )
+    }
+
+    /// Build a streaming renderer using the host's clock and executor.
+    pub fn new_streaming_list_with_platform(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        list: &EditList,
+        plan: ClipmapPlan,
+        config: ClipmapRenderConfig,
+        platform: &'static dyn Platform,
+    ) -> Result<Self, String> {
         let index = EditIndex::build(list);
         let revision = Arc::new(SceneRevision::from_list(0, list.clone()));
-        let stream = ClipmapStream::from_plan(&plan, config.atlas_capacity())
-            .map_err(|error| format!("clipmap stream: {error}"))?;
+        let stream =
+            ClipmapStream::from_plan_with_platform(&plan, config.atlas_capacity(), platform)
+                .map_err(|error| format!("clipmap stream: {error}"))?;
         let mut renderer = Self::new(device, queue, list, &index, plan, config)?;
         renderer.build()?;
         renderer.install_stream(stream, revision)?;
@@ -1326,6 +1354,32 @@ impl ClipmapRenderer {
         regions: &[Aabb],
         streaming: bool,
     ) -> Result<Self, String> {
+        Self::new_refined_list_with_platform(
+            device,
+            queue,
+            scene,
+            list,
+            plan,
+            config,
+            regions,
+            streaming,
+            default_platform(),
+        )
+    }
+
+    /// Build a refined renderer using the host's clock and executor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_refined_list_with_platform(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Node,
+        list: &EditList,
+        plan: ClipmapPlan,
+        config: ClipmapRenderConfig,
+        regions: &[Aabb],
+        streaming: bool,
+        platform: &'static dyn Platform,
+    ) -> Result<Self, String> {
         let index = EditIndex::build(list);
         // Leave at least 32k slots for entering bands, replacement, and
         // retirement in addition to the current clipmap. No silent partial
@@ -1344,10 +1398,12 @@ impl ClipmapRenderer {
         let bake_started = Instant::now();
         if streaming {
             let revision = Arc::new(SceneRevision::from_list(0, list.clone()));
-            let stream = ClipmapStream::from_plan(&plan, config.atlas_capacity())
-                .map_err(|e| e.to_string())?;
-            let mut stream = stream;
-            let detail = DetailRuntime::from_plan(&detail_plan, stream.allocator_mut())?;
+            let mut stream =
+                ClipmapStream::from_plan_with_platform(&plan, config.atlas_capacity(), platform)
+                    .map_err(|e| e.to_string())?;
+            let clock = stream.clock();
+            let detail =
+                DetailRuntime::from_plan(&detail_plan, stream.allocator_mut())?.with_clock(clock);
             let mut renderer = Self::new_inner(
                 device,
                 queue,
@@ -2129,6 +2185,8 @@ impl ClipmapRenderer {
         let detail_bake_ms = detail_bake_started.elapsed().as_secs_f64() * 1000.0;
 
         let plan_started = Instant::now();
+        let clock = self.stream.as_ref().and_then(ClipmapStream::clock);
+        let deadline_start = clock.map(Clock::now);
         let camera_work_budget_ms = self.camera_work_budget_ms.filter(|_| {
             self.stream
                 .as_ref()
@@ -2136,8 +2194,14 @@ impl ClipmapRenderer {
                 .can_budget_camera_work()
         });
         let plan_budget_ms = camera_work_budget_ms.unwrap_or(self.stream_plan_budget_ms);
-        let deadline =
-            sdf_core::platform::now() + std::time::Duration::from_secs_f64(plan_budget_ms / 1000.0);
+        let deadline = deadline_start
+            .map(|start| start + std::time::Duration::from_secs_f64(plan_budget_ms / 1000.0));
+        let can_plan = || {
+            plan_budget_ms > 0.0
+                && clock
+                    .zip(deadline)
+                    .is_none_or(|(clock, end)| clock.now() < end)
+        };
         let mut jobs: Vec<StreamJob> = Vec::new();
         let mut bake_levels: Vec<LevelBakeStats> = Vec::new();
         let mut plan_ms = 0.0;
@@ -2173,19 +2237,17 @@ impl ClipmapRenderer {
                 .as_ref()
                 .expect("checked above")
                 .pending_bricks();
-            while remaining > 0 && sdf_core::platform::now() < deadline {
+            while remaining > 0 && can_plan() {
+                let cells = remaining.min(4096);
                 let budget = if budget_camera_work {
                     PlanBudget::CameraWork {
                         checks: remaining,
                         deadline,
                     }
                 } else if timed_edit {
-                    PlanBudget::TimedCells {
-                        cells: remaining.min(4096),
-                        deadline,
-                    }
+                    PlanBudget::EditWork { cells, deadline }
                 } else {
-                    PlanBudget::Cells(remaining.min(4096))
+                    PlanBudget::Cells(cells)
                 };
                 let before = self
                     .stream
@@ -2221,7 +2283,7 @@ impl ClipmapRenderer {
                 plan_consumed += before.saturating_sub(after);
                 remaining = remaining.saturating_sub(before.saturating_sub(after));
                 jobs.extend(batch);
-                if budget_camera_work || after == before {
+                if budget_camera_work || (timed_edit && deadline.is_none()) || after == before {
                     break;
                 }
             }
@@ -2231,7 +2293,7 @@ impl ClipmapRenderer {
                     "profile plan loop: {plan_calls} calls · {plan_consumed}/{pending_before_loop} \
                      cells in {plan_call_ms:.1} ms · loop total {plan_ms:.1} ms · remaining {} · deadline now {}",
                     self.stream.as_ref().expect("stream").pending_bricks(),
-                    sdf_core::platform::now() < deadline,
+                    can_plan(),
                 );
             }
             let bake_wall_started = Instant::now();

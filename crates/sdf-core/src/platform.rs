@@ -1,25 +1,16 @@
-//! Platform services the portable core may not call directly.
-//!
-//! `WEB_PORTABILITY.md` §1.2 forbids native threads and the standard monotonic
-//! clock inside `sdf-core`, so the core reaches them through the traits here
-//! instead. The native implementation lives in `sdf-platform-native`, which the
-//! GPU layer installs; a web crate can install `web-time` and a worker pool
-//! later. Until a platform is installed the core runs serially and its clock
-//! reports zero, which keeps the wasm build sound and leaves count-based
-//! budgets in charge.
+//! Clock and execution services supplied by the host of the portable core.
 
-use std::sync::OnceLock;
 use std::time::Duration;
 
 /// Opaque monotonic instant, in nanoseconds from the platform's epoch.
 ///
-/// Only a [`Platform`] can place it on the timeline. The core compares and
+/// A [`Clock`] places it on the timeline. The core compares and
 /// subtracts instants, but never reads a clock directly.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant(u64);
 
 impl Instant {
-    /// The value a platform-less build reports.
+    /// An instant at the start of a clock’s epoch.
     pub const ZERO: Self = Self(0);
 
     /// Place an instant `nanos` after the platform's epoch.
@@ -41,11 +32,6 @@ impl Instant {
     /// Time between `earlier` and this instant, or zero if they are reversed.
     pub fn saturating_since(self, earlier: Self) -> Duration {
         Duration::from_nanos(self.0.saturating_sub(earlier.0))
-    }
-
-    /// Time elapsed since this instant, according to the installed clock.
-    pub fn elapsed(self) -> Duration {
-        now().saturating_since(self)
     }
 }
 
@@ -70,11 +56,17 @@ pub trait Task: Send {
     fn join(self: Box<Self>) -> Result<(), Panicked>;
 }
 
-/// Clock and executor the core is allowed to use.
-pub trait Platform: Send + Sync {
-    /// Read the monotonic clock.
+/// A host-provided monotonic clock.
+pub trait Clock: Send + Sync {
     fn now(&self) -> Instant;
 
+    fn elapsed_since(&self, start: Instant) -> Duration {
+        self.now().saturating_since(start)
+    }
+}
+
+/// An executor that can start work off the caller's thread.
+pub trait Executor: Send + Sync {
     /// How many workers may run at once.
     fn available_parallelism(&self) -> usize;
 
@@ -85,61 +77,27 @@ pub trait Platform: Send + Sync {
 
     /// Start `task` in the background.
     ///
-    /// `Ok(None)` means the platform ran it inline and it has already finished.
-    /// `Err` reports why it could not start.
-    fn spawn(
-        &self,
-        name: &str,
-        task: Box<dyn FnOnce() + Send>,
-    ) -> Result<Option<Box<dyn Task>>, String>;
+    /// Return an error if the task could not be started.
+    fn spawn(&self, name: &str, task: Box<dyn FnOnce() + Send>) -> Result<Box<dyn Task>, String>;
 }
 
-/// The platform used before one is installed: serial and clockless.
+/// Services a host supplies to a renderer or stream.
+///
+/// A host without an executor advances planning on the calling thread.
+/// A host without a clock uses count-based budgets.
+pub trait Platform: Send + Sync {
+    fn clock(&self) -> Option<&dyn Clock> {
+        None
+    }
+
+    fn executor(&self) -> Option<&dyn Executor> {
+        None
+    }
+}
+
+/// Count-based, single-threaded planning for callers without host services.
 pub struct SerialPlatform;
 
-impl Platform for SerialPlatform {
-    fn now(&self) -> Instant {
-        Instant::ZERO
-    }
+impl Platform for SerialPlatform {}
 
-    fn available_parallelism(&self) -> usize {
-        1
-    }
-
-    fn run_workers(&self, count: usize, task: &(dyn Fn(usize) + Sync)) -> Result<(), Panicked> {
-        for index in 0..count {
-            task(index);
-        }
-        Ok(())
-    }
-
-    fn spawn(
-        &self,
-        _name: &str,
-        task: Box<dyn FnOnce() + Send>,
-    ) -> Result<Option<Box<dyn Task>>, String> {
-        task();
-        Ok(None)
-    }
-}
-
-static INSTALLED: OnceLock<&'static dyn Platform> = OnceLock::new();
-static SERIAL: SerialPlatform = SerialPlatform;
-
-/// Install the process platform. Returns false when one is already installed.
-pub fn install(platform: &'static dyn Platform) -> bool {
-    INSTALLED.set(platform).is_ok()
-}
-
-/// The installed platform, or the serial fallback.
-pub fn platform() -> &'static dyn Platform {
-    INSTALLED
-        .get()
-        .copied()
-        .unwrap_or(&SERIAL as &'static dyn Platform)
-}
-
-/// Read the installed clock.
-pub fn now() -> Instant {
-    platform().now()
-}
+pub static SERIAL: SerialPlatform = SerialPlatform;

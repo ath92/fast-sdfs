@@ -11,7 +11,8 @@ use std::sync::Arc;
 use sdf_core::animation_workload::CapsuleSample;
 use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT};
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
-use sdf_core::clipmap_stream::{ClipmapStream, StreamJob, StreamView};
+use sdf_core::clipmap_stream::{ClipmapStream, PlanBudget, StreamJob, StreamView};
+use sdf_core::platform::{Clock, Platform, SERIAL};
 use sdf_core::revision::{EditSession, RevisionRef, RevisionScope, SceneRevision};
 use sdf_core::{
     BrickBake, BrickmapDomain, EditIndex, EditList, EditOp, Node, Vec3, active_edits, bake_brick,
@@ -42,9 +43,19 @@ fn initial_revision(scene: &Node) -> RevisionRef {
 }
 
 fn stream_at(scene: &Node, focus: Vec3, levels: u32, base_extent: f64) -> ClipmapStream {
+    stream_at_with_platform(scene, focus, levels, base_extent, &SERIAL)
+}
+
+fn stream_at_with_platform(
+    scene: &Node,
+    focus: Vec3,
+    levels: u32,
+    base_extent: f64,
+    platform: &'static dyn Platform,
+) -> ClipmapStream {
     let clipmap = Clipmap::around(config(levels, base_extent), focus).expect("clipmap");
     let plan = ClipmapPlan::plan(scene, clipmap, atlas_capacity(512)).expect("plan");
-    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512))
+    let mut stream = ClipmapStream::from_plan_with_platform(&plan, atlas_capacity(512), platform)
         .expect("stream")
         .with_max_focus_step(64.0);
     stream.set_revision(initial_revision(scene));
@@ -139,11 +150,10 @@ fn apply_revision(
 }
 
 #[test]
-fn a_parallel_planning_worker_schedules_the_same_bricks_as_a_serial_one() {
+fn edit_planning_schedules_the_same_bricks_with_or_without_workers() {
     // The edit-planning worker splits its occupancy descent across threads. The
     // split is scheduling only: the same cells, levels, and active lists must be
     // scheduled, in the same deterministic order.
-    sdf_platform_native::install();
     let scene = Node::intersection([
         Node::sphere(12.0),
         Node::plane(Vec3::new(0.0, 1.0, 0.0), 0.0),
@@ -155,38 +165,57 @@ fn a_parallel_planning_worker_schedules_the_same_bricks_as_a_serial_one() {
     );
     let revision = session.freeze();
 
-    let schedule = |threads: usize| -> Vec<(u32, u32, Vec<u32>)> {
-        let mut stream = stream_at(&scene, Vec3::ZERO, 2, 16.0);
+    struct ClockOnly;
+    impl Platform for ClockOnly {
+        fn clock(&self) -> Option<&dyn Clock> {
+            Some(&sdf_platform_native::NATIVE)
+        }
+    }
+
+    let schedule = |platform: &'static dyn Platform, threads, cells| -> Vec<(u32, u32, Vec<u32>)> {
+        let mut stream = stream_at_with_platform(&scene, Vec3::ZERO, 2, 16.0, platform);
         stream.set_edit_worker_threads(threads);
         assert!(stream.queue_revision(revision.clone()));
         stream.maybe_recenter(Vec3::ZERO).expect("edit transaction");
         let mut jobs: Vec<StreamJob> = Vec::new();
-        for _ in 0..4000 {
+        for turn in 0..4000 {
             if stream.ready_to_publish() {
                 break;
             }
-            let deadline = sdf_core::platform::now() + std::time::Duration::from_millis(2);
+            let deadline = stream
+                .clock()
+                .map(|clock| clock.now() + std::time::Duration::from_millis(20));
             let batch = stream
                 .plan_pending_with_budget(
                     &scene,
                     &revision.list,
                     &revision.index,
                     view(),
-                    sdf_core::clipmap_stream::PlanBudget::TimedCells {
-                        cells: 512,
-                        deadline,
-                    },
+                    PlanBudget::EditWork { cells, deadline },
                     None,
                 )
                 .expect("plan pending");
             stream.acknowledge(&batch).expect("acknowledge");
-            if batch.is_empty() {
-                // The worker thread is still classifying.
+            if cells == 1 {
+                assert!(batch.len() <= 1);
+                if turn == 0 {
+                    assert!(!stream.ready_to_publish());
+                    assert!(stream.take_edit_worker_report().is_none());
+                }
+            } else if batch.is_empty() {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             jobs.extend(batch);
         }
         assert!(stream.ready_to_publish(), "edit transaction never drained");
+        let report = stream.take_edit_worker_report();
+        if threads > 1 {
+            assert!(report.expect("parallel worker ran").timings.threads > 1);
+        } else if platform.executor().is_some() {
+            assert_eq!(report.expect("serial worker ran").timings.threads, 1);
+        } else {
+            assert!(report.is_none());
+        }
         stream.publish().expect("publish edit");
         let mut scheduled: Vec<(u32, u32, Vec<u32>)> = jobs
             .into_iter()
@@ -196,10 +225,20 @@ fn a_parallel_planning_worker_schedules_the_same_bricks_as_a_serial_one() {
         scheduled
     };
 
-    let serial = schedule(1);
-    let parallel = schedule(4);
+    let serial = schedule(&sdf_platform_native::NATIVE, 1, 512);
+    let parallel = schedule(&sdf_platform_native::NATIVE, 4, 512);
+    let cooperative = schedule(&ClockOnly, 1, 1);
+    let count_only = schedule(&SERIAL, 1, 1);
     assert!(!serial.is_empty(), "the edit dirtied nothing");
     assert_eq!(parallel, serial, "the parallel worker changed the schedule");
+    assert_eq!(
+        cooperative, serial,
+        "cooperative planning changed the schedule"
+    );
+    assert_eq!(
+        count_only, serial,
+        "count-only planning changed the schedule"
+    );
 }
 
 #[test]

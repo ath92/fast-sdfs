@@ -18,6 +18,7 @@ use crate::dirty_region::project_dirty_regions;
 use crate::edit::{EditList, EditOp};
 use crate::edit_index::EditIndex;
 use crate::math::{Aabb, Vec3};
+use crate::platform::Clock;
 use crate::revision::{EditChange, EditProof, PublishedBounds, RevisionScope};
 use crate::scene::Node;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -271,6 +272,7 @@ impl DetailTile {
 
 /// Retained fine-patch layout plus its authoritative map state.
 pub struct DetailRuntime {
+    clock: Option<&'static dyn Clock>,
     brick_size: f64,
     tile_side: f64,
     patches: Vec<DetailPatchState>,
@@ -403,6 +405,7 @@ impl DetailRuntime {
                 .push((world, entry));
         }
         Ok(Self {
+            clock: None,
             brick_size: plan.brick_size,
             tile_side,
             patches,
@@ -414,6 +417,12 @@ impl DetailRuntime {
             cells_by_tile,
             planner: None,
         })
+    }
+
+    /// Provide a host clock for detail planning diagnostics.
+    pub fn with_clock(mut self, clock: Option<&'static dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn brick_size(&self) -> f64 {
@@ -526,9 +535,15 @@ impl DetailRuntime {
         allocator: &mut SlotAllocator,
     ) -> Result<PendingDetail, String> {
         let profile = std::env::var_os("SDF_DETAIL_PROFILE").is_some();
-        let profile_started = crate::platform::now();
+        let clock = self.clock.filter(|_| profile);
+        let started = clock.map(Clock::now);
+        let profile_elapsed_ms = || {
+            clock.zip(started).map_or(0.0, |(clock, start)| {
+                clock.elapsed_since(start).as_secs_f64() * 1000.0
+            })
+        };
         let next_map = self.map.clone();
-        let profile_map = profile_started.elapsed().as_secs_f64() * 1000.0;
+        let profile_map = profile_elapsed_ms();
         let mut cells: BTreeMap<[i64; 3], BTreeSet<u32>> = BTreeMap::new();
         if scope == RevisionScope::Unchanged {
             return Ok(PendingDetail {
@@ -632,7 +647,7 @@ impl DetailRuntime {
             }
         }
 
-        let profile_seed = profile_started.elapsed().as_secs_f64() * 1000.0;
+        let profile_seed = profile_elapsed_ms();
         // Drop cells that no patch covers; they belong to the coarse clipmap.
         for (tile, set) in &mut cells {
             let patches = match self.tiles.get(tile) {
@@ -659,7 +674,7 @@ impl DetailRuntime {
             });
         }
         cells.retain(|_, set| !set.is_empty());
-        let profile_filter = profile_started.elapsed().as_secs_f64() * 1000.0;
+        let profile_filter = profile_elapsed_ms();
 
         let mut pending = PendingDetail {
             map: next_map,
@@ -783,7 +798,7 @@ impl DetailRuntime {
         // does not need to scan every patch's whole map to find them. This is
         // the difference between a few microseconds and several milliseconds
         // per animated edit on a world with thousands of fine bricks.
-        let profile_plan = profile_started.elapsed().as_secs_f64() * 1000.0;
+        let profile_plan = profile_elapsed_ms();
         pending.deltas = dirty_spans
             .into_iter()
             .map(|(patch_index, (first, last))| {
@@ -799,7 +814,7 @@ impl DetailRuntime {
         if profile {
             eprintln!(
                 "detail profile: map {profile_map:.1} · seed {profile_seed:.1} · filter                  {profile_filter:.1} · plan+bake {profile_plan:.1} · total {:.1} ms · {} cells",
-                profile_started.elapsed().as_secs_f64() * 1000.0,
+                profile_elapsed_ms(),
                 pending.jobs.len(),
             );
         }

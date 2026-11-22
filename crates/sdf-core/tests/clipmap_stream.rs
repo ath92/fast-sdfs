@@ -6,6 +6,7 @@
 use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT};
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
 use sdf_core::clipmap_stream::{ClipmapStream, PlanBudget, StreamView};
+use sdf_core::platform::Clock;
 use sdf_core::revision::EditSession;
 use sdf_core::{EditIndex, EditList, EditOp, Node, StreamJob, UNRESOLVED_SLOT, Vec3};
 use std::time::Duration;
@@ -825,7 +826,9 @@ fn one_camera_check_can_clear_a_large_surface_free_region() {
     let index = EditIndex::build(&list);
     let clipmap = Clipmap::around(config(1), Vec3::ZERO).unwrap();
     let plan = ClipmapPlan::plan(&scene, clipmap, atlas_capacity(512)).unwrap();
-    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).unwrap();
+    let clock = &sdf_platform_native::NATIVE;
+    let mut stream =
+        ClipmapStream::from_plan_with_platform(&plan, atlas_capacity(512), clock).unwrap();
     stream.set_camera_work_budget(true);
     stream
         .maybe_recenter(Vec3::X * 0.25)
@@ -840,21 +843,15 @@ fn one_camera_check_can_clear_a_large_surface_free_region() {
                 view(),
                 PlanBudget::CameraWork {
                     checks: 1,
-                    deadline,
+                    deadline: Some(deadline),
                 },
                 None,
             )
             .unwrap()
     };
-    assert!(plan(&mut stream, sdf_core::platform::now()).is_empty());
+    assert!(plan(&mut stream, clock.now()).is_empty());
     assert_eq!(stream.pending_bricks(), before);
-    assert!(
-        plan(
-            &mut stream,
-            sdf_core::platform::now() + Duration::from_secs(1)
-        )
-        .is_empty()
-    );
+    assert!(plan(&mut stream, clock.now() + Duration::from_secs(1)).is_empty());
     assert_eq!(before - stream.pending_bricks(), 1024);
     assert!(!stream.ready_to_publish());
     assert_eq!(stream.clipmap().focus(), Vec3::ZERO);
@@ -880,7 +877,7 @@ fn a_sprint_redirects_an_unfinished_camera_scan_to_the_eye() {
                 view(),
                 PlanBudget::CameraWork {
                     checks: 256,
-                    deadline: sdf_core::platform::now() + Duration::from_secs(1),
+                    deadline: None,
                 },
                 None,
             )
