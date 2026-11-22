@@ -682,6 +682,24 @@ publication count stays within the existing run-to-run spread, so this is not a
 throughput claim. The core and GPU retirement/recenter suites pass. Raw
 summaries: [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
+### Camera-lane and recenter-step retune after the 0.1 bias (2026-11-22)
+
+With the 0.1 focus bias in place, the region camera lane was swept again:
+
+| Lane | Camera publications | Frame p50 / p95 | Update CPU p95 |
+|---:|---:|---:|---:|
+| 1 ms | 228–248 | 7.54–7.79 / 9.94–10.76 ms | 5.11–5.87 ms |
+| 2 ms | 247–269 | 8.03–8.13 / 10.41–11.13 ms | 5.65–6.21 ms |
+| **3 ms** | 261–271 | 8.33–8.77 / 10.89–11.13 ms | 5.90–6.05 ms |
+| 4 ms (default) | 253–274 | 8.30–8.69 / 11.33–11.52 ms | 6.49–6.78 ms |
+
+Three milliseconds is a viable alternative (same publications, ~0.3 ms lower
+p95), but the cutter age median moved from 97.6 to 98.8 ms and one run reached
+101.2 ms, so the 4 ms default was kept. Recenter steps of 0.25/0.5/1.0 m were
+also within noise on publications (255–266); the viewer keeps 1.0 m and the
+benchmark 0.5 m. Raw summaries:
+[`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
+
 ### 19. Forward focus bias default (2026-11-22)
 
 A small forward focus bias keeps fine coverage ahead of the eye. Three AC

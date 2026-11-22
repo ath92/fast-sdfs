@@ -188,6 +188,12 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > better p95 and +0.7 m lag; turning and cutter routes were neutral. It is now
 > the default; `SDF_FOCUS_BIAS=0` restores eye-centred placement.
 
+> **Post-bias retune 2026-11-22.** With the 0.1 bias, a 3 ms region camera
+> lane gives the same publications with ~0.3 ms lower p95, but cutter age is
+> slightly worse (median 98.8 vs 97.6 ms). The 4 ms default stays. Recenter
+> steps 0.25/0.5/1.0 m are within noise; viewer 1.0 m and benchmark 0.5 m are
+> kept.
+
 > **Transaction latency 2026-11-22.** Admission→publication on the region
 > walking cutter is p50 42.4 ms / p95 45.2 ms / max 64.8 ms. The benchmark now
 > reports this directly; it is the baseline for incremental planner work.
