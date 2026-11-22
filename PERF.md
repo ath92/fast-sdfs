@@ -773,7 +773,9 @@ These changes did not move it:
 | interleaving on | 94–95 | 107 ms | 19.0 ms |
 
 Detail improves the frame tail but not cadence. Worker thread count is
-immaterial once the planner rebind is included. The limiter is the
+immaterial once the planner rebind is included. An AC re-run reproduced the
+cadence (97 advances, ~64 ms interval, age p95 122 ms), so the absolute age
+varies with host state but the revision rate does not. The limiter is the
 per-revision scene rebind/planning path, so the next step is incremental
 planner updates for changed handles rather than more scheduling tuning.
 
