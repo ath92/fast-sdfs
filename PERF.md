@@ -775,9 +775,16 @@ These changes did not move it:
 Detail improves the frame tail but not cadence. Worker thread count is
 immaterial once the planner rebind is included. An AC re-run reproduced the
 cadence (97 advances, ~64 ms interval, age p95 122 ms), so the absolute age
-varies with host state but the revision rate does not. The limiter is the
-per-revision scene rebind/planning path, so the next step is incremental
-planner updates for changed handles rather than more scheduling tuning.
+varies with host state but the revision rate does not.
+
+The pipelined windowed viewer was not faster in the same probe: 180 frames in
+11.2 s, 36 distinct cutter sequences (95 desired), and 36 recenters. Its frame
+period is dominated by the 2560×1600 surface/compositor in this environment,
+so the benchmark's higher 16/s is not a serial-fence artifact being hidden by
+the viewer. The limiter is the per-revision scene rebind/planning path, so the
+next step is incremental planner updates for changed handles rather than more
+scheduling tuning. Raw trace:
+[`harness/perf/experiments/ac_streaming_2026-11-22/viewer_walk.csv`](harness/perf/experiments/ac_streaming_2026-11-22/viewer_walk.csv).
 
 ### Separate fine-detail frame budget — reverted
 

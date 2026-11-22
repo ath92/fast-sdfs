@@ -162,7 +162,9 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > frame p95 from 19.2 to 11.5 ms but leaves cadence unchanged; worker thread
 > counts, edit-first, and interleaving do not help. The limiter is the
 > per-revision scene rebind/planning path, so the next step is incremental
-> planner updates for stable handles rather than scheduling tuning.
+> planner updates for stable handles rather than scheduling tuning. The
+> pipelined viewer was also slow in the same probe (36 cutter changes over 180
+> frames, compositor-bound), so this is not a benchmark serial-fence artifact.
 
 > **Rejected probes.** A gated camera-velocity lead and a dense publication
 > bitset were tried and reverted; neither improved camera throughput. The lead
