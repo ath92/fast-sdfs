@@ -461,11 +461,28 @@ without camera streaming or edit work.
 
 `SDF_VIEWER_TRACE` writes a CSV with the actual surface and trace dimensions,
 update stages, revision and cutter sequence, and the timestamps around GPU
-submission and present. `SDF_VIEWER_PIPELINED=1` submits the current trace and
-compositor in queue order and lets the next redraw's CPU streaming work
-overlap the previous submission. It waits for the previous submission before
-queuing another trace. The CSV records this completion observation on the
-next redraw. The window system's actual refresh time is still unmeasured.
+submission and present. Pipelined frames are the default: the current trace and
+compositor are submitted in queue order and the next redraw's CPU streaming work
+overlaps the previous submission. It waits for the previous submission before
+queuing another trace. `SDF_VIEWER_PIPELINED=0` restores the serial loop. The
+CSV records this completion observation on the next redraw. The window system's
+actual refresh time is still unmeasured.
+
+Two autopilot A/B pairs on `large_world` (1280×720 tracing, 2560×1600 surface,
+8 m/s, 110 measured frames) compared the loops:
+
+| Pair | Mode | Update p50 / p95 | Plan p50 / p95 | Focus lag p95 |
+|---|---|---:|---:|---:|
+| 1 | serial | 5.37 / 8.36 ms | 4.52 / 7.50 ms | 3.33 m |
+| 1 | pipelined | 4.47 / 7.80 ms | 3.77 / 6.94 ms | 3.20 m |
+| 2 | serial | 8.88 / 15.41 ms | 6.95 / 13.25 ms | 5.87 m |
+| 2 | pipelined | 6.64 / 8.30 ms | 6.01 / 7.52 ms | 3.87 m |
+
+Pipelining consistently cuts the update and planning tails and reduces camera
+lag. The redraw period p50 was noisy between runs because the windowed surface
+and compositor dominate it; display refresh timing remains unmeasured, so this
+is a CPU-tail result, not a display-cadence claim. Raw traces:
+[`harness/perf/experiments/viewer_pipelining_2026-11-22`](harness/perf/experiments/viewer_pipelining_2026-11-22).
 
 ```sh
 SDF_ANIM_SCENARIO=capsule_fixed SDF_ANIM_AUTOSTART=1 \
@@ -582,6 +599,25 @@ the animation benchmark (`SDF_ANIM_CAMERA_MS`, default 6 unless
 both lanes. Use 4 ms or less at 1080p, where the static render already exceeds
 the 60 Hz budget. Raw summaries and traces:
 [`harness/perf/experiments/camera_lane_2026-11-22`](harness/perf/experiments/camera_lane_2026-11-22).
+
+### 17. Benchmark coverage vs viewer production regions (2026-11-22)
+
+`ClipmapRenderer` in the viewer streams Large World as independent L0 regions
+(`RingRegions(1)`), while `clipmap_animation` historically planned whole rings.
+The benchmark now accepts `SDF_ANIM_REGION_LEVELS` (default 0, preserving old
+baselines) to compare the two. In one clean pair on `capsule_walk_control`:
+
+| Coverage | Publications | Frame p50 / p95 | Peak pending |
+|---|---:|---:|---:|
+| whole rings | 168 | 12.27 / 15.88 ms | 23.1k |
+| `RingRegions(1)` | **191** | **7.06 / 14.01 ms** | **7.3k** |
+
+Region mode is the product path and showed a materially lower median and
+backlog. Repeats were not stable under the harness's serial GPU fences, which
+wait for every region bake submission; region mode can look worse in a
+serial-fence run even when the pipelined viewer is smoother. Use the viewer
+trace for product pacing and keep the ring mode for cross-version A/B. Raw
+summaries: [`harness/perf/experiments/viewer_pipelining_2026-11-22`](harness/perf/experiments/viewer_pipelining_2026-11-22).
 
 ### Clipmap edit bake: coincident fixed-fallback copies (nine levels)
 

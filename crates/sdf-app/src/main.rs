@@ -1080,7 +1080,7 @@ impl State {
             last_presented_revision: 0,
             last_rendered_revision: 0,
             fixed_brush: None,
-            pipelined: std::env::var("SDF_VIEWER_PIPELINED").as_deref() == Ok("1"),
+            pipelined: std::env::var("SDF_VIEWER_PIPELINED").as_deref() != Ok("0"),
             pending_gpu_frame: None,
             status: "building renderer…".to_string(),
             last_ms: 0.0,

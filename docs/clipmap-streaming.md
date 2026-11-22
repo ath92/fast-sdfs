@@ -351,6 +351,17 @@ rise is the cost of actually following the fast path instead of skipping it.
 See [PERF.md](../PERF.md) §7 and the
 [performance review](clipmap-performance-review.md).
 
+**Benchmark coverage.** `clipmap_animation` still defaults to whole rings, but
+the viewer streams Large World as independent L0 regions
+(`RingRegions(1)`). Set `SDF_ANIM_REGION_LEVELS=1` to measure that product
+shape. In one clean camera-only pair, region mode published 191 updates at frame
+p50 / p95 7.06 / 14.01 ms with 7.3k peak pending, against 168 updates at
+12.27 / 15.88 ms and 23.1k pending for whole rings. Repeats under the harness's
+serial GPU fences were not stable: region mode submits more work per frame and
+can look worse there even when the pipelined viewer is smoother. Use the viewer
+trace for product pacing and keep ring mode for cross-version A/B. See
+[PERF.md](../PERF.md) §17.
+
 Correctness is pinned by three tests:
 
 - `clipmap_stream::a_recenter_reuses_bricks_and_matches_a_fresh_stack` (core):

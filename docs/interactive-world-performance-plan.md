@@ -113,6 +113,19 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > both, and 1080p should use 4 ms or less. Evidence:
 > [`harness/perf/experiments/camera_lane_2026-11-22`](../harness/perf/experiments/camera_lane_2026-11-22).
 
+> **Progress 2026-11-22 — pipelined viewer frames.** Pipelining is now the
+> default (`SDF_VIEWER_PIPELINED=0` opts out). Two autopilot A/B pairs cut
+> update p95 from 8.36 to 7.80 ms and 15.41 to 8.30 ms, plan p95 from 7.50 to
+> 6.94 and 13.25 to 7.52 ms, and focus-lag p95 from 5.87 to 3.87 m. Display
+> refresh timing is still unmeasured, so this is a CPU-tail result.
+
+> **Measurement note 2026-11-22 — production regions.** The viewer streams
+> Large World as `RingRegions(1)`; the benchmark measured whole rings. The
+> benchmark now accepts `SDF_ANIM_REGION_LEVELS`. One clean pair showed 191
+> updates at p50 7.06 ms and 7.3k peak pending for regions, against 168 at
+> 12.27 ms and 23.1k for rings. Serial GPU fences make repeated region runs
+> unstable, so product pacing should be judged from the viewer trace.
+
 > **Negative result 2026-11-22 — velocity lead.** A gated camera-velocity focus
 > lead was measured at 0/50/100/150/200 ms. It reduced camera publications from
 > 171 to 151/128/125/125 and raised frame p95, so it was reverted. The stable

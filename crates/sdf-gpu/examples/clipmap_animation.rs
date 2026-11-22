@@ -29,6 +29,8 @@
 //! - `SDF_ANIM_LATEST_CAMERA=1` — redirect stale camera work and adapt catch-up steps
 //! - `SDF_ANIM_CAMERA_MS` — camera planning lane (default 6 ms; an explicit
 //!   `SDF_ANIM_PLAN_MS` keeps the old shared-budget behavior)
+//! - `SDF_ANIM_REGION_LEVELS` — independent near region levels (default 0,
+//!   whole rings; the viewer uses 1 for Large World and 2 for the fBM world)
 //! - `SDF_ANIM_PLAN_TIMINGS=1` — time occupancy, active-edit selection and field bounds
 //! - `SDF_ANIM_OCCUPANCY_PROFILE=1` — time block rejection and pruning inside box occupancy
 //! - `SDF_ANIM_CAMERA_WORK_BUDGET=1` — budget camera work by octree checks instead of cell volume
@@ -670,12 +672,20 @@ fn main() -> Result<(), String> {
         max_distance: 2200.0,
     };
     let step_scale = 1.0 / world.scene.lipschitz().max(1.0) as f32;
+    // Match the viewer's production coverage when asked. The viewer streams
+    // Large World as independent L0 regions; the benchmark historically used
+    // whole rings, which makes camera transactions look larger than they are.
+    let region_levels = env_usize("SDF_ANIM_REGION_LEVELS", 0);
+    let coverage = match region_levels {
+        0 => Coverage::Ring,
+        count => Coverage::RingRegions(count as u32),
+    };
     let plan_started = Instant::now();
     let plan = ClipmapPlan::plan(
         &world.scene,
         Clipmap::around(
             ClipmapConfig {
-                coverage: Coverage::Ring,
+                coverage,
                 levels: 9,
                 ..ClipmapConfig::default()
             },
