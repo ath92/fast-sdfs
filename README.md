@@ -89,8 +89,9 @@ cargo run --release -p sdf-gpu --example clipmap_flythrough -- \
 cargo test -p sdf-gpu --test clipmap
 
 # Interactive viewer (scene/backend/resolution pickers, orbit + WASD camera)
-#   Edit menu: Add sphere / Cut sphere. Press to place, hold to spray spheres
-#   (radius in the "r" field), Z or "Undo edit" to remove the last one.
+#   In Edit, choose Add sphere, Cut sphere, Smooth union, or Smooth subtract.
+#   The Smoothness control sets the blend radius as a percentage of "r".
+#   Press to place, hold to spray, or press Z to undo the last stamp.
 #   SDF_EDITS="add:x,y,z,r;cut:x,y,z,r" scripts edits for captures.
 cargo run -p sdf-app --release
 
@@ -286,7 +287,7 @@ the harness verifies; only the camera controls and HUD are app-local.
 | F | Toggle first person (hidden, locked pointer; move the mouse to look) |
 | G / R | Frame the scene / reset the camera |
 | T | Toggle edit mode on/off (remembers the last brush) |
-| X | Switch the edit brush between add and cut (enables editing) |
+| X | Switch between add and cut within the current brush pair (enables editing) |
 | Space | Pause or resume live rendering |
 | M | Toggle brickmap exact/lossy mode (no rebake) |
 | P | Toggle the performance panel |

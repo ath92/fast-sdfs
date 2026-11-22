@@ -58,17 +58,37 @@ enum EditTool {
     Union,
     /// Cut a sphere out of the surface under the click.
     Difference,
+    SmoothUnion,
+    SmoothSubtract,
 }
 
 impl EditTool {
-    const ALL: [Self; 3] = [Self::Off, Self::Union, Self::Difference];
+    const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Union,
+        Self::Difference,
+        Self::SmoothUnion,
+        Self::SmoothSubtract,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
             Self::Union => "Add sphere",
             Self::Difference => "Cut sphere",
+            Self::SmoothUnion => "Smooth union",
+            Self::SmoothSubtract => "Smooth subtract",
         }
+    }
+
+    fn op(self, blend: f64) -> Option<EditOp> {
+        Some(match self {
+            Self::Off => return None,
+            Self::SmoothUnion if blend > 0.0 => EditOp::SmoothUnion { k: blend },
+            Self::SmoothSubtract if blend > 0.0 => EditOp::SmoothSubtract { k: blend },
+            Self::Union | Self::SmoothUnion => EditOp::Union,
+            Self::Difference | Self::SmoothSubtract => EditOp::Subtract,
+        })
     }
 
     /// Toggle editing on or off; turning it back on restores `last`.
@@ -76,20 +96,30 @@ impl EditTool {
         if self == Self::Off { last } else { Self::Off }
     }
 
-    /// The other paint tool: Add ↔ Cut. `Off` selects Cut so X also starts
-    /// editing.
+    /// Switch between adding and cutting within the current brush pair.
     fn swapped(self) -> Self {
         match self {
             Self::Difference => Self::Union,
-            _ => Self::Difference,
+            Self::SmoothUnion => Self::SmoothSubtract,
+            Self::SmoothSubtract => Self::SmoothUnion,
+            Self::Off | Self::Union => Self::Difference,
         }
+    }
+}
+
+fn brush_stamp_name(op: EditOp) -> &'static str {
+    match op {
+        EditOp::SmoothUnion { .. } => "smooth union",
+        EditOp::SmoothSubtract { .. } => "smooth subtract",
+        EditOp::Subtract => "cut",
+        _ => "add",
     }
 }
 
 /// A brush placement kept for the HUD.
 #[derive(Clone, Copy, Debug)]
 struct LastEdit {
-    subtract: bool,
+    op: EditOp,
     centre: Vec3,
     radius: f64,
 }
@@ -100,7 +130,7 @@ struct LastEdit {
 /// flies high.
 const WORLD_SURFACE_Y: f64 = 0.0;
 const HISTORY_LEN: usize = 120;
-const SPRAY_INTERVAL: Duration = Duration::from_millis(100);
+const SPRAY_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
@@ -424,7 +454,7 @@ struct State {
     /// The composed scene is stale until `ensure_scene` runs.
     scene_dirty: bool,
     /// `SDF_EDIT_AT` defers the scripted edits to a live frame.
-    scripted_edits: Vec<(bool, Vec3, f64)>,
+    scripted_edits: Vec<(EditOp, Vec3, f64)>,
     scripted_frame: Option<u64>,
     undo_frame: Option<u64>,
     tool: EditTool,
@@ -432,6 +462,8 @@ struct State {
     last_tool: EditTool,
     /// Radius of the sphere an edit places, in world units.
     brush: f64,
+    /// Blend radius as a percentage of the brush radius.
+    brush_smoothness: f64,
     /// Next sphere placement during a primary-button stroke in the viewport.
     next_spray: Option<Instant>,
     tape: Tape,
@@ -538,6 +570,8 @@ struct State {
     gpu_span_trace: Option<std::io::BufWriter<std::fs::File>>,
     /// Viewer-side edit attempt counter.
     stamp_seq: u64,
+    /// Sphere stamps authored since the last frozen revision.
+    pending_brush_stamps: Vec<u64>,
     /// Most recent revision already reported as presented.
     last_presented_revision: u64,
     /// Revision the last successful render traced, for the edit event log when
@@ -968,6 +1002,7 @@ impl State {
             last_tool: EditTool::Union,
             next_spray: None,
             brush: 0.5,
+            brush_smoothness: 25.0,
             tape,
             last_camera: camera.to_camera(),
             camera,
@@ -1034,6 +1069,7 @@ impl State {
             edit_trace,
             gpu_span_trace,
             stamp_seq: 0,
+            pending_brush_stamps: Vec::new(),
             last_presented_revision: 0,
             last_rendered_revision: 0,
             fixed_brush: None,
@@ -1076,8 +1112,8 @@ impl State {
         // `SDF_EDIT_AT` is set they wait for a live frame, which exercises the
         // streaming edit path rather than the startup build.
         if scripted_frame.is_none() {
-            for (subtract, centre, radius) in scripted {
-                state.apply_edit(subtract, centre, radius);
+            for (op, centre, radius) in scripted {
+                state.apply_edit(op, centre, radius);
             }
         }
         Ok(state)
@@ -1233,6 +1269,7 @@ impl State {
                             }
                         }
                     };
+                    self.pending_brush_stamps.clear();
                     self.last_edit = None;
                     self.scene_dirty = false;
                     self.stream_working = false;
@@ -1303,7 +1340,7 @@ impl State {
     /// The click path is awkward to drive from a script, so this is how an edit
     /// sequence gets captured or smoke-tested headlessly. It goes through the
     /// same [`Self::apply_edit`] the tool uses.
-    fn edits_from_env() -> Vec<(bool, Vec3, f64)> {
+    fn edits_from_env() -> Vec<(EditOp, Vec3, f64)> {
         let Ok(spec) = std::env::var("SDF_EDITS") else {
             return Vec::new();
         };
@@ -1319,8 +1356,13 @@ impl State {
             if numbers.len() != 4 {
                 continue;
             }
+            let op = if kind.trim().eq_ignore_ascii_case("cut") {
+                EditOp::Subtract
+            } else {
+                EditOp::Union
+            };
             edits.push((
-                kind.trim().eq_ignore_ascii_case("cut"),
+                op,
                 Vec3::new(numbers[0], numbers[1], numbers[2]),
                 numbers[3],
             ));
@@ -1365,32 +1407,36 @@ impl State {
     ///
     /// A streaming clipmap publishes the new revision in place. Every other
     /// backend keeps the Phase 7 behavior and rebuilds.
-    fn apply_edit(&mut self, subtract: bool, centre: Vec3, radius: f64) -> Option<u64> {
+    fn apply_edit(&mut self, op: EditOp, centre: Vec3, radius: f64) -> Option<u64> {
         if !self.allow_authored_edit() {
             return None;
         }
-        let op = if subtract {
-            EditOp::Subtract
-        } else {
-            EditOp::Union
-        };
+        self.flush_brush_batch();
+        self.author_sphere(op, centre, radius);
+        self.after_edit()
+    }
+
+    fn author_sphere(&mut self, op: EditOp, centre: Vec3, radius: f64) {
         let node = Node::translate(centre, Node::sphere(radius));
         self.session.add(op, node);
-        self.last_edit = Some(LastEdit {
-            subtract,
-            centre,
-            radius,
-        });
-        self.after_edit()
+        self.last_edit = Some(LastEdit { op, centre, radius });
+        self.scene_dirty = true;
     }
 
     /// Undo the most recent edit command (which may be an add, cut, move, or a
     /// parameter change) by applying its inverse.
-    fn undo_edit(&mut self) {
-        if self.allow_authored_edit() && self.session.undo() {
+    fn undo_edit(&mut self) -> Option<u64> {
+        if !self.allow_authored_edit() {
+            return None;
+        }
+        self.flush_brush_batch();
+        if self.session.undo() {
             self.last_edit = None;
-            self.after_edit();
+            let revision = self.after_edit();
             self.window.request_redraw();
+            revision
+        } else {
+            None
         }
     }
 
@@ -1409,6 +1455,7 @@ impl State {
         match session {
             Ok(session) => {
                 self.session = session;
+                self.pending_brush_stamps.clear();
                 self.last_edit = None;
                 self.edit_failed = None;
                 self.scene_dirty = true;
@@ -1448,6 +1495,7 @@ impl State {
         if self.animation.is_some() {
             return;
         }
+        self.flush_brush_batch();
         // The capsule fixture is authored against the generated seed-0 world's
         // ground and hero pose; switch there instead of cutting empty space in
         // an unrelated preset.
@@ -1607,17 +1655,40 @@ impl State {
         revision
     }
 
+    fn can_stream_edits(&self) -> bool {
+        !self.needs_rebuild
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(Renderer::supports_live_edits)
+    }
+
+    fn authored_edit_in_flight(&self) -> bool {
+        self.renderer
+            .as_ref()
+            .and_then(Renderer::clipmap_revision)
+            .is_some_and(|published| published < self.revision_generation)
+    }
+
+    fn finish_brush_batch(&mut self, revision: Option<u64>) {
+        for stamp in std::mem::take(&mut self.pending_brush_stamps) {
+            self.note_edit_queued(stamp, revision);
+        }
+    }
+
+    fn flush_brush_batch(&mut self) {
+        if !self.pending_brush_stamps.is_empty() {
+            let revision = self.after_edit();
+            self.finish_brush_batch(revision);
+        }
+    }
+
     /// Route a command to the live stream when possible, otherwise to a rebuild.
     /// Apply the session's pending change. Returns the authored revision number
     /// when it was queued for live streaming publication.
     fn after_edit(&mut self) -> Option<u64> {
         self.scene_dirty = true;
-        let live = !self.needs_rebuild
-            && self
-                .renderer
-                .as_ref()
-                .is_some_and(|renderer| renderer.supports_live_edits());
-        if live {
+        if self.can_stream_edits() {
             let revision = self.freeze_authored_revision();
             let number = revision.number;
             let queued = self
@@ -1816,6 +1887,8 @@ impl State {
                     ),
                 };
                 self.renderer = Some(renderer);
+                let revision = self.renderer.as_ref().and_then(Renderer::clipmap_revision);
+                self.finish_brush_batch(revision);
                 self.history.clear();
                 self.edit_failed = None;
                 self.stream_working = false;
@@ -1935,7 +2008,7 @@ impl State {
 
     fn top_panel(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("controls").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Scene");
                 ui.add_enabled_ui(self.animation.is_none(), |ui| {
                     egui::ComboBox::from_id_salt("scene")
@@ -2086,6 +2159,15 @@ impl State {
                         .suffix(" m"),
                 )
                 .on_hover_text("Sphere radius. Press to place, hold to spray.");
+                if matches!(self.tool, EditTool::SmoothUnion | EditTool::SmoothSubtract) {
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_smoothness, 0.0..=100.0)
+                            .integer()
+                            .suffix("%")
+                            .text("Smoothness"),
+                    )
+                    .on_hover_text("Blend radius as a percentage of the sphere radius.");
+                }
                 if ui
                     .add_enabled(self.animation.is_none(), egui::Button::new("Undo edit"))
                     .on_hover_text("Remove the last edit (Z)")
@@ -2246,6 +2328,9 @@ impl State {
     }
 
     fn place_viewport_edit(&mut self, rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) {
+        let Some(op) = self.tool.op(self.brush * (self.brush_smoothness / 100.0)) else {
+            return;
+        };
         let (px, py) = if self.first_person {
             (width as usize / 2, height as usize / 2)
         } else {
@@ -2256,7 +2341,7 @@ impl State {
                 ((v as f64 * height as f64) as usize).min(height as usize - 1),
             )
         };
-        self.place_brush_pixel(px, py, width, height, self.tool == EditTool::Difference);
+        self.place_brush_pixel(px, py, width, height, op);
     }
 
     /// World-space stamp list for the deterministic held brush: the ground point
@@ -2300,8 +2385,8 @@ impl State {
         }
     }
 
-    fn place_brush_pixel(&mut self, px: usize, py: usize, width: u32, height: u32, subtract: bool) {
-        let stamp = self.begin_edit_stamp(if subtract { "cut" } else { "add" });
+    fn place_brush_pixel(&mut self, px: usize, py: usize, width: u32, height: u32, op: EditOp) {
+        let stamp = self.begin_edit_stamp(brush_stamp_name(op));
         let started = Instant::now();
         let depth = self.renderer.as_ref().and_then(|r| r.depth_at(px, py));
         let pick = started.elapsed();
@@ -2314,8 +2399,7 @@ impl State {
                 width as f64 / height as f64,
             );
             let centre = ray.at(f64::from(depth));
-            let revision = self.apply_edit(subtract, centre, self.brush);
-            self.note_edit_queued(stamp, revision);
+            self.apply_sphere_stamp(stamp, op, centre, self.brush);
             self.window.request_redraw();
             authored = Some(started.elapsed());
         } else {
@@ -2329,12 +2413,25 @@ impl State {
 
     /// Author a stamp at a world position without a depth pick, for the fixed
     /// held-brush sequence.
-    fn stamp_edit_at(&mut self, centre: Vec3) -> Option<u64> {
+    fn stamp_edit_at(&mut self, centre: Vec3) {
         let stamp = self.begin_edit_stamp("fixed");
-        let revision = self.apply_edit(false, centre, self.brush);
-        self.note_edit_queued(stamp, revision);
+        self.apply_sphere_stamp(stamp, EditOp::Union, centre, self.brush);
         self.window.request_redraw();
-        revision
+    }
+
+    fn apply_sphere_stamp(&mut self, stamp: u64, op: EditOp, centre: Vec3, radius: f64) {
+        if !self.can_stream_edits() || self.animation.is_some() {
+            let revision = self.apply_edit(op, centre, radius);
+            self.note_edit_queued(stamp, revision);
+            return;
+        }
+        // Store each stamp as its own undo command. Freezing their shared
+        // revision waits only for the previous authored edit to publish.
+        self.author_sphere(op, centre, radius);
+        self.pending_brush_stamps.push(stamp);
+        if !self.authored_edit_in_flight() {
+            self.flush_brush_batch();
+        }
     }
 
     /// Record one edit-pipeline event.
@@ -2455,7 +2552,7 @@ impl State {
                     ui.monospace(format!(
                         "edits {} (last {} r={:.2} at {:.1}, {:.1}, {:.1})",
                         self.session.len(),
-                        if last.subtract { "cut" } else { "add" },
+                        brush_stamp_name(last.op),
                         last.radius,
                         last.centre.x,
                         last.centre.y,
@@ -2791,16 +2888,14 @@ impl State {
             self.fixed_brush = Some(self.fixed_brush_plan());
         }
         if self.scripted_frame == Some(self.frame_index) {
-            for (subtract, centre, radius) in std::mem::take(&mut self.scripted_edits) {
-                let stamp = self.begin_edit_stamp(if subtract { "cut" } else { "add" });
-                let revision = self.apply_edit(subtract, centre, radius);
-                self.note_edit_queued(stamp, revision);
+            for (op, centre, radius) in std::mem::take(&mut self.scripted_edits) {
+                let stamp = self.begin_edit_stamp(brush_stamp_name(op));
+                self.apply_sphere_stamp(stamp, op, centre, radius);
             }
         }
         if self.undo_frame == Some(self.frame_index) {
             let stamp = self.begin_edit_stamp("undo");
-            self.undo_edit();
-            let revision = self.renderer.as_ref().and_then(|r| r.clipmap_revision());
+            let revision = self.undo_edit();
             self.note_edit_queued(stamp, revision);
         }
         let raw_input = self.egui_state.take_egui_input(self.window.as_ref());
@@ -2849,7 +2944,7 @@ impl State {
                                 height as usize / 2,
                                 width,
                                 height,
-                                false,
+                                EditOp::Union,
                             );
                         }
                     }
@@ -2919,6 +3014,8 @@ impl State {
             if let Some(trace) = trace.as_deref_mut() {
                 trace.rebuild_us = rebuild_start.map(|start| trace.now() - start);
             }
+        } else if !self.authored_edit_in_flight() {
+            self.flush_brush_batch();
         }
         if let Some(demo) = self.animation.as_mut() {
             let prepare_start = trace.as_ref().map(|trace| trace.now());
@@ -3053,7 +3150,8 @@ impl State {
                         let working = step.pending > 0
                             || step.camera_pending
                             || step.queued_revisions > 0
-                            || step.detail_remaining > 0;
+                            || step.detail_remaining > 0
+                            || !self.pending_brush_stamps.is_empty();
                         if working {
                             self.stream_working = true;
                             self.render_needed = true;
@@ -3065,6 +3163,10 @@ impl State {
                     Some(Err(error)) => {
                         self.status = format!("stream: {error}");
                         self.stream_working = false;
+                        if !self.pending_brush_stamps.is_empty() {
+                            self.needs_rebuild = true;
+                            self.window.request_redraw();
+                        }
                     }
                     None => self.stream_working = false,
                 }
@@ -3729,8 +3831,26 @@ mod edit_tool_tests {
     fn swap_switches_add_and_cut() {
         assert_eq!(EditTool::Union.swapped(), EditTool::Difference);
         assert_eq!(EditTool::Difference.swapped(), EditTool::Union);
+        assert_eq!(EditTool::SmoothUnion.swapped(), EditTool::SmoothSubtract);
+        assert_eq!(EditTool::SmoothSubtract.swapped(), EditTool::SmoothUnion);
         // X with editing off starts in cut mode rather than doing nothing.
         assert_eq!(EditTool::Off.swapped(), EditTool::Difference);
+    }
+
+    #[test]
+    fn smooth_tools_pass_the_blend_radius_to_the_edit() {
+        use sdf_core::EditOp;
+
+        assert_eq!(
+            EditTool::SmoothUnion.op(0.25),
+            Some(EditOp::SmoothUnion { k: 0.25 })
+        );
+        assert_eq!(
+            EditTool::SmoothSubtract.op(0.5),
+            Some(EditOp::SmoothSubtract { k: 0.5 })
+        );
+        assert_eq!(EditTool::SmoothUnion.op(0.0), Some(EditOp::Union));
+        assert_eq!(EditTool::SmoothSubtract.op(0.0), Some(EditOp::Subtract));
     }
 }
 

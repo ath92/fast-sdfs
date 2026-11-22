@@ -218,6 +218,9 @@ def edit_latencies(result: dict[str, Any]) -> list[dict[str, Any]]:
     if not events or not frames:
         return []
     presented_at = {revision: at for at, revision in frames["presented"]}
+    stamps_by_revision = defaultdict(list)
+    for stamp_id, stamp in events["stamps"].items():
+        stamps_by_revision[stamp.get("revision")].append((stamp_id, stamp))
     out = []
     for revision, entry in sorted(events["revisions"].items()):
         present = entry.get("t_present")
@@ -226,23 +229,18 @@ def edit_latencies(result: dict[str, Any]) -> list[dict[str, Any]]:
             present = present * 1000.0 if present is not None else None
         if present is None:
             continue
-        stamp = None
-        for candidate in events["stamps"].values():
-            if candidate.get("revision") == revision:
-                stamp = candidate
-                break
-        latency = None
-        if stamp and stamp.get("t_us") is not None:
-            latency = (present - stamp["t_us"]) / 1000.0
-        out.append(
-            {
-                "revision": revision,
-                "latency_ms": latency,
-                "worker_ms": (entry.get("worker_us") or 0.0) / 1000.0,
-                "bricks": entry.get("bricks"),
-                "backlog": entry.get("backlog"),
-            }
-        )
+        for stamp_id, stamp in stamps_by_revision.get(revision, [(None, {})]):
+            stamp_time = stamp.get("t_us")
+            out.append(
+                {
+                    "revision": revision,
+                    "stamp": stamp_id,
+                    "latency_ms": (present - stamp_time) / 1000.0 if stamp_time is not None else None,
+                    "worker_ms": (entry.get("worker_us") or 0.0) / 1000.0,
+                    "bricks": entry.get("bricks"),
+                    "backlog": entry.get("backlog"),
+                }
+            )
     return out
 
 
@@ -281,8 +279,10 @@ def print_report(results: list[dict[str, Any]]) -> None:
         print(f"{result['run']}: edits (stamp → present)")
         for item in latencies:
             latency = item["latency_ms"]
+            stamp = item["stamp"]
             print(
                 f"  revision {item['revision']:>3}  "
+                f"{f'stamp {stamp}  ' if stamp is not None else ''}"
                 f"{'latency %7.1f ms' % latency if latency is not None else 'latency       -'}  "
                 f"worker {item['worker_ms']:6.1f} ms  "
                 f"bricks {str(item['bricks']):>5}  backlog {item['backlog']}"

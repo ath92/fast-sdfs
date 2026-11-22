@@ -165,8 +165,8 @@ redraw, so these settings specify distance and route rather than wall-clock
 speed.
 
 For the held Add Sphere route, the autopilot walks level, aims down and
-uses the normal center-pixel pick and edit path at the usual 100 ms cadence
-after frame 15.
+uses the normal center-pixel pick and repeats at up to 30 stamps per second
+starting at frame 15.
 
 ```sh
 SDF_SCENE=large_world SDF_DEBUG=brick-updates \
@@ -364,16 +364,22 @@ faces, and clears every cell an edit may change. Changed bricks copy on write:
 the published slot stays live, a new slot is baked, and the old one retires only
 at publish. Levels whose bricks are unaffected keep their published slots.
 
+The streaming brush queues a stamp immediately when the authored edit queue
+is idle. Hard and smooth stamps placed while an edit is in flight share the
+next revision and retain their original fold order and blend radii. Each
+stamp remains an individual undo command.
+
 The seed is not the whole answer. An edit whose box misses a retained brick can
 still change that brick's stored values — a small sphere can become the nearest
 surface at a brick's far corner — so an interval-dominance proof marks blocks
 outside the seed when the changed operand can win there. Blocks are 4³ bricks,
 and their bounds come from sampling the active fold at the block's centre and
 corners expanded by `L`; using loose primitive intervals instead leaves the
-proof unable to exclude anything. A non-trailing change, a smooth/intersect
-operator, or a queue overflow falls back to conservative whole-stack
-invalidation; if the atlas cannot hold a replacement slot for every resident
-brick, the edit is refused with the published view intact.
+proof unable to exclude anything. For a smooth stamp, the operand must clear
+the dominance threshold by its blend radius before a brick can be reused.
+Intersections, queue overflows, and changes without a trailing-edit proof use
+whole-stack invalidation. The stream refuses the revision if the atlas cannot
+hold the replacement slots and keeps the published view intact.
 
 Publication requires every planned bake to be acknowledged on the queue.
 `abort` retires the transaction's unpublished slots (after any submissions that

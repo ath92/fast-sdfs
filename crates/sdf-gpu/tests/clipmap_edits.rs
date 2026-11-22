@@ -789,6 +789,15 @@ fn gpu_middle_delete_repacks_the_corpus_and_matches_fresh() {
 
 #[test]
 fn gpu_fine_patch_edit_publishes_maps_and_levels_together() {
+    assert_fine_patch_edit_publishes_maps_and_levels_together(EditOp::Subtract);
+}
+
+#[test]
+fn gpu_smooth_batch_updates_fine_patches_and_levels_together() {
+    assert_fine_patch_edit_publishes_maps_and_levels_together(EditOp::SmoothSubtract { k: 0.15 });
+}
+
+fn assert_fine_patch_edit_publishes_maps_and_levels_together(cut_op: EditOp) {
     let ctx = context();
     let rail = Node::translate(
         Vec3::new(-4.0, 0.5, -0.1),
@@ -818,11 +827,25 @@ fn gpu_fine_patch_edit_publishes_maps_and_levels_together() {
     let before_map = renderer.detail_map().unwrap().to_vec();
 
     let mut session = EditSession::new(rail.clone()).expect("session");
+    if cut_op.blend() > 0.0 {
+        session.add(
+            EditOp::SmoothUnion { k: 0.08 },
+            Node::translate(Vec3::new(-3.6, 0.58, -0.1), Node::sphere(0.15)),
+        );
+    }
     session.add(
-        EditOp::Subtract,
+        cut_op,
         Node::translate(Vec3::new(-4.3, 0.5, -0.1), Node::sphere(0.5)),
     );
     let cut = session.freeze();
+    assert_eq!(
+        cut.scope,
+        if cut_op.blend() > 0.0 {
+            RevisionScope::Batch
+        } else {
+            RevisionScope::Local
+        }
+    );
     renderer.queue_revision(cut.clone());
     let direction = (target - eye).normalize_or_zero();
     // Catch the transaction half-way: the published map and frame must not move.

@@ -897,7 +897,7 @@ mod tests {
         assert_eq!(revision.changes.len(), 2);
         assert_eq!(revision.changes[0].handle, b);
         assert_eq!(revision.changes[1].handle, c);
-        assert_eq!(revision.scope, RevisionScope::Conservative);
+        assert_eq!(revision.scope, RevisionScope::Batch);
     }
 
     #[test]

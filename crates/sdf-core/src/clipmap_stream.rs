@@ -50,7 +50,8 @@ use crate::edit_index::EditIndex;
 use crate::interval::Interval;
 use crate::math::{Aabb, Vec3};
 use crate::revision::{
-    ChangeKind, EditChange, EditProof, PublishedBounds, RevisionRef, RevisionScope, proof_edits_for,
+    ChangeKind, EditChange, EditProof, PublishedBounds, RevisionRef, RevisionScope,
+    proof_edits_for, scope_for_list,
 };
 use crate::scene::Node;
 
@@ -2214,14 +2215,12 @@ impl ClipmapStream {
                 if changes.is_empty() {
                     return Err(ClipmapError::InvalidConfig("local revision has no changes"));
                 }
-                let subtract = changes[0].op.is_subtract();
                 if changes.len() > 1
-                    && changes.iter().any(|change| {
-                        change.op.blend() != 0.0 || change.op.is_subtract() != subtract
-                    })
+                    && scope_for_list(changes, &revision.list, revision.authored.len())
+                        != RevisionScope::Batch
                 {
                     return Err(ClipmapError::InvalidConfig(
-                        "local batch must be homogeneous and hard",
+                        "local batch has unsupported changes",
                     ));
                 }
                 let influences: Vec<Aabb> = changes.iter().flat_map(influence_boxes).collect();
@@ -2345,7 +2344,6 @@ impl ClipmapStream {
             levels[index].edit_boxes.extend(boxes);
             levels[index].direct_cells.extend(direct_cells);
         }
-        let _ = revision;
         Ok(dirty_total)
     }
 

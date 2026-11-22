@@ -66,14 +66,18 @@ impl EditChange {
         }
     }
 
-    /// Bounded hard operators on the trailing edit are the only changes whose
-    /// influence outside the geometric seed can be proven with interval
-    /// dominance. Everything else gets conservative invalidation.
+    /// A trailing union or subtraction can use interval dominance when the
+    /// operator stays the same.
     pub fn is_local(self) -> bool {
-        self.last
-            && self.op.blend() == 0.0
-            && matches!(self.op, EditOp::Union | EditOp::Subtract)
-            && self.old_op.is_none_or(|op| op == self.op)
+        self.last && supports_dominance(self.op) && self.old_op.is_none_or(|op| op == self.op)
+    }
+}
+
+fn supports_dominance(op: EditOp) -> bool {
+    match op {
+        EditOp::Union | EditOp::Subtract => true,
+        EditOp::SmoothUnion { k } | EditOp::SmoothSubtract { k } => k.is_finite() && k >= 0.0,
+        EditOp::Intersect | EditOp::SmoothIntersect { .. } => false,
     }
 }
 
@@ -82,13 +86,11 @@ impl EditChange {
 pub enum RevisionScope {
     /// The ordered list is unchanged.
     Unchanged,
-    /// One bounded hard change to the trailing edit; the seed is the old/new
+    /// One bounded change to the trailing edit; the seed is the old/new
     /// influence boxes plus an interval-dominance proof outside them.
     Local,
-    /// Several bounded hard changes inside one trailing run of the same
-    /// operator (all unions or all subtractions). The same interval proof
-    /// applies to the whole batch: an operand that is farther than the
-    /// published field cannot affect a min (union) or max (subtraction) fold.
+    /// Several bounded hard changes inside one homogeneous trailing run, or
+    /// an ordered suffix of newly appended unions and subtractions.
     Batch,
     /// Any resident brick may hold a different value.
     Conservative,
@@ -123,10 +125,7 @@ pub struct RevisionPrep {
 
 /// Invalidation scope of a change set.
 ///
-/// A single bounded hard change to the trailing edit is the only case the
-/// stream can prove local outside its influence boxes. Multiple changes, later
-/// operations, smooth blends, intersections, and operator replacements all fall
-/// back to conservative invalidation.
+/// Without the target list, only a single trailing change can be proven local.
 pub fn scope_for(changes: &[EditChange]) -> RevisionScope {
     match changes {
         [] => RevisionScope::Unchanged,
@@ -146,9 +145,11 @@ pub fn scope_for(changes: &[EditChange]) -> RevisionScope {
 ///   minimum, so the result is the unchanged operand's value.
 /// - all subtractions: the fold is `max(acc, −u₁ … −uₙ)`, symmetric.
 ///
-/// Mixed operators, later operations of a different kind, smooth blends, and
-/// removals stay conservative. Multi-handle movement of appended union or
-/// subtraction movers is the case this tier exists for.
+/// A newly appended suffix can mix hard and smooth operators. If each new
+/// operand leaves the published field unchanged on a brick, applying them in
+/// order also leaves it unchanged. Otherwise the brick is re-planned and baked
+/// against the complete ordered fold. Smooth operators use a wider dominance
+/// threshold and stay out of the homogeneous min/max proof.
 pub fn scope_for_list(
     changes: &[EditChange],
     list: &EditList,
@@ -157,9 +158,37 @@ pub fn scope_for_list(
     match changes {
         [] => RevisionScope::Unchanged,
         [change] if change.is_local() => RevisionScope::Local,
-        _ if homogeneous_trailing_batch(changes, list, authored_len) => RevisionScope::Batch,
+        _ if appended_suffix(changes, list, authored_len)
+            || homogeneous_trailing_batch(changes, list, authored_len) =>
+        {
+            RevisionScope::Batch
+        }
         _ => RevisionScope::Conservative,
     }
+}
+
+fn appended_suffix(changes: &[EditChange], list: &EditList, authored_len: usize) -> bool {
+    let Some(start) = authored_len.checked_sub(changes.len()) else {
+        return false;
+    };
+    let Some(suffix_start) = list.len().checked_sub(changes.len()) else {
+        return false;
+    };
+    changes
+        .iter()
+        .zip(&list.edits()[suffix_start..])
+        .enumerate()
+        .all(|(i, (change, edit))| {
+            change.kind == ChangeKind::Add
+                && change.position == start + i
+                && change.old_op.is_none()
+                && change.old_aabb.is_none()
+                && change
+                    .new_aabb
+                    .is_some_and(|bounds| bounds.is_finite() && !bounds.is_empty())
+                && supports_dominance(change.op)
+                && change.op == edit.op
+        })
 }
 
 fn homogeneous_trailing_batch(
@@ -890,16 +919,16 @@ impl<'a> EditProof<'a> {
     }
 
     /// A subtract is inert if its negated field stays below the published
-    /// minimum. A union is inert if its field stays above the published
-    /// maximum. Check both poses of a replacement so an old dominating node
-    /// cannot hide a surface that the new revision should restore.
+    /// minimum by at least the blend radius. A union is inert if its field
+    /// stays above the published maximum by that margin. For a surface-free
+    /// brick, proving the operator is inert at zero preserves signs.
     pub(crate) fn leaves_unchanged(&self, world: &Aabb, published: PublishedBounds) -> bool {
         let limit = match published {
             PublishedBounds::SurfaceFree => 0.0,
             PublishedBounds::Unknown => return false,
             PublishedBounds::Known(lo, _) if self.op.is_subtract() => -lo,
             PublishedBounds::Known(_, hi) => hi,
-        };
+        } + self.op.blend();
         // A certified box distance provides a lower field bound strictly
         // outside the box. Apply the same dominance threshold as the full
         // interval test, including for a resident brick.
@@ -920,6 +949,32 @@ mod tests {
     }
 
     #[test]
+    fn dominance_accounts_for_smooth_blends_beyond_hard_contact() {
+        let node = Node::sphere(1.0);
+        let sample = Vec3::new(1.25, 0.0, 0.0);
+        let world = Aabb::new(sample, sample);
+        for (op, hard, bounds) in [
+            (
+                EditOp::SmoothUnion { k: 0.5 },
+                EditOp::Union,
+                PublishedBounds::Known(0.0, 0.1),
+            ),
+            (
+                EditOp::SmoothSubtract { k: 0.5 },
+                EditOp::Subtract,
+                PublishedBounds::Known(-0.1, 0.0),
+            ),
+        ] {
+            assert!(EditProof::new(hard, &node).leaves_unchanged(&world, bounds));
+            let proof = EditProof::new(op, &node);
+            assert!(!proof.leaves_unchanged(&world, bounds));
+            assert!(!proof.leaves_unchanged(&world, PublishedBounds::SurfaceFree));
+            let far = Vec3::new(2.0, 0.0, 0.0);
+            assert!(proof.leaves_unchanged(&Aabb::new(far, far), bounds));
+        }
+    }
+
+    #[test]
     fn appended_edits_keep_base_ids_and_fold_order() {
         let base = sphere(Vec3::ZERO, 1.0);
         let mut session = EditSession::new(base.clone()).expect("session");
@@ -929,7 +984,7 @@ mod tests {
         assert_eq!(revision.base_len, 1);
         assert_eq!(revision.list.len(), 3);
         assert_eq!(revision.changes.len(), 2);
-        assert_eq!(revision.scope, RevisionScope::Conservative);
+        assert_eq!(revision.scope, RevisionScope::Batch);
         assert_eq!(revision.changes[0].handle, add);
         assert_eq!(revision.changes[1].handle, cut);
         assert_eq!(revision.list.edits()[1].op, EditOp::Union);
@@ -1036,7 +1091,7 @@ mod tests {
     }
 
     #[test]
-    fn smooth_and_intersect_changes_are_conservative() {
+    fn operator_replacements_are_conservative() {
         let mut session = EditSession::new(sphere(Vec3::ZERO, 1.0)).expect("session");
         let handle = session.add(EditOp::Union, sphere(Vec3::new(2.0, 0.0, 0.0), 0.5));
         session.freeze();

@@ -509,8 +509,8 @@ impl DetailRuntime {
     /// scope seeds from the changes' old/new influence boxes and then proves
     /// every other resident fine cell unchanged with the same interval
     /// dominance the clipmap levels use: a union operand farther than the
-    /// stored maximum cannot be the minimum, and a subtraction operand below
-    /// the stored minimum cannot be the maximum. Cells without a recorded
+    /// stored maximum or a subtraction operand below the stored minimum is
+    /// inert when the gap exceeds its blend radius. Cells without a recorded
     /// interval are conservatively rebound.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_changes(
@@ -536,9 +536,7 @@ impl DetailRuntime {
                 ..Default::default()
             });
         }
-        let homogeneous_hard =
-            !changes.is_empty() && changes.iter().all(|change| change.op.blend() == 0.0);
-        let conservative = scope == RevisionScope::Conservative || !homogeneous_hard;
+        let conservative = scope == RevisionScope::Conservative || changes.is_empty();
 
         if conservative {
             for patch in &self.patches {

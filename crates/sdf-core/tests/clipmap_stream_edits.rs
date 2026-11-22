@@ -458,6 +458,69 @@ fn an_undersized_atlas_refuses_the_edit_and_keeps_rendering() {
 }
 
 #[test]
+fn an_ordered_add_cut_add_batch_matches_a_fresh_plan_and_undos_one_stamp() {
+    let base = Node::intersection([Node::sphere(12.0), Node::plane(Vec3::Y, 0.0)]);
+    let mut stream = stream_at(&base, Vec3::ZERO, 2, 16.0);
+    let resident = stream.resident_total();
+    let mut session = EditSession::new(base).expect("session");
+    let centre = Vec3::new(1.0, 0.75, 1.0);
+    session.add(EditOp::Union, Node::translate(centre, Node::sphere(1.0)));
+    session.add(EditOp::Subtract, Node::translate(centre, Node::sphere(0.6)));
+    session.add(EditOp::Union, Node::translate(centre, Node::sphere(0.2)));
+
+    let added = session.freeze();
+    assert_eq!(added.scope, RevisionScope::Batch);
+    assert!(added.list.eval(centre) < 0.0, "the last add fills the cut");
+    let dirty = apply_revision(&mut stream, &added, 512);
+    assert!(!dirty.is_empty() && dirty.len() < resident);
+    assert_matches_fresh(&stream, &added.scene, 2, 16.0);
+
+    assert!(session.undo());
+    let undone = session.freeze();
+    assert_eq!(undone.scope, RevisionScope::Local);
+    assert_eq!(undone.authored.len(), 2);
+    assert!(undone.list.eval(centre) > 0.0, "undo restores the cut");
+    apply_revision(&mut stream, &undone, 512);
+    assert_matches_fresh(&stream, &undone.scene, 2, 16.0);
+}
+
+#[test]
+fn smooth_stamps_batch_in_order_and_undo_locally() {
+    let base = Node::intersection([Node::sphere(12.0), Node::plane(Vec3::Y, 0.0)]);
+    let mut stream = stream_at(&base, Vec3::ZERO, 2, 16.0);
+    let resident = stream.resident_total();
+    let mut session = EditSession::new(base).expect("session");
+    let centre = Vec3::new(1.0, 0.75, 1.0);
+    session.add(
+        EditOp::SmoothUnion { k: 0.4 },
+        Node::translate(centre, Node::sphere(1.0)),
+    );
+    session.add(EditOp::Union, Node::translate(centre, Node::sphere(0.8)));
+    session.add(
+        EditOp::SmoothSubtract { k: 0.25 },
+        Node::translate(centre, Node::sphere(0.6)),
+    );
+
+    let added = session.freeze();
+    assert_eq!(added.scope, RevisionScope::Batch);
+    assert!(
+        added.list.eval(centre) > 0.0,
+        "the last stamp cuts the union"
+    );
+    let dirty = apply_revision(&mut stream, &added, 512);
+    assert!(!dirty.is_empty() && dirty.len() < resident);
+    assert_matches_fresh(&stream, &added.scene, 2, 16.0);
+
+    assert!(session.undo());
+    let undone = session.freeze();
+    assert_eq!(undone.scope, RevisionScope::Local);
+    assert_eq!(undone.authored.len(), 2);
+    assert!(undone.list.eval(centre) < 0.0, "undo restores the union");
+    apply_revision(&mut stream, &undone, 512);
+    assert_matches_fresh(&stream, &undone.scene, 2, 16.0);
+}
+
+#[test]
 fn a_batch_of_trailing_union_movers_stays_local_and_matches_a_fresh_plan() {
     let scene = Node::intersection([
         Node::sphere(12.0),
