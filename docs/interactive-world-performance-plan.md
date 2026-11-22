@@ -187,7 +187,10 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > walking cutter is p50 42.4 ms / p95 45.2 ms / max 64.8 ms. The benchmark now
 > reports this directly; it is the baseline for incremental planner work.
 > Worker parallelism is not the limiter: 1/2/4/8 workers all measured p50
-> 42.4–42.9 ms. The rate is set by the publish pipeline/frame cadence.
+> 42.4–42.9 ms. The rate is set by the publish pipeline/frame cadence. An
+> opt-in same-frame wait trades frame time for latency: 8 ms yields 136
+> advances at p50 15.9 ms but misses p95, while 20 ms yields 248 advances at
+> p50 33.8 ms. No default change.
 
 > **Cutter cadence 2026-11-22.** The production walking cutter publishes ~100
 > times per 300 frames (~60 ms per revision, age p95 ~97 ms). Detail off lowers

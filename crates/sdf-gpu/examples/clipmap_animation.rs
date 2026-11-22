@@ -24,6 +24,8 @@
 //! - `SDF_ANIM_SPEED` — realtime playback speed multiplier (default 1.0)
 //! - `SDF_ANIM_FOCUS_BIAS` — gaze bias as a fraction of the L0 extent
 //! - `SDF_EDIT_WORKER_THREADS` — edit-planning worker threads (0 = auto)
+//! - `SDF_ANIM_SYNC_EDIT=1` — step a queued edit in-frame for up to
+//!   `SDF_ANIM_SYNC_EDIT_MS` (default 20) to probe the latency/frame tradeoff
 //!   (default 0, centred on the eye)
 //! - `SDF_ANIM_SPLIT_RECENTER` — publish near camera levels first (default 1;
 //!   set `0` for a whole-stack recenter)
@@ -656,6 +658,8 @@ fn main() -> Result<(), String> {
     .max(0.1);
     let profile_box_occupancy = std::env::var("SDF_ANIM_OCCUPANCY_PROFILE").as_deref() == Ok("1");
     let camera_work_budget = std::env::var("SDF_ANIM_CAMERA_WORK_BUDGET").as_deref() == Ok("1");
+    let sync_edit = std::env::var("SDF_ANIM_SYNC_EDIT").as_deref() == Ok("1");
+    let sync_edit_ms = env_f64("SDF_ANIM_SYNC_EDIT_MS", 20.0).clamp(0.0, 100.0);
     let measure_plan_timings =
         profile_box_occupancy || std::env::var("SDF_ANIM_PLAN_TIMINGS").as_deref() == Ok("1");
     let focus_step = env_f64("SDF_ANIM_FOCUS_STEP", 0.5).max(0.01);
@@ -993,13 +997,40 @@ fn main() -> Result<(), String> {
             camera_sample.fov_y,
             config.budget,
         );
-        let step = match step {
+        let mut step = match step {
             Ok(step) => step,
             Err(error) => {
                 driver.on_canceled(format!("stream step: {error}"));
                 return Err(format!("frame {frame}: stream: {error}"));
             }
         };
+        if sync_edit && step.published.is_none() && step.failed.is_none() {
+            // Optional latency probe: keep stepping the same queued revision
+            // while its off-thread edit worker finishes, so publication does
+            // not wait for the next redraw. This trades frame time for latency.
+            let deadline = Instant::now() + Duration::from_secs_f64(sync_edit_ms.max(0.1) / 1000.0);
+            while Instant::now() < deadline {
+                std::thread::yield_now();
+                match renderer.stream_step(
+                    &world.scene,
+                    camera_sample.eye,
+                    camera_sample.forward(),
+                    camera_sample.fov_y,
+                    config.budget,
+                ) {
+                    Ok(next) => {
+                        step = next;
+                        if step.published.is_some() || step.failed.is_some() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        driver.on_canceled(format!("stream step: {error}"));
+                        return Err(format!("frame {frame}: sync stream: {error}"));
+                    }
+                }
+            }
+        }
         let update_ms = update_started.elapsed().as_secs_f64() * 1000.0;
         let step_finished = Instant::now();
         if let Some(published) = step.published.as_ref() {

@@ -757,6 +757,26 @@ extra shell of empty bricks — the exact regression the plan calls out for
 wrong direction, so it is reverted. A correct version needs the smooth-interval
 rule tightened first.
 
+### Bounded same-frame edit wait (probe)
+
+Stepping a queued edit again inside the same frame while its worker finishes
+reduces transaction latency but spends frame time. On the region walking cutter:
+
+| In-frame wait | Advances | Transaction p50 | Frame p50 / p95 | Age p95 |
+|---:|---:|---:|---:|---:|
+| 0 (default) | 99 | 42.4 ms | 8.5 / 19.2 ms | 97 ms |
+| 2 ms | 99 | 41.4 ms | 8.5 / 19.6 ms | 99 ms |
+| 4 ms | 100 | 42.6 ms | 8.7 / 21.5 ms | 102 ms |
+| 8 ms | **136** | **31.0 ms** | 15.9 / 24.0 ms | 101 ms |
+| 12 ms | 149 | 31.4 ms | 24.2 / 28.4 ms | 88 ms |
+| 20 ms | **248** | **29.7 ms** | 33.8 / 38.9 ms | 95 ms |
+
+The 8 ms point is the only one with a normal median frame, but it still misses
+the p95 budget. This is an opt-in benchmark probe (`SDF_ANIM_SYNC_EDIT=1`), not
+a product default. It shows that cutter freshness can be bought with frame
+time, but not that the current transaction path can meet both. Raw summaries:
+[`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
+
 ### Cutter cadence is revision-bound (2026-11-22)
 
 Under production region coverage the walking cutter publishes 99–101 times per
