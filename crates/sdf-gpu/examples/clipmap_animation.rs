@@ -23,10 +23,10 @@
 //! - `SDF_ANIM_MODE` — `replay` (default) or `realtime`
 //! - `SDF_ANIM_SPEED` — realtime playback speed multiplier (default 1.0)
 //! - `SDF_ANIM_FOCUS_BIAS` — gaze bias as a fraction of the L0 extent
+//!   (default 0.1, 1.6 m ahead; `0` centres on the eye)
 //! - `SDF_EDIT_WORKER_THREADS` — edit-planning worker threads (0 = auto)
 //! - `SDF_ANIM_SYNC_EDIT=1` — step a queued edit in-frame for up to
 //!   `SDF_ANIM_SYNC_EDIT_MS` (default 20) to probe the latency/frame tradeoff
-//!   (default 0, centred on the eye)
 //! - `SDF_ANIM_SPLIT_RECENTER` — publish near camera levels first (default 1;
 //!   set `0` for a whole-stack recenter)
 //! - `SDF_ANIM_LATEST_CAMERA=1` — redirect stale camera work and adapt catch-up steps
