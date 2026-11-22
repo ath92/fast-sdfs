@@ -170,22 +170,51 @@ raised the isolated edit to 547 ms. The code is not part of this change.
 
 ## 6. What is still unresolved
 
-The remaining cost is genuine bake work: 793 bricks and 17,432 references for a
-0.5 m sphere, with coarse levels at 84 % of the GPU bake. In order of expected
-return:
+The bounds used to pad the 3³ probe grid by half the brick diagonal. Every
+point is within a quarter diagonal of a probe. The edit proof now uses that
+covering radius and intersects the resulting enclosure with the ordered active
+field interval. Wrapped fields use the interval alone because they can jump at
+repeat seams. The 0.5 m sphere schedules 411 GPU level bakes and 20 fallback
+copies, down from 793 bakes and 54 copies. Active references drop from 17,432 to
+7,692, including 12,693 to 5,171 on L7–L8. Fallback copies now preserve the
+distance bytes, quantization metadata, and baked normals.
 
-1. **Coalesce consecutive hard-union stamps into one revision.** The streamer
-   already has `RevisionScope::Batch` for "several bounded hard changes in one
-   trailing run of the same operator". The held-brush run publishes 11–23
-   revisions for 15 stamps whose dirty sets overlap heavily; one batch revision
-   per stroke segment should cut work per stamp by 2–3× without changing the
-   published result.
-2. **Reuse the previous bake per 4³ sample block** where the changed operand
-   provably cannot win, instead of re-evaluating the whole brick.
-3. Tighten the published field bounds used by the edit proof at coarse bricks;
-   today a single scalar `[lo, hi]` per 64 m brick makes the proof accept almost
-   the whole 4³-brick block around the edit.
-4. Share one interned scene arena between worker threads with per-thread prune
+Three interleaved runs per build on M4 Pro / Metal at 1280×720, with nine
+independent levels, eight planning threads, and AC power, gave these medians.
+
+| Isolated Add Sphere | Before | Tighter bounds and full alias copies |
+|---|---:|---:|
+| GPU bake and copies | 78.25 ms | 67.72 ms |
+| Stamp to first submitted edited image | 179.23 ms | 156.94 ms |
+| Worst redraw gap | 93.66 ms | 83.66 ms |
+| Redraw p95 | 15.52 ms | 15.64 ms |
+| Startup to first submitted image | 10.97 s | 11.26 s |
+
+The savings in references and time differ because a coarse dispatch can still
+contain expensive bricks. L8 alone takes 32.64 ms in the new run. The startup
+measurement includes the initial plan, bake, and bounds seeding.
+
+In one matched walking run, both builds presented all 12 deterministic
+stamps and drained the backlog. Redraw p95 went from 80.37 to 51.48 ms and
+stamp-to-present p95 from 162.29 to 147.82 ms. In one camera-only sprint and
+turn, redraw p50/p95 went from 17.34/20.59 to 17.34/20.47 ms, with the same
+peak and final focus lag.
+
+The viewer now batches Add Sphere stamps that arrive while an authored edit
+is in flight. A matched 720p Metal run with nine independent levels and 12
+deterministic stamps, one every two redraws, reduced authored revisions from
+12 to 5. Both builds presented every stamp. Redraw p95 over the run went from
+74.08 to 19.51 ms and per-stamp latency p95 from 1,042.01 to 256.75 ms.
+
+The remaining work, in order of expected return:
+
+1. **Reuse previous raw field samples in coarse bricks.** A CPU probe using the
+   GPU's ordered f32 fold found that all samples in the remaining L7–L8 jobs
+   were unchanged for this sphere. Copying quantized R8 sub-blocks would lose
+   the raw distances needed to recompute the brick-wide scale and cross-block
+   normal stencils. A bounded raw-sample cache is one way to reuse the old fold
+   for exact append-only hard unions.
+2. Share one interned scene arena between worker threads with per-thread prune
    caches. Each cold planner costs 5–8 ms to build, which is most of what is
    left of the worker's fixed cost.
 
