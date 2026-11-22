@@ -18,7 +18,7 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 - **Active-list bake** (`sdf-core::bake`): CPU reference for the product bake path — folds a brick's active edits, quantizes to R8, and is checked per sample against the f64 oracle. Edits are culled by interval dominance ([`bounds.rs`](crates/sdf-core/src/bounds.rs)), which is exact for smooth blends where a box test is off by 182 quantization steps; 13–70 active edits of 1,503 in the world.
 - **Edit index** (`sdf-core::edit_index`): AABB tree over the ordered edit list; answers "which edits can touch this brick" in ascending order, which is what active-list baking needs. Measured 1–7 active edits per brick against 1,503 in the world.
 - **Atlas slot pool** (`sdf-core::atlas`): capacity gate, free list, retire list with an epoch delay, and occupancy counters — the mechanism shared levels and dirty rebakes will draw from.
-- **Multi-level clipmap** (`sdf-core::clipmap` + `sdf-gpu::ClipmapRenderer`): nine nested `64³` grids (16 m base, ±2048 m draw) on one 512³ R8 atlas. Level origins snap to whole bricks around a focus (compact scenes get a fitted, scene-centred stack); ring ownership drops bricks owned by the finer level (69,368 bricks at `hero_air`, 26.5 % of the atlas, versus 88,133 full-nested). One compiled edit corpus feeds per-brick active lists across all levels; traversal marches fine-to-coarse and always clips each level to its shell, so full-nested planning and ring planning render the same image. Torus holes are interval-bounded correctly, which keeps edits hidden inside a ring active (the `scaled_rings` gap fix). 1080p lossy renders are 6–33 ms on the M4 Pro (Phase 9 owns 60 fps). See [`docs/clipmap.md`](docs/clipmap.md).
+- **Multi-level clipmap** (`sdf-core::clipmap` + `sdf-gpu::ClipmapRenderer`): nine nested `64³` grids (16 m base, ±2048 m draw) on one 512³ R8 atlas. Level origins snap to whole bricks around a focus (compact scenes get a fitted, scene-centred stack); ring ownership drops bricks owned by the finer level (69,368 bricks at `hero_air`, 26.5 % of the atlas, versus 88,133 full-nested). One compiled edit corpus feeds per-brick active lists across all levels; traversal marches fine-to-coarse and always clips each level to its shell, so full-nested planning and ring planning render the same image. The compact [`fbm_world_500m`](docs/fbm-world-scene.md) sibling spends the same atlas over a 4 m base level (0.89 cm cells, four times finer than the 2 km world) on a 500 m island whose terrain is one fBMSDF primitive. Torus holes are interval-bounded correctly, which keeps edits hidden inside a ring active (the `scaled_rings` gap fix). 1080p lossy renders are 6–33 ms on the M4 Pro (Phase 9 owns 60 fps). See [`docs/clipmap.md`](docs/clipmap.md).
 - **Opt-in hard sun shadows** (`sdf-gpu`): one visibility ray per clipmap hit toward the directional sun, applied to the direct term only. It reuses the existing traversal and needs no extra pass or history. `SDF_SHADOWS=1` enables it; `SDF_CLIPMAP_DEBUG=shadow` shows the mask. Measured +1.1 ms p50 at 720p on the M4 Pro; 1080p is not a 60 fps tier for this version. See [`docs/sun-shadows-plan.md`](docs/sun-shadows-plan.md).
 - **Camera-following streaming** (`sdf-core::clipmap_stream` + `ClipmapRenderer::stream_step`): a whole-brick recenter keeps the published stack on screen until every entering edge brick is baked. Bricks keep their world-lattice identity and atlas slot, leaving slots go through the retire list, and the edge band is planned with a shared octree descent. Near levels publish first by default (`SDF_STREAM_SPLIT_RECENTER=0` opts out of the split), so outer origins can catch up on a later camera turn; a three-run 720p A/B raised camera publications from 120 to 166 per 300 frames and lowered frame p95 from 17.46 to 15.06 ms. A 60k-brick cap keeps fast flight on the coarse levels instead of starting an update that cannot publish; the viewer falls back to a full rebuild past 75 % of the draw distance. A 1200-frame 1080p flythrough measures p50 11.4 ms / p95 16.5 ms, and a slowed 4800-frame run exercises 167 recenters. Update priority is fine-to-coarse, in-frustum before offscreen, then nearest. See [`docs/clipmap-streaming.md`](docs/clipmap-streaming.md).
 - **Brickmap** (`sdf-gpu`): exact tape refinement (library/CLI default) or a **field-only lossy mode** that renders straight from the interpolated R8 brick distances, following the Turitzin video. The viewer starts in lossy mode; press **M** to compare with exact.
@@ -62,6 +62,10 @@ cargo run -p sdf-cli --release -- --list-scenes
 cargo run -p sdf-cli --release -- \
   --scene golden:menger --backend gpu --width 640 --height 480 \
   --out artifacts/menger.ppm
+
+# Compact fBM terrain world: 500 m island, same 512^3 atlas over a 4 m base level.
+# Terrain uses iq's fBM SDF construction; see docs/fbm-world-scene.md.
+SDF_SCENE=fbm_world cargo run --release -p sdf-app
 
 # Large world: nine-level clipmap (Phase 6). B rebuilds around the camera.
 SDF_SCENE=large_world cargo run --release -p sdf-app
@@ -474,11 +478,11 @@ The plan reset is in [`PLAN.md`](PLAN.md) v2. Phases 0–4 are the existing base
 | 2 — harness (image/G-buffer diff, perf baselines) | ✅ |
 | 3 — dense grid v0 | ✅ (now optional small-scene oracle) |
 | 4 — single-cascade brickmap + field-only lossy mode | ✅ baseline |
-| 5 — world-scale foundation: explicit domains, shared atlas, edit BVH, active lists | 🚧 domains, edit list, world, crop view, atlas, edit BVH, CPU bake, WGSL active-list bake done; incremental updates next |
-| 6 — multi-level clipmap LOD core | pending |
-| 7 — camera-following streaming/recenter | pending |
-| 8 — dynamic edits at 60 fps | pending |
-| 9 — 1080p60 / 2 km acceptance and tuning | pending |
+| 5 — world-scale foundation: explicit domains, shared atlas, edit BVH, active lists | ✅ domains, edit list, world, crop view, atlas, edit BVH, CPU/WGSL active-list bake, and incremental streaming updates landed |
+| 6 — multi-level clipmap LOD core | ✅ nine-level ring clipmap with shared atlas and no-holes gates |
+| 7 — camera-following streaming/recenter | ✅ near-first publications, coverage-dependent camera lane, production region coverage; absolute 60 Hz remains Phase 9 |
+| 8 — dynamic edits at 60 fps | 🚧 ordered edits and local/batch tiers landed; cutter revision cadence still misses 60 Hz |
+| 9 — 1080p60 / 2 km acceptance and tuning | 🚧 static 1080p trace and animation cadence still miss the target |
 | 10 — game presentation: simple sun shadows (AO/GI later) | implemented opt-in; review: [sun shadows](docs/sun-shadows-plan.md) |
 
 ## Sandbox note
@@ -557,6 +561,25 @@ The camera-level exact fallback stays **removed**: the brickmap resolves hits th
 **Known deferred issue — union-seam normals:** `menger2` still has sparse bright/dark pixels at the 9×9 union seams. The harness compares normal maps, but its p95 and RGB PSNR hide sub-5% outliers. `menger_cut` (single cube minus holes) is the diagnostic that isolates the union seam.
 
 **Remaining performance gap:** compact scenes are still ~2.5× slower to render than dense-256, and value-exact tapes cost `menger2`/`smooth_maze` roughly 40% more render time than the old sign-culled tapes. Next levers: gate or cheapen the surface-brick coverage scan, then evaluate a dual tape (sign-pruned for the trace, value-exact for the bake).
+
+## Compact fBM terrain world (`fbm_world_500m`)
+
+![fBM terrain world poses](artifacts/fbm_world_poses.png)
+
+A 500 × 500 m island built with Inigo Quilez's [fBM SDF construction](https://iquilezles.org/articles/fbmsdf/): each octave is a real SDF (eight random-radius lattice spheres), clipped to an inflated host and unioned with `smooth_min`/`smooth_max` instead of added to a distance. The terrain is one primitive and one tape opcode, so the CPU tree, brickmap bake, clipmap bake, dense grid, and teacher all evaluate the same field.
+
+The scene keeps the 512³ atlas and nine clipmap levels but starts at a 4 m extent instead of 16 m. Level-0 cells drop from 3.57 cm to **0.89 cm**, all LOD levels are four times finer in world space, and the draw distance is 512 m. Planning every committed pose peaks at 52 % of the atlas (`detail_eye`); the world is 387 edits. Because the near-field bricks are so small, the viewer regionizes **both** L0 and L1 (L2 is the fallback): four 1 m recenters cost ~19.8 ms instead of ~116 ms (about 5 ms per metre), at 1.4 extra atlas points. Authored spheres stay local too: a 0.5 m add bakes 32 bricks and presents in under 100 ms, versus 114k bricks and ~1 s before the edit-proof fix. Content, the exact reconstruction, capacity tables, and the acceptance tests are in [`docs/fbm-world-scene.md`](docs/fbm-world-scene.md).
+
+```bash
+# Viewer, every committed pose, and the capacity probe
+SDF_SCENE=fbm_world SDF_WORLD_POSE=detail_eye cargo run --release -p sdf-app
+SDF_FBM_CAPTURE_DIR=artifacts/fbm_world \
+  cargo run --release -p sdf-gpu --example fbm_world_capture -- all
+cargo run --release --example fbm_world_counts -p sdf-core
+
+# Recenter cost (ring-l1-regions by default; SDF_PROFILE_COVERAGE=r1 for the old path)
+cargo run --release -p sdf-gpu --example fbm_world_stream_profile -- 1.0
+```
 
 ## License
 

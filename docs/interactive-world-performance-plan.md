@@ -12,6 +12,32 @@ Keep the signed-distance field (SDF) authoring model, sampled clipmap, and copy-
 
 Keep authored edits ordered, addressable, reversible, and independent of rendered caches. Make one camera-driven moving cut the first topology milestone. Run it alongside the static render control before choosing a larger streaming or renderer change. Ordinary moving actors have their own integration milestone.
 
+## Status 2026-11-22
+
+Implemented in this pass, with AC measurements in
+[PERF.md](../PERF.md) and raw data under
+[`harness/perf/experiments/ac_streaming_2026-11-22`](../harness/perf/experiments/ac_streaming_2026-11-22):
+
+- near-first recenter is the default; whole-ring runs moved from 120 to 166
+  publications per 300 frames with lower p95;
+- camera planning has a coverage-dependent lane (4 ms for regions, 6 ms for
+  rings), and the viewer pipelines frames by default;
+- the benchmark now measures the viewer's `RingRegions(1)` production coverage,
+  which also fixes walking-cutter freshness (99–100 advances at p95 ~92 ms,
+  versus 6–10 at 1.2–2.7 s for rings);
+- publication uses generation-stamped slot tables (ring publish-core 1.6–2.5 →
+  0.5–1.1 ms);
+- the animation teardown waits for off-thread removal planning and avoids
+  blocking on an empty GPU queue; cutter runs finish in ~15 s with exit 0.
+
+Remaining work is architectural:
+
+- stable-handle incremental planner/occupancy updates to cut the ~60 ms cutter
+  revision path;
+- near-eye residency or a page table for bounded prefetch;
+- a per-frame actor path instead of clipmap edits for ordinary movers;
+- native 1080p render headroom (the static trace is still ~20 ms).
+
 ## 1. Baseline and scope
 
 The product path is the native viewer on `sdf-app`, using a nine-level field-only clipmap and selective detail on the generated 2 × 2 km seed-0 world. Level 0 spans 16 m with 0.25 m bricks. The 512³ atlas and its allocator serve the levels and fine detail. The CPU field and GPU teacher remain useful as correctness oracles, and dense and brickmap modes remain useful for experiments. The current target is native 1080p at 60 Hz with roughly 2 km visibility. [Project overview](../README.md) · [Clipmap design](clipmap.md) · [Main plan](../PLAN.md)
