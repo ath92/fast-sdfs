@@ -113,6 +113,14 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > both, and 1080p should use 4 ms or less. Evidence:
 > [`harness/perf/experiments/camera_lane_2026-11-22`](../harness/perf/experiments/camera_lane_2026-11-22).
 
+> **Negative result 2026-11-22 — velocity lead.** A gated camera-velocity focus
+> lead was measured at 0/50/100/150/200 ms. It reduced camera publications from
+> 171 to 151/128/125/125 and raised frame p95, so it was reverted. The stable
+> near-eye margin in §2.1 must come from spatial prefetch or residency, not a
+> focus offset. A dense publication bitset also cut publish-core time but
+> regressed p99 and throughput, so it was reverted; see
+> [PERF.md](../PERF.md#dense-publication-bitset--reverted).
+
 **Deliverable.** Add a reproducible benchmark and a live-viewer route for one moving hard-subtraction capsule on the existing seed-0 world. While it moves, the ground must cut at the new location and restore at the old location. Start with the existing revision, atlas and bake path and measure the unmodified streaming behavior on the new workload. Use the measurements to make one targeted improvement at a time. This is a rendering milestone. Physics, persistent brush/undo integration, simultaneous cutters, smooth CSG, and arbitrary edit-order acceleration belong to later milestones. The reference target is native 1280×720 on M4 Pro / Metal with default atlas normals, nine ring levels, selective detail and a 512³ atlas. The static 1080p control runs in parallel as a separate measurement.
 
 #### A. Implement the deterministic workload

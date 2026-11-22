@@ -658,6 +658,34 @@ extra shell of empty bricks — the exact regression the plan calls out for
 wrong direction, so it is reverted. A correct version needs the smooth-interval
 rule tightened first.
 
+### Dense publication bitset — reverted
+
+Replacing the two per-publication `BTreeSet`s in `ClipmapStream::publish` with
+`Vec<bool>` slot bitmaps cut the host publish-core stage from 1.6–2.5 ms to
+1.0–1.5 ms. It did not improve the product: camera publications fell to
+151–157 (from 163–169) and the frame tail rose to p99 17.7–19.1 ms (from
+16.7–17.1). The per-publication allocation and zeroing showed up as a tail.
+Reverted; a reusable generation-stamped slot table would be needed to turn the
+host saving into a throughput gain.
+
+### Camera velocity lead — reverted
+
+A gated velocity lead (disabled while an edit revision is queued, capped at
+2 m, `SDF_ANIM_LEAD_MS`) was expected to prefetch near coverage. On
+`capsule_walk_control` at 720p with the 6 ms camera lane it did the opposite:
+
+| Lead | Publications | Frame p95 | Deadline misses |
+|---:|---:|---:|---:|
+| 0 ms | **171** | **15.13 ms** | 2.3% |
+| 50 ms | 151 | 15.46 ms | 2.0% |
+| 100 ms | 128 | 17.51 ms | 6.7% |
+| 150 ms | 125 | 17.29 ms | 7.0% |
+| 200 ms | 125 | 17.12 ms | 6.7% |
+
+Leading the focus increases the entering band and its planning cost faster than
+it helps the camera catch up. A stable near-eye margin needs spatial prefetch
+or residency, not a focus offset; do not re-land this as a lead.
+
 ### Smaller per-scene register array — rejected
 
 The interpreter declares `var regs: array<f32, MAX_REGS>` with `MAX_REGS = 128`
