@@ -223,6 +223,7 @@ fn l0_regions_publish_before_the_rest_and_keep_world_overlap() {
     stream.acknowledge(&first).unwrap();
     let partial = stream.publish().unwrap();
     assert_eq!(partial.regions.as_ref().unwrap().bounds.len(), 1);
+    assert_eq!(stream.stats().region_publications, 1);
     assert_eq!(partial.upload_bytes, 2048);
     assert_eq!(partial.baked_slots.len(), first.len());
     assert!(stream.pending_bricks() > 0);
