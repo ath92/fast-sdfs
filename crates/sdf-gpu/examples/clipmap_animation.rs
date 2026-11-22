@@ -1428,7 +1428,7 @@ fn main() -> Result<(), String> {
         }
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut idle = 0;
-        for _ in 0..4000 {
+        for _ in 0..60_000 {
             if Instant::now() >= deadline {
                 break;
             }
@@ -1439,6 +1439,15 @@ fn main() -> Result<(), String> {
                 last_camera.fov_y,
                 budget,
             )?;
+            // A removal edit worker runs off-thread; do not burn the whole
+            // iteration cap while it is still planning.
+            if step.started.is_none()
+                && step.planned == 0
+                && step.pending > 0
+                && step.queued_revisions == 0
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             if let Some(reason) = step.failed {
                 eprintln!("cutter removal failed: {reason}");
                 break;

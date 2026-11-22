@@ -571,23 +571,18 @@ interleaving now slightly reduces cutter advances and worsens age. Interleaving
 stays opt-in; it is not the production default. Data:
 [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
-**Teardown caveat.** The final cutter-removal transaction can fail to publish
-within the benchmark's 60 s drain on both ring and region runs. Removal work and
-its render are deliberately excluded from the measured interval, so the cadence
-tables above are still valid; this is a pre-existing stop-path issue, not a
-camera-streaming result. The benchmark now treats a region publication as camera
-progress, so region runs no longer fail the level-movement assertion before
-reaching teardown.
+**Teardown fix (2026-11-22).** The final cutter-removal transaction is a
+`RevisionScope::Local` edit with roughly 1,400 direct cells planned by the
+off-thread edit worker. The drain loop used to spin 4,000 iterations in ~20 ms,
+exhausting its cap while the worker was still planning, so removal never
+published. The loop now sleeps 1 ms while a removal worker is pending and has a
+60 s/60,000-iteration bound.
 
-The removal is a `RevisionScope::Local` edit with roughly 1,400 direct cells.
-Limiting edit workers to one thread did not change the outcome, and explicitly
-discarding parked camera work made it worse (a 300-frame run took 4m40s before
-failing). Instrumented edit workers that did report finished in 16–30 ms for
-329–504 bricks with eight threads, while one 60-frame removal teardown still
-spent about four minutes in the drain loop. The cost is therefore in the
-teardown scheduling/GPU stepping, not primarily worker compute. The next
-attempt should make the removal a standalone queued revision that suppresses
-camera work until it publishes, or fall back to a rebuild at stop.
+A 300-frame `RingRegions(1)` run and a 240-frame whole-ring run both exited 0
+and validated the removal. Removal work and its render remain excluded from the
+measured interval. The live viewer stop path uses the redraw loop rather than
+this tight drain, so its stop pacing was not re-measured. Raw summaries:
+[`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
 ### 15. Near-first camera publications (default, 2026-11-22)
 

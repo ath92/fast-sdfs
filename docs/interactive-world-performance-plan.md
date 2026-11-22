@@ -138,14 +138,12 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > regions, against 120 at 12.71 ms and 21.5k for rings. Product pacing should
 > still be judged from the pipelined viewer trace.
 
-> **Known blocker 2026-11-22 — stop-path removal.** The final cutter removal
-> is a local ~1.4k-cell edit, but a 60-frame removal teardown can spend minutes
-> in the drain loop. Instrumented edit workers finished in 16–30 ms for
-> 329–504 bricks, so worker compute is not the whole story. Limiting edit
-> workers and discarding parked camera work did not fix it. Removal is excluded
-> from the measured interval; the next attempt should make it a standalone
-> queued revision that suppresses camera work until publication, or rebuild at
-> stop.
+> **Stop-path teardown fixed 2026-11-22.** The final cutter removal is a local
+> ~1.4k-cell edit planned off-thread. The benchmark drain spun 4,000 iterations
+> in ~20 ms and exhausted its cap before the worker finished. It now waits
+> 1 ms while a removal worker is pending, with a 60 s bound. A 300-frame region
+> run and a 240-frame ring run both exited 0 and validated removal. The live
+> viewer stop path uses the redraw loop and was not re-timed.
 
 > **Rejected probes.** A gated camera-velocity lead and a dense publication
 > bitset were tried and reverted; neither improved camera throughput. The lead
