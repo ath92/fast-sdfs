@@ -668,7 +668,7 @@ fn main() -> Result<(), String> {
     let latest_camera = std::env::var("SDF_ANIM_LATEST_CAMERA").as_deref() == Ok("1");
     let interleave_camera_edits = std::env::var("SDF_ANIM_INTERLEAVE").as_deref() == Ok("1");
     let max_edge = env_usize("SDF_ANIM_MAX_EDGE", 32_768).max(1);
-    let focus_bias = env_f64("SDF_ANIM_FOCUS_BIAS", 0.0);
+    let focus_bias = env_f64("SDF_ANIM_FOCUS_BIAS", 0.1);
     let edit_worker_threads = env_usize("SDF_EDIT_WORKER_THREADS", 0);
     if !focus_bias.is_finite() || !(0.0..=0.75).contains(&focus_bias) {
         return Err("SDF_ANIM_FOCUS_BIAS must be in 0..=0.75".into());

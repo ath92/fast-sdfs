@@ -183,6 +183,11 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > ~97 ms p95). Detail off lowered p95 to 11.5 ms but not cutter age. Reverted;
 > the cutter is transaction-latency bound, not detail-bound.
 
+> **Forward focus bias default 2026-11-22.** A 0.1 bias (1.6 m ahead) raised
+> straight-route camera publications from 201–219 to 254–262 with slightly
+> better p95 and +0.7 m lag; turning and cutter routes were neutral. It is now
+> the default; `SDF_FOCUS_BIAS=0` restores eye-centred placement.
+
 > **Transaction latency 2026-11-22.** Admission→publication on the region
 > walking cutter is p50 42.4 ms / p95 45.2 ms / max 64.8 ms. The benchmark now
 > reports this directly; it is the baseline for incremental planner work.

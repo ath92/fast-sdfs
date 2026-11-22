@@ -682,6 +682,25 @@ publication count stays within the existing run-to-run spread, so this is not a
 throughput claim. The core and GPU retirement/recenter suites pass. Raw
 summaries: [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
+### 19. Forward focus bias default (2026-11-22)
+
+A small forward focus bias keeps fine coverage ahead of the eye. Three AC
+region-coverage runs per mode:
+
+| Route | Bias | Publications | Frame p50 / p95 | Peak lag |
+|---|---|---:|---:|---:|
+| straight camera | 0 | 201–219 | 7.58–8.81 / 11.59–11.97 ms | 1.87 m |
+| straight camera | **0.1** | **254–262** | 7.99–8.42 / 11.43–11.63 ms | 2.56 m |
+| turning camera | 0 | 164–174 | 18.97–20.48 / 23.66–24.62 ms | 3.75–3.92 m |
+| turning camera | 0.1 | 163–176 | **18.41–18.97** / 23.04–24.34 ms | 4.11–4.20 m |
+| walking cutter | 0 | 99–99 | 8.61–8.67 / 19.07–19.25 ms | — |
+| walking cutter | 0.1 | 99–100 | 8.56–8.63 / 18.26–19.15 ms | — |
+
+The 0.1 bias is a clear win for straight camera coverage and neutral for the
+cutter and turning route, at the cost of ~0.7 m peak lag on straights. It is the
+new default; `SDF_FOCUS_BIAS=0` opts out. Raw summaries:
+[`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
+
 ### Clipmap edit bake: coincident fixed-fallback copies (nine levels)
 
 Instrumented with GPU timestamps and an edit event log; see

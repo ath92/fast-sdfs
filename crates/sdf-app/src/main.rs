@@ -828,10 +828,10 @@ impl State {
         {
             camera.look_sensitivity = sensitivity;
         }
-        if scene_id == SceneId::LargeWorld {
-            // Same rule as `load_scene`: the world is 2 km across, so its AABB
-            // is the wrong thing to frame. Start at the committed hero pose.
-            let pose = world_pose();
+        if scene_id.is_world() {
+            // Same rule as `load_scene`: a generated world's AABB is the wrong
+            // thing to frame. Start at its committed hero pose.
+            let pose = world_pose(scene_id);
             camera.look_from(pose.eye, pose.target);
         } else {
             camera.frame(scene.aabb());
@@ -854,8 +854,8 @@ impl State {
         let backend = std::env::var("SDF_BACKEND")
             .ok()
             .and_then(|name| backend_from_env(&name))
-            .unwrap_or(if scene_id == SceneId::LargeWorld {
-                // The product path for the 2 km world is the multi-level clipmap.
+            .unwrap_or(if scene_id.is_world() {
+                // The product path for a generated world is the multi-level clipmap.
                 Backend::Clipmap
             } else {
                 Backend::Brickmap
@@ -869,7 +869,7 @@ impl State {
         let clipmap_streaming = std::env::var("SDF_CLIPMAP_STREAM")
             .ok()
             .map(|value| value != "0")
-            .unwrap_or(scene_id == SceneId::LargeWorld);
+            .unwrap_or(scene_id.is_world());
         let stream_budget = std::env::var("SDF_STREAM_BUDGET")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -934,7 +934,7 @@ impl State {
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|bias| *bias >= 0.0)
-            .unwrap_or(0.0)
+            .unwrap_or(0.1)
             .clamp(0.0, 0.75);
         let stream_focus_step = std::env::var("SDF_STREAM_STEP")
             .ok()
@@ -960,10 +960,10 @@ impl State {
         let undo_frame = std::env::var("SDF_UNDO_AT")
             .ok()
             .and_then(|value| value.parse::<u64>().ok());
-        // Keep the large world's flat ordered list as the session base: the
-        // viewer's product representation, not a re-flattened composed node.
-        let session = if scene_id == SceneId::LargeWorld {
-            EditSession::from_edit_list(scenes::large_world_edit_list().clone())
+        // Keep a world's flat ordered list as the session base: the viewer's
+        // product representation, not a re-flattened composed node.
+        let session = if scene_id.is_world() {
+            EditSession::from_edit_list(scenes::world_edit_list(scene_id).clone())
         } else {
             EditSession::new(scene.clone()).map_err(|error| format!("edit session: {error}"))?
         };
@@ -1269,8 +1269,8 @@ impl State {
                     self.scene_id = id;
                     self.brush = Self::default_brush(&scene);
                     self.base_scene = scene.clone();
-                    self.session = if id == SceneId::LargeWorld {
-                        EditSession::from_edit_list(scenes::large_world_edit_list().clone())
+                    self.session = if id.is_world() {
+                        EditSession::from_edit_list(scenes::world_edit_list(id).clone())
                     } else {
                         match EditSession::new(scene.clone()) {
                             Ok(session) => session,
@@ -1295,26 +1295,22 @@ impl State {
                     self.clipmap_streaming = std::env::var("SDF_CLIPMAP_STREAM")
                         .ok()
                         .map(|value| value != "0")
-                        .unwrap_or(id == SceneId::LargeWorld);
+                        .unwrap_or(id.is_world());
                     self.fly_speed = std::env::var("SDF_FLY_SPEED")
                         .ok()
                         .and_then(|value| value.parse::<f64>().ok())
                         .filter(|speed| *speed > 0.0)
-                        .or(if id == SceneId::LargeWorld {
-                            Some(8.0)
-                        } else {
-                            None
-                        });
-                    if id == SceneId::LargeWorld {
+                        .or(scenes::world(id).map(|world| world.fly_speed));
+                    if id.is_world() {
                         // The world's product path is the clipmap; a viewer that
                         // started on a compact preset should switch to it rather
                         // than keeping the single-cascade brickmap.
                         if self.backend == Backend::Brickmap {
                             self.backend = Backend::Clipmap;
                         }
-                        // The world is 2 km across; framing its AABB would put
-                        // the camera 2 km out. Use the committed hero pose.
-                        let pose = world_pose();
+                        // Framing a world's AABB would put the camera outside
+                        // it. Use the committed hero pose.
+                        let pose = world_pose(id);
                         self.camera.look_from(pose.eye, pose.target);
                     } else {
                         self.camera.frame(self.scene.aabb());
@@ -1456,9 +1452,9 @@ impl State {
         if !self.allow_authored_edit() {
             return;
         }
-        let session = if self.scene_id == SceneId::LargeWorld {
+        let session = if self.scene_id.is_world() {
             Ok(EditSession::from_edit_list(
-                scenes::large_world_edit_list().clone(),
+                scenes::world_edit_list(self.scene_id).clone(),
             ))
         } else {
             EditSession::new(self.base_scene.clone()).map_err(|error| error.to_string())
@@ -1786,15 +1782,17 @@ impl State {
         self.world_domain = domain;
         let eye = self.camera.eye();
         let forward = (self.camera.target - eye).normalize_or_zero();
-        let clipmap_focus = if self.scene_id == SceneId::LargeWorld && self.focus_bias > 0.0 {
-            eye + forward * (self.focus_bias * sdf_core::clipmap::DEFAULT_BASE_EXTENT)
+        let world = scenes::world(self.scene_id);
+        let clipmap_focus = if let (Some(world), true) = (world, self.focus_bias > 0.0) {
+            eye + forward * (self.focus_bias * world.clipmap_base_extent)
         } else {
             eye
         };
-        let detail_regions = if self.scene_id == SceneId::LargeWorld
-            && std::env::var("SDF_SELECTIVE_DETAIL").as_deref() != Ok("0")
-        {
-            scenes::large_world().detail_regions.clone()
+        let detail_regions = if let (Some(world), true) = (
+            world,
+            std::env::var("SDF_SELECTIVE_DETAIL").as_deref() != Ok("0"),
+        ) {
+            world.detail_regions.to_vec()
         } else {
             Vec::new()
         };
@@ -1818,6 +1816,10 @@ impl State {
                 brickmap_mode: self.brickmap_mode,
                 brickmap_domain: domain,
                 clipmap_focus,
+                clipmap_base_extent: world.map(|world| world.clipmap_base_extent),
+                clipmap_levels: world
+                    .map(|world| world.clipmap_levels)
+                    .unwrap_or(sdf_core::clipmap::DEFAULT_LEVEL_COUNT),
                 clipmap_streaming: self.clipmap_streaming,
                 clipmap_coverage: clipmap_coverage(self.scene_id, self.clipmap_streaming),
                 detail_regions: &detail_regions,
@@ -3599,14 +3601,18 @@ fn clipmap_coverage(scene: SceneId, streaming: bool) -> sdf_core::Coverage {
     let enabled = match std::env::var("SDF_STREAM_L0_REGIONS").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => scene == SceneId::LargeWorld,
+        _ => scene.is_world(),
     };
     if enabled {
-        if std::env::var("SDF_STREAM_L1_REGIONS").as_deref() == Ok("1") {
-            sdf_core::Coverage::RingRegions(2)
-        } else {
-            sdf_core::Coverage::RingRegions(1)
-        }
+        let default_levels = scenes::world(scene)
+            .map(|world| world.stream_region_levels)
+            .unwrap_or(1);
+        let region_levels = match std::env::var("SDF_STREAM_L1_REGIONS").as_deref() {
+            Ok("1") => 2,
+            Ok("0") => 1,
+            _ => default_levels,
+        };
+        sdf_core::Coverage::RingRegions(region_levels)
     } else {
         sdf_core::Coverage::Ring
     }
@@ -3624,6 +3630,12 @@ fn scene_id_from_env(name: &str) -> Option<SceneId> {
     }
     if matches!(name, "large_world" | "large_world_2km" | "world") {
         return Some(SceneId::LargeWorld);
+    }
+    if matches!(
+        name,
+        "fbm_world" | "fbm_world_500m" | "fbm" | "small_world" | "world_500"
+    ) {
+        return Some(SceneId::FbmWorld);
     }
     if let Some(example) = name.strip_prefix("example:") {
         return scenes::example_names()
@@ -3644,15 +3656,17 @@ fn scene_id_from_env(name: &str) -> Option<SceneId> {
         })
 }
 
-/// Committed camera pose for the large world (`SDF_WORLD_POSE=cave`,
-/// `SDF_WORLD_POSE=hero_air`, or an index `0..5`).
+/// Committed camera pose for a generated world (`SDF_WORLD_POSE=hero_air`, or
+/// an index into that world's pose list).
 ///
-/// The scene spec ships fixed poses so captures and perf runs are comparable;
+/// The scene specs ship fixed poses so captures and perf runs are comparable;
 /// naming them keeps headless captures reader-proof, and an unknown name falls
 /// back to the first pose with a warning rather than silently rendering the
 /// wrong place.
-fn world_pose() -> sdf_core::large_world::CameraPose {
-    let poses = &scenes::large_world().poses;
+fn world_pose(scene: SceneId) -> sdf_core::CameraPose {
+    let poses = scenes::world(scene)
+        .expect("world_pose is only called for world scenes")
+        .poses;
     let Some(requested) = std::env::var("SDF_WORLD_POSE").ok() else {
         return poses[0];
     };
@@ -3718,7 +3732,27 @@ fn readback_to_rgb(
 
 #[cfg(test)]
 mod tests {
-    use super::readback_to_rgb;
+    use super::{SceneId, clipmap_coverage, readback_to_rgb};
+
+    #[test]
+    fn worlds_default_to_their_region_levels() {
+        // Environment overrides are intentionally tested by the profile tools;
+        // skip this default check when one is present.
+        if std::env::var_os("SDF_STREAM_REGION_LEVELS").is_some()
+            || std::env::var_os("SDF_STREAM_L0_REGIONS").is_some()
+            || std::env::var_os("SDF_STREAM_L1_REGIONS").is_some()
+        {
+            return;
+        }
+        assert_eq!(
+            clipmap_coverage(SceneId::FbmWorld, true),
+            sdf_core::Coverage::RingRegions(2)
+        );
+        assert_eq!(
+            clipmap_coverage(SceneId::LargeWorld, true),
+            sdf_core::Coverage::RingRegions(1)
+        );
+    }
 
     #[test]
     fn readback_unpads_and_swizzles() {

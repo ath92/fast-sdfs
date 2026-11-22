@@ -151,6 +151,13 @@ Retaining more parent coverage uses more atlas slots, and coarser moving
 levels outside this count still group origin updates when nesting requires
 it. The count takes precedence over the earlier L0 and L1 environment flags.
 
+The compact fBMSDF world (`fbm_world_500m`) defaults to
+`RingRegions(2)`: its 4 m base makes level-0 bricks only 6.25 cm, and with
+only level 0 regionized a 1 m camera step could drag the whole L1 fallback
+and re-plan ~122k terrain cells. Regionizing L1 as well (L2 is the fallback)
+cut the measured cost of four 1 m recenters from 116 ms to 19.8 ms for 1.4
+extra atlas points. See [`fbm-world-scene.md`](fbm-world-scene.md) §4.
+
 In Large World, `SDF_STREAM_REGION_LEVELS=9` makes all nine moving levels
 independent. This mode builds a separate fixed grid over the scene bounds.
 Its world-space brick lattice starts at L8's resolution and grows coarser
@@ -310,22 +317,28 @@ SDF_SCENE=large_world cargo run --release -p sdf-app
 #   SDF_STREAM_STEP=1.0 sets the normal recenter step (metres)
 #   SDF_STREAM_LATEST_CAMERA=0 uses the previous fixed-step scheduler
 #   SDF_STREAM_CAMERA_MS=4 sets the camera lane (rings default to 6 ms)
-#   SDF_FOCUS_BIAS=0.25 shifts the stack forward by 25% of level 0 (4 m)
+#   SDF_FOCUS_BIAS=0.1 (default) shifts the stack 1.6 m forward; 0 centres it
 #   B = full rebuild at the current camera
 ```
 
 **Forward focus bias.** `SDF_FOCUS_BIAS` is a fraction of level 0's extent
-(16 m for the world): `0.25` puts the fine cubes 4 m ahead of the eye. The
-initial build and every streaming step use the same biased focus. Keep it small:
-rotating the camera rotates the bias direction, so a large value can trigger
-several metres of recenter churn. The HUD prints the current bias. `0` is the
-default and restores eye-centred placement.
+(16 m for the world): the default `0.1` puts the fine cubes 1.6 m ahead of the
+eye; `0.25` puts them 4 m ahead. The initial build and every streaming step use
+the same biased focus. Keep it small: rotating the camera rotates the bias
+direction, so a large value can trigger several metres of recenter churn. The
+HUD prints the current bias. `SDF_FOCUS_BIAS=0` restores eye-centred placement.
 
-On AC region coverage, a 0.1 bias raised camera-only publications from 156–163
-to 167–173 per 240 frames, but p99 was mixed (23.6–26.1 to 24.0–25.4 ms) and
-p95 camera lag rose from ~3.8 to 4.1–4.4 m. The walking cutter and fast flight
-were neutral. It is a usable tuning knob, not a default yet; measure turns and
-reversals before enabling it broadly.
+Three AC region runs per mode on the straight walking route:
+
+| Bias | Camera publications | Frame p50 / p95 | Peak lag |
+|---|---:|---:|---:|
+| 0 | 201–219 | 7.58–8.81 / 11.59–11.97 ms | 1.87 m |
+| **0.1 (default)** | **254–262** | 7.99–8.42 / 11.43–11.63 ms | 2.56 m |
+
+The turning `camera_only` route was neutral on publication count (163–176 vs
+164–174), with a slightly better median but ~0.3 m more lag. The walking cutter
+was neutral (99–100 advances, age p95 ~97–99 ms). A 0.1 bias is therefore the
+default; larger values remain a tuning knob and need turn/reversal checks.
 
 A headless autopilot drives the same update path:
 
@@ -420,7 +433,11 @@ scratch.
 
 ## 8. Edit revisions (Phase 8)
 
-A recenter and an ordered edit now share one transaction. The stream binds a
+A recenter and an ordered edit now share one transaction. Surface-free bricks
+are reused on a sign-only proof: the tracer clamps steps to the brick exit, so
+their stored positive/negative magnitude can go stale without changing the
+rendered surface. Reused bounds are folded with the edit interval so later
+edits stay conservative and local. The stream binds a
 frozen `SceneRevision` (composed scene, dense `EditList`, `EditIndex`, and lint
 position), remaps the retained window, projects the change's old and new
 influence boxes into the **target** window with the prune margin and closed
