@@ -30,6 +30,10 @@ Implemented in this pass, with AC measurements in
 - the animation teardown waits for off-thread removal planning and avoids
   blocking on an empty GPU queue; cutter runs finish in ~15 s with exit 0.
 
+Current default baseline (three AC runs, 300 frames): camera-only **259**
+publications at frame p50/p95 **8.09/11.48 ms**; walking cutter **99–100**
+advances at p95 **97–98 ms** with transaction p50 **42.3 ms**.
+
 Remaining work is architectural:
 
 - stable-handle incremental planner/occupancy updates to cut the ~60 ms cutter

@@ -700,6 +700,19 @@ also within noise on publications (255–266); the viewer keeps 1.0 m and the
 benchmark 0.5 m. Raw summaries:
 [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
+### 20. Current default baseline (2026-11-22, AC)
+
+Three 300-frame runs with all current defaults (region coverage, 4 ms camera
+lane, 2 ms edit lane, near-first recenter, 0.1 focus bias, pipelined viewer):
+
+| Scenario | Publications | Frame p50 / p95 / p99 | Other |
+|---|---:|---:|---|
+| camera-only walk | 259 (256–264) | 8.09 / 11.48 / 13.64 ms | 42.8/s, 6.7k peak pending |
+| walking cutter | 99–100 | 8.57 / 19.13 / 19.71 ms | 16.4/s, age p95 97–98 ms, transaction p50 42.3 ms |
+
+This is the phase endpoint for the camera-streaming tuning. Raw summaries:
+[`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
+
 ### 19. Forward focus bias default (2026-11-22)
 
 A small forward focus bias keeps fine coverage ahead of the eye. Three AC
