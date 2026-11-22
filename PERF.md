@@ -468,21 +468,19 @@ queuing another trace. `SDF_VIEWER_PIPELINED=0` restores the serial loop. The
 CSV records this completion observation on the next redraw. The window system's
 actual refresh time is still unmeasured.
 
-Two autopilot A/B pairs on `large_world` (1280×720 tracing, 2560×1600 surface,
-8 m/s, 110 measured frames) compared the loops:
+Three AC autopilot runs on `large_world` (1280×720 tracing, 2560×1600
+surface, 8 m/s, 100 measured frames) compared the loops:
 
-| Pair | Mode | Update p50 / p95 | Plan p50 / p95 | Focus lag p95 |
-|---|---|---:|---:|---:|
-| 1 | serial | 5.37 / 8.36 ms | 4.52 / 7.50 ms | 3.33 m |
-| 1 | pipelined | 4.47 / 7.80 ms | 3.77 / 6.94 ms | 3.20 m |
-| 2 | serial | 8.88 / 15.41 ms | 6.95 / 13.25 ms | 5.87 m |
-| 2 | pipelined | 6.64 / 8.30 ms | 6.01 / 7.52 ms | 3.87 m |
+| Mode | Period p50 / p95 | Update p50 / p95 | Plan p50 / p95 | Focus lag p95 |
+|---|---:|---:|---:|---:|
+| serial | 12.78 / 23.49 ms | 1.47 / 7.02 ms | 1.09 / 6.25 ms | 2.53 m |
+| **pipelined (default)** | **10.20 / 14.14 ms** | 2.53 / 7.55 ms | 2.17 / 6.89 ms | 2.80 m |
 
-Pipelining consistently cuts the update and planning tails and reduces camera
-lag. The redraw period p50 was noisy between runs because the windowed surface
-and compositor dominate it; display refresh timing remains unmeasured, so this
-is a CPU-tail result, not a display-cadence claim. Raw traces:
-[`harness/perf/experiments/viewer_pipelining_2026-11-22`](harness/perf/experiments/viewer_pipelining_2026-11-22).
+Pipelining cuts the redraw-period p95 by 9.35 ms and the median by 2.58 ms.
+Per-update CPU rises because each redraw overlaps more work, but it stays well
+inside the frame. Display refresh timing remains unmeasured, so the period is a
+redraw proxy, not a display-cadence claim. Raw traces:
+[`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
 ```sh
 SDF_ANIM_SCENARIO=capsule_fixed SDF_ANIM_AUTOSTART=1 \
@@ -491,14 +489,15 @@ SDF_ANIM_SCENARIO=capsule_fixed SDF_ANIM_AUTOSTART=1 \
   cargo run --offline --release -p sdf-app
 ```
 
-For a matched pipelined run, set `SDF_VIEWER_PIPELINED=1` and use a different
-trace path. Compare the same scene and surface dimensions and exclude startup
-and warm-up.
+Pipelining is the default; set `SDF_VIEWER_PIPELINED=0` and use a different
+trace path for a matched serial run. Compare the same scene and surface
+dimensions and exclude startup and warm-up.
 
-The M4 Pro viewer probe used battery power, 1280×720 tracing, a 2560×1600
-surface, and the settings above. Timing starts 5 s after the first
-cutter-bearing submission and covers up to the following 10 s. Each row is
-one run.
+An earlier M4 Pro viewer probe used battery power, 1280×720 tracing, a
+2560×1600 surface, and the settings above. It is retained as history, not as
+decision evidence; the AC results above supersede it. Timing started 5 s after
+the first cutter-bearing submission and covered up to the following 10 s. Each
+row is one run.
 
 | Case | Present submissions/s | New poses submitted/s | Pose age at submit p95 | Redraw to submit p95 |
 | --- | ---: | ---: | ---: | ---: |
@@ -561,63 +560,68 @@ coverage remain unmeasured.
 
 The near-first recenter publishes L0/L1 and the affected L2 seam before moving
 the outer origins; the outer levels catch up on a later camera turn. It had
-been opt-in. Three interleaved runs per mode on `capsule_walk_control` (720p,
-300 realtime frames, 4 ms camera lane, latest-camera scheduler, 4096-brick
-budget) made it the default:
+been opt-in. Three AC runs per mode on `capsule_walk_control` (720p, 300
+realtime frames, whole-ring coverage, 6 ms camera lane, latest-camera
+scheduler) made it the default:
 
-| Mode | Publications | Rate | Frame p50 / p95 / p99 | Update CPU p95 |
-|---|---:|---:|---:|---:|
-| whole-stack | 76 (74–77) | 14.0/s (13.6–14.2) | 10.82 / 14.99 / 17.65 ms | 9.79 ms |
-| near-first | **88 (87–90)** | **16.2/s (16.0–16.5)** | **10.68 / 13.99 / 16.28 ms** | **8.71 ms** |
+| Mode | Publications | Rate | Frame p50 / p95 / p99 | Update CPU p95 | Peak pending |
+|---|---:|---:|---:|---:|---:|
+| whole-stack | 120 (119–123) | 22.3/s | 12.71 / 17.46 / 20.20 ms | 11.75 ms | 21.5k |
+| near-first | **166 (164–166)** | **30.6/s** | **11.97 / 15.06 / 17.50 ms** | **9.77 ms** | 26.2k |
 
-The split raises camera-publication throughput by ~16% and lowers the frame
-and update tails; peak pending rises slightly (28.6–29.2k to 30.2k). It can
-upload the L2 pointer grid twice, so `SDF_STREAM_SPLIT_RECENTER=0` and
-`SDF_ANIM_SPLIT_RECENTER=0` remain for A/B. Raw summaries and traces:
-[`harness/perf/experiments/near_first_split_2026-11-22`](harness/perf/experiments/near_first_split_2026-11-22).
+The split raises camera-publication throughput by ~38% and lowers the frame and
+planning tails; peak pending stays in the same 20–27k range. Under production
+region coverage the split is roughly neutral on publication count (191 without,
+182 with, at 6 ms) but still lowers the median. It can upload the L2 pointer
+grid twice, so `SDF_STREAM_SPLIT_RECENTER=0` and
+`SDF_ANIM_SPLIT_RECENTER=0` remain for A/B. Raw summaries:
+[`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
 `StreamStep.pending_work` was added while validating this change so the
 animation benchmark's teardown waits for staged work even when no bricks or
 detail jobs are currently countable.
 
-### 16. Separate 6 ms camera planning lane (2026-11-22)
+### 16. Coverage-dependent camera planning lane (2026-11-22)
 
 Camera-only planning previously shared the 2 ms edit slice through a fixed
-4 ms camera budget. Three interleaved runs per mode on `capsule_walk_control`
-(720p, 300 realtime frames, latest-camera scheduler, near-first recenter
-default, 4096-brick budget) show a 6 ms camera lane is the better default:
+4 ms camera budget. Five AC runs per mode on `capsule_walk_control` (720p, 300
+realtime frames, latest-camera scheduler, near-first recenter default) show the
+best lane depends on coverage:
 
-| Camera lane | Publications | Rate | Frame p50 / p95 / p99 | Update CPU p95 | Peak pending |
-|---|---:|---:|---:|---:|---:|
-| 4 ms | 82 (77–94) | 15.1/s | 10.66 / 14.42 / 16.77 ms | 8.49 ms | 30.2k |
-| 6 ms | **165 (163–169)** | **30.4/s** | 11.85 / 15.15 / 16.82 ms | 9.84 ms | 26.2k |
+| Coverage | Lane | Publications | Frame p50 / p95 / p99 | Peak pending |
+|---|---:|---:|---:|---:|
+| whole rings | 4 ms | 89 (75–101) | 10.64 / 14.41 / 16.77 ms | 30.2k |
+| whole rings | **6 ms** | **166 (164–166)** | 11.97 / 15.06 / 17.50 ms | 26.2k |
+| near regions | **4 ms** | **237 (196–266)** | 9.26 / 12.09 / 14.13 ms | 7.5k |
+| near regions | 6 ms | 182 (168–200) | 6.54 / 12.93 / 16.47 ms | 7.3k |
 
-The lane roughly doubles camera-update throughput for +0.7 ms p95 and no p99
-change. The default lives in the viewer (`SDF_STREAM_CAMERA_MS`, default 6) and
-the animation benchmark (`SDF_ANIM_CAMERA_MS`, default 6 unless
-`SDF_ANIM_PLAN_MS` is explicitly set). `SDF_STREAM_PLAN_MS` still overrides
-both lanes. Use 4 ms or less at 1080p, where the static render already exceeds
-the 60 Hz budget. Raw summaries and traces:
-[`harness/perf/experiments/camera_lane_2026-11-22`](harness/perf/experiments/camera_lane_2026-11-22).
+Rings need the longer lane to finish a whole-stack transaction. Regions publish
+smaller coherent groups and prefer 4 ms, which also lowers p99 and keeps more
+publications flowing. The default is therefore 6 ms for `Coverage::Ring` and
+4 ms for regionized production coverage; `SDF_STREAM_CAMERA_MS` and
+`SDF_ANIM_CAMERA_MS` override it, and `SDF_STREAM_PLAN_MS` still overrides both
+lanes. Use 4 ms or less at 1080p, where the static render already exceeds the
+60 Hz budget. Raw summaries:
+[`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
 ### 17. Benchmark coverage vs viewer production regions (2026-11-22)
 
 `ClipmapRenderer` in the viewer streams Large World as independent L0 regions
 (`RingRegions(1)`), while `clipmap_animation` historically planned whole rings.
-The benchmark now accepts `SDF_ANIM_REGION_LEVELS` (default 0, preserving old
-baselines) to compare the two. In one clean pair on `capsule_walk_control`:
+The benchmark now defaults to the viewer's `RingRegions(1)` and accepts
+`SDF_ANIM_REGION_LEVELS=0` for whole-ring A/B. Three AC runs per mode at a
+fixed 6 ms lane with the split off:
 
-| Coverage | Publications | Frame p50 / p95 | Peak pending |
+| Coverage | Publications | Frame p50 / p95 / p99 | Peak pending |
 |---|---:|---:|---:|
-| whole rings | 168 | 12.27 / 15.88 ms | 23.1k |
-| `RingRegions(1)` | **191** | **7.06 / 14.01 ms** | **7.3k** |
+| whole rings | 120 (119–123) | 12.71 / 17.46 / 20.20 ms | 21.5k |
+| `RingRegions(1)` | **191 (190–199)** | **7.41 / 13.16 / 15.90 ms** | **7.3k** |
 
-Region mode is the product path and showed a materially lower median and
-backlog. Repeats were not stable under the harness's serial GPU fences, which
-wait for every region bake submission; region mode can look worse in a
-serial-fence run even when the pipelined viewer is smoother. Use the viewer
-trace for product pacing and keep the ring mode for cross-version A/B. Raw
-summaries: [`harness/perf/experiments/viewer_pipelining_2026-11-22`](harness/perf/experiments/viewer_pipelining_2026-11-22).
+Region mode is the product path and cuts the median by 5.3 ms and the backlog
+by roughly 3×. It submits more GPU work per frame, so judge display pacing from
+the pipelined viewer trace; ring mode stays available for cross-version A/B.
+Raw summaries:
+[`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
 ### Clipmap edit bake: coincident fixed-fallback copies (nine levels)
 
@@ -696,31 +700,21 @@ rule tightened first.
 
 ### Dense publication bitset — reverted
 
-Replacing the two per-publication `BTreeSet`s in `ClipmapStream::publish` with
-`Vec<bool>` slot bitmaps cut the host publish-core stage from 1.6–2.5 ms to
-1.0–1.5 ms. It did not improve the product: camera publications fell to
-151–157 (from 163–169) and the frame tail rose to p99 17.7–19.1 ms (from
-16.7–17.1). The per-publication allocation and zeroing showed up as a tail.
-Reverted; a reusable generation-stamped slot table would be needed to turn the
-host saving into a throughput gain.
+Replacing the per-publication `BTreeSet` slot bookkeeping with `Vec<bool>`
+bitmaps cut the host publish-core stage in isolation, but camera publication
+count and the frame tail did not improve, so it was reverted. The probes ran
+during a battery-degraded session and their exact numbers are not used. A
+reusable generation-stamped slot table is the way to retry this without the
+per-publication allocation tail.
 
 ### Camera velocity lead — reverted
 
 A gated velocity lead (disabled while an edit revision is queued, capped at
-2 m, `SDF_ANIM_LEAD_MS`) was expected to prefetch near coverage. On
-`capsule_walk_control` at 720p with the 6 ms camera lane it did the opposite:
-
-| Lead | Publications | Frame p95 | Deadline misses |
-|---:|---:|---:|---:|
-| 0 ms | **171** | **15.13 ms** | 2.3% |
-| 50 ms | 151 | 15.46 ms | 2.0% |
-| 100 ms | 128 | 17.51 ms | 6.7% |
-| 150 ms | 125 | 17.29 ms | 7.0% |
-| 200 ms | 125 | 17.12 ms | 6.7% |
-
-Leading the focus increases the entering band and its planning cost faster than
-it helps the camera catch up. A stable near-eye margin needs spatial prefetch
-or residency, not a focus offset; do not re-land this as a lead.
+2 m, `SDF_ANIM_LEAD_MS`) was expected to prefetch near coverage. It did not
+produce a publication gain and increased planning cost, so it was reverted
+without adoption. The probe ran during a battery-degraded session, so its
+numbers are omitted. A stable near-eye margin needs spatial prefetch or
+residency, not a focus offset; do not re-land this as a lead.
 
 ### Smaller per-scene register array — rejected
 

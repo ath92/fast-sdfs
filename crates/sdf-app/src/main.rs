@@ -888,9 +888,13 @@ impl State {
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(0);
-        // The camera lane is separate from the edit lane: a 720p camera-only
-        // A/B showed 6 ms publishing ~90% more updates than 4 ms while frame
-        // p95 stayed under the 60 Hz budget. Explicit overrides still win.
+        // The camera lane is separate from the edit lane. Regionized production
+        // coverage prefers 4 ms; whole rings need 6 ms to keep publishing.
+        // Explicit overrides still win.
+        let regionized = !matches!(
+            clipmap_coverage(scene_id, clipmap_streaming),
+            sdf_core::Coverage::Ring
+        );
         let camera_budget_override = std::env::var("SDF_STREAM_CAMERA_MS")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
@@ -900,7 +904,7 @@ impl State {
             (std::env::var("SDF_STREAM_CAMERA_WORK_BUDGET").as_deref() != Ok("0")).then_some(
                 plan_budget_override
                     .or(camera_budget_override)
-                    .unwrap_or(6.0),
+                    .unwrap_or(if regionized { 4.0 } else { 6.0 }),
             );
         // The world is 2 km across; the old distance-scaled fly speed crossed
         // it at ~63 m/s, far faster than the edge bake can follow.

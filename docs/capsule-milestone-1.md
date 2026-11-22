@@ -433,14 +433,19 @@ Next experiment, in this order:
    enters it and publish smaller coherent camera groups more often. This is now
    the walk fix, not another cutter-proof or edit-scheduling change.
    *Progress 2026-11-22:* the near-first split half of this item is now the
-   default. On `capsule_walk_control` it raised publications from 76 (74–77)
-   to 88 (87–90) per 300 frames and lowered frame p95 from 14.99 to 13.99 ms
-   ([A/B](../harness/perf/experiments/near_first_split_2026-11-22)). The
-   stable-margin prefetch remains open.
+   default. Three AC whole-ring runs on `capsule_walk_control` raised
+   publications from 120 (119–123) to 166 (164–166) per 300 frames and lowered
+   frame p95 from 17.46 to 15.06 ms
+   ([A/B](../harness/perf/experiments/ac_streaming_2026-11-22)). Under
+   production region coverage the split is roughly neutral on count but still
+   lowers the median. The stable-margin prefetch remains open.
 2. **Frame pipelining plus the per-pose CPU stage** for the fixed eye (plan's
    frame-pipelining note). The 60 s p95 is 42.5–44.2 ms; overlapping the ~6.4 ms
    render with the next CPU update is necessary but not sufficient — `detail`
    (~8.9) and `plan` (~5.9) also need to shrink or move off the critical path.
+   *Progress 2026-11-22:* pipelining is now the viewer default and cut the
+   autopilot redraw-period p95 from 23.49 to 14.14 ms; the per-pose CPU stage
+   remains the fixed-eye gap.
 3. Only then revisit the render floor: the static 1080p trace is still 20.4 ms
    p50, so the render-side work in plan §4 is required before the 60 Hz frame
    budget can fit the current trace plus edits.

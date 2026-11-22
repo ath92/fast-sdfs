@@ -108,18 +108,20 @@ This is the default for the viewer and the animation benchmark. Set
 a whole-stack recenter. The benchmark summary records the selected mode, and
 the benchmark drains deferred outer work when checking convergence.
 
-The three-run A/B on `capsule_walk_control` (720p, 300 realtime frames, 4 ms
-camera lane, latest-camera scheduler) is in
-[`harness/perf/experiments/near_first_split_2026-11-22`](../harness/perf/experiments/near_first_split_2026-11-22):
+The three-run AC A/B on `capsule_walk_control` (720p, 300 realtime frames,
+whole-ring coverage, 6 ms camera lane, latest-camera scheduler) is in
+[`harness/perf/experiments/ac_streaming_2026-11-22`](../harness/perf/experiments/ac_streaming_2026-11-22):
 
 | Mode | Publications | Rate | Frame p50 / p95 / p99 | Update CPU p95 |
 |---|---:|---:|---:|---:|
-| whole-stack | 74–77 | 13.6–14.2/s | 10.69–10.82 / 14.85–15.10 / 17.20–17.85 ms | 9.55–9.92 ms |
-| near-first (default) | **87–90** | **16.0–16.5/s** | **10.58–10.71 / 13.76–14.03 / 15.86–16.88 ms** | **8.62–8.76 ms** |
+| whole-stack | 120 (119–123) | 22.3/s | 12.71 / 17.46 / 20.20 ms | 11.75 ms |
+| near-first (default) | **166 (164–166)** | **30.6/s** | **11.97 / 15.06 / 17.50 ms** | **9.77 ms** |
 
-The split publishes ~16% more camera updates and lowers the frame and planning
-tails on this route. It can upload the L2 pointer grid twice, so keep the
-opt-out for A/B and for routes where whole-stack publication is cheaper.
+The split publishes ~38% more camera updates and lowers the frame, planning and
+pending tails on this route. It can upload the L2 pointer grid twice, so keep
+the opt-out for A/B and for routes where whole-stack publication is cheaper.
+Under production region coverage the split is roughly neutral (191 publications
+without it, 182 with it, at the same 6 ms lane), but it still lowers the median.
 
 ### Independent near regions
 
@@ -226,26 +228,32 @@ consume the cell budget without receiving an atlas slot or bake job.
 For camera-only work, the viewer budgets octree checks and resumes the same
 traversal on the next frame. Each check costs one unit even if it proves a
 large region surface-free. The clock is checked between batches of at most
-64 checks and their bake preparation. The camera lane defaults to **6 ms**;
-edits keep the separate 2 ms lane. `SDF_STREAM_CAMERA_MS` sets the camera lane,
-`SDF_STREAM_PLAN_MS` overrides both lanes, and
+64 checks and their bake preparation. The camera lane default depends on the
+coverage: **6 ms for whole rings**, **4 ms for independent near regions**
+(production). Edits keep the separate 2 ms lane. `SDF_STREAM_CAMERA_MS` sets
+the lane, `SDF_STREAM_PLAN_MS` overrides both lanes, and
 `SDF_STREAM_CAMERA_WORK_BUDGET=0` restores the old cell budget and capped camera
 steps. The benchmark enables the mode with `SDF_ANIM_CAMERA_WORK_BUDGET=1`;
-`SDF_ANIM_CAMERA_MS` sets its camera lane (default 6 ms, or the explicit
-`SDF_ANIM_PLAN_MS` value when that is set). Transactions carrying edits, and
-streams using camera/edit interleaving, use the cell budget.
+`SDF_ANIM_CAMERA_MS` sets its lane, or the explicit `SDF_ANIM_PLAN_MS` value
+when that is set. Transactions carrying edits, and streams using camera/edit
+interleaving, use the cell budget.
 
-The three-run 720p camera-only A/B is in
-[`harness/perf/experiments/camera_lane_2026-11-22`](../harness/perf/experiments/camera_lane_2026-11-22):
+Three-run (rings) and five-run (regions) 720p camera-only A/Bs on AC power
+with the latest-camera scheduler are in
+[`harness/perf/experiments/ac_streaming_2026-11-22`](../harness/perf/experiments/ac_streaming_2026-11-22):
 
-| Camera lane | Publications | Rate | Frame p50 / p95 / p99 | Update CPU p95 | Peak pending |
-|---|---:|---:|---:|---:|---:|
-| 4 ms | 82 (77–94) | 15.1/s (14.2–17.3) | 10.66 / 14.42 / 16.77 ms | 8.49 ms | 30.2k |
-| **6 ms (default)** | **165 (163–169)** | **30.4/s (30.1–31.2)** | 11.85 / 15.15 / 16.82 ms | 9.84 ms | 26.2k |
+| Coverage | Lane | Publications | Frame p50 / p95 / p99 | Peak pending |
+|---|---:|---:|---:|---:|
+| whole rings | 4 ms | 89 (75–101) | 10.64 / 14.41 / 16.77 ms | 30.2k |
+| whole rings | **6 ms (default)** | **166 (164–166)** | 11.97 / 15.06 / 17.50 ms | 26.2k |
+| near regions | **4 ms (default)** | **237 (196–266)** | 9.26 / 12.09 / 14.13 ms | 7.5k |
+| near regions | 6 ms | 182 (168–200) | 6.54 / 12.93 / 16.47 ms | 7.3k |
 
-Six milliseconds roughly doubles camera publications while frame p95 rises by
-0.7 ms and p99 is unchanged. At 1080p the render itself already exceeds the
-60 Hz budget, so use `SDF_STREAM_CAMERA_MS=4` (or lower) when tracing there.
+Rings need the longer lane to finish a whole-stack transaction; regions publish
+smaller groups and prefer the shorter lane, which also lowers p99 and the
+backlog. `SDF_STREAM_CAMERA_MS` or `SDF_ANIM_CAMERA_MS` overrides either. At
+1080p the render itself already exceeds the 60 Hz budget, so use 4 ms or less
+when tracing there.
 
 `SDF_VIEWER_TRACE` records CPU time spent on occupancy descent, active-edit
 selection, and field-bound sampling. Set `SDF_ANIM_PLAN_TIMINGS=1` to collect
@@ -351,15 +359,20 @@ rise is the cost of actually following the fast path instead of skipping it.
 See [PERF.md](../PERF.md) §7 and the
 [performance review](clipmap-performance-review.md).
 
-**Benchmark coverage.** `clipmap_animation` still defaults to whole rings, but
-the viewer streams Large World as independent L0 regions
-(`RingRegions(1)`). Set `SDF_ANIM_REGION_LEVELS=1` to measure that product
-shape. In one clean camera-only pair, region mode published 191 updates at frame
-p50 / p95 7.06 / 14.01 ms with 7.3k peak pending, against 168 updates at
-12.27 / 15.88 ms and 23.1k pending for whole rings. Repeats under the harness's
-serial GPU fences were not stable: region mode submits more work per frame and
-can look worse there even when the pipelined viewer is smoother. Use the viewer
-trace for product pacing and keep ring mode for cross-version A/B. See
+**Benchmark coverage.** `clipmap_animation` now defaults to the viewer's
+production shape, independent L0 regions (`SDF_ANIM_REGION_LEVELS=1`); set
+`0` for whole rings. Three-run AC comparisons at a fixed 6 ms lane and split
+off are in
+[`harness/perf/experiments/ac_streaming_2026-11-22`](../harness/perf/experiments/ac_streaming_2026-11-22):
+
+| Coverage | Publications | Frame p50 / p95 / p99 | Peak pending |
+|---|---:|---:|---:|
+| whole rings | 120 (119–123) | 12.71 / 17.46 / 20.20 ms | 21.5k |
+| near regions | **191 (190–199)** | **7.41 / 13.16 / 15.90 ms** | **7.3k** |
+
+Region mode is the production path and clearly better on median and backlog.
+It submits more GPU work per frame, so judge display pacing from the pipelined
+viewer trace; the ring mode stays available for cross-version A/B. See
 [PERF.md](../PERF.md) §17.
 
 Correctness is pinned by three tests:

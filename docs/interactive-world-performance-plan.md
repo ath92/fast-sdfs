@@ -96,43 +96,40 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 
 > **Progress 2026-11-22 — near-first camera publications.** The near-first
 > recenter from §2 is now the default (`SDF_STREAM_SPLIT_RECENTER=0` opts out).
-> A three-run A/B on `capsule_walk_control` (720p, 300 realtime frames, 4 ms
-> camera lane, latest-camera scheduler) raised camera publications from 76
-> (74–77) to 88 (87–90), or 14.0 to 16.2 per second, and lowered frame p95
-> from 14.99 to 13.99 ms and update CPU p95 from 9.79 to 8.71 ms. This is the
+> Three AC runs on `capsule_walk_control` (720p, 300 realtime frames,
+> whole-ring coverage, 6 ms camera lane) raised camera publications from 120
+> (119–123) to 166 (164–166), or 22.3 to 30.6 per second, and lowered frame p95
+> from 17.46 to 15.06 ms and update CPU p95 from 11.75 to 9.77 ms. This is the
 > first step of §2.2 "smaller coherent commits"; the protected near-eye margin,
 > dirty-row/toroidal publication and page-table items remain open. Evidence:
-> [`harness/perf/experiments/near_first_split_2026-11-22`](../harness/perf/experiments/near_first_split_2026-11-22).
+> [`harness/perf/experiments/ac_streaming_2026-11-22`](../harness/perf/experiments/ac_streaming_2026-11-22).
 
-> **Progress 2026-11-22 — separate 6 ms camera lane.** Camera-only planning now
-> has its own default budget instead of sharing the 2 ms edit slice. Three
-> 720p runs on `capsule_walk_control` raised camera publications from 82
-> (77–94) at 4 ms to 165 (163–169) at 6 ms; frame p95 moved from 14.42 to
-> 15.15 ms, p99 stayed at 16.8 ms, and peak pending fell from 30.2k to 26.2k.
-> `SDF_STREAM_CAMERA_MS` sets the lane, `SDF_STREAM_PLAN_MS` still overrides
-> both, and 1080p should use 4 ms or less. Evidence:
-> [`harness/perf/experiments/camera_lane_2026-11-22`](../harness/perf/experiments/camera_lane_2026-11-22).
+> **Progress 2026-11-22 — coverage-dependent camera lane.** Camera-only
+> planning has its own budget instead of sharing the 2 ms edit slice. Five AC
+> runs per mode showed 6 ms is right for whole rings (89 to 166 publications),
+> while regionized production coverage prefers 4 ms (237 publications at p95
+> 12.09 ms, against 182 at p95 12.93 ms for 6 ms). The default is now 6 ms for
+> `Coverage::Ring` and 4 ms for regions. `SDF_STREAM_CAMERA_MS` /
+> `SDF_ANIM_CAMERA_MS` override it; `SDF_STREAM_PLAN_MS` overrides both lanes.
 
 > **Progress 2026-11-22 — pipelined viewer frames.** Pipelining is now the
-> default (`SDF_VIEWER_PIPELINED=0` opts out). Two autopilot A/B pairs cut
-> update p95 from 8.36 to 7.80 ms and 15.41 to 8.30 ms, plan p95 from 7.50 to
-> 6.94 and 13.25 to 7.52 ms, and focus-lag p95 from 5.87 to 3.87 m. Display
-> refresh timing is still unmeasured, so this is a CPU-tail result.
+> default (`SDF_VIEWER_PIPELINED=0` opts out). Three AC autopilot runs cut the
+> redraw-period p95 from 23.49 to 14.14 ms and the median from 12.78 to
+> 10.20 ms. Per-update CPU rises (p50 1.47 to 2.53 ms) because each redraw
+> overlaps more work but stays inside the frame. Display refresh timing is
+> still unmeasured.
 
 > **Measurement note 2026-11-22 — production regions.** The viewer streams
-> Large World as `RingRegions(1)`; the benchmark measured whole rings. The
-> benchmark now accepts `SDF_ANIM_REGION_LEVELS`. One clean pair showed 191
-> updates at p50 7.06 ms and 7.3k peak pending for regions, against 168 at
-> 12.27 ms and 23.1k for rings. Serial GPU fences make repeated region runs
-> unstable, so product pacing should be judged from the viewer trace.
+> Large World as `RingRegions(1)`; the benchmark now defaults to that shape
+> (`SDF_ANIM_REGION_LEVELS=0` restores whole rings). Three AC runs at a fixed
+> 6 ms lane showed 191 publications at p50 7.41 ms and 7.3k peak pending for
+> regions, against 120 at 12.71 ms and 21.5k for rings. Product pacing should
+> still be judged from the pipelined viewer trace.
 
-> **Negative result 2026-11-22 — velocity lead.** A gated camera-velocity focus
-> lead was measured at 0/50/100/150/200 ms. It reduced camera publications from
-> 171 to 151/128/125/125 and raised frame p95, so it was reverted. The stable
-> near-eye margin in §2.1 must come from spatial prefetch or residency, not a
-> focus offset. A dense publication bitset also cut publish-core time but
-> regressed p99 and throughput, so it was reverted; see
-> [PERF.md](../PERF.md#dense-publication-bitset--reverted).
+> **Rejected probes.** A gated camera-velocity lead and a dense publication
+> bitset were tried and reverted; neither improved camera throughput. The lead
+> and bitset probes ran during a battery-degraded session, so their numbers are
+> not recorded here. See [PERF.md](../PERF.md#negative-results-kept-so-nobody-repeats-them).
 
 **Deliverable.** Add a reproducible benchmark and a live-viewer route for one moving hard-subtraction capsule on the existing seed-0 world. While it moves, the ground must cut at the new location and restore at the old location. Start with the existing revision, atlas and bake path and measure the unmodified streaming behavior on the new workload. Use the measurements to make one targeted improvement at a time. This is a rendering milestone. Physics, persistent brush/undo integration, simultaneous cutters, smooth CSG, and arbitrary edit-order acceleration belong to later milestones. The reference target is native 1280×720 on M4 Pro / Metal with default atlas normals, nine ring levels, selective detail and a 512³ atlas. The static 1080p control runs in parallel as a separate measurement.
 
@@ -214,8 +211,10 @@ The cutter milestone can begin without the full instrumentation and streaming ch
 
 The [near-first recenter](clipmap-streaming.md#near-first-recenter-default)
 publishes L0/L1 and the affected L2 seam before moving the outer origins. It is
-now the default after a three-run camera-only A/B showed ~16% more publications
-with lower frame and planning tails (see the progress note above).
+now the default after three AC whole-ring runs showed ~38% more publications
+with lower frame and planning tails (see the progress note above); under
+production region coverage it is roughly neutral on count but still lowers the
+median.
 The viewer also [redirects obsolete camera-only work](clipmap-streaming.md#latest-camera-scheduling)
 and reuses compatible staged coverage. Catch-up can use a near-first split
 under the entering-band cap.

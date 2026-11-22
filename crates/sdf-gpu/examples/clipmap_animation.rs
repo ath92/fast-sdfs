@@ -27,10 +27,11 @@
 //! - `SDF_ANIM_SPLIT_RECENTER` — publish near camera levels first (default 1;
 //!   set `0` for a whole-stack recenter)
 //! - `SDF_ANIM_LATEST_CAMERA=1` — redirect stale camera work and adapt catch-up steps
-//! - `SDF_ANIM_CAMERA_MS` — camera planning lane (default 6 ms; an explicit
-//!   `SDF_ANIM_PLAN_MS` keeps the old shared-budget behavior)
-//! - `SDF_ANIM_REGION_LEVELS` — independent near region levels (default 0,
-//!   whole rings; the viewer uses 1 for Large World and 2 for the fBM world)
+//! - `SDF_ANIM_CAMERA_MS` — camera planning lane (default 4 ms with regions,
+//!   6 ms with whole rings; an explicit `SDF_ANIM_PLAN_MS` keeps the old
+//!   shared-budget behavior)
+//! - `SDF_ANIM_REGION_LEVELS` — independent near region levels (default 1,
+//!   matching the Large World viewer; set `0` for whole rings)
 //! - `SDF_ANIM_PLAN_TIMINGS=1` — time occupancy, active-edit selection and field bounds
 //! - `SDF_ANIM_OCCUPANCY_PROFILE=1` — time block rejection and pruning inside box occupancy
 //! - `SDF_ANIM_CAMERA_WORK_BUDGET=1` — budget camera work by octree checks instead of cell volume
@@ -634,15 +635,21 @@ fn main() -> Result<(), String> {
     println!("{}", world.summary);
 
     let plan_deadline_ms = env_f64("SDF_ANIM_PLAN_MS", 2.0).max(0.1);
+    // Independent near regions publish smaller coherent groups and are the
+    // viewer's production mode. They want a shorter camera slice than whole
+    // rings: five 300-frame runs measured 237 publications at p95 12.1 ms for
+    // 4 ms, against 182 at p95 12.9 ms for 6 ms.
+    let region_levels = env_usize("SDF_ANIM_REGION_LEVELS", 1);
+    let camera_default_ms = if region_levels > 0 { 4.0 } else { 6.0 };
     // Camera planning has its own lane. An explicit SDF_ANIM_PLAN_MS keeps the
     // old shared-budget behavior for existing A/B scripts; otherwise camera-only
-    // work gets the measured 720p default and edits keep the 2 ms lane.
+    // work gets the measured default and edits keep the 2 ms lane.
     let camera_budget_ms = env_f64(
         "SDF_ANIM_CAMERA_MS",
         if std::env::var_os("SDF_ANIM_PLAN_MS").is_some() {
             plan_deadline_ms
         } else {
-            6.0
+            camera_default_ms
         },
     )
     .max(0.1);
@@ -672,10 +679,9 @@ fn main() -> Result<(), String> {
         max_distance: 2200.0,
     };
     let step_scale = 1.0 / world.scene.lipschitz().max(1.0) as f32;
-    // Match the viewer's production coverage when asked. The viewer streams
-    // Large World as independent L0 regions; the benchmark historically used
-    // whole rings, which makes camera transactions look larger than they are.
-    let region_levels = env_usize("SDF_ANIM_REGION_LEVELS", 0);
+    // Match the viewer's production coverage. The viewer streams Large World
+    // as independent L0 regions; `SDF_ANIM_REGION_LEVELS=0` keeps the whole-ring
+    // path for cross-version A/B.
     let coverage = match region_levels {
         0 => Coverage::Ring,
         count => Coverage::RingRegions(count as u32),
