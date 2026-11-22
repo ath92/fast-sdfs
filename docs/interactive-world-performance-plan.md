@@ -183,6 +183,10 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > ~97 ms p95). Detail off lowered p95 to 11.5 ms but not cutter age. Reverted;
 > the cutter is transaction-latency bound, not detail-bound.
 
+> **Transaction latency 2026-11-22.** Admission→publication on the region
+> walking cutter is p50 42.4 ms / p95 45.2 ms / max 64.8 ms. The benchmark now
+> reports this directly; it is the baseline for incremental planner work.
+
 > **Cutter cadence 2026-11-22.** The production walking cutter publishes ~100
 > times per 300 frames (~60 ms per revision, age p95 ~97 ms). Detail off lowers
 > frame p95 from 19.2 to 11.5 ms but leaves cadence unchanged; worker thread

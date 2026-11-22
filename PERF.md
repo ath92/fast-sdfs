@@ -786,6 +786,11 @@ next step is incremental planner updates for changed handles rather than more
 scheduling tuning. Raw trace:
 [`harness/perf/experiments/ac_streaming_2026-11-22/viewer_walk.csv`](harness/perf/experiments/ac_streaming_2026-11-22/viewer_walk.csv).
 
+The animation summary now reports admission→publication directly:
+**p50 42.4 ms, p95 45.2 ms, max 64.8 ms** on the 300-frame region run. That is
+the baseline any incremental-planner change must beat. Summary:
+[`ac_streaming_2026-11-22/txlat.json`](harness/perf/experiments/ac_streaming_2026-11-22/txlat.json).
+
 ### Separate fine-detail frame budget — reverted
 
 Capping fine-patch bakes per stream step at 256/512/1024/4096 jobs left frame

@@ -783,6 +783,8 @@ fn main() -> Result<(), String> {
     let mut desired_wall_times = BTreeMap::new();
     let mut admitted_wall_times = BTreeMap::new();
     let mut published_wall_times = BTreeMap::new();
+    let mut admission_started_wall: BTreeMap<u64, f64> = BTreeMap::new();
+    let mut transaction_latencies: Vec<f64> = Vec::new();
     let mut admitted_times = desired_times.clone();
 
     let mut frame_traces: Vec<FrameTrace> = Vec::with_capacity(config.frames);
@@ -960,6 +962,10 @@ fn main() -> Result<(), String> {
                     if !warming_up {
                         scope_counts[slot] += 1;
                     }
+                    admission_started_wall.insert(
+                        revision.number,
+                        admit_started.duration_since(playback_started).as_secs_f64() * 1000.0,
+                    );
                     admission = Some(revision);
                 }
                 Ok(None) => {}
@@ -996,6 +1002,13 @@ fn main() -> Result<(), String> {
         };
         let update_ms = update_started.elapsed().as_secs_f64() * 1000.0;
         let step_finished = Instant::now();
+        if let Some(published) = step.published.as_ref() {
+            if let Some(started) = admission_started_wall.remove(&published.revision) {
+                transaction_latencies.push(
+                    step_finished.duration_since(playback_started).as_secs_f64() * 1000.0 - started,
+                );
+            }
+        }
         // The update's atlas copies and the trace are submitted on the same
         // queue, so the render waits for them in submission order. Only a
         // diagnostic run pays the serial fence here.
@@ -1513,6 +1526,7 @@ fn main() -> Result<(), String> {
     let (bk50, bk95, bk99, _) = stats(&mut bake_times);
     let (pb50, pb95, pb99, _) = stats(&mut publish_times_ms);
     let (pr50, pr95, _pr99, _) = stats(&mut publish_to_render_times);
+    let (tx50, tx95, _tx99, txmax) = stats(&mut transaction_latencies);
     let (ca50, ca95, ca99, camax) = stats(&mut cutter_ages);
     let cutter_enabled = cutter_handle.is_some();
     let cutter_advance_share = if cutter_enabled {
@@ -1710,7 +1724,7 @@ fn main() -> Result<(), String> {
     } else {
         "same_queue_render_completion_fence"
     };
-    json.push_str(&format!("  \"timing_mode\": \"{timing_mode}\",\n  \"geometry_age_clock\": \"wall_time_at_render_completion\",\n  \"final_render_age_ms\": {final_render_age},\n  \"last_publication_render_age_ms\": {},\n  \"age_samples\": {age_samples},\n  \"frames_with_missing_geometry\": {frames_with_missing_geometry},\n  \"peak_focus_lag_m\": {peak_focus_lag_m:.4},\n  \"geometry_converged\": {geometry_converged},\n  \"camera_converged\": {camera_converged},\n  \"camera_progress\": {camera_progress},\n  \"requested_plan_budget_ms\": {plan_deadline_ms:.3},\n",
+    json.push_str(&format!("  \"timing_mode\": \"{timing_mode}\",\n  \"geometry_age_clock\": \"wall_time_at_render_completion\",\n  \"transaction_latency_p50_ms\": {tx50:.3},\n  \"transaction_latency_p95_ms\": {tx95:.3},\n  \"transaction_latency_max_ms\": {txmax:.3},\n  \"final_render_age_ms\": {final_render_age},\n  \"last_publication_render_age_ms\": {},\n  \"age_samples\": {age_samples},\n  \"frames_with_missing_geometry\": {frames_with_missing_geometry},\n  \"peak_focus_lag_m\": {peak_focus_lag_m:.4},\n  \"geometry_converged\": {geometry_converged},\n  \"camera_converged\": {camera_converged},\n  \"camera_progress\": {camera_progress},\n  \"requested_plan_budget_ms\": {plan_deadline_ms:.3},\n",
         optional_number(last_publication_render_age),
     ));
     json.push_str(&format!("  \"scenario\": \"{}\",\n", scenario.name()));
