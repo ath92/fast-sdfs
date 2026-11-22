@@ -91,8 +91,8 @@ fn adopting_a_plan_keeps_the_same_windows_and_slots() {
     assert_eq!(stream.level_count(), 2);
     assert_eq!(stream.resident_total(), plan.total_slots);
     assert_eq!(stream.atlas_in_use(), plan.total_slots);
-    for level in 0..2 {
-        let expected = plan.levels[level]
+    for (level, level_plan) in plan.levels.iter().enumerate().take(2) {
+        let expected = level_plan
             .cells
             .iter()
             .filter(|slot| **slot != EMPTY_SLOT)

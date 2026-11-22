@@ -51,7 +51,7 @@ impl EditNode {
     /// Edit range covered by a leaf, or `None` for an internal node.
     pub fn edits(&self) -> Option<std::ops::Range<usize>> {
         self.is_leaf()
-            .then(|| self.start as usize..self.end as usize)
+            .then_some(self.start as usize..self.end as usize)
     }
 }
 

@@ -576,8 +576,12 @@ mod tests {
         for (level, level_plan) in plan.levels.iter().enumerate() {
             let domain = plan.clipmap.level(level as u32).expect("level").domain();
             let domain = domain.expect("domain");
-            for local in 0..level_plan.slots().min(16) {
-                let cell = level_plan.brick_cells[local];
+            for (local, &cell) in level_plan
+                .brick_cells
+                .iter()
+                .take(level_plan.slots().min(16))
+                .enumerate()
+            {
                 let active =
                     active_edits_with(&list, &index, &domain, cell, ActivePolicy::Interval);
                 let slot = plan.slot_base[level] as usize + local;

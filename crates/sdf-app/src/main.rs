@@ -3560,8 +3560,8 @@ fn animation_scenario_choice(
 fn paint_crosshair(painter: &egui::Painter, centre: egui::Pos2) {
     const ARM: f32 = 9.0;
     const GAP: f32 = 3.0;
-    let shadow = egui::Stroke::new(3.0, egui::Color32::from_black_alpha(160));
-    let line = egui::Stroke::new(1.5, egui::Color32::from_white_alpha(230));
+    let shadow = egui::Stroke::new(3.0_f32, egui::Color32::from_black_alpha(160));
+    let line = egui::Stroke::new(1.5_f32, egui::Color32::from_white_alpha(230));
     for (a, b) in [
         (centre - egui::vec2(ARM, 0.0), centre - egui::vec2(GAP, 0.0)),
         (centre + egui::vec2(GAP, 0.0), centre + egui::vec2(ARM, 0.0)),

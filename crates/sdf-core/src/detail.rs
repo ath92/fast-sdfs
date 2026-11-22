@@ -674,15 +674,11 @@ impl DetailRuntime {
         let mut needed = 0;
         for (tile, set) in cells {
             let domain = self.tile_domain(tile)?;
-            if self.planner.is_none() {
+            if let Some(planner) = self.planner.as_mut() {
+                planner.reseat(domain).map_err(|error| error.to_string())?;
+            } else {
                 self.planner =
                     Some(CellPlanner::new(scene, domain).map_err(|error| error.to_string())?);
-            } else {
-                self.planner
-                    .as_mut()
-                    .expect("checked")
-                    .reseat(domain)
-                    .map_err(|error| error.to_string())?;
             }
             let planner = self.planner.as_mut().expect("planner installed");
             let min = [
@@ -859,15 +855,11 @@ impl CellPlannerCache {
     }
 
     fn get(&mut self, scene: &Node, domain: BrickmapDomain) -> Result<&mut CellPlanner, String> {
-        if self.planner.is_none() {
+        if let Some(planner) = self.planner.as_mut() {
+            planner.reseat(domain).map_err(|error| error.to_string())?;
+        } else {
             self.planner =
                 Some(CellPlanner::new(scene, domain).map_err(|error| error.to_string())?);
-        } else {
-            self.planner
-                .as_mut()
-                .expect("checked")
-                .reseat(domain)
-                .map_err(|error| error.to_string())?;
         }
         Ok(self.planner.as_mut().expect("planner installed"))
     }

@@ -589,14 +589,12 @@ struct RegionBatch {
 impl PendingUpdate {
     fn region_ready(&self, index: usize, region: CellBox) -> bool {
         let level = &self.levels[index];
-        !level
-            .boxes
-            .iter()
-            .any(|&box_| region.intersection(box_).is_some())
-            && !level
+        let untouched = |box_: &CellBox| region.intersection(*box_).is_none();
+        level.boxes.iter().all(untouched)
+            && level
                 .camera_scan
                 .as_ref()
-                .is_some_and(|(box_, _)| region.intersection(*box_).is_some())
+                .is_none_or(|(box_, _)| region.intersection(*box_).is_none())
     }
 }
 
@@ -2847,12 +2845,7 @@ impl ClipmapStream {
                     (volume, occupied, Some(piece))
                 };
 
-                let PendingLevel {
-                    cells,
-                    planned,
-                    boxes: _,
-                    ..
-                } = &mut update.levels[level_index];
+                let PendingLevel { cells, planned, .. } = &mut update.levels[level_index];
                 let Some(next_cells) = cells.as_mut() else {
                     stats.empty += volume as u64;
                     continue;

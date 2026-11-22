@@ -280,8 +280,7 @@ mod tests {
             lo + (hi - lo) * ((state >> 11) as f64 / (1u64 << 53) as f64)
         };
 
-        for slot in 0..bake.slots.min(64) {
-            let cell = plan.brick_cells[slot];
+        for (slot, &cell) in plan.brick_cells.iter().take(bake.slots.min(64)).enumerate() {
             let active = active_edits_with(&list, &index, &domain, cell, ActivePolicy::Interval);
             for _ in 0..32 {
                 let p = Vec3::new(next(-1.4, 1.4), next(-1.4, 1.4), next(-1.4, 1.4));
