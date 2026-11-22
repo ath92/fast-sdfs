@@ -126,6 +126,11 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > (94–95 advances at 107 ms), so it stays opt-in; the region scheduler already
 > prevents camera/edit starvation in the production path.
 
+> **Region-level check 2026-11-22.** `RingRegions(2)` for Large World did not
+> improve cutter freshness over one level (99–100 advances both; age p95
+> 96.2–96.9 vs 97.3–98.5 ms) and raised frame p50 from 8.6 to 10.2 ms. Large
+> World stays at `RingRegions(1)`.
+
 > **Measurement note 2026-11-22 — production regions.** The viewer streams
 > Large World as `RingRegions(1)`; the benchmark now defaults to that shape
 > (`SDF_ANIM_REGION_LEVELS=0` restores whole rings). Three AC runs at a fixed

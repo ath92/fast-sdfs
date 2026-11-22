@@ -1912,7 +1912,7 @@ fn main() -> Result<(), String> {
     ));
     json.push_str(&format!(
         "  \"stream\": {{\"updates\": {}, \"edits\": {}, \"batched\": {}, \"conservative\": {}, \
-         \"rejected\": {}, \"level_moves\": {}, \"reused\": {}, \"edge\": {}, \"empty\": {}, \
+         \"rejected\": {}, \"level_moves\": {}, \"region_publications\": {}, \"reused\": {}, \"edge\": {}, \"empty\": {}, \
          \"baked\": {}, \"rebaked\": {}, \"retired\": {}, \"dirty_edit_cells\": {}, \
          \"index_refits\": {}, \"index_rebuilds\": {}, \"planner_builds\": {}, \
          \"planner_reuses\": {}, \"planner_rebinds\": {}, \"planner_tape_compiles\": {}, \
@@ -1923,6 +1923,7 @@ fn main() -> Result<(), String> {
         stream.conservative,
         stream.rejected,
         stream.level_moves,
+        stream.region_publications,
         stream.reused,
         stream.edge,
         stream.empty,

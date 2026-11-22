@@ -645,7 +645,14 @@ by roughly 3×. It also fixes edit freshness: the same walking cutter advanced
 99–100 times at p95 91.5–93.7 ms under regions, against 6–10 times at
 1.23–2.73 s under whole rings. It submits more GPU work per frame, so judge
 display pacing from the pipelined viewer trace; ring mode stays available for
-cross-version A/B. Raw summaries:
+cross-version A/B.
+
+Regionizing a second near level is not worth it for Large World. Three AC
+runs each gave the same 99–100 cutter advances; `RingRegions(2)` lowered age
+p95 only from 97.3–98.5 to 96.2–96.9 ms while raising frame p50 from 8.6 to
+10.2 ms and using more atlas. Large World stays at `RingRegions(1)`; the
+compact fBM world keeps its 2-level setting for its much smaller L0 bricks.
+Raw summaries:
 [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
 ### Clipmap edit bake: coincident fixed-fallback copies (nine levels)
