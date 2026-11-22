@@ -138,6 +138,13 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > regions, against 120 at 12.71 ms and 21.5k for rings. Product pacing should
 > still be judged from the pipelined viewer trace.
 
+> **Known blocker 2026-11-22 — stop-path removal.** The final cutter removal
+> is a local ~1.4k-cell edit, but its planning/worker completion can outlast the
+> benchmark teardown drain. Limiting edit workers and discarding parked camera
+> work did not fix it (the latter made it worse). Removal is excluded from the
+> measured interval; the next attempt should target the edit planner path, not
+> camera scheduling.
+
 > **Rejected probes.** A gated camera-velocity lead and a dense publication
 > bitset were tried and reverted; neither improved camera throughput. The lead
 > and bitset probes ran during a battery-degraded session, so their numbers are

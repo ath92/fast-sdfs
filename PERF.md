@@ -579,6 +579,12 @@ camera-streaming result. The benchmark now treats a region publication as camera
 progress, so region runs no longer fail the level-movement assertion before
 reaching teardown.
 
+The removal is a `RevisionScope::Local` edit with roughly 1,400 direct cells.
+Limiting edit workers to one thread did not change the outcome, and explicitly
+discarding parked camera work made it worse (a 300-frame run took 4m40s before
+failing). The latency is in removal planning/worker completion, not stale camera
+scheduling; the next attempt should target the planner path directly.
+
 ### 15. Near-first camera publications (default, 2026-11-22)
 
 The near-first recenter publishes L0/L1 and the affected L2 seam before moving
