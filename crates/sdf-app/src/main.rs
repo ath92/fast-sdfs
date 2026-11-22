@@ -888,20 +888,27 @@ impl State {
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(0);
-        let camera_work_budget_ms = (std::env::var("SDF_STREAM_CAMERA_WORK_BUDGET").as_deref()
-            != Ok("0"))
-        .then_some(plan_budget_override.unwrap_or(4.0));
+        // The camera lane is separate from the edit lane: a 720p camera-only
+        // A/B showed 6 ms publishing ~90% more updates than 4 ms while frame
+        // p95 stayed under the 60 Hz budget. Explicit overrides still win.
+        let camera_budget_override = std::env::var("SDF_STREAM_CAMERA_MS")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|budget| budget.is_finite())
+            .map(|budget| budget.clamp(0.0, 60_000.0));
+        let camera_work_budget_ms =
+            (std::env::var("SDF_STREAM_CAMERA_WORK_BUDGET").as_deref() != Ok("0")).then_some(
+                plan_budget_override
+                    .or(camera_budget_override)
+                    .unwrap_or(6.0),
+            );
         // The world is 2 km across; the old distance-scaled fly speed crossed
         // it at ~63 m/s, far faster than the edge bake can follow.
         let fly_speed = std::env::var("SDF_FLY_SPEED")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|speed| *speed > 0.0)
-            .or(if scene_id == SceneId::LargeWorld {
-                Some(8.0)
-            } else {
-                None
-            });
+            .or(scenes::world(scene_id).map(|world| world.fly_speed));
         let autopilot = std::env::var("SDF_AUTOPILOT")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())

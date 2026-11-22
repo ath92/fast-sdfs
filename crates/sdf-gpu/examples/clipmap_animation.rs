@@ -27,6 +27,8 @@
 //! - `SDF_ANIM_SPLIT_RECENTER` — publish near camera levels first (default 1;
 //!   set `0` for a whole-stack recenter)
 //! - `SDF_ANIM_LATEST_CAMERA=1` — redirect stale camera work and adapt catch-up steps
+//! - `SDF_ANIM_CAMERA_MS` — camera planning lane (default 6 ms; an explicit
+//!   `SDF_ANIM_PLAN_MS` keeps the old shared-budget behavior)
 //! - `SDF_ANIM_PLAN_TIMINGS=1` — time occupancy, active-edit selection and field bounds
 //! - `SDF_ANIM_OCCUPANCY_PROFILE=1` — time block rejection and pruning inside box occupancy
 //! - `SDF_ANIM_CAMERA_WORK_BUDGET=1` — budget camera work by octree checks instead of cell volume
@@ -630,6 +632,18 @@ fn main() -> Result<(), String> {
     println!("{}", world.summary);
 
     let plan_deadline_ms = env_f64("SDF_ANIM_PLAN_MS", 2.0).max(0.1);
+    // Camera planning has its own lane. An explicit SDF_ANIM_PLAN_MS keeps the
+    // old shared-budget behavior for existing A/B scripts; otherwise camera-only
+    // work gets the measured 720p default and edits keep the 2 ms lane.
+    let camera_budget_ms = env_f64(
+        "SDF_ANIM_CAMERA_MS",
+        if std::env::var_os("SDF_ANIM_PLAN_MS").is_some() {
+            plan_deadline_ms
+        } else {
+            6.0
+        },
+    )
+    .max(0.1);
     let profile_box_occupancy = std::env::var("SDF_ANIM_OCCUPANCY_PROFILE").as_deref() == Ok("1");
     let camera_work_budget = std::env::var("SDF_ANIM_CAMERA_WORK_BUDGET").as_deref() == Ok("1");
     let measure_plan_timings =
@@ -725,7 +739,7 @@ fn main() -> Result<(), String> {
     renderer.set_stream_plan_budget_ms(plan_deadline_ms);
     renderer.set_plan_timing(measure_plan_timings);
     renderer.set_box_occupancy_profile(profile_box_occupancy);
-    renderer.set_camera_work_budget(camera_work_budget.then_some(plan_deadline_ms));
+    renderer.set_camera_work_budget(camera_work_budget.then_some(camera_budget_ms));
     renderer.set_max_focus_step(focus_step);
     renderer.set_focus_bias(focus_bias);
     renderer.set_combine_edit_limit(combine_limit);
@@ -738,7 +752,7 @@ fn main() -> Result<(), String> {
     let edit_plan_chunk = env_usize("SDF_ANIM_EDIT_CHUNK", 4096).max(1);
     renderer.set_edit_plan_chunk(edit_plan_chunk);
     println!(
-        "plan {plan_ms:.0} ms · build {build_ms:.0} ms · per-frame planning deadline {plan_deadline_ms:.2} ms"
+        "plan {plan_ms:.0} ms · build {build_ms:.0} ms · per-frame edit deadline {plan_deadline_ms:.2} ms · camera lane {camera_budget_ms:.2} ms"
     );
 
     let mut driver = RevisionDriver::new(world.base_list.clone());

@@ -104,6 +104,15 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > dirty-row/toroidal publication and page-table items remain open. Evidence:
 > [`harness/perf/experiments/near_first_split_2026-11-22`](../harness/perf/experiments/near_first_split_2026-11-22).
 
+> **Progress 2026-11-22 — separate 6 ms camera lane.** Camera-only planning now
+> has its own default budget instead of sharing the 2 ms edit slice. Three
+> 720p runs on `capsule_walk_control` raised camera publications from 82
+> (77–94) at 4 ms to 165 (163–169) at 6 ms; frame p95 moved from 14.42 to
+> 15.15 ms, p99 stayed at 16.8 ms, and peak pending fell from 30.2k to 26.2k.
+> `SDF_STREAM_CAMERA_MS` sets the lane, `SDF_STREAM_PLAN_MS` still overrides
+> both, and 1080p should use 4 ms or less. Evidence:
+> [`harness/perf/experiments/camera_lane_2026-11-22`](../harness/perf/experiments/camera_lane_2026-11-22).
+
 **Deliverable.** Add a reproducible benchmark and a live-viewer route for one moving hard-subtraction capsule on the existing seed-0 world. While it moves, the ground must cut at the new location and restore at the old location. Start with the existing revision, atlas and bake path and measure the unmodified streaming behavior on the new workload. Use the measurements to make one targeted improvement at a time. This is a rendering milestone. Physics, persistent brush/undo integration, simultaneous cutters, smooth CSG, and arbitrary edit-order acceleration belong to later milestones. The reference target is native 1280×720 on M4 Pro / Metal with default atlas normals, nine ring levels, selective detail and a 512³ atlas. The static 1080p control runs in parallel as a separate measurement.
 
 #### A. Implement the deterministic workload

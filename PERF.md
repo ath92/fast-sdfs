@@ -563,6 +563,26 @@ upload the L2 pointer grid twice, so `SDF_STREAM_SPLIT_RECENTER=0` and
 animation benchmark's teardown waits for staged work even when no bricks or
 detail jobs are currently countable.
 
+### 16. Separate 6 ms camera planning lane (2026-11-22)
+
+Camera-only planning previously shared the 2 ms edit slice through a fixed
+4 ms camera budget. Three interleaved runs per mode on `capsule_walk_control`
+(720p, 300 realtime frames, latest-camera scheduler, near-first recenter
+default, 4096-brick budget) show a 6 ms camera lane is the better default:
+
+| Camera lane | Publications | Rate | Frame p50 / p95 / p99 | Update CPU p95 | Peak pending |
+|---|---:|---:|---:|---:|---:|
+| 4 ms | 82 (77–94) | 15.1/s | 10.66 / 14.42 / 16.77 ms | 8.49 ms | 30.2k |
+| 6 ms | **165 (163–169)** | **30.4/s** | 11.85 / 15.15 / 16.82 ms | 9.84 ms | 26.2k |
+
+The lane roughly doubles camera-update throughput for +0.7 ms p95 and no p99
+change. The default lives in the viewer (`SDF_STREAM_CAMERA_MS`, default 6) and
+the animation benchmark (`SDF_ANIM_CAMERA_MS`, default 6 unless
+`SDF_ANIM_PLAN_MS` is explicitly set). `SDF_STREAM_PLAN_MS` still overrides
+both lanes. Use 4 ms or less at 1080p, where the static render already exceeds
+the 60 Hz budget. Raw summaries and traces:
+[`harness/perf/experiments/camera_lane_2026-11-22`](harness/perf/experiments/camera_lane_2026-11-22).
+
 ### Clipmap edit bake: coincident fixed-fallback copies (nine levels)
 
 Instrumented with GPU timestamps and an edit event log; see

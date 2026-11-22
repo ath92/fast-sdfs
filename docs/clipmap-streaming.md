@@ -61,8 +61,9 @@ At the viewer's old distance-scaled fly speed (~63 m/s for the large world) the
 band is far over the cap, so the stack is deliberately held on the coarse
 levels. The world now defaults to **8 m/s** (`SDF_FLY_SPEED` overrides it) and
 the per-frame work limit to **8192** (`SDF_STREAM_BUDGET`). In the viewer,
-camera-only planning uses a soft **4 ms** time slice and edit planning uses
-**2 ms**. Set `SDF_STREAM_PLAN_MS` to override both.
+camera-only planning uses a soft **6 ms** lane and edit planning uses **2 ms**.
+`SDF_STREAM_CAMERA_MS` sets the camera lane; `SDF_STREAM_PLAN_MS` overrides
+both.
 Shift multiplies speed by 4, which can still exceed the cap. The HUD
 reports skipped recenters, and `B` does a full rebuild at the current camera.
 The viewer keeps requesting incremental updates even after the camera stops.
@@ -225,11 +226,26 @@ consume the cell budget without receiving an atlas slot or bake job.
 For camera-only work, the viewer budgets octree checks and resumes the same
 traversal on the next frame. Each check costs one unit even if it proves a
 large region surface-free. The clock is checked between batches of at most
-64 checks and their bake preparation. Set `SDF_STREAM_CAMERA_WORK_BUDGET=0`
-to compare with the old cell budget and capped camera steps. The benchmark
-enables the new mode with `SDF_ANIM_CAMERA_WORK_BUDGET=1`; set
-`SDF_ANIM_PLAN_MS=4` to match the viewer's time slice. Transactions carrying
-edits, and streams using camera/edit interleaving, use the cell budget.
+64 checks and their bake preparation. The camera lane defaults to **6 ms**;
+edits keep the separate 2 ms lane. `SDF_STREAM_CAMERA_MS` sets the camera lane,
+`SDF_STREAM_PLAN_MS` overrides both lanes, and
+`SDF_STREAM_CAMERA_WORK_BUDGET=0` restores the old cell budget and capped camera
+steps. The benchmark enables the mode with `SDF_ANIM_CAMERA_WORK_BUDGET=1`;
+`SDF_ANIM_CAMERA_MS` sets its camera lane (default 6 ms, or the explicit
+`SDF_ANIM_PLAN_MS` value when that is set). Transactions carrying edits, and
+streams using camera/edit interleaving, use the cell budget.
+
+The three-run 720p camera-only A/B is in
+[`harness/perf/experiments/camera_lane_2026-11-22`](../harness/perf/experiments/camera_lane_2026-11-22):
+
+| Camera lane | Publications | Rate | Frame p50 / p95 / p99 | Update CPU p95 | Peak pending |
+|---|---:|---:|---:|---:|---:|
+| 4 ms | 82 (77–94) | 15.1/s (14.2–17.3) | 10.66 / 14.42 / 16.77 ms | 8.49 ms | 30.2k |
+| **6 ms (default)** | **165 (163–169)** | **30.4/s (30.1–31.2)** | 11.85 / 15.15 / 16.82 ms | 9.84 ms | 26.2k |
+
+Six milliseconds roughly doubles camera publications while frame p95 rises by
+0.7 ms and p99 is unchanged. At 1080p the render itself already exceeds the
+60 Hz budget, so use `SDF_STREAM_CAMERA_MS=4` (or lower) when tracing there.
 
 `SDF_VIEWER_TRACE` records CPU time spent on occupancy descent, active-edit
 selection, and field-bound sampling. Set `SDF_ANIM_PLAN_TIMINGS=1` to collect
@@ -285,6 +301,7 @@ SDF_SCENE=large_world cargo run --release -p sdf-app
 #   SDF_STREAM_MAX_EDGE=60000 sets the entering-band cap
 #   SDF_STREAM_STEP=1.0 sets the normal recenter step (metres)
 #   SDF_STREAM_LATEST_CAMERA=0 uses the previous fixed-step scheduler
+#   SDF_STREAM_CAMERA_MS=6 sets the camera planning lane (edits keep 2 ms)
 #   SDF_FOCUS_BIAS=0.25 shifts the stack forward by 25% of level 0 (4 m)
 #   B = full rebuild at the current camera
 ```
