@@ -119,6 +119,13 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > overlaps more work but stays inside the frame. Display refresh timing is
 > still unmeasured.
 
+> **Progress 2026-11-22 — region coverage also fixes edit freshness.** With
+> the benchmark now on `RingRegions(1)`, the 8 m/s walking cutter advanced
+> 99–100 times at p95 91.5–93.7 ms, against 6–10 times at 1.23–2.73 s under
+> whole rings. Interleaving under region coverage was a small regression
+> (94–95 advances at 107 ms), so it stays opt-in; the region scheduler already
+> prevents camera/edit starvation in the production path.
+
 > **Measurement note 2026-11-22 — production regions.** The viewer streams
 > Large World as `RingRegions(1)`; the benchmark now defaults to that shape
 > (`SDF_ANIM_REGION_LEVELS=0` restores whole rings). Three AC runs at a fixed

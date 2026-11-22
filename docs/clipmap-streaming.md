@@ -371,9 +371,12 @@ off are in
 | near regions | **191 (190–199)** | **7.41 / 13.16 / 15.90 ms** | **7.3k** |
 
 Region mode is the production path and clearly better on median and backlog.
-It submits more GPU work per frame, so judge display pacing from the pipelined
-viewer trace; the ring mode stays available for cross-version A/B. See
-[PERF.md](../PERF.md) §17.
+It also fixes walking-cutter freshness: 99–100 advances at p95 91.5–93.7 ms,
+against 6–10 at 1.23–2.73 s for rings. The opt-in camera/edit interleaving
+experiment is slightly worse under regions (94–95 advances at 107 ms), so it
+stays opt-in. Region mode submits more GPU work per frame, so judge display
+pacing from the pipelined viewer trace; ring mode stays available for
+cross-version A/B. See [PERF.md](../PERF.md) §17.
 
 Correctness is pinned by three tests:
 

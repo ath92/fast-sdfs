@@ -556,6 +556,21 @@ Both completed without stream or surface failures. The viewer timestamps
 application submissions. Actual refresh cadence and pixel-visible fine
 coverage remain unmeasured.
 
+**Production region check (2026-11-22, AC).** The interleaving result above
+predates independent region coverage. On the same 8 m/s walking cutter with
+the benchmark's `RingRegions(1)` default, three 300-frame runs produced:
+
+| Coverage | Interleave | Cutter advances | Cutter age p95 | Frame p50 / p95 |
+|---|---|---:|---:|---:|
+| whole rings | off | 6–10 | 1.23–2.73 s | 7.66–8.13 / 14.66–15.91 ms |
+| `RingRegions(1)` | off | **99–100** | **91.5–93.7 ms** | 8.64–8.69 / 17.40–18.91 ms |
+| `RingRegions(1)` | on | 94–95 | 106–107 ms | 8.64–8.71 / 18.31–19.21 ms |
+
+Regionized camera publication already prevents cutter starvation, and
+interleaving now slightly reduces cutter advances and worsens age. Interleaving
+stays opt-in; it is not the production default. Data:
+[`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
+
 ### 15. Near-first camera publications (default, 2026-11-22)
 
 The near-first recenter publishes L0/L1 and the affected L2 seam before moving
@@ -618,9 +633,11 @@ fixed 6 ms lane with the split off:
 | `RingRegions(1)` | **191 (190–199)** | **7.41 / 13.16 / 15.90 ms** | **7.3k** |
 
 Region mode is the product path and cuts the median by 5.3 ms and the backlog
-by roughly 3×. It submits more GPU work per frame, so judge display pacing from
-the pipelined viewer trace; ring mode stays available for cross-version A/B.
-Raw summaries:
+by roughly 3×. It also fixes edit freshness: the same walking cutter advanced
+99–100 times at p95 91.5–93.7 ms under regions, against 6–10 times at
+1.23–2.73 s under whole rings. It submits more GPU work per frame, so judge
+display pacing from the pipelined viewer trace; ring mode stays available for
+cross-version A/B. Raw summaries:
 [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
 ### Clipmap edit bake: coincident fixed-fallback copies (nine levels)

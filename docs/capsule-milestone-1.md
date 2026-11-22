@@ -439,6 +439,11 @@ Next experiment, in this order:
    ([A/B](../harness/perf/experiments/ac_streaming_2026-11-22)). Under
    production region coverage the split is roughly neutral on count but still
    lowers the median. The stable-margin prefetch remains open.
+   *Production follow-up:* the benchmark now measures the viewer's
+   `RingRegions(1)` coverage. On that path the walking cutter advances 99–100
+   times per 300 frames at p95 91.5–93.7 ms, against 6–10 times at 1.23–2.73 s
+   for whole rings. Region publication, not the opt-in interleaving experiment,
+   is the effective walking fix; interleaving was slightly worse under regions.
 2. **Frame pipelining plus the per-pose CPU stage** for the fixed eye (plan's
    frame-pipelining note). The 60 s p95 is 42.5–44.2 ms; overlapping the ~6.4 ms
    render with the next CPU update is necessary but not sufficient — `detail`
