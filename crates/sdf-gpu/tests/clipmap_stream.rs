@@ -124,6 +124,83 @@ fn gpu_l0_through_l2_resolve_over_l3_fallback() {
     assert_regional_fallback(3, 27.0, 33.0, 50.0);
 }
 
+#[test]
+fn gpu_regional_empty_blocks_are_skipped_after_publication() {
+    let ctx = context();
+    let scene = Node::intersection([Node::sphere(50.0), Node::plane(Vec3::Y, 0.0)]);
+    let cfg = ClipmapConfig {
+        levels: 4,
+        coverage: Coverage::RingRegions(3),
+        ..config()
+    };
+    let plan = ClipmapPlan::plan(
+        &scene,
+        Clipmap::around(cfg, Vec3::ZERO).unwrap(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    let mut renderer = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &scene,
+        plan,
+        ClipmapRenderConfig {
+            width: 1,
+            height: 1,
+            normals: sdf_gpu::ClipmapNormalSource::Field,
+            ..render_config(1.0)
+        },
+    )
+    .unwrap();
+    let focus = Vec3::X * 27.0;
+    let first = renderer
+        .stream_step(&scene, focus, Vec3::X, 0.8, 8192)
+        .unwrap();
+    assert!(first.published.unwrap().dirty_levels.contains(&2));
+
+    // The center ray only crosses the entering L2 shell above the surface.
+    // Its starting cell is outside the old L2 window and starts unresolved.
+    let eye = Vec3::new(44.25, 20.5, 0.5);
+    let cam = Camera::new(eye, eye + Vec3::X, Vec3::Y, 0.35);
+    let settings = RenderSettings {
+        width: 1,
+        height: 1,
+        max_distance: 12.0,
+        ..settings()
+    };
+    let stream = renderer.stream().unwrap();
+    let level = stream.clipmap().level(2).unwrap();
+    let cell = level.brick_index(level.brick_coords(eye).unwrap()) as usize;
+    let unresolved = sdf_core::UNRESOLVED_SLOT;
+    assert_eq!(stream.published_cells(2).unwrap()[cell], unresolved);
+    let before = renderer.measure_trace_work(&cam, &settings).unwrap();
+    assert_eq!(renderer.read_depth_at(0, 0).unwrap(), None);
+
+    for _ in 0..240 {
+        if !renderer
+            .stream()
+            .unwrap()
+            .published_cells(2)
+            .unwrap()
+            .contains(&unresolved)
+        {
+            break;
+        }
+        renderer
+            .stream_step(&scene, focus, Vec3::X, 0.8, 8192)
+            .unwrap();
+    }
+    let cells = renderer.stream().unwrap().published_cells(2).unwrap();
+    assert!(!cells.contains(&unresolved), "L2 coverage never drained");
+    assert_eq!(cells[cell], sdf_core::brickmap::EMPTY_SLOT);
+    let after = renderer.measure_trace_work(&cam, &settings).unwrap();
+    assert_eq!(renderer.read_depth_at(0, 0).unwrap(), None);
+    assert!(
+        after.level_dda_iterations < before.level_dda_iterations,
+        "expected resolved-empty jumps to reduce DDA work, {before:?} -> {after:?}"
+    );
+}
+
 fn assert_regional_fallback(independent: u32, shift: f64, sample_x: f64, radius: f64) {
     let ctx = context();
     let scene = Node::intersection([Node::sphere(radius), Node::plane(Vec3::Y, 0.0)]);

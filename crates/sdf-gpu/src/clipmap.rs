@@ -89,7 +89,7 @@ struct ClipTraceParams {
     resolution: [u32; 4],
     /// `[tan(fov/2), aspect, epsilon, max distance]`.
     misc: [f32; 4],
-    /// `[atlas side, atlas bricks per axis, level count, ring flag]`.
+    /// `[atlas side, atlas bricks per axis, level count, 0]`.
     atlas_info: [u32; 4],
     /// `[step scale, 0, 0, 0]`.
     step_scale: [f32; 4],
@@ -766,8 +766,8 @@ impl ClipmapRenderer {
         );
 
         // A 16³ occupancy summary per level: one word per 4³ block of bricks,
-        // set when any cell in the block is occupied. The DDA uses it to skip an
-        // empty 4³ block (up to 64 pointer-grid loads) with one texture load.
+        // set when any cell is occupied or still needs ancestor fallback.
+        // The DDA skips a block only when all 64 cells are resolved empty.
         let blocks = grid / OCCUPANCY_BLOCK as u32;
         let mut occupancy_words =
             Vec::with_capacity((blocks * blocks * blocks * level_count) as usize);
@@ -2737,7 +2737,9 @@ impl ClipmapRenderer {
                         self.write_map_box(&self._maps, level * grid, min, max, &words);
                     }
                     upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
-                    if edit_patch.is_some() {
+                    // The trace skips blocks on levels 2 and up. Retain the
+                    // occupancy uploads already accounted for by edit patches.
+                    if edit_patch.is_some() || level >= 2 {
                         let occupancy_started = Instant::now();
                         let side = OCCUPANCY_BLOCK as u32;
                         let blocks = grid / side;
@@ -2753,6 +2755,9 @@ impl ClipmapRenderer {
                                 }
                             }
                             self.write_map_box(&self.occupancy, level * blocks, min, max, &words);
+                            if published.regions.is_some() {
+                                published.upload_bytes += (words.len() * size_of::<u32>()) as u64;
+                            }
                         }
                         occupancy_ms += occupancy_started.elapsed().as_secs_f64() * 1000.0;
                     }
@@ -3558,7 +3563,7 @@ impl ClipmapRenderer {
                 self.atlas_side,
                 self.atlas_side / 8,
                 self.plan.levels.len() as u32,
-                self.plan.clipmap.region_levels() as u32,
+                0,
             ],
             // y selects atlas normals. z suppresses the counter texture write.
             step_scale: [
@@ -3814,7 +3819,7 @@ fn occupancy_at(cells: &[u32], grid: usize, block: [u32; 3]) -> u32 {
             let start = x + grid * (y + grid * z);
             if cells[start..start + OCCUPANCY_BLOCK]
                 .iter()
-                .any(|&slot| slot < UNRESOLVED_SLOT)
+                .any(|&slot| slot != EMPTY_SLOT)
             {
                 return 1;
             }
@@ -3823,7 +3828,7 @@ fn occupancy_at(cells: &[u32], grid: usize, block: [u32; 3]) -> u32 {
     0
 }
 
-/// One word per 4³ block of bricks: 1 when any cell in the block is occupied.
+/// One word per 4³ block of bricks: 0 only when every cell is resolved empty.
 ///
 /// The tracer uses this to skip an empty block with one texture load instead of
 /// walking up to 64 pointer-grid cells.
@@ -3834,7 +3839,7 @@ fn occupancy_of(cells: &[u32], grid: usize) -> Vec<u32> {
         for y in 0..grid {
             let row = grid * (y + grid * z);
             for x in 0..grid {
-                if cells[row + x] >= UNRESOLVED_SLOT {
+                if cells[row + x] == EMPTY_SLOT {
                     continue;
                 }
                 let block = (x / OCCUPANCY_BLOCK)

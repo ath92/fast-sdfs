@@ -130,6 +130,9 @@ publish regions independently. Use `0` for the original rings, `2` for
 L0–L1 backed by L2, or `3` for L0–L2 backed by L3. The streamer starts
 with the coarsest moved regional level, then gives finer levels a turn as
 batches publish. Unresolved cells can fall back through multiple levels.
+Regional publications refresh the touched 4³ occupancy blocks on L2 and
+coarser levels. The tracer can jump over a block only when every cell is
+resolved empty. A block with unresolved cells still needs ancestor traversal.
 Retaining more parent coverage uses more atlas slots, and coarser moving
 levels outside this count still group origin updates when nesting requires
 it. The count takes precedence over the earlier L0 and L1 environment flags.
