@@ -139,11 +139,13 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > still be judged from the pipelined viewer trace.
 
 > **Known blocker 2026-11-22 — stop-path removal.** The final cutter removal
-> is a local ~1.4k-cell edit, but its planning/worker completion can outlast the
-> benchmark teardown drain. Limiting edit workers and discarding parked camera
-> work did not fix it (the latter made it worse). Removal is excluded from the
-> measured interval; the next attempt should target the edit planner path, not
-> camera scheduling.
+> is a local ~1.4k-cell edit, but a 60-frame removal teardown can spend minutes
+> in the drain loop. Instrumented edit workers finished in 16–30 ms for
+> 329–504 bricks, so worker compute is not the whole story. Limiting edit
+> workers and discarding parked camera work did not fix it. Removal is excluded
+> from the measured interval; the next attempt should make it a standalone
+> queued revision that suppresses camera work until publication, or rebuild at
+> stop.
 
 > **Rejected probes.** A gated camera-velocity lead and a dense publication
 > bitset were tried and reverted; neither improved camera throughput. The lead

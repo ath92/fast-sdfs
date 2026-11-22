@@ -582,8 +582,12 @@ reaching teardown.
 The removal is a `RevisionScope::Local` edit with roughly 1,400 direct cells.
 Limiting edit workers to one thread did not change the outcome, and explicitly
 discarding parked camera work made it worse (a 300-frame run took 4m40s before
-failing). The latency is in removal planning/worker completion, not stale camera
-scheduling; the next attempt should target the planner path directly.
+failing). Instrumented edit workers that did report finished in 16–30 ms for
+329–504 bricks with eight threads, while one 60-frame removal teardown still
+spent about four minutes in the drain loop. The cost is therefore in the
+teardown scheduling/GPU stepping, not primarily worker compute. The next
+attempt should make the removal a standalone queued revision that suppresses
+camera work until it publishes, or fall back to a rebuild at stop.
 
 ### 15. Near-first camera publications (default, 2026-11-22)
 
