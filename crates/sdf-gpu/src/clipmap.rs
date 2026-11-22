@@ -50,6 +50,8 @@ const STREAM_JOBS: usize = 8192;
 const STREAM_REFS: usize = 4 << 20;
 /// Fine-patch bakes a streaming frame submits at once.
 const STREAM_DETAIL_JOBS: usize = 4096;
+/// Bound the scratch space used to copy between slots of one brick atlas.
+const ALIAS_COPY_BRICKS: usize = 64;
 
 /// A revision-bound streaming bake corpus and its bindings.
 ///
@@ -439,8 +441,10 @@ pub struct ClipmapRenderer {
     brick_updates_dirty: AtomicBool,
     atlas: wgpu::Texture,
     atlas_staging: wgpu::Buffer,
+    alias_copy_scratch: Option<wgpu::Buffer>,
     /// Per-corner normals written by the bake; a 1³ view unless
     /// [`ClipmapNormalSource::Atlas`] is selected.
+    normal_atlas: wgpu::Texture,
     normal_atlas_view: wgpu::TextureView,
     /// True when the trace blends the normal atlas instead of the field
     /// gradient. Mirrors `stats.normals`.
@@ -705,7 +709,10 @@ impl ClipmapRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let normal_atlas_view = normal_atlas.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1162,6 +1169,8 @@ impl ClipmapRenderer {
             brick_updates_dirty: AtomicBool::new(false),
             atlas,
             atlas_staging,
+            alias_copy_scratch: None,
+            normal_atlas,
             normal_atlas_view,
             normal_atlas_enabled,
             _maps: maps,
@@ -2544,7 +2553,7 @@ impl ClipmapRenderer {
                 GpuSpanKind::BakeCopies { level: level_index },
                 copied as u32,
             );
-            self.copy_slot_bricks(&mut encoder, copy_jobs.iter().copied());
+            self.copy_slot_bricks(&mut encoder, &copy_jobs);
             self.gpu_end_span(&mut encoder, GpuSpanKind::BakeCopies { level: level_index });
             self.queue.submit(Some(encoder.finish()));
         }
@@ -2558,54 +2567,113 @@ impl ClipmapRenderer {
         })
     }
 
-    /// Copy one slot's 8³ samples into another slot's atlas region.
-    ///
-    /// The source samples are still in the staging buffer, which is what the
-    /// per-slot buffer-to-texture upload reads, so a duplicate brick costs one
-    /// copy command instead of a full fold evaluation.
-    fn copy_slot_bricks(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        slots: impl Iterator<Item = (u32, u32)>,
-    ) {
-        let per_axis = self.atlas_side / 8;
-        let side = self.atlas_side;
-        let position = |slot: u32| {
-            (
-                (slot % per_axis) * 8,
-                ((slot / per_axis) % per_axis) * 8,
-                (slot / (per_axis * per_axis)) * 8,
-            )
+    /// Copy the full baked payload before the alias's slot is published.
+    /// Distance samples can come straight from the source bake's staging
+    /// data. Metadata and normals travel through scratch so the copies never
+    /// read and write the same buffer or texture subresource in one command.
+    fn copy_slot_bricks(&mut self, encoder: &mut wgpu::CommandEncoder, slots: &[(u32, u32)]) {
+        let meta_size = size_of::<GpuBrickMeta>() as u64;
+        let row_bytes = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let normal_size = u64::from(row_bytes) * 8 * 8;
+        let normal_start =
+            (meta_size * ALIAS_COPY_BRICKS as u64).next_multiple_of(u64::from(row_bytes));
+        if self.alias_copy_scratch.is_none() {
+            let size = if self.normal_atlas_enabled {
+                normal_start + normal_size * ALIAS_COPY_BRICKS as u64
+            } else {
+                meta_size * ALIAS_COPY_BRICKS as u64
+            };
+            self.alias_copy_scratch = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sdf-clipmap-alias-copy-scratch"),
+                size,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.stats.persistent_bytes += size;
+        }
+        let scratch = self
+            .alias_copy_scratch
+            .as_ref()
+            .expect("alias scratch was allocated");
+        let normal_buffer = |index: usize| wgpu::TexelCopyBufferInfo {
+            buffer: scratch,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: normal_start + normal_size * index as u64,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(8),
+            },
         };
-        for (from, to) in slots {
-            let (fx, fy, fz) = position(from);
-            let (tx, ty, tz) = position(to);
-            encoder.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &self.atlas_staging,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: u64::from(fx)
-                            + u64::from(side) * (u64::from(fy) + u64::from(side) * u64::from(fz)),
-                        bytes_per_row: Some(side),
-                        rows_per_image: Some(side),
+        let side = u64::from(self.atlas_side);
+        let extent = wgpu::Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 8,
+        };
+        for chunk in slots.chunks(ALIAS_COPY_BRICKS) {
+            for (index, &(source, _)) in chunk.iter().enumerate() {
+                encoder.copy_buffer_to_buffer(
+                    &self.meta,
+                    u64::from(source) * meta_size,
+                    scratch,
+                    index as u64 * meta_size,
+                    meta_size,
+                );
+                if self.normal_atlas_enabled {
+                    encoder.copy_texture_to_buffer(
+                        self.brick_texture_copy(&self.normal_atlas, source),
+                        normal_buffer(index),
+                        extent,
+                    );
+                }
+            }
+            for (index, &(source, target)) in chunk.iter().enumerate() {
+                let from = self.brick_texture_copy(&self.atlas, source).origin;
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &self.atlas_staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: u64::from(from.x)
+                                + side * (u64::from(from.y) + side * u64::from(from.z)),
+                            bytes_per_row: Some(self.atlas_side),
+                            rows_per_image: Some(self.atlas_side),
+                        },
                     },
-                },
-                wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: tx,
-                        y: ty,
-                        z: tz,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::Extent3d {
-                    width: 8,
-                    height: 8,
-                    depth_or_array_layers: 8,
-                },
-            );
+                    self.brick_texture_copy(&self.atlas, target),
+                    extent,
+                );
+                encoder.copy_buffer_to_buffer(
+                    scratch,
+                    index as u64 * meta_size,
+                    &self.meta,
+                    u64::from(target) * meta_size,
+                    meta_size,
+                );
+                if self.normal_atlas_enabled {
+                    encoder.copy_buffer_to_texture(
+                        normal_buffer(index),
+                        self.brick_texture_copy(&self.normal_atlas, target),
+                        extent,
+                    );
+                }
+            }
+        }
+    }
+
+    fn brick_texture_copy<'a>(
+        &self,
+        texture: &'a wgpu::Texture,
+        slot: u32,
+    ) -> wgpu::TexelCopyTextureInfo<'a> {
+        let per_axis = self.atlas_side / 8;
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: slot % per_axis * 8,
+                y: (slot / per_axis) % per_axis * 8,
+                z: (slot / (per_axis * per_axis)) * 8,
+            },
+            aspect: wgpu::TextureAspect::All,
         }
     }
 
@@ -3210,12 +3278,24 @@ impl ClipmapRenderer {
     /// [`Self::sample_position`].
     pub fn read_brick(&self, slot: u32) -> Result<(Vec<u8>, f32), String> {
         let meta = self.read_meta(slot)?;
-        let per_axis = i32::try_from(self.atlas_side / 8).map_err(|_| "atlas too wide")?;
-        let s = i32::try_from(slot).map_err(|_| "slot too large")?;
-        let x0 = (s % per_axis) * 8;
-        let y0 = ((s / per_axis) % per_axis) * 8;
-        let z0 = (s / (per_axis * per_axis)) * 8;
-        let bytes_per_row = 256u32;
+        Ok((self.read_brick_bytes(&self.atlas, slot, 1)?, meta.1))
+    }
+
+    /// Read one brick's 8³ RGBA8 normal texels in x-major order.
+    pub fn read_brick_normals(&self, slot: u32) -> Result<Vec<u8>, String> {
+        if !self.normal_atlas_enabled {
+            return Err("clipmap has no baked normal atlas".into());
+        }
+        self.read_brick_bytes(&self.normal_atlas, slot, 4)
+    }
+
+    fn read_brick_bytes(
+        &self,
+        texture: &wgpu::Texture,
+        slot: u32,
+        texel_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        let bytes_per_row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-clipmap-brick-readback"),
             size: u64::from(bytes_per_row) * 8 * 8,
@@ -3228,16 +3308,7 @@ impl ClipmapRenderer {
                 label: Some("sdf-clipmap-brick-copy"),
             });
         encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.atlas,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: x0 as u32,
-                    y: y0 as u32,
-                    z: z0 as u32,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
+            self.brick_texture_copy(texture, slot),
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -3254,18 +3325,13 @@ impl ClipmapRenderer {
         );
         self.queue.submit(Some(encoder.finish()));
         let data = self.map_buffer(&buffer)?;
-        let mut samples = Vec::with_capacity(512);
-        for z in 0..8u32 {
-            for y in 0..8u32 {
-                let row = (z * 8 + y) as usize * bytes_per_row as usize;
-                for x in 0..8u32 {
-                    samples.push(data[row + x as usize]);
-                }
-            }
+        let mut samples = Vec::with_capacity(512 * texel_bytes);
+        for row in data.chunks_exact(bytes_per_row as usize) {
+            samples.extend_from_slice(&row[..8 * texel_bytes]);
         }
         drop(data);
         buffer.unmap();
-        Ok((samples, meta.1))
+        Ok(samples)
     }
 
     /// Read the packed pointer grids back to the CPU. Test/diagnostic helper:

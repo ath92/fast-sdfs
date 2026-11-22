@@ -306,8 +306,8 @@ fn gpu_fixed_world_fallback_tracks_edits_and_yields_to_resolved_regions() {
 fn gpu_coincident_fixed_fallback_bricks_are_copied_not_rebaked() {
     // Large World's fixed fallback is planned on the coarsest moving level's
     // brick size whenever the scene fits at that size, so an edit dirties the
-    // same world bricks twice. The fallback must copy those samples instead of
-    // evaluating the same fold again, and the copy must be byte-identical.
+    // same world bricks twice. The fallback must copy the complete baked
+    // payload byte for byte instead of evaluating the same fold again.
     let ctx = context();
     let scene = scene();
     let cfg = ClipmapConfig {
@@ -328,12 +328,28 @@ fn gpu_coincident_fixed_fallback_bricks_are_copied_not_rebaked() {
         "fixture needs a coincident fallback lattice"
     );
     let fallback_level = plan.clipmap.levels().len() as u32 - 1;
-    let mut renderer =
-        ClipmapRenderer::new_streaming(ctx.device(), ctx.queue(), &scene, plan, render_config(1.0))
-            .unwrap();
+    let mut renderer = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &scene,
+        plan,
+        ClipmapRenderConfig {
+            normals: sdf_gpu::ClipmapNormalSource::Atlas,
+            ..render_config(1.0)
+        },
+    )
+    .unwrap();
     renderer
         .stream_step(&scene, Vec3::ZERO, Vec3::Y, 0.8, 8192)
         .unwrap();
+    let old_fallback_slots: std::collections::HashSet<u32> = renderer
+        .stream()
+        .unwrap()
+        .published_cells(fallback_level as usize)
+        .unwrap()
+        .iter()
+        .copied()
+        .collect();
 
     let list = sdf_core::EditList::from_node(&scene).unwrap();
     let mut edits = sdf_core::revision::EditSession::from_edit_list(list);
@@ -369,8 +385,8 @@ fn gpu_coincident_fixed_fallback_bricks_are_copied_not_rebaked() {
     assert!(copied > 0, "the fixed fallback rebaked coincident bricks");
 
     // Both levels use the same brick size and origin here, so a cell index names
-    // the same world AABB in each. Every resident pair must hold identical
-    // samples: the fallback's were copied from the moving level's bake.
+    // the same world AABB in each. Only check new fallback slots to ensure
+    // the comparison exercises the copy rather than the initial bake.
     let clipmap = renderer.stream().unwrap().clipmap();
     let fallback = clipmap.level(fallback_level).unwrap();
     let moving = clipmap.level(1).unwrap();
@@ -387,6 +403,14 @@ fn gpu_coincident_fixed_fallback_bricks_are_copied_not_rebaked() {
                 ) else {
                     continue;
                 };
+                if old_fallback_slots.contains(&fallback_slot) {
+                    continue;
+                }
+                assert_eq!(
+                    renderer.read_meta(moving_slot).unwrap(),
+                    renderer.read_meta(fallback_slot).unwrap(),
+                    "metadata differs at ({x}, {y}, {z})"
+                );
                 let (moving_samples, moving_scale) = renderer.read_brick(moving_slot).unwrap();
                 let (copied_samples, copied_scale) = renderer.read_brick(fallback_slot).unwrap();
                 assert_eq!(
@@ -397,14 +421,16 @@ fn gpu_coincident_fixed_fallback_bricks_are_copied_not_rebaked() {
                     moving_samples, copied_samples,
                     "copied samples differ from the moving brick at ({x}, {y}, {z})"
                 );
+                assert_eq!(
+                    renderer.read_brick_normals(moving_slot).unwrap(),
+                    renderer.read_brick_normals(fallback_slot).unwrap(),
+                    "copied normals differ from the moving brick at ({x}, {y}, {z})"
+                );
                 compared += 1;
-                if compared >= 64 {
-                    return;
-                }
             }
         }
     }
-    panic!("no resident pair shared by the moving level and the fixed fallback");
+    assert_eq!(compared, copied, "every copied fallback brick has a source");
 }
 
 #[test]

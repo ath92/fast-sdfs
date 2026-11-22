@@ -2531,7 +2531,8 @@ impl ClipmapStream {
                 .alias_of
                 .as_ref()
                 .and_then(|alias| update.edit_slots.get(alias).copied());
-            if let Some(key) = key {
+            if let Some(key) = key.filter(|_| brick.alias_of.is_none()) {
+                // Only a baked brick has samples in its own staging slot.
                 update.edit_slots.insert(key, slot);
             }
             jobs.push(StreamJob {
