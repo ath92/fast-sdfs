@@ -7,6 +7,7 @@
 //! pivot around it ([`OrbitCamera::look`]), so mouse motion turns the view in
 //! place like a first-person game rather than orbiting the scene.
 
+use sdf_core::animation_workload::CameraSample;
 use sdf_core::{Aabb, Camera, Vec3};
 
 /// Default radians of yaw/pitch per mouse point in first-person look. Slightly
@@ -48,6 +49,18 @@ impl OrbitCamera {
                 self.distance * pitch.sin(),
                 self.distance * pitch.cos() * yaw.cos(),
             )
+    }
+
+    /// Apply the scenario lens as well as its eye and target.
+    pub fn apply_scripted_sample(&mut self, sample: CameraSample) -> bool {
+        let moved = (self.eye() - sample.eye).length() > 1e-9
+            || (self.target - sample.target).length() > 1e-9;
+        let changed = moved || self.fov_y != sample.fov_y;
+        if moved {
+            self.look_from(sample.eye, sample.target);
+        }
+        self.fov_y = sample.fov_y;
+        changed
     }
 
     pub fn to_camera(self) -> Camera {
@@ -156,18 +169,19 @@ impl OrbitCamera {
 /// since the previous frame (pointer-locked look needs no button held). A
 /// primary drag is only a fallback when the platform could not lock the pointer
 /// (`look_delta` stays zero), so a drag cannot count the same motion twice.
-/// Panning still uses drags, and WASD still flies. Returns true when the camera
-/// changed, so the viewer knows it must re-render even when live rendering is
-/// paused.
+/// Editing reserves primary drags in orbit mode. Panning still uses drags, and
+/// WASD still flies. Returns true when the camera changed, so the viewer knows
+/// it must re-render even when live rendering is paused.
 pub fn apply_input(
     camera: &mut OrbitCamera,
-    ctx: &egui::Context,
     response: &egui::Response,
     dt: f64,
     fly_speed: Option<f64>,
     first_person: bool,
     look_delta: (f64, f64),
+    editing: bool,
 ) -> bool {
+    let ctx = &response.ctx;
     let mut moved = false;
     let drag = response.drag_delta();
     let shift = ctx.input(|i| i.modifiers.shift);
@@ -185,7 +199,7 @@ pub fn apply_input(
         moved = true;
     }
 
-    if primary_drag {
+    if primary_drag && (!editing || shift || first_person) {
         if shift {
             camera.pan(drag.x as f64, drag.y as f64, viewport_height);
             moved = true;
@@ -359,12 +373,12 @@ mod tests {
                 let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
                 changed = apply_input(
                     camera,
-                    ctx,
                     &response,
                     1.0 / 60.0,
                     None,
                     first_person,
                     look_delta,
+                    false,
                 );
             });
         });

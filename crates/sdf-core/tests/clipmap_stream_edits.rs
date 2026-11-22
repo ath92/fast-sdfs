@@ -8,9 +8,11 @@
 
 use std::sync::Arc;
 
+use sdf_core::animation_workload::CapsuleSample;
 use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT};
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
-use sdf_core::clipmap_stream::{ClipmapStream, StreamJob, StreamView};
+use sdf_core::clipmap_stream::{ClipmapStream, PlanBudget, StreamJob, StreamView};
+use sdf_core::platform::{Clock, Platform, SERIAL};
 use sdf_core::revision::{EditSession, RevisionRef, RevisionScope, SceneRevision};
 use sdf_core::{
     BrickBake, BrickmapDomain, EditIndex, EditList, EditOp, Node, Vec3, active_edits, bake_brick,
@@ -41,9 +43,19 @@ fn initial_revision(scene: &Node) -> RevisionRef {
 }
 
 fn stream_at(scene: &Node, focus: Vec3, levels: u32, base_extent: f64) -> ClipmapStream {
+    stream_at_with_platform(scene, focus, levels, base_extent, &SERIAL)
+}
+
+fn stream_at_with_platform(
+    scene: &Node,
+    focus: Vec3,
+    levels: u32,
+    base_extent: f64,
+    platform: &'static dyn Platform,
+) -> ClipmapStream {
     let clipmap = Clipmap::around(config(levels, base_extent), focus).expect("clipmap");
     let plan = ClipmapPlan::plan(scene, clipmap, atlas_capacity(512)).expect("plan");
-    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512))
+    let mut stream = ClipmapStream::from_plan_with_platform(&plan, atlas_capacity(512), platform)
         .expect("stream")
         .with_max_focus_step(64.0);
     stream.set_revision(initial_revision(scene));
@@ -135,6 +147,98 @@ fn apply_revision(
     let published = stream.publish().expect("publish edit");
     assert!(published.edited);
     scheduled(&jobs)
+}
+
+#[test]
+fn edit_planning_schedules_the_same_bricks_with_or_without_workers() {
+    // The edit-planning worker splits its occupancy descent across threads. The
+    // split is scheduling only: the same cells, levels, and active lists must be
+    // scheduled, in the same deterministic order.
+    let scene = Node::intersection([
+        Node::sphere(12.0),
+        Node::plane(Vec3::new(0.0, 1.0, 0.0), 0.0),
+    ]);
+    let mut session = EditSession::new(scene.clone()).expect("session");
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(1.0, 0.5, 1.0), Node::sphere(0.4)),
+    );
+    let revision = session.freeze();
+
+    struct ClockOnly;
+    impl Platform for ClockOnly {
+        fn clock(&self) -> Option<&dyn Clock> {
+            Some(&sdf_platform_native::NATIVE)
+        }
+    }
+
+    let schedule = |platform: &'static dyn Platform, threads, cells| -> Vec<(u32, u32, Vec<u32>)> {
+        let mut stream = stream_at_with_platform(&scene, Vec3::ZERO, 2, 16.0, platform);
+        stream.set_edit_worker_threads(threads);
+        assert!(stream.queue_revision(revision.clone()));
+        stream.maybe_recenter(Vec3::ZERO).expect("edit transaction");
+        let mut jobs: Vec<StreamJob> = Vec::new();
+        for turn in 0..4000 {
+            if stream.ready_to_publish() {
+                break;
+            }
+            let deadline = stream
+                .clock()
+                .map(|clock| clock.now() + std::time::Duration::from_millis(20));
+            let batch = stream
+                .plan_pending_with_budget(
+                    &scene,
+                    &revision.list,
+                    &revision.index,
+                    view(),
+                    PlanBudget::EditWork { cells, deadline },
+                    None,
+                )
+                .expect("plan pending");
+            stream.acknowledge(&batch).expect("acknowledge");
+            if cells == 1 {
+                assert!(batch.len() <= 1);
+                if turn == 0 {
+                    assert!(!stream.ready_to_publish());
+                    assert!(stream.take_edit_worker_report().is_none());
+                }
+            } else if batch.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            jobs.extend(batch);
+        }
+        assert!(stream.ready_to_publish(), "edit transaction never drained");
+        let report = stream.take_edit_worker_report();
+        if threads > 1 {
+            assert!(report.expect("parallel worker ran").timings.threads > 1);
+        } else if platform.executor().is_some() {
+            assert_eq!(report.expect("serial worker ran").timings.threads, 1);
+        } else {
+            assert!(report.is_none());
+        }
+        stream.publish().expect("publish edit");
+        let mut scheduled: Vec<(u32, u32, Vec<u32>)> = jobs
+            .into_iter()
+            .map(|job| (job.level, job.cell, job.active))
+            .collect();
+        scheduled.sort_unstable();
+        scheduled
+    };
+
+    let serial = schedule(&sdf_platform_native::NATIVE, 1, 512);
+    let parallel = schedule(&sdf_platform_native::NATIVE, 4, 512);
+    let cooperative = schedule(&ClockOnly, 1, 1);
+    let count_only = schedule(&SERIAL, 1, 1);
+    assert!(!serial.is_empty(), "the edit dirtied nothing");
+    assert_eq!(parallel, serial, "the parallel worker changed the schedule");
+    assert_eq!(
+        cooperative, serial,
+        "cooperative planning changed the schedule"
+    );
+    assert_eq!(
+        count_only, serial,
+        "count-only planning changed the schedule"
+    );
 }
 
 #[test]
@@ -394,6 +498,69 @@ fn an_undersized_atlas_refuses_the_edit_and_keeps_rendering() {
 }
 
 #[test]
+fn an_ordered_add_cut_add_batch_matches_a_fresh_plan_and_undos_one_stamp() {
+    let base = Node::intersection([Node::sphere(12.0), Node::plane(Vec3::Y, 0.0)]);
+    let mut stream = stream_at(&base, Vec3::ZERO, 2, 16.0);
+    let resident = stream.resident_total();
+    let mut session = EditSession::new(base).expect("session");
+    let centre = Vec3::new(1.0, 0.75, 1.0);
+    session.add(EditOp::Union, Node::translate(centre, Node::sphere(1.0)));
+    session.add(EditOp::Subtract, Node::translate(centre, Node::sphere(0.6)));
+    session.add(EditOp::Union, Node::translate(centre, Node::sphere(0.2)));
+
+    let added = session.freeze();
+    assert_eq!(added.scope, RevisionScope::Batch);
+    assert!(added.list.eval(centre) < 0.0, "the last add fills the cut");
+    let dirty = apply_revision(&mut stream, &added, 512);
+    assert!(!dirty.is_empty() && dirty.len() < resident);
+    assert_matches_fresh(&stream, &added.scene, 2, 16.0);
+
+    assert!(session.undo());
+    let undone = session.freeze();
+    assert_eq!(undone.scope, RevisionScope::Local);
+    assert_eq!(undone.authored.len(), 2);
+    assert!(undone.list.eval(centre) > 0.0, "undo restores the cut");
+    apply_revision(&mut stream, &undone, 512);
+    assert_matches_fresh(&stream, &undone.scene, 2, 16.0);
+}
+
+#[test]
+fn smooth_stamps_batch_in_order_and_undo_locally() {
+    let base = Node::intersection([Node::sphere(12.0), Node::plane(Vec3::Y, 0.0)]);
+    let mut stream = stream_at(&base, Vec3::ZERO, 2, 16.0);
+    let resident = stream.resident_total();
+    let mut session = EditSession::new(base).expect("session");
+    let centre = Vec3::new(1.0, 0.75, 1.0);
+    session.add(
+        EditOp::SmoothUnion { k: 0.4 },
+        Node::translate(centre, Node::sphere(1.0)),
+    );
+    session.add(EditOp::Union, Node::translate(centre, Node::sphere(0.8)));
+    session.add(
+        EditOp::SmoothSubtract { k: 0.25 },
+        Node::translate(centre, Node::sphere(0.6)),
+    );
+
+    let added = session.freeze();
+    assert_eq!(added.scope, RevisionScope::Batch);
+    assert!(
+        added.list.eval(centre) > 0.0,
+        "the last stamp cuts the union"
+    );
+    let dirty = apply_revision(&mut stream, &added, 512);
+    assert!(!dirty.is_empty() && dirty.len() < resident);
+    assert_matches_fresh(&stream, &added.scene, 2, 16.0);
+
+    assert!(session.undo());
+    let undone = session.freeze();
+    assert_eq!(undone.scope, RevisionScope::Local);
+    assert_eq!(undone.authored.len(), 2);
+    assert!(undone.list.eval(centre) < 0.0, "undo restores the union");
+    apply_revision(&mut stream, &undone, 512);
+    assert_matches_fresh(&stream, &undone.scene, 2, 16.0);
+}
+
+#[test]
 fn a_batch_of_trailing_union_movers_stays_local_and_matches_a_fresh_plan() {
     let scene = Node::intersection([
         Node::sphere(12.0),
@@ -445,4 +612,188 @@ fn a_batch_of_trailing_union_movers_stays_local_and_matches_a_fresh_plan() {
         cells.len()
     );
     assert_matches_fresh(&stream, &moved.scene, 2, 16.0);
+}
+
+#[test]
+fn a_trailing_capsule_move_restores_the_old_probe_and_matches_a_fresh_plan() {
+    // Flat ground whose top face is y = 0. The capsule crosses it at an angle,
+    // so its influence AABB is much larger than its own volume: exactly the
+    // case the per-brick interval proof and direct scheduling target.
+    let base = Node::translate(
+        Vec3::new(0.0, -5.0, 0.0),
+        Node::cuboid(Vec3::new(20.0, 5.0, 20.0)),
+    );
+    let mut stream = stream_at(&base, Vec3::ZERO, 2, 16.0);
+    let mut session = EditSession::new(base.clone()).expect("session");
+
+    let pose_a = CapsuleSample {
+        a: Vec3::new(0.0, 1.0, 0.0),
+        b: Vec3::new(0.0, -0.871, 0.0),
+        radius: 0.6,
+    };
+    let pose_b = CapsuleSample {
+        a: Vec3::new(3.0, 1.0, 0.0),
+        b: Vec3::new(3.0, -0.871, 0.0),
+        radius: 0.6,
+    };
+    let probe_a = pose_a.b;
+    let probe_b = pose_b.b;
+
+    let handle = session.add(EditOp::Subtract, pose_a.node());
+    let a = session.freeze();
+    assert_eq!(a.scope, RevisionScope::Local);
+    apply_revision(&mut stream, &a, 512);
+    assert_matches_fresh(&stream, &a.scene, 2, 16.0);
+    assert!((a.scene.eval(probe_a) - 0.6).abs() < 1e-9);
+    assert!((a.scene.eval(probe_b) + 0.871).abs() < 1e-9);
+
+    // Move to B: the old cavity is restored and the new one opens.
+    session.replace(handle, EditOp::Subtract, pose_b.node());
+    let b = session.freeze();
+    assert_eq!(b.scope, RevisionScope::Local);
+    apply_revision(&mut stream, &b, 512);
+    assert_matches_fresh(&stream, &b.scene, 2, 16.0);
+    assert!((b.scene.eval(probe_a) + 0.871).abs() < 1e-9);
+    assert!((b.scene.eval(probe_b) - 0.6).abs() < 1e-9);
+
+    // Reverse: A is cut again and B is restored.
+    session.replace(handle, EditOp::Subtract, pose_a.node());
+    let reversed = session.freeze();
+    apply_revision(&mut stream, &reversed, 512);
+    assert_matches_fresh(&stream, &reversed.scene, 2, 16.0);
+    assert!((reversed.scene.eval(probe_a) - 0.6).abs() < 1e-9);
+    assert!((reversed.scene.eval(probe_b) + 0.871).abs() < 1e-9);
+
+    // Remove: both probes are inside the original solid again.
+    assert!(session.remove(handle));
+    let removed = session.freeze();
+    apply_revision(&mut stream, &removed, 512);
+    assert_matches_fresh(&stream, &removed.scene, 2, 16.0);
+    assert!((removed.scene.eval(probe_a) + 0.871).abs() < 1e-9);
+    assert!((removed.scene.eval(probe_b) + 0.871).abs() < 1e-9);
+}
+
+#[test]
+fn a_surface_hidden_inside_the_old_capsule_is_restored_when_it_moves_away() {
+    // A slanted ground: the brick grid does not align with the surface, so some
+    // bricks are wholly inside the moving capsule and also contain the base
+    // surface. Cutting those bricks makes them uniformly positive and they keep
+    // no stored surface; moving or removing the capsule must expose the hidden
+    // base surface again. A "wholly inside the old node, therefore uniform"
+    // shortcut misses exactly this case.
+    let base = Node::intersection([
+        Node::sphere(30.0),
+        Node::plane(Vec3::new(0.2, 1.0, 0.1).normalize(), 0.0),
+    ]);
+    let mut stream = stream_at(&base, Vec3::ZERO, 2, 16.0);
+    let mut session = EditSession::new(base.clone()).expect("session");
+    let pose_a = CapsuleSample {
+        a: Vec3::new(0.31, 1.0, 0.17),
+        b: Vec3::new(0.31, -1.0, 0.17),
+        radius: 0.6,
+    };
+    let pose_b = CapsuleSample {
+        a: Vec3::new(2.31, 1.0, 0.17),
+        b: Vec3::new(2.31, -1.0, 0.17),
+        radius: 0.6,
+    };
+
+    let handle = session.add(EditOp::Subtract, pose_a.node());
+    let a = session.freeze();
+    assert_eq!(a.scope, RevisionScope::Local);
+    apply_revision(&mut stream, &a, 512);
+    assert_matches_fresh(&stream, &a.scene, 2, 16.0);
+
+    session.replace(handle, EditOp::Subtract, pose_b.node());
+    let b = session.freeze();
+    apply_revision(&mut stream, &b, 512);
+    assert_matches_fresh(&stream, &b.scene, 2, 16.0);
+
+    assert!(session.remove(handle));
+    let removed = session.freeze();
+    apply_revision(&mut stream, &removed, 512);
+    assert_matches_fresh(&stream, &removed.scene, 2, 16.0);
+}
+
+#[test]
+fn a_steep_base_surface_outside_two_bricks_of_the_edit_is_still_rebaked() {
+    // A steep field (gradient 10) makes a subtract change retained bricks far
+    // outside its world AABB: the reach is bounded by the published brick's
+    // minimum field, not by a fixed number of bricks. An unconditional AABB
+    // cutoff of two bricks misses those bricks.
+    let base = Node::scale(Vec3::splat(0.1), Node::sphere(100.0));
+    let mut stream = stream_at(&base, Vec3::new(10.0, 0.0, 0.0), 2, 16.0);
+    let mut session = EditSession::new(base.clone()).expect("session");
+    // Radius 1 at x = 13: the base surface at x = 10 is two metres from the
+    // edit's world AABB, but the base field is about -4 inside a surface brick.
+    session.add(
+        EditOp::Subtract,
+        Node::translate(Vec3::new(13.0, 0.0, 0.0), Node::sphere(1.0)),
+    );
+    let revision = session.freeze();
+    assert_eq!(revision.scope, RevisionScope::Local);
+    let level = stream.clipmap().level(0).expect("level 0");
+    let domain = level.domain().expect("domain");
+    let cell_at = |x| {
+        let (x, y, z) = level
+            .brick_coords(Vec3::new(x, 0.0, 0.0))
+            .expect("base surface cell");
+        domain.index(x, y, z)
+    };
+    let inside = cell_at(9.99);
+    let outside = cell_at(10.0);
+    let base_list = EditList::from_node(&base).expect("base list");
+    assert_ne!(
+        cpu_bake(&base_list, &domain, inside),
+        cpu_bake(&revision.list, &domain, inside),
+        "the inside brick's stored field changes"
+    );
+    assert_eq!(
+        cpu_bake(&base_list, &domain, outside),
+        cpu_bake(&revision.list, &domain, outside),
+        "the outside brick's stored field is unchanged"
+    );
+
+    let outside_slot = stream.published_cells(0).unwrap()[outside as usize];
+    assert_ne!(
+        outside_slot, EMPTY_SLOT,
+        "fixture must have a retained brick"
+    );
+    let scheduled = apply_revision(&mut stream, &revision, 512);
+    assert_matches_fresh(&stream, &revision.scene, 2, 16.0);
+    // The tighter interval keeps the unchanged half of the boundary while
+    // still detecting the change two metres beyond the cutter's AABB.
+    assert!(
+        scheduled.contains(&(0, inside)),
+        "the retained base surface cell {inside} was not rebaked"
+    );
+    assert_eq!(
+        stream.published_cells(0).unwrap()[outside as usize],
+        outside_slot,
+        "the unchanged outside brick should keep its slot"
+    );
+}
+
+#[test]
+fn an_offset_scaled_union_reaches_empty_blocks_outside_its_edit_box() {
+    let base_extent = 16.0;
+    let base = Node::translate(Vec3::new(-6.0, 0.0, 0.0), Node::sphere(0.5));
+    let mut stream = stream_at(&base, Vec3::ZERO, 1, base_extent);
+    let mut session = EditSession::new(base.clone()).expect("session");
+    // The transform divides coordinates by 20 without rescaling distances.
+    // The 0.2 field offset expands the sphere by 4 m, not 0.2 m.
+    let edit = Node::offset(Node::scale(Vec3::splat(20.0), Node::sphere(0.05)), 0.2);
+    let point = Vec3::new(4.9, 0.1, 0.1);
+    assert!(!edit.aabb().contains(point));
+    assert!(edit.eval(point) < 0.0);
+    let handle = session.add(EditOp::Union, edit);
+    let added = session.freeze();
+    assert_eq!(added.scope, RevisionScope::Local);
+    apply_revision(&mut stream, &added, 512);
+    assert_matches_fresh(&stream, &added.scene, 1, base_extent);
+
+    assert!(session.remove(handle));
+    let removed = session.freeze();
+    apply_revision(&mut stream, &removed, 512);
+    assert_matches_fresh(&stream, &base, 1, base_extent);
 }

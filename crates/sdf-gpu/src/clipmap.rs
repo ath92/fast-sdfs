@@ -14,22 +14,35 @@
 
 use std::collections::BTreeMap;
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-use sdf_core::brickmap::EMPTY_SLOT;
+use sdf_core::UNRESOLVED_SLOT;
+use sdf_core::brickmap::{BoxOccupancyProfile, EMPTY_SLOT};
 use sdf_core::clipmap::{ClipmapPlan, Coverage};
 use sdf_core::clipmap_stream::{
-    ClipmapStream, PublishStats, RecenterStats, StreamJob, StreamStats, StreamView,
+    ClipmapStream, EditWorkerReport, PlanBudget, PlanTimings, PublishStats, RecenterStats,
+    StreamJob, StreamStats, StreamView,
 };
 use sdf_core::detail::{DetailBakeJob, DetailPlan, DetailRuntime, PendingDetail};
+use sdf_core::platform::{Clock, Platform};
 use sdf_core::revision::{RevisionRef, RevisionScope, SceneRevision};
+
+use crate::gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
 use sdf_core::{Aabb, Camera, EditIndex, EditList, GBuffer, Image, Node, RenderSettings, Vec3};
 
 use crate::brickmap::BakeParams;
 use crate::clipmap_bake::{ClipmapBake, CorpusCache, EditCorpus, StreamingLimits};
 use crate::{DebugView, GpuFrame, create_gbuffer_texture, create_texture};
+
+fn default_platform() -> &'static dyn Platform {
+    #[cfg(not(target_arch = "wasm32"))]
+    return &sdf_platform_native::NATIVE;
+    #[cfg(target_arch = "wasm32")]
+    return &sdf_core::platform::SERIAL;
+}
 
 const ATLAS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
@@ -45,6 +58,8 @@ const STREAM_JOBS: usize = 8192;
 const STREAM_REFS: usize = 4 << 20;
 /// Fine-patch bakes a streaming frame submits at once.
 const STREAM_DETAIL_JOBS: usize = 4096;
+/// Bound the scratch space used to copy between slots of one brick atlas.
+const ALIAS_COPY_BRICKS: usize = 64;
 
 /// A revision-bound streaming bake corpus and its bindings.
 ///
@@ -82,12 +97,14 @@ struct ClipTraceParams {
     resolution: [u32; 4],
     /// `[tan(fov/2), aspect, epsilon, max distance]`.
     misc: [f32; 4],
-    /// `[atlas side, atlas bricks per axis, level count, ring flag]`.
+    /// `[atlas side, atlas bricks per axis, level count, 0]`.
     atlas_info: [u32; 4],
     /// `[step scale, 0, 0, 0]`.
     step_scale: [f32; 4],
     focus: [f32; 4],
     detail: [f32; 4],
+    /// Latest brick-bearing stream publication, then padding.
+    debug_info: [u32; 4],
 }
 
 #[repr(C)]
@@ -322,12 +339,28 @@ pub struct StreamStep {
     pub baked: usize,
     pub published: Option<PublishStats>,
     pub pending: usize,
+    pub atlas_in_use: usize,
+    /// Camera coverage still needs work after this step, even after a skip.
+    pub camera_pending: bool,
     pub stream: StreamStats,
     pub recenter_ms: f64,
+    /// Host planning time before level bake submission.
     pub plan_ms: f64,
+    /// Host encoding and submission time for the level bakes.
     pub bake_ms: f64,
+    pub plan_timings: Option<PlanTimings>,
+    pub plan_budget_ms: f64,
+    /// Admission corpus preparation.
+    pub corpus_ms: f64,
+    /// Fine-patch preparation and bake submission.
+    pub detail_ms: f64,
+    /// Host-side publication: pointer/occupancy uploads, detail deltas, and
+    /// descriptor refresh. Excludes the bake and the trace.
+    pub publish_ms: f64,
     /// Distance from the camera eye to the published stack focus after this step.
     pub focus_lag: f64,
+    /// Desired focus before the stream applies its recenter limits.
+    pub requested_focus: Vec3,
     /// Fine patch bakes submitted by this step and still queued.
     pub detail_baked: usize,
     pub detail_remaining: usize,
@@ -337,6 +370,22 @@ pub struct StreamStep {
     pub queued_revisions: usize,
     /// An edit revision was refused; the published stack is still rendering.
     pub failed: Option<String>,
+    /// Bricks baked by this step, split by level for cost attribution.
+    pub bake_levels: Vec<LevelBakeStats>,
+    /// A CPU edit-planning worker finished during this step.
+    pub edit_worker: Option<EditWorkerReport>,
+}
+
+/// Work this step baked on one level (the fixed fallback is a level too).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LevelBakeStats {
+    pub level: u32,
+    pub bricks: usize,
+    pub active_refs: usize,
+    pub chunks: usize,
+    /// Bricks copied from a coincident-lattice slot instead of baked.
+    pub copied: usize,
+    pub host_submit_us: u64,
 }
 
 /// Per-frame clipmap traversal counters.
@@ -365,6 +414,15 @@ impl ClipmapCounters {
     }
 }
 
+/// Logical traversal work captured by a separately specialized profiling pass.
+#[derive(Clone, Copy, Debug)]
+pub struct ClipmapTraceWork {
+    pub level_dda_iterations: u64,
+    pub detail_dda_iterations: u64,
+    pub march_field_samples: u64,
+    pub grazing_field_samples: u64,
+}
+
 /// A multi-level clipmap renderer.
 pub struct ClipmapRenderer {
     device: wgpu::Device,
@@ -385,10 +443,16 @@ pub struct ClipmapRenderer {
     stream_ref_base: usize,
     _levels: wgpu::Buffer,
     meta: wgpu::Buffer,
+    brick_update_buffer: wgpu::Buffer,
+    brick_updates: Vec<u32>,
+    brick_update_number: u32,
+    brick_updates_dirty: AtomicBool,
     atlas: wgpu::Texture,
     atlas_staging: wgpu::Buffer,
+    alias_copy_scratch: Option<wgpu::Buffer>,
     /// Per-corner normals written by the bake; a 1³ view unless
     /// [`ClipmapNormalSource::Atlas`] is selected.
+    normal_atlas: wgpu::Texture,
     normal_atlas_view: wgpu::TextureView,
     /// True when the trace blends the normal atlas instead of the field
     /// gradient. Mirrors `stats.normals`.
@@ -411,6 +475,13 @@ pub struct ClipmapRenderer {
     focus_bias: f64,
     /// Soft CPU planning slice; preparation, bake, and publication are separate.
     stream_plan_budget_ms: f64,
+    /// Copy coincident-lattice bricks instead of baking them twice.
+    edit_alias_coincident: bool,
+    /// Threads the edit-planning worker may use; `0` picks from the machine.
+    edit_worker_threads: usize,
+    measure_plan_timings: bool,
+    profile_box_occupancy: bool,
+    camera_work_budget_ms: Option<f64>,
     /// Set for a renderer built by [`Self::new_streaming`].
     stream: Option<ClipmapStream>,
     /// Revision-bound corpus and bind groups; `None` for the static build.
@@ -431,6 +502,8 @@ pub struct ClipmapRenderer {
     detail_revision: u64,
     /// When the in-flight recenter started, for latency diagnostics.
     stream_update_started: Option<Instant>,
+    /// Opt-in GPU timestamp pool (`SDF_GPU_TIMESTAMPS`).
+    timers: Option<Mutex<GpuTimers>>,
     atlas_side: u32,
     width: u32,
     height: u32,
@@ -572,6 +645,7 @@ impl ClipmapRenderer {
                 storage_entry(10, true),
                 storage_entry(11, true),
                 sampled_texture_entry_3d(12),
+                storage_entry(13, true),
             ],
         });
         let bake_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -643,7 +717,10 @@ impl ClipmapRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let normal_atlas_view = normal_atlas.create_view(&wgpu::TextureViewDescriptor::default());
@@ -697,8 +774,8 @@ impl ClipmapRenderer {
         );
 
         // A 16³ occupancy summary per level: one word per 4³ block of bricks,
-        // set when any cell in the block is occupied. The DDA uses it to skip an
-        // empty 4³ block (up to 64 pointer-grid loads) with one texture load.
+        // set when any cell is occupied or still needs ancestor fallback.
+        // The DDA skips a block only when all 64 cells are resolved empty.
         let blocks = grid / OCCUPANCY_BLOCK as u32;
         let mut occupancy_words =
             Vec::with_capacity((blocks * blocks * blocks * level_count) as usize);
@@ -904,6 +981,13 @@ impl ClipmapRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let brick_update_bytes = (meta_count * size_of::<u32>()) as u64;
+        let brick_update_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-clipmap-brick-updates"),
+            size: brick_update_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let output_texture = create_texture(device, config.width, config.height);
         let output_view = output_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let depth_texture =
@@ -1027,6 +1111,10 @@ impl ClipmapRenderer {
                     binding: 12,
                     resource: wgpu::BindingResource::TextureView(&normal_atlas_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: brick_update_buffer.as_entire_binding(),
+                },
             ],
         });
 
@@ -1037,6 +1125,7 @@ impl ClipmapRenderer {
             + normal_atlas_bytes
             + staging_bytes
             + (meta_count * size_of::<GpuBrickMeta>()) as u64
+            + brick_update_bytes
             + (bake.instrs.len() * size_of::<u32>()) as u64
             + (STREAM_REFS * size_of::<u32>()) as u64
             + (bake.consts.len() * size_of::<f32>()) as u64
@@ -1082,8 +1171,14 @@ impl ClipmapRenderer {
             stream_ref_base,
             _levels: levels,
             meta,
+            brick_update_buffer,
+            brick_updates: Vec::new(),
+            brick_update_number: 0,
+            brick_updates_dirty: AtomicBool::new(false),
             atlas,
             atlas_staging,
+            alias_copy_scratch: None,
+            normal_atlas,
             normal_atlas_view,
             normal_atlas_enabled,
             _maps: maps,
@@ -1107,8 +1202,14 @@ impl ClipmapRenderer {
             detail_cursor: 0,
             detail_revision: 0,
             stream_update_started: None,
+            timers: GpuTimers::new(device, queue).map(Mutex::new),
             focus_bias: 0.0,
             stream_plan_budget_ms: 2.0,
+            edit_alias_coincident: true,
+            edit_worker_threads: 0,
+            measure_plan_timings: false,
+            profile_box_occupancy: false,
+            camera_work_budget_ms: None,
             plan,
             atlas_side: atlas_width,
             width: config.width,
@@ -1148,10 +1249,30 @@ impl ClipmapRenderer {
         plan: ClipmapPlan,
         config: ClipmapRenderConfig,
     ) -> Result<Self, String> {
+        Self::new_streaming_list_with_platform(
+            device,
+            queue,
+            list,
+            plan,
+            config,
+            default_platform(),
+        )
+    }
+
+    /// Build a streaming renderer using the host's clock and executor.
+    pub fn new_streaming_list_with_platform(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        list: &EditList,
+        plan: ClipmapPlan,
+        config: ClipmapRenderConfig,
+        platform: &'static dyn Platform,
+    ) -> Result<Self, String> {
         let index = EditIndex::build(list);
         let revision = Arc::new(SceneRevision::from_list(0, list.clone()));
-        let stream = ClipmapStream::from_plan(&plan, config.atlas_capacity())
-            .map_err(|error| format!("clipmap stream: {error}"))?;
+        let stream =
+            ClipmapStream::from_plan_with_platform(&plan, config.atlas_capacity(), platform)
+                .map_err(|error| format!("clipmap stream: {error}"))?;
         let mut renderer = Self::new(device, queue, list, &index, plan, config)?;
         renderer.build()?;
         renderer.install_stream(stream, revision)?;
@@ -1170,6 +1291,8 @@ impl ClipmapRenderer {
         stream
             .seed_bounds()
             .map_err(|error| format!("clipmap seed bounds: {error}"))?;
+        stream.set_edit_alias_coincident(self.edit_alias_coincident);
+        stream.set_edit_worker_threads(self.edit_worker_threads);
         self.stream = Some(stream);
         self.revision = Some(revision.clone());
         self.detail_revision = revision.number;
@@ -1231,6 +1354,32 @@ impl ClipmapRenderer {
         regions: &[Aabb],
         streaming: bool,
     ) -> Result<Self, String> {
+        Self::new_refined_list_with_platform(
+            device,
+            queue,
+            scene,
+            list,
+            plan,
+            config,
+            regions,
+            streaming,
+            default_platform(),
+        )
+    }
+
+    /// Build a refined renderer using the host's clock and executor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_refined_list_with_platform(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Node,
+        list: &EditList,
+        plan: ClipmapPlan,
+        config: ClipmapRenderConfig,
+        regions: &[Aabb],
+        streaming: bool,
+        platform: &'static dyn Platform,
+    ) -> Result<Self, String> {
         let index = EditIndex::build(list);
         // Leave at least 32k slots for entering bands, replacement, and
         // retirement in addition to the current clipmap. No silent partial
@@ -1249,10 +1398,12 @@ impl ClipmapRenderer {
         let bake_started = Instant::now();
         if streaming {
             let revision = Arc::new(SceneRevision::from_list(0, list.clone()));
-            let stream = ClipmapStream::from_plan(&plan, config.atlas_capacity())
-                .map_err(|e| e.to_string())?;
-            let mut stream = stream;
-            let detail = DetailRuntime::from_plan(&detail_plan, stream.allocator_mut())?;
+            let mut stream =
+                ClipmapStream::from_plan_with_platform(&plan, config.atlas_capacity(), platform)
+                    .map_err(|e| e.to_string())?;
+            let clock = stream.clock();
+            let detail =
+                DetailRuntime::from_plan(&detail_plan, stream.allocator_mut())?.with_clock(clock);
             let mut renderer = Self::new_inner(
                 device,
                 queue,
@@ -1299,6 +1450,7 @@ impl ClipmapRenderer {
                         sdf_core::ActivePolicy::Interval,
                     ),
                     revision: 0,
+                    copy_from: None,
                 })
                 .collect();
             let refs: Vec<_> = jobs.iter().collect();
@@ -1440,6 +1592,48 @@ impl ClipmapRenderer {
         }
     }
 
+    pub fn set_interleave_camera_edits(&mut self, enabled: bool) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_interleave_camera_edits(enabled);
+        }
+    }
+
+    pub fn set_split_recenter(&mut self, enabled: bool) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_split_recenter(enabled);
+        }
+    }
+
+    pub fn set_latest_camera(&mut self, enabled: bool) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_latest_camera(enabled);
+        }
+    }
+
+    /// Set the per-call edit scheduling cap. Interactivity keeps the default;
+    /// a continuous animation raises it to publish a pose in one frame.
+    pub fn set_edit_plan_chunk(&mut self, chunk: usize) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_edit_plan_chunk(chunk);
+        }
+    }
+
+    /// Copy a coincident-lattice level's bricks instead of baking them twice.
+    pub fn set_edit_alias_coincident(&mut self, enabled: bool) {
+        self.edit_alias_coincident = enabled;
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_edit_alias_coincident(enabled);
+        }
+    }
+
+    /// Threads the edit-planning worker may use; `0` picks from the machine.
+    pub fn set_edit_worker_threads(&mut self, threads: usize) {
+        self.edit_worker_threads = threads;
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_edit_worker_threads(threads);
+        }
+    }
+
     /// Reserve this many free slots after a conservative edit reservation; a
     /// large value makes a deliberate failure testable.
     pub fn set_edit_headroom(&mut self, headroom: usize) {
@@ -1489,6 +1683,10 @@ impl ClipmapRenderer {
             .as_ref()
             .map(|stream| stream.clipmap().draw_distance())
             .unwrap_or_else(|| self.plan.clipmap.draw_distance())
+    }
+
+    pub fn has_world_fallback(&self) -> bool {
+        self.plan.clipmap.world_fallback().is_some()
     }
 
     /// Advance the camera-following update by at most `max_bricks` edge bricks.
@@ -1675,16 +1873,18 @@ impl ClipmapRenderer {
         if self.detail.is_none() || self.pending_detail.is_some() {
             return None;
         }
-        let (revision, scope) = {
+        let (revision, scope, published) = {
             let stream = self.stream.as_ref()?;
             let revision = stream.pending_revision()?.clone();
             let scope = stream.pending_scope()?;
-            (revision, scope)
+            (revision, scope, stream.published_revision().cloned())
         };
         if scope == RevisionScope::Unchanged {
             return None;
         }
-        let runtime = self.detail.as_ref()?;
+        let proof_edits =
+            sdf_core::revision::proof_edits_for(published.as_deref(), &revision, &revision.changes);
+        let runtime = self.detail.as_mut()?;
         let allocator = self.stream.as_mut()?.allocator_mut();
         match runtime.plan_changes(
             &revision.scene,
@@ -1694,6 +1894,7 @@ impl ClipmapRenderer {
             scope,
             revision.lipschitz,
             revision.number,
+            &proof_edits,
             allocator,
         ) {
             Ok(pending) => {
@@ -1900,16 +2101,16 @@ impl ClipmapRenderer {
         }
         let profile = std::env::var_os("SDF_STREAM_PROFILE").is_some();
         let profile_start = Instant::now();
+        // Build-time bake numbers must not leak into a frame that baked nothing.
+        self.stats.bake_ms = 0.0;
         let forward = forward.normalize_or_zero();
-        let base_extent = self
-            .plan
-            .clipmap
-            .level(0)
-            .map(|level| level.extent())
-            .unwrap_or(sdf_core::clipmap::DEFAULT_BASE_EXTENT);
+        let level0 = self.plan.clipmap.level(0);
+        let base_extent = level0.map_or(sdf_core::clipmap::DEFAULT_BASE_EXTENT, |level| {
+            level.extent()
+        });
         let focus = eye + forward * (self.focus_bias * base_extent);
+        let view = StreamView::new(eye, forward, fov_y, self.width as f64 / self.height as f64);
 
-        let profile_corpus = profile_start.elapsed().as_secs_f64() * 1000.0;
         let recenter_started = Instant::now();
         let queued_before = self
             .stream
@@ -1921,7 +2122,7 @@ impl ClipmapRenderer {
             .stream
             .as_mut()
             .expect("checked above")
-            .maybe_recenter(focus);
+            .update_camera(view, focus);
         let recenter_ms = recenter_started.elapsed().as_secs_f64() * 1000.0;
         if std::env::var_os("SDF_STREAM_LOG").is_some() {
             if started.is_some() {
@@ -1951,25 +2152,28 @@ impl ClipmapRenderer {
 
         // Admission may reserve this turn for camera progress while an edit
         // waits. Bind the admitted scene, never the merely queued target.
+        let corpus_started = Instant::now();
         if let Some(target) = self.target_revision() {
             self.prepare_stream_corpus(&target)?;
         }
+        let corpus_ms = corpus_started.elapsed().as_secs_f64() * 1000.0;
 
         let profile_maybe = profile_start.elapsed().as_secs_f64() * 1000.0;
-        let mut failed: Option<String> = if queued_before > 0 && started.is_none() {
-            // The queue was consumed but no transaction started: the stream
-            // refused the revision before staging and kept the published stack.
-            self.stream
-                .as_ref()
-                .expect("stream")
-                .failed_reason()
-                .map(str::to_string)
-        } else {
-            None
-        };
+        let stream = self.stream.as_ref().expect("stream");
+        let mut failed: Option<String> =
+            if stream.queued_revisions() < queued_before && started.is_none() {
+                // The queue was consumed but no transaction started: the stream
+                // refused the revision before staging and kept the published stack.
+                stream.failed_reason().map(str::to_string)
+            } else {
+                None
+            };
+        let detail_started = Instant::now();
         if self.stream.as_ref().expect("stream").has_pending_update() {
             failed = self.prepare_pending_detail();
         }
+        let detail_prepare_ms = detail_started.elapsed().as_secs_f64() * 1000.0;
+        let detail_bake_started = Instant::now();
         let mut detail_baked = 0usize;
         if failed.is_none() && self.stream.as_ref().expect("stream").has_pending_update() {
             match self.bake_pending_detail(max_bricks.min(STREAM_DETAIL_JOBS)) {
@@ -1977,11 +2181,37 @@ impl ClipmapRenderer {
                 Err(error) => failed = Some(error),
             }
         }
+        let detail_ms = detail_started.elapsed().as_secs_f64() * 1000.0;
+        let detail_bake_ms = detail_bake_started.elapsed().as_secs_f64() * 1000.0;
 
         let plan_started = Instant::now();
-        let deadline =
-            plan_started + std::time::Duration::from_secs_f64(self.stream_plan_budget_ms / 1000.0);
+        let clock = self.stream.as_ref().and_then(ClipmapStream::clock);
+        let deadline_start = clock.map(Clock::now);
+        let camera_work_budget_ms = self.camera_work_budget_ms.filter(|_| {
+            self.stream
+                .as_ref()
+                .expect("stream")
+                .can_budget_camera_work()
+        });
+        let plan_budget_ms = camera_work_budget_ms.unwrap_or(self.stream_plan_budget_ms);
+        let deadline = deadline_start
+            .map(|start| start + std::time::Duration::from_secs_f64(plan_budget_ms / 1000.0));
+        let can_plan = || {
+            plan_budget_ms > 0.0
+                && clock
+                    .zip(deadline)
+                    .is_none_or(|(clock, end)| clock.now() < end)
+        };
         let mut jobs: Vec<StreamJob> = Vec::new();
+        let mut bake_levels: Vec<LevelBakeStats> = Vec::new();
+        let mut plan_ms = 0.0;
+        let mut plan_timings =
+            (self.measure_plan_timings || self.profile_box_occupancy).then(|| PlanTimings {
+                box_occupancy: self
+                    .profile_box_occupancy
+                    .then(BoxOccupancyProfile::default),
+                ..Default::default()
+            });
         if failed.is_none() && self.stream.as_ref().expect("stream").has_pending_update() {
             let revision = self
                 .stream
@@ -1992,29 +2222,52 @@ impl ClipmapRenderer {
                 .or_else(|| self.revision.clone())
                 .ok_or_else(|| "streaming renderer has no scene revision".to_string())?;
             let mut remaining = max_bricks;
-            while remaining > 0 && Instant::now() < deadline {
-                let chunk = remaining.min(4096);
+            let budget_camera_work = camera_work_budget_ms.is_some();
+            let timed_edit = self
+                .stream
+                .as_ref()
+                .expect("stream")
+                .pending_revision()
+                .is_some();
+            let mut plan_calls = 0usize;
+            let mut plan_consumed = 0usize;
+            let mut plan_call_ms = 0.0_f64;
+            let pending_before_loop = self
+                .stream
+                .as_ref()
+                .expect("checked above")
+                .pending_bricks();
+            while remaining > 0 && can_plan() {
+                let cells = remaining.min(4096);
+                let budget = if budget_camera_work {
+                    PlanBudget::CameraWork {
+                        checks: remaining,
+                        deadline,
+                    }
+                } else if timed_edit {
+                    PlanBudget::EditWork { cells, deadline }
+                } else {
+                    PlanBudget::Cells(cells)
+                };
                 let before = self
                     .stream
                     .as_ref()
                     .expect("checked above")
                     .pending_bricks();
+                let call_started = Instant::now();
                 let planned = {
                     let stream = self.stream.as_mut().expect("checked above");
-                    let view = StreamView::new(
-                        eye,
-                        forward,
-                        fov_y,
-                        self.width as f64 / self.height as f64,
-                    );
-                    stream.plan_pending(
+                    stream.plan_pending_with_budget(
                         &revision.scene,
                         &revision.list,
                         &revision.index,
                         view,
-                        chunk,
+                        budget,
+                        plan_timings.as_mut(),
                     )
                 };
+                plan_call_ms += call_started.elapsed().as_secs_f64() * 1000.0;
+                plan_calls += 1;
                 let batch = match planned {
                     Ok(batch) => batch,
                     Err(error) => {
@@ -2027,15 +2280,27 @@ impl ClipmapRenderer {
                     .as_ref()
                     .expect("checked above")
                     .pending_bricks();
+                plan_consumed += before.saturating_sub(after);
                 remaining = remaining.saturating_sub(before.saturating_sub(after));
                 jobs.extend(batch);
-                if after == before {
+                if budget_camera_work || (timed_edit && deadline.is_none()) || after == before {
                     break;
                 }
             }
+            plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
+            if profile {
+                eprintln!(
+                    "profile plan loop: {plan_calls} calls · {plan_consumed}/{pending_before_loop} \
+                     cells in {plan_call_ms:.1} ms · loop total {plan_ms:.1} ms · remaining {} · deadline now {}",
+                    self.stream.as_ref().expect("stream").pending_bricks(),
+                    can_plan(),
+                );
+            }
+            let bake_wall_started = Instant::now();
             if failed.is_none() && !jobs.is_empty() {
                 match self.bake_stream_jobs(&jobs) {
-                    Ok(()) => {
+                    Ok(levels) => {
+                        bake_levels.extend(levels);
                         if let Some(stream) = self.stream.as_mut() {
                             if let Err(error) = stream.acknowledge(&jobs) {
                                 failed = Some(format!("clipmap acknowledge: {error}"));
@@ -2045,9 +2310,17 @@ impl ClipmapRenderer {
                     Err(error) => failed = Some(error),
                 }
             }
+            if profile {
+                eprintln!(
+                    "profile plan bake: {} jobs · wall {:.1} ms · stats {:.1} ms · pending after {}",
+                    jobs.len(),
+                    bake_wall_started.elapsed().as_secs_f64() * 1000.0,
+                    self.stats.bake_ms,
+                    self.stream.as_ref().expect("stream").pending_bricks(),
+                );
+            }
         }
-        let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
-        let profile_plan = profile_start.elapsed().as_secs_f64() * 1000.0;
+        let before_publish_ms = profile_start.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(reason) = &failed {
             // Abandon the whole transaction: level allocations and the tracked
@@ -2064,6 +2337,7 @@ impl ClipmapRenderer {
         let ready = failed.is_none()
             && self.stream.as_ref().expect("stream").ready_to_publish()
             && self.detail_ready();
+        let publish_started = Instant::now();
         let published = if ready {
             match self.publish_stream() {
                 Ok(published) => Some(published),
@@ -2074,6 +2348,11 @@ impl ClipmapRenderer {
             }
         } else {
             None
+        };
+        let publish_ms = if ready {
+            publish_started.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
         };
         if published.is_none() && failed.is_none() {
             // Reclaim retired slots with frame/submission progress.
@@ -2100,9 +2379,10 @@ impl ClipmapRenderer {
             let bake = self.stats.bake_ms;
             if total > 2.0 {
                 eprintln!(
-                    "profile: corpus {profile_corpus:.1} · maybe {profile_maybe:.1} · plan \
-                     {profile_plan:.1} · bake {bake:.1} · publish+ {:.1} · total {total:.1} ms",
-                    total - profile_plan
+                    "profile: corpus {corpus_ms:.1} · maybe {profile_maybe:.1} · detail \
+                     {detail_ms:.1} (prepare {detail_prepare_ms:.1}, submit {detail_bake_ms:.1}) · \
+                     plan {plan_ms:.1} · bake {bake:.1} · publish+ {:.1} · total {total:.1} ms",
+                    total - before_publish_ms
                 );
             }
         }
@@ -2111,22 +2391,37 @@ impl ClipmapRenderer {
             .as_ref()
             .map(|pending| pending.jobs.len().saturating_sub(self.detail_cursor))
             .unwrap_or(0);
+        let edit_worker = self
+            .stream
+            .as_mut()
+            .and_then(ClipmapStream::take_edit_worker_report);
+        let stream = self.stream.as_ref().expect("stream");
         Ok(StreamStep {
             started,
             planned: jobs.len(),
             baked: jobs.len() + detail_baked,
             published,
-            pending,
-            stream: self.stream.as_ref().expect("stream").stats(),
+            pending: pending + stream.parked_camera_bricks(),
+            atlas_in_use: stream.atlas_in_use(),
+            camera_pending: stream.has_deferred_camera_work(focus),
+            stream: stream.stats(),
             recenter_ms,
             plan_ms,
+            plan_timings,
+            plan_budget_ms,
             bake_ms: self.stats.bake_ms,
+            corpus_ms,
+            detail_ms,
+            publish_ms,
             focus_lag: (eye - self.plan.clipmap.focus()).length(),
+            requested_focus: focus,
             detail_baked,
             detail_remaining,
-            revision: self.stream.as_ref().expect("stream").revision_number(),
-            queued_revisions: self.stream.as_ref().expect("stream").queued_revisions(),
+            revision: stream.revision_number(),
+            queued_revisions: stream.queued_revisions(),
             failed,
+            bake_levels,
+            edit_worker,
         })
     }
 
@@ -2135,7 +2430,7 @@ impl ClipmapRenderer {
     /// One dispatch per level batch, then an 8³ buffer-to-texture copy per
     /// brick. The copy is what lets reused bricks stay put: only the entering
     /// band and edited bricks touch the atlas.
-    fn bake_stream_jobs(&mut self, jobs: &[StreamJob]) -> Result<(), String> {
+    fn bake_stream_jobs(&mut self, jobs: &[StreamJob]) -> Result<Vec<LevelBakeStats>, String> {
         let pending_origins: Vec<Vec3> = {
             let clipmap = self
                 .stream
@@ -2149,6 +2444,7 @@ impl ClipmapRenderer {
                 .collect()
         };
         let started = Instant::now();
+        let mut bake_stats: Vec<LevelBakeStats> = Vec::new();
         let mut by_level: BTreeMap<u32, Vec<&StreamJob>> = BTreeMap::new();
         for job in jobs {
             by_level.entry(job.level).or_default().push(job);
@@ -2164,10 +2460,12 @@ impl ClipmapRenderer {
                 .get(level_index as usize)
                 .copied()
                 .ok_or_else(|| format!("clipmap has no pending level {level_index}"))?;
-            self.bake_jobs_in_domain(level_index, origin, level.extent(), grid, &level_jobs)?;
+            let stats =
+                self.bake_jobs_in_domain(level_index, origin, level.extent(), grid, &level_jobs)?;
+            bake_stats.push(stats);
         }
         self.stats.bake_ms = started.elapsed().as_secs_f64() * 1000.0;
-        Ok(())
+        Ok(bake_stats)
     }
 
     fn bake_jobs_in_domain(
@@ -2177,8 +2475,23 @@ impl ClipmapRenderer {
         extent: f64,
         grid: u32,
         level_jobs: &[&StreamJob],
-    ) -> Result<(), String> {
+    ) -> Result<LevelBakeStats, String> {
+        let level_started = Instant::now();
+        let mut level_bricks = 0usize;
+        let mut level_refs = 0usize;
+        let mut level_chunks = 0usize;
         self.bake_cells_repurposed |= !level_jobs.is_empty();
+        // A brick whose world AABB another level baked against the same revision
+        // has identical samples, so it is copied instead of evaluated again.
+        let mut compute_jobs: Vec<&StreamJob> = Vec::with_capacity(level_jobs.len());
+        let mut copy_jobs: Vec<(u32, u32)> = Vec::new();
+        for job in level_jobs {
+            match job.copy_from {
+                Some(from) => copy_jobs.push((from, job.slot)),
+                None => compute_jobs.push(job),
+            }
+        }
+        let copied = copy_jobs.len();
         // The revision corpus owns the instruction arena and bind group when the
         // renderer streams; the startup corpus serves the static build.
         let (instrs, ref_base, info_slots, bind_group, opk_table) = match &self.stream_bake {
@@ -2207,7 +2520,9 @@ impl ClipmapRenderer {
                 self.edit_opk.clone(),
             ),
         };
-        for chunk in level_jobs.chunks(STREAM_JOBS) {
+        for chunk in compute_jobs.chunks(STREAM_JOBS) {
+            level_chunks += 1;
+            level_bricks += chunk.len();
             let mut job_words: Vec<u32> = Vec::with_capacity(chunk.len() * 4);
             let mut refs: Vec<u32> = Vec::new();
             for job in chunk {
@@ -2231,6 +2546,7 @@ impl ClipmapRenderer {
                     refs.len()
                 ));
             }
+            level_refs += refs.len() / 2;
             self.queue.write_buffer(
                 &self._cells[level_index as usize],
                 0,
@@ -2262,6 +2578,12 @@ impl ClipmapRenderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("sdf-clipmap-stream-bake"),
                 });
+            let jobs_here = chunk.len() as u32;
+            self.gpu_begin_span(
+                &mut encoder,
+                GpuSpanKind::Bake { level: level_index },
+                jobs_here,
+            );
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("sdf-clipmap-stream-bake-pass"),
@@ -2269,20 +2591,159 @@ impl ClipmapRenderer {
                 });
                 pass.set_pipeline(&self.bake_pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
-                let count = chunk.len() as u32;
-                pass.dispatch_workgroups(count.min(65535), count.div_ceil(65535), 1);
+                pass.dispatch_workgroups(jobs_here.min(65535), jobs_here.div_ceil(65535), 1);
             }
+            self.gpu_end_span(&mut encoder, GpuSpanKind::Bake { level: level_index });
+            self.gpu_begin_span(
+                &mut encoder,
+                GpuSpanKind::BakeCopies { level: level_index },
+                jobs_here,
+            );
             self.copy_bricks(&mut encoder, chunk.iter().map(|job| job.slot));
+            self.gpu_end_span(&mut encoder, GpuSpanKind::BakeCopies { level: level_index });
             // One submit per chunk: the job/ref buffers are reused by the next
             // chunk, so the writes and this dispatch must be ordered.
             self.queue.submit(Some(encoder.finish()));
         }
-        Ok(())
+        if !copy_jobs.is_empty() {
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sdf-clipmap-stream-copies"),
+                });
+            self.gpu_begin_span(
+                &mut encoder,
+                GpuSpanKind::BakeCopies { level: level_index },
+                copied as u32,
+            );
+            self.copy_slot_bricks(&mut encoder, &copy_jobs);
+            self.gpu_end_span(&mut encoder, GpuSpanKind::BakeCopies { level: level_index });
+            self.queue.submit(Some(encoder.finish()));
+        }
+        Ok(LevelBakeStats {
+            level: level_index,
+            bricks: level_bricks,
+            active_refs: level_refs,
+            chunks: level_chunks,
+            copied,
+            host_submit_us: level_started.elapsed().as_micros() as u64,
+        })
+    }
+
+    /// Copy the full baked payload before the alias's slot is published.
+    /// Distance samples can come straight from the source bake's staging
+    /// data. Metadata and normals travel through scratch so the copies never
+    /// read and write the same buffer or texture subresource in one command.
+    fn copy_slot_bricks(&mut self, encoder: &mut wgpu::CommandEncoder, slots: &[(u32, u32)]) {
+        let meta_size = size_of::<GpuBrickMeta>() as u64;
+        let row_bytes = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let normal_size = u64::from(row_bytes) * 8 * 8;
+        let normal_start =
+            (meta_size * ALIAS_COPY_BRICKS as u64).next_multiple_of(u64::from(row_bytes));
+        if self.alias_copy_scratch.is_none() {
+            let size = if self.normal_atlas_enabled {
+                normal_start + normal_size * ALIAS_COPY_BRICKS as u64
+            } else {
+                meta_size * ALIAS_COPY_BRICKS as u64
+            };
+            self.alias_copy_scratch = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sdf-clipmap-alias-copy-scratch"),
+                size,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.stats.persistent_bytes += size;
+        }
+        let scratch = self
+            .alias_copy_scratch
+            .as_ref()
+            .expect("alias scratch was allocated");
+        let normal_buffer = |index: usize| wgpu::TexelCopyBufferInfo {
+            buffer: scratch,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: normal_start + normal_size * index as u64,
+                bytes_per_row: Some(row_bytes),
+                rows_per_image: Some(8),
+            },
+        };
+        let side = u64::from(self.atlas_side);
+        let extent = wgpu::Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 8,
+        };
+        for chunk in slots.chunks(ALIAS_COPY_BRICKS) {
+            for (index, &(source, _)) in chunk.iter().enumerate() {
+                encoder.copy_buffer_to_buffer(
+                    &self.meta,
+                    u64::from(source) * meta_size,
+                    scratch,
+                    index as u64 * meta_size,
+                    meta_size,
+                );
+                if self.normal_atlas_enabled {
+                    encoder.copy_texture_to_buffer(
+                        self.brick_texture_copy(&self.normal_atlas, source),
+                        normal_buffer(index),
+                        extent,
+                    );
+                }
+            }
+            for (index, &(source, target)) in chunk.iter().enumerate() {
+                let from = self.brick_texture_copy(&self.atlas, source).origin;
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &self.atlas_staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: u64::from(from.x)
+                                + side * (u64::from(from.y) + side * u64::from(from.z)),
+                            bytes_per_row: Some(self.atlas_side),
+                            rows_per_image: Some(self.atlas_side),
+                        },
+                    },
+                    self.brick_texture_copy(&self.atlas, target),
+                    extent,
+                );
+                encoder.copy_buffer_to_buffer(
+                    scratch,
+                    index as u64 * meta_size,
+                    &self.meta,
+                    u64::from(target) * meta_size,
+                    meta_size,
+                );
+                if self.normal_atlas_enabled {
+                    encoder.copy_buffer_to_texture(
+                        normal_buffer(index),
+                        self.brick_texture_copy(&self.normal_atlas, target),
+                        extent,
+                    );
+                }
+            }
+        }
+    }
+
+    fn brick_texture_copy<'a>(
+        &self,
+        texture: &'a wgpu::Texture,
+        slot: u32,
+    ) -> wgpu::TexelCopyTextureInfo<'a> {
+        let per_axis = self.atlas_side / 8;
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: slot % per_axis * 8,
+                y: (slot / per_axis) % per_axis * 8,
+                z: (slot / (per_axis * per_axis)) * 8,
+            },
+            aspect: wgpu::TextureAspect::All,
+        }
     }
 
     /// Swap the stream's pending revision in, upload its pointer grids, and
     /// publish the fine-patch deltas in the same queue submission.
     fn publish_stream(&mut self) -> Result<PublishStats, String> {
+        let profile = std::env::var_os("SDF_STREAM_PROFILE").is_some();
         // Validate the staged patch spans before committing anything.
         if let Some(pending) = self.pending_detail.as_ref() {
             let map_len = self.detail.as_ref().map_or(0, |detail| detail.map_len());
@@ -2296,13 +2757,17 @@ impl ClipmapRenderer {
                 }
             }
         }
+        let core_started = Instant::now();
         let mut published = self
             .stream
             .as_mut()
             .ok_or_else(|| "clipmap renderer is not streaming".to_string())?
             .publish()
             .map_err(|error| format!("clipmap publish: {error}"))?;
+        let core_ms = core_started.elapsed().as_secs_f64() * 1000.0;
 
+        let mut upload_ms = 0.0_f64;
+        let mut occupancy_ms = 0.0_f64;
         let grid = self
             .plan
             .clipmap
@@ -2315,6 +2780,52 @@ impl ClipmapRenderer {
                 let Some(cells) = stream.published_cells(level as usize) else {
                     continue;
                 };
+                let upload_started = Instant::now();
+                let edit_patch = published
+                    .edit_patches
+                    .iter()
+                    .find(|patch| patch.level == level);
+                if let Some(regions) = published.regions.as_ref().or(edit_patch) {
+                    debug_assert_eq!(regions.level, level);
+                    let mut words = Vec::new();
+                    for &(min, max) in &regions.bounds {
+                        words.clear();
+                        let width = (max[0] - min[0] + 1) as usize;
+                        for z in min[2]..=max[2] {
+                            for y in min[1]..=max[1] {
+                                let start = (min[0] + grid * (y + grid * z)) as usize;
+                                words.extend_from_slice(&cells[start..start + width]);
+                            }
+                        }
+                        self.write_map_box(&self._maps, level * grid, min, max, &words);
+                    }
+                    upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
+                    // The trace skips blocks on levels 2 and up. Retain the
+                    // occupancy uploads already accounted for by edit patches.
+                    if edit_patch.is_some() || level >= 2 {
+                        let occupancy_started = Instant::now();
+                        let side = OCCUPANCY_BLOCK as u32;
+                        let blocks = grid / side;
+                        for &(min, max) in &regions.bounds {
+                            let min = min.map(|coord| coord / side);
+                            let max = max.map(|coord| coord / side);
+                            words.clear();
+                            for z in min[2]..=max[2] {
+                                for y in min[1]..=max[1] {
+                                    for x in min[0]..=max[0] {
+                                        words.push(occupancy_at(cells, grid as usize, [x, y, z]));
+                                    }
+                                }
+                            }
+                            self.write_map_box(&self.occupancy, level * blocks, min, max, &words);
+                            if published.regions.is_some() {
+                                published.upload_bytes += (words.len() * size_of::<u32>()) as u64;
+                            }
+                        }
+                        occupancy_ms += occupancy_started.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    continue;
+                }
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &self._maps,
@@ -2338,7 +2849,9 @@ impl ClipmapRenderer {
                         depth_or_array_layers: grid,
                     },
                 );
+                upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
                 // Refresh this level's 4³-block occupancy summary too.
+                let occupancy_started = Instant::now();
                 let blocks = grid / OCCUPANCY_BLOCK as u32;
                 let words = occupancy_of(cells, grid as usize);
                 self.queue.write_texture(
@@ -2364,18 +2877,34 @@ impl ClipmapRenderer {
                         depth_or_array_layers: blocks,
                     },
                 );
+                occupancy_ms += occupancy_started.elapsed().as_secs_f64() * 1000.0;
             }
         }
 
         // Fine-patch map deltas go out before the next trace, so a cut crossing
         // a patch boundary cannot render two scene revisions.
+        let detail_started = Instant::now();
+        let mut detail_commit_ms = 0.0_f64;
+        let mut detail_write_ms = 0.0_f64;
+        let mut detail_retire_ms = 0.0_f64;
+        let mut detail_leaving = 0usize;
+        let mut detail_delta_bytes = 0usize;
+        let mut detail_deltas = 0usize;
         if let Some(pending) = self.pending_detail.take() {
+            detail_leaving = pending.leaving.len();
+            let leaving_started = Instant::now();
             let leaving = pending.leaving.clone();
+            let leaving_ms = leaving_started.elapsed().as_secs_f64() * 1000.0;
+            let commit_started = Instant::now();
             let deltas = match self.detail.as_mut() {
                 Some(detail) => detail.commit(pending),
                 None => Vec::new(),
             };
+            detail_commit_ms = leaving_ms + commit_started.elapsed().as_secs_f64() * 1000.0;
+            detail_deltas = deltas.len();
+            let write_started = Instant::now();
             for delta in &deltas {
+                detail_delta_bytes += delta.cells.len() * size_of::<u32>();
                 self.queue.write_buffer(
                     &self.detail_map_buffer,
                     (delta.map_offset * size_of::<u32>()) as u64,
@@ -2383,11 +2912,15 @@ impl ClipmapRenderer {
                 );
                 published.upload_bytes += (delta.cells.len() * size_of::<u32>()) as u64;
             }
+            detail_write_ms = write_started.elapsed().as_secs_f64() * 1000.0;
+            let retire_started = Instant::now();
             if let Some(stream) = self.stream.as_mut() {
                 stream.retire_slots(&leaving);
             }
+            detail_retire_ms = retire_started.elapsed().as_secs_f64() * 1000.0;
             self.detail_cursor = 0;
         }
+        let detail_ms = detail_started.elapsed().as_secs_f64() * 1000.0;
         self.detail_revision = published.revision;
         if std::env::var_os("SDF_STREAM_LOG").is_some() {
             eprintln!(
@@ -2411,9 +2944,63 @@ impl ClipmapRenderer {
             }
             self.revision = Some(revision.clone());
         }
-        self.upload_level_descs()?;
+        let descs_started = Instant::now();
+        if published.regions.is_none() {
+            self.upload_level_descs()?;
+        }
+        let descs_ms = descs_started.elapsed().as_secs_f64() * 1000.0;
+        if !published.baked_slots.is_empty() {
+            self.brick_updates.resize(self.stats.atlas_capacity, 0);
+            self.brick_update_number = self.brick_update_number.wrapping_add(1).max(1);
+            for &slot in &published.baked_slots {
+                self.brick_updates[slot as usize] = self.brick_update_number;
+            }
+            self.brick_updates_dirty.store(true, Ordering::Relaxed);
+        }
         self.refresh_stream_stats();
+        if profile {
+            eprintln!(
+                "profile publish: core {core_ms:.1} · pointer {upload_ms:.1} · occupancy \
+                 {occupancy_ms:.1} · detail {detail_ms:.1} (commit {detail_commit_ms:.1}, write \
+                 {detail_write_ms:.1}, retire {detail_retire_ms:.1}) · descs {descs_ms:.1} ms · \
+                 detail leaving {detail_leaving} · {detail_deltas} deltas / {detail_delta_bytes} B"
+            );
+        }
         Ok(published)
+    }
+
+    fn write_map_box(
+        &self,
+        texture: &wgpu::Texture,
+        z_offset: u32,
+        min: [u32; 3],
+        max: [u32; 3],
+        words: &[u32],
+    ) {
+        let [width, height, depth] = std::array::from_fn(|axis| max[axis] - min[axis] + 1);
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: min[0],
+                    y: min[1],
+                    z: z_offset + min[2],
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(words),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: depth,
+            },
+        );
     }
 
     fn upload_level_descs(&mut self) -> Result<(), String> {
@@ -2572,6 +3159,68 @@ impl ClipmapRenderer {
         }
     }
 
+    /// True when `SDF_GPU_TIMESTAMPS` enabled this renderer's timestamp pool.
+    pub fn gpu_timers_enabled(&self) -> bool {
+        self.timers.is_some()
+    }
+
+    /// Start GPU timestamp collection for a redraw. The trace submit resolves
+    /// the batch; a later frame reads it back asynchronously.
+    pub fn begin_gpu_frame(&self, frame: u64, revision: u64) {
+        let Some(timers) = &self.timers else {
+            return;
+        };
+        if let Ok(mut timers) = timers.lock() {
+            timers.begin_frame(frame, revision);
+        }
+    }
+
+    /// Resolved GPU spans since the previous call, in nanoseconds.
+    pub fn poll_gpu_spans(&self) -> Vec<GpuSpan> {
+        let Some(timers) = &self.timers else {
+            return Vec::new();
+        };
+        match timers.lock() {
+            Ok(mut timers) => timers.poll(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn gpu_begin_span(&self, encoder: &mut wgpu::CommandEncoder, kind: GpuSpanKind, jobs: u32) {
+        let Some(timers) = &self.timers else {
+            return;
+        };
+        if let Ok(mut timers) = timers.lock() {
+            timers.begin_span(encoder, kind, jobs);
+        }
+    }
+
+    fn gpu_end_span(&self, encoder: &mut wgpu::CommandEncoder, kind: GpuSpanKind) {
+        let Some(timers) = &self.timers else {
+            return;
+        };
+        if let Ok(mut timers) = timers.lock() {
+            timers.end_span(encoder, kind);
+        }
+    }
+
+    pub fn set_plan_timing(&mut self, enabled: bool) {
+        self.measure_plan_timings = enabled;
+    }
+
+    pub fn set_box_occupancy_profile(&mut self, enabled: bool) {
+        self.profile_box_occupancy = enabled;
+    }
+
+    pub fn set_camera_work_budget(&mut self, budget_ms: Option<f64>) {
+        self.camera_work_budget_ms = budget_ms
+            .filter(|ms| ms.is_finite())
+            .map(|ms| ms.clamp(0.0, 60_000.0));
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_camera_work_budget(self.camera_work_budget_ms.is_some());
+        }
+    }
+
     /// Record the plan time the caller measured (planning happens before `new`).
     pub fn set_plan_ms(&mut self, plan_ms: f64) {
         self.stats.plan_ms = plan_ms;
@@ -2588,6 +3237,16 @@ impl ClipmapRenderer {
     }
 
     pub fn counters(&self) -> Result<ClipmapCounters, String> {
+        let [bricks, _, segments, coverage_scans] = self.read_counter_totals()?;
+        Ok(ClipmapCounters {
+            pixels: u64::from(self.width) * u64::from(self.height),
+            bricks,
+            segments,
+            coverage_scans,
+        })
+    }
+
+    fn read_counter_totals(&self) -> Result<[u64; 4], String> {
         let bytes_per_row = (self.width * 16 + 255) & !255;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-clipmap-counters-readback"),
@@ -2597,10 +3256,7 @@ impl ClipmapRenderer {
         });
         self.copy_texture_to_buffer(&self.counters_texture, &buffer, bytes_per_row)?;
         let data = self.map_buffer(&buffer)?;
-        let mut counters = ClipmapCounters {
-            pixels: u64::from(self.width) * u64::from(self.height),
-            ..Default::default()
-        };
+        let mut totals = [0; 4];
         for row in 0..self.height {
             let start = (row * bytes_per_row) as usize;
             for x in 0..self.width {
@@ -2613,14 +3269,14 @@ impl ClipmapRenderer {
                         data[i + offset + 3],
                     ]) as u64
                 };
-                counters.bricks += read(0);
-                counters.segments += read(8);
-                counters.coverage_scans += read(12);
+                for (channel, total) in totals.iter_mut().enumerate() {
+                    *total += read(channel * 4);
+                }
             }
         }
         drop(data);
         buffer.unmap();
-        Ok(counters)
+        Ok(totals)
     }
 
     pub fn width(&self) -> u32 {
@@ -2653,7 +3309,7 @@ impl ClipmapRenderer {
         let cell = clip.brick_index(coords) as usize;
         if let Some(stream) = &self.stream {
             let slot = *stream.published_cells(level as usize)?.get(cell)?;
-            return (slot != EMPTY_SLOT).then_some(slot);
+            return (slot < UNRESOLVED_SLOT).then_some(slot);
         }
         let plan = self.plan.levels.get(level as usize)?;
         let local = *plan.cells.get(cell)?;
@@ -2690,12 +3346,24 @@ impl ClipmapRenderer {
     /// [`Self::sample_position`].
     pub fn read_brick(&self, slot: u32) -> Result<(Vec<u8>, f32), String> {
         let meta = self.read_meta(slot)?;
-        let per_axis = i32::try_from(self.atlas_side / 8).map_err(|_| "atlas too wide")?;
-        let s = i32::try_from(slot).map_err(|_| "slot too large")?;
-        let x0 = (s % per_axis) * 8;
-        let y0 = ((s / per_axis) % per_axis) * 8;
-        let z0 = (s / (per_axis * per_axis)) * 8;
-        let bytes_per_row = 256u32;
+        Ok((self.read_brick_bytes(&self.atlas, slot, 1)?, meta.1))
+    }
+
+    /// Read one brick's 8³ RGBA8 normal texels in x-major order.
+    pub fn read_brick_normals(&self, slot: u32) -> Result<Vec<u8>, String> {
+        if !self.normal_atlas_enabled {
+            return Err("clipmap has no baked normal atlas".into());
+        }
+        self.read_brick_bytes(&self.normal_atlas, slot, 4)
+    }
+
+    fn read_brick_bytes(
+        &self,
+        texture: &wgpu::Texture,
+        slot: u32,
+        texel_bytes: usize,
+    ) -> Result<Vec<u8>, String> {
+        let bytes_per_row = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-clipmap-brick-readback"),
             size: u64::from(bytes_per_row) * 8 * 8,
@@ -2708,16 +3376,7 @@ impl ClipmapRenderer {
                 label: Some("sdf-clipmap-brick-copy"),
             });
         encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.atlas,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: x0 as u32,
-                    y: y0 as u32,
-                    z: z0 as u32,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
+            self.brick_texture_copy(texture, slot),
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -2734,18 +3393,13 @@ impl ClipmapRenderer {
         );
         self.queue.submit(Some(encoder.finish()));
         let data = self.map_buffer(&buffer)?;
-        let mut samples = Vec::with_capacity(512);
-        for z in 0..8u32 {
-            for y in 0..8u32 {
-                let row = (z * 8 + y) as usize * bytes_per_row as usize;
-                for x in 0..8u32 {
-                    samples.push(data[row + x as usize]);
-                }
-            }
+        let mut samples = Vec::with_capacity(512 * texel_bytes);
+        for row in data.chunks_exact(bytes_per_row as usize) {
+            samples.extend_from_slice(&row[..8 * texel_bytes]);
         }
         drop(data);
         buffer.unmap();
-        Ok((samples, meta.1))
+        Ok(samples)
     }
 
     /// Read the packed pointer grids back to the CPU. Test/diagnostic helper:
@@ -2852,6 +3506,82 @@ impl ClipmapRenderer {
         settings: &RenderSettings,
         debug: DebugView,
     ) -> Result<(), String> {
+        self.render_inner(camera, settings, debug, &self.trace_pipeline, false)
+    }
+
+    /// Measure trace cost without writing the per-pixel traversal counters.
+    ///
+    /// Color and all G-buffer outputs are still written. [`Self::counters`]
+    /// will still report the most recent render that wrote the counters.
+    pub fn render_without_counter_writes(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+    ) -> Result<(), String> {
+        self.render_inner(camera, settings, debug, &self.trace_pipeline, true)
+    }
+
+    /// Count DDA iterations and field samples with a separate trace pipeline.
+    ///
+    /// This recompiles the diagnostic shader and reads back its counters. Run
+    /// outside timing samples. Render normally before calling [`Self::counters`]
+    /// again, since this pass reuses the counter texture.
+    pub fn measure_trace_work(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+    ) -> Result<ClipmapTraceWork, String> {
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("sdf-clipmap-trace-work"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("clipmap_trace.wgsl").into()),
+            });
+        let layout = self.trace_pipeline.get_bind_group_layout(0);
+        let pipeline_layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("sdf-clipmap-trace-work-layout"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+        let pipeline = self
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("sdf-clipmap-trace-work"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &[("COUNT_TRACE_WORK", 1.0)],
+                    ..Default::default()
+                },
+                cache: None,
+            });
+        self.render_inner(camera, settings, DebugView::Shaded, &pipeline, false)?;
+        let [
+            level_dda_iterations,
+            detail_dda_iterations,
+            march_field_samples,
+            grazing_field_samples,
+        ] = self.read_counter_totals()?;
+        Ok(ClipmapTraceWork {
+            level_dda_iterations,
+            detail_dda_iterations,
+            march_field_samples,
+            grazing_field_samples,
+        })
+    }
+
+    fn render_inner(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+        pipeline: &wgpu::ComputePipeline,
+        skip_counter_writes: bool,
+    ) -> Result<(), String> {
         if settings.width as u32 != self.width || settings.height as u32 != self.height {
             return Err(format!(
                 "clipmap renderer is {}x{}, settings are {}x{}",
@@ -2870,7 +3600,14 @@ impl ClipmapRenderer {
         // The stack is a radius around the focus, but the eye may sit outside
         // it (compact scenes focus on their own bounds). Let rays reach the far
         // side of the stack from the eye, then cap by the caller's distance.
-        let reach = (camera.eye - focus).length() + self.plan.clipmap.draw_distance();
+        let mut reach = (camera.eye - focus).length() + self.plan.clipmap.draw_distance();
+        if let Some(fallback) = self.plan.clipmap.world_fallback() {
+            let bounds = fallback.aabb();
+            let far_corner = (bounds.min - camera.eye)
+                .abs()
+                .max((bounds.max - camera.eye).abs());
+            reach = reach.max(far_corner.length());
+        }
         let max_distance = settings.max_distance.min(reach).max(1.0);
         let params = ClipTraceParams {
             eye: [eye.x as f32, eye.y as f32, eye.z as f32, 1.0],
@@ -2889,13 +3626,13 @@ impl ClipmapRenderer {
                 self.atlas_side,
                 self.atlas_side / 8,
                 self.plan.levels.len() as u32,
-                u32::from(self.plan.clipmap.coverage() == Coverage::Ring),
+                0,
             ],
-            // y selects the normal source: 0 = field gradient, 1 = atlas.
+            // y selects atlas normals. z suppresses the counter texture write.
             step_scale: [
                 self.step_scale,
                 if self.normal_atlas_enabled { 1.0 } else { 0.0 },
-                0.0,
+                if skip_counter_writes { 1.0 } else { 0.0 },
                 0.0,
             ],
             focus: [focus.x as f32, focus.y as f32, focus.z as f32, 0.0],
@@ -2905,7 +3642,16 @@ impl ClipmapRenderer {
                 self.detail_nodes as f32,
                 0.0,
             ],
+            debug_info: [self.brick_update_number, 0, 0, 0],
         };
+        if debug == DebugView::BrickUpdates && self.brick_updates_dirty.load(Ordering::Relaxed) {
+            self.queue.write_buffer(
+                &self.brick_update_buffer,
+                0,
+                bytemuck::cast_slice(&self.brick_updates),
+            );
+            self.brick_updates_dirty.store(false, Ordering::Relaxed);
+        }
         self.queue
             .write_buffer(&self.trace_params, 0, bytemuck::bytes_of(&params));
 
@@ -2914,12 +3660,13 @@ impl ClipmapRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("sdf-clipmap-trace"),
             });
+        self.gpu_begin_span(&mut encoder, GpuSpanKind::Trace, 0);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sdf-clipmap-trace-pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.trace_pipeline);
+            pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.trace_bind_group, &[]);
             pass.dispatch_workgroups(
                 self.width.div_ceil(TRACE_WORKGROUP.0),
@@ -2927,7 +3674,18 @@ impl ClipmapRenderer {
                 1,
             );
         }
+        self.gpu_end_span(&mut encoder, GpuSpanKind::Trace);
+        if let Some(timers) = &self.timers {
+            if let Ok(mut timers) = timers.lock() {
+                timers.finish(&mut encoder);
+            }
+        }
         self.queue.submit(Some(encoder.finish()));
+        if let Some(timers) = &self.timers {
+            if let Ok(mut timers) = timers.lock() {
+                timers.after_submit();
+            }
+        }
         Ok(())
     }
 
@@ -2936,6 +3694,52 @@ impl ClipmapRenderer {
             image: self.read_rgb()?,
             gbuffer: self.read_gbuffer()?,
         })
+    }
+
+    /// Read the hit and ray distance for one pixel of the last trace.
+    pub fn read_depth_at(&self, x: usize, y: usize) -> Result<Option<f32>, String> {
+        if x >= self.width as usize || y >= self.height as usize {
+            return Ok(None);
+        }
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-clipmap-pick"),
+            size: 16,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-clipmap-pick"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.depth_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: x as u32,
+                    y: y as u32,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout::default(),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let data = self.map_buffer(&buffer)?;
+        let depth = f32::from_le_bytes(data[0..4].try_into().expect("depth word"));
+        let hit = f32::from_le_bytes(data[4..8].try_into().expect("hit word"));
+        drop(data);
+        buffer.unmap();
+        Ok((hit > 0.5 && depth > 0.0).then_some(depth))
     }
 
     fn read_rgb(&self) -> Result<Image, String> {
@@ -3071,7 +3875,23 @@ impl ClipmapRenderer {
     }
 }
 
-/// One word per 4³ block of bricks: 1 when any cell in the block is occupied.
+fn occupancy_at(cells: &[u32], grid: usize, block: [u32; 3]) -> u32 {
+    let [x, y, z] = block.map(|coord| coord as usize * OCCUPANCY_BLOCK);
+    for z in z..z + OCCUPANCY_BLOCK {
+        for y in y..y + OCCUPANCY_BLOCK {
+            let start = x + grid * (y + grid * z);
+            if cells[start..start + OCCUPANCY_BLOCK]
+                .iter()
+                .any(|&slot| slot != EMPTY_SLOT)
+            {
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+/// One word per 4³ block of bricks: 0 only when every cell is resolved empty.
 ///
 /// The tracer uses this to skip an empty block with one texture load instead of
 /// walking up to 64 pointer-grid cells.

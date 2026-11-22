@@ -20,6 +20,7 @@
 
 mod animation;
 mod camera;
+mod frame_trace;
 mod renderer;
 mod scenes;
 
@@ -32,6 +33,7 @@ use std::time::{Duration, Instant};
 use animation::AnimationDemo;
 use camera::OrbitCamera;
 use egui_wgpu::ScreenDescriptor;
+use frame_trace::{EditEvent, EditTrace, FrameTrace, RenderedImage, ViewerTrace};
 use renderer::{Backend, BuildRequest, OutputSize, Renderer};
 use scenes::{SceneEntry, SceneId};
 use sdf_core::animation_workload::AnimationScenario;
@@ -56,17 +58,37 @@ enum EditTool {
     Union,
     /// Cut a sphere out of the surface under the click.
     Difference,
+    SmoothUnion,
+    SmoothSubtract,
 }
 
 impl EditTool {
-    const ALL: [Self; 3] = [Self::Off, Self::Union, Self::Difference];
+    const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Union,
+        Self::Difference,
+        Self::SmoothUnion,
+        Self::SmoothSubtract,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
             Self::Union => "Add sphere",
             Self::Difference => "Cut sphere",
+            Self::SmoothUnion => "Smooth union",
+            Self::SmoothSubtract => "Smooth subtract",
         }
+    }
+
+    fn op(self, blend: f64) -> Option<EditOp> {
+        Some(match self {
+            Self::Off => return None,
+            Self::SmoothUnion if blend > 0.0 => EditOp::SmoothUnion { k: blend },
+            Self::SmoothSubtract if blend > 0.0 => EditOp::SmoothSubtract { k: blend },
+            Self::Union | Self::SmoothUnion => EditOp::Union,
+            Self::Difference | Self::SmoothSubtract => EditOp::Subtract,
+        })
     }
 
     /// Toggle editing on or off; turning it back on restores `last`.
@@ -74,20 +96,30 @@ impl EditTool {
         if self == Self::Off { last } else { Self::Off }
     }
 
-    /// The other paint tool: Add ↔ Cut. `Off` selects Cut so X also starts
-    /// editing.
+    /// Switch between adding and cutting within the current brush pair.
     fn swapped(self) -> Self {
         match self {
             Self::Difference => Self::Union,
-            _ => Self::Difference,
+            Self::SmoothUnion => Self::SmoothSubtract,
+            Self::SmoothSubtract => Self::SmoothUnion,
+            Self::Off | Self::Union => Self::Difference,
         }
+    }
+}
+
+fn brush_stamp_name(op: EditOp) -> &'static str {
+    match op {
+        EditOp::SmoothUnion { .. } => "smooth union",
+        EditOp::SmoothSubtract { .. } => "smooth subtract",
+        EditOp::Subtract => "cut",
+        _ => "add",
     }
 }
 
 /// A brush placement kept for the HUD.
 #[derive(Clone, Copy, Debug)]
 struct LastEdit {
-    subtract: bool,
+    op: EditOp,
     centre: Vec3,
     radius: f64,
 }
@@ -98,6 +130,7 @@ struct LastEdit {
 /// flies high.
 const WORLD_SURFACE_Y: f64 = 0.0;
 const HISTORY_LEN: usize = 120;
+const SPRAY_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
@@ -161,8 +194,11 @@ impl ApplicationHandler for App {
         if let WindowEvent::Focused(focused) = &event {
             if *focused {
                 state.has_been_focused = true;
-            } else if state.has_been_focused && state.mouse_look {
-                state.set_first_person(false);
+            } else {
+                state.next_spray = None;
+                if state.has_been_focused && state.mouse_look {
+                    state.set_first_person(false);
+                }
             }
         }
 
@@ -307,18 +343,19 @@ impl ApplicationHandler for App {
         };
         if let Some(limit) = state.exit_after_frames {
             if state.frame_index >= limit {
+                let avg = state.average_ms();
+                let timing = if state.pipelined {
+                    format!("avg render submit {avg:.2} ms")
+                } else {
+                    let fps = if avg > 0.0 { 1000.0 / avg } else { 0.0 };
+                    format!("avg {avg:.2} ms ({fps:.1} fps)")
+                };
                 println!(
-                    "viewer: {} · {} · {} frames in {:?} · avg {:.2} ms ({:.1} fps) · last {:.2} ms",
+                    "viewer: {} · {} · {} frames in {:?} · {timing} · last {:.2} ms",
                     state.scene_id.label(),
                     state.backend.short(),
                     state.frame_index,
                     state.started.elapsed(),
-                    state.average_ms(),
-                    if state.average_ms() > 0.0 {
-                        1000.0 / state.average_ms()
-                    } else {
-                        0.0
-                    },
                     state.last_ms,
                 );
                 if let Some((stream, pending)) = state
@@ -335,23 +372,44 @@ impl ApplicationHandler for App {
                 return;
             }
         }
-        // Live mode renders continuously so the HUD reports sustained frame time;
-        // otherwise repaint only when egui asks for it.
+        // Live mode renders continuously. In on-demand mode the brush also
+        // needs to wake up at its next placement, even with no mouse motion.
         event_loop.set_control_flow(if state.live {
             ControlFlow::Poll
+        } else if let Some(next) = state.next_spray {
+            ControlFlow::WaitUntil(next)
         } else {
             ControlFlow::Wait
         });
-        if state.live || state.egui_ctx.has_requested_repaint() {
+        if state.live
+            || state.egui_ctx.has_requested_repaint()
+            || state.next_spray.is_some_and(|next| Instant::now() >= next)
+        {
             state.window.request_redraw();
         }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // Never leave a first-person session with a locked or hidden cursor.
-        if let Some(state) = &self.state {
+        if let Some(state) = self.state.as_mut() {
             let _ = state.window.set_cursor_grab(CursorGrabMode::None);
             state.window.set_cursor_visible(true);
+            if let Some(trace) = state.trace.as_mut() {
+                if let Err(error) = trace.flush() {
+                    eprintln!("viewer trace flush failed: {error}");
+                }
+            }
+            if let Some(trace) = state.edit_trace.as_mut() {
+                if let Err(error) = trace.flush() {
+                    eprintln!("edit trace flush failed: {error}");
+                }
+            }
+            if let Some(log) = state.gpu_span_trace.as_mut() {
+                use std::io::Write as _;
+                if let Err(error) = log.flush() {
+                    eprintln!("GPU span log flush failed: {error}");
+                }
+            }
         }
     }
 }
@@ -396,7 +454,7 @@ struct State {
     /// The composed scene is stale until `ensure_scene` runs.
     scene_dirty: bool,
     /// `SDF_EDIT_AT` defers the scripted edits to a live frame.
-    scripted_edits: Vec<(bool, Vec3, f64)>,
+    scripted_edits: Vec<(EditOp, Vec3, f64)>,
     scripted_frame: Option<u64>,
     undo_frame: Option<u64>,
     tool: EditTool,
@@ -404,6 +462,10 @@ struct State {
     last_tool: EditTool,
     /// Radius of the sphere an edit places, in world units.
     brush: f64,
+    /// Blend radius as a percentage of the brush radius.
+    brush_smoothness: f64,
+    /// Next sphere placement during a primary-button stroke in the viewport.
+    next_spray: Option<Instant>,
     tape: Tape,
 
     camera: OrbitCamera,
@@ -442,6 +504,13 @@ struct State {
     clipmap_streaming: bool,
     /// Edge bricks a streaming frame may plan and bake.
     stream_budget: usize,
+    /// Soft CPU planning slice, in milliseconds.
+    stream_plan_budget_ms: f64,
+    /// Copy coincident-lattice bricks instead of baking them twice.
+    edit_alias_coincident: bool,
+    /// Threads for the edit-planning worker; `0` picks from the machine.
+    edit_worker_threads: usize,
+    camera_work_budget_ms: Option<f64>,
     /// Metres per second for WASD flight; `None` scales with orbit distance.
     fly_speed: Option<f64>,
     /// Forward focus bias as a fraction of the world's level-0 extent.
@@ -454,14 +523,20 @@ struct State {
     /// animation needs edits and camera work in the same transaction, or they
     /// alternate and both starve.
     stream_combine_limit: usize,
+    interleave_camera_edits: bool,
+    split_recenter: bool,
+    latest_camera: bool,
     /// Last skipped-recenter count seen, for the "fast flight" status.
     last_stream_skipped: u64,
-    /// Consecutive frames with no camera input, for the at-rest rebuild.
-    still_frames: u32,
     /// Headless validation autopilot: metres per second along the view.
     autopilot: Option<f64>,
     /// Stop the autopilot after this many frames.
     autopilot_stop: Option<u64>,
+    autopilot_look_back: bool,
+    autopilot_level: bool,
+    autopilot_brush: bool,
+    next_autopilot_spray: Option<Instant>,
+    brush_trace: Option<(Duration, Option<Duration>)>,
     renderer: Option<Renderer>,
     texture_id: Option<egui::TextureId>,
     /// Texture ids freed after the current frame's egui pass is submitted.
@@ -475,6 +550,8 @@ struct State {
     /// Continuous-animation demo, when one is running.
     animation: Option<AnimationDemo>,
     animation_frame_at: Instant,
+    /// Shared namespace for authored and demo revisions sent to the renderer.
+    revision_generation: u64,
     /// Scenario the next demo starts (also the object-count source).
     animation_scenario: AnimationScenario,
     /// A requested scenario change waiting for the previous removals to drain.
@@ -486,6 +563,24 @@ struct State {
     camera_dirty: bool,
     render_needed: bool,
     frame_index: u64,
+    trace: Option<ViewerTrace>,
+    /// Opt-in edit-pipeline event log (`SDF_EDIT_TRACE`).
+    edit_trace: Option<EditTrace>,
+    /// Opt-in GPU span log (`SDF_GPU_SPANS`), one JSON object per line.
+    gpu_span_trace: Option<std::io::BufWriter<std::fs::File>>,
+    /// Viewer-side edit attempt counter.
+    stamp_seq: u64,
+    /// Sphere stamps authored since the last frozen revision.
+    pending_brush_stamps: Vec<u64>,
+    /// Most recent revision already reported as presented.
+    last_presented_revision: u64,
+    /// Revision the last successful render traced, for the edit event log when
+    /// no frame trace is enabled.
+    last_rendered_revision: u64,
+    /// Deterministic held-brush sequence (`SDF_BRUSH_FIXED=1`).
+    fixed_brush: Option<FixedBrush>,
+    pipelined: bool,
+    pending_gpu_frame: Option<PendingGpuFrame>,
     status: String,
 
     last_ms: f64,
@@ -512,6 +607,136 @@ struct Capture {
     bytes_per_row: u32,
 }
 
+struct PendingGpuFrame {
+    submission: wgpu::SubmissionIndex,
+    trace_frame: Option<u64>,
+    timed_out: bool,
+}
+
+/// Write one edit-pipeline event, leaving the log off after a write fails.
+fn write_trace_event(trace: &mut Option<EditTrace>, mut event: EditEvent) {
+    let Some(writer) = trace.as_mut() else {
+        return;
+    };
+    if event.t_us == 0 {
+        event.t_us = writer.now();
+    }
+    if let Err(error) = writer.write(event) {
+        eprintln!("edit trace write failed: {error}");
+        *trace = None;
+    }
+}
+
+/// Record the stream work a redraw performed: CPU planning worker, per-level
+/// bakes, and publication. A free function so the caller can hold a mutable
+/// borrow of the renderer.
+fn record_edit_step(trace: &mut Option<EditTrace>, frame: u64, step: &sdf_gpu::StreamStep) {
+    if trace.is_none() {
+        return;
+    }
+    if let Some(worker) = &step.edit_worker {
+        write_trace_event(
+            trace,
+            EditEvent {
+                event: "worker",
+                frame,
+                revision: Some(worker.revision),
+                level: Some(worker.levels as u32),
+                bricks: Some(worker.bricks as u64),
+                active_refs: Some(worker.active_refs),
+                host_us: Some((worker.ms * 1000.0) as u64),
+                threads: Some(worker.timings.threads),
+                note: "cpu plan",
+                ..Default::default()
+            },
+        );
+        for (note, ms) in [
+            ("planner", worker.timings.planner_ms),
+            ("occupancy", worker.timings.occupancy_ms),
+            ("active", worker.timings.active_ms),
+            ("bounds", worker.timings.bounds_ms),
+        ] {
+            write_trace_event(
+                trace,
+                EditEvent {
+                    event: "worker",
+                    frame,
+                    revision: Some(worker.revision),
+                    host_us: Some((ms * 1000.0) as u64),
+                    note,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+    let revision = step
+        .published
+        .as_ref()
+        .map(|published| published.revision)
+        .or(Some(step.revision));
+    for stats in &step.bake_levels {
+        write_trace_event(
+            trace,
+            EditEvent {
+                event: "bake",
+                frame,
+                revision,
+                level: Some(stats.level),
+                bricks: Some(stats.bricks as u64),
+                active_refs: Some(stats.active_refs as u64),
+                chunks: Some(stats.chunks as u32),
+                copied: Some(stats.copied),
+                host_us: Some(stats.host_submit_us),
+                backlog: Some(step.queued_revisions),
+                note: "level",
+                ..Default::default()
+            },
+        );
+    }
+    if let Some(published) = &step.published {
+        write_trace_event(
+            trace,
+            EditEvent {
+                event: "publish",
+                frame,
+                revision: Some(published.revision),
+                bricks: Some(published.baked_slots.len() as u64),
+                bytes: Some(published.upload_bytes),
+                backlog: Some(step.queued_revisions),
+                atlas_in_use: Some(step.atlas_in_use),
+                note: if published.edited { "edit" } else { "camera" },
+                ..Default::default()
+            },
+        );
+    }
+    if step.failed.is_some() {
+        write_trace_event(
+            trace,
+            EditEvent {
+                event: "rejected",
+                frame,
+                revision: Some(step.revision),
+                backlog: Some(step.queued_revisions),
+                note: "refused",
+                ..Default::default()
+            },
+        );
+    }
+}
+
+/// Deterministic held-brush stamp sequence (`SDF_BRUSH_FIXED=1`).
+///
+/// Wall-clock spraying emits a different number and spacing of stamps when a
+/// configuration redraws more slowly. This walks a fixed world-space list, one
+/// stamp every `every` redraws, so both configurations see the same edits.
+struct FixedBrush {
+    origin: Vec3,
+    dir: Vec3,
+    next: usize,
+    every: u64,
+    limit: usize,
+}
+
 impl State {
     fn new(window: Arc<Window>) -> Result<Self, String> {
         let size = window.inner_size();
@@ -530,7 +755,7 @@ impl State {
         .map_err(|e| format!("request_adapter: {e:?}"))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("sdf-app"),
-            required_features: wgpu::Features::empty(),
+            required_features: sdf_gpu::timestamp_features(&adapter),
             required_limits: wgpu::Limits::default(),
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
@@ -617,10 +842,12 @@ impl State {
         let debug = std::env::var("SDF_DEBUG")
             .ok()
             .and_then(|name| {
-                DebugView::ALL
-                    .iter()
-                    .copied()
-                    .find(|view| view.label().eq_ignore_ascii_case(&name))
+                DebugView::from_name(&name.to_ascii_lowercase()).or_else(|| {
+                    DebugView::ALL
+                        .iter()
+                        .copied()
+                        .find(|view| view.label().eq_ignore_ascii_case(&name))
+                })
             })
             .unwrap_or(DebugView::Shaded);
 
@@ -648,6 +875,22 @@ impl State {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|budget| *budget > 0)
             .unwrap_or(8192);
+        let plan_budget_override = std::env::var("SDF_STREAM_PLAN_MS")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|budget| budget.is_finite())
+            .map(|budget| budget.clamp(0.0, 60_000.0));
+        let stream_plan_budget_ms = plan_budget_override.unwrap_or(2.0);
+        // Copy a coincident-lattice level's bricks instead of baking them twice.
+        let edit_alias_coincident = std::env::var("SDF_EDIT_ALIAS").as_deref() != Ok("0");
+        // Threads for the edit-planning worker; 0 picks from the machine.
+        let edit_worker_threads = std::env::var("SDF_EDIT_WORKER_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let camera_work_budget_ms = (std::env::var("SDF_STREAM_CAMERA_WORK_BUDGET").as_deref()
+            != Ok("0"))
+        .then_some(plan_budget_override.unwrap_or(4.0));
         // The world is 2 km across; the old distance-scaled fly speed crossed
         // it at ~63 m/s, far faster than the edge bake can follow.
         let fly_speed = std::env::var("SDF_FLY_SPEED")
@@ -666,6 +909,16 @@ impl State {
         let autopilot_stop = std::env::var("SDF_AUTOPILOT_FRAMES")
             .ok()
             .and_then(|value| value.parse::<u64>().ok());
+        let autopilot_look_back = std::env::var("SDF_AUTOPILOT_LOOK_BACK").as_deref() == Ok("1");
+        let autopilot_brush = std::env::var("SDF_AUTOPILOT_BRUSH").as_deref() == Ok("1");
+        let autopilot_level =
+            autopilot_brush || std::env::var("SDF_AUTOPILOT_LEVEL").as_deref() == Ok("1");
+        if autopilot_level && autopilot.is_some() {
+            let eye = camera.eye();
+            let forward = camera.forward();
+            let aim = Vec3::new(forward.x, -0.32, forward.z).normalize();
+            camera.look_from(eye, eye + aim * camera.distance);
+        }
         let focus_bias = std::env::var("SDF_FOCUS_BIAS")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
@@ -676,7 +929,8 @@ impl State {
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|step| *step > 0.0)
-            .unwrap_or(1.0);
+            .unwrap_or(1.0)
+            .max(0.05);
         let stream_max_edge = std::env::var("SDF_STREAM_MAX_EDGE")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -702,6 +956,25 @@ impl State {
         } else {
             EditSession::new(scene.clone()).map_err(|error| format!("edit session: {error}"))?
         };
+        let trace = std::env::var_os("SDF_VIEWER_TRACE")
+            .map(|path| {
+                ViewerTrace::open(PathBuf::from(path).as_path())
+                    .map_err(|error| format!("open viewer trace: {error}"))
+            })
+            .transpose()?;
+        let edit_trace = std::env::var_os("SDF_EDIT_TRACE")
+            .map(|path| {
+                EditTrace::open(PathBuf::from(path).as_path())
+                    .map_err(|error| format!("open edit trace: {error}"))
+            })
+            .transpose()?;
+        let gpu_span_trace = std::env::var_os("SDF_GPU_SPANS")
+            .map(|path| {
+                std::fs::File::create(PathBuf::from(path))
+                    .map(std::io::BufWriter::new)
+                    .map_err(|error| format!("open GPU span log: {error}"))
+            })
+            .transpose()?;
         let mut state = Self {
             window,
             surface,
@@ -727,7 +1000,9 @@ impl State {
             undo_frame,
             tool: EditTool::Off,
             last_tool: EditTool::Union,
+            next_spray: None,
             brush: 0.5,
+            brush_smoothness: 25.0,
             tape,
             last_camera: camera.to_camera(),
             camera,
@@ -752,15 +1027,26 @@ impl State {
             world_domain: None,
             clipmap_streaming,
             stream_budget,
+            stream_plan_budget_ms,
+            edit_alias_coincident,
+            edit_worker_threads,
+            camera_work_budget_ms,
             fly_speed,
             focus_bias,
             stream_focus_step,
             stream_max_edge,
             stream_combine_limit,
+            interleave_camera_edits: std::env::var("SDF_STREAM_INTERLEAVE").as_deref() == Ok("1"),
+            split_recenter: std::env::var("SDF_STREAM_SPLIT_RECENTER").as_deref() == Ok("1"),
+            latest_camera: std::env::var("SDF_STREAM_LATEST_CAMERA").as_deref() != Ok("0"),
             last_stream_skipped: 0,
-            still_frames: 0,
             autopilot,
             autopilot_stop,
+            autopilot_look_back,
+            autopilot_level,
+            autopilot_brush,
+            next_autopilot_spray: None,
+            brush_trace: None,
             renderer: None,
             texture_id: None,
             retired_textures: Vec::new(),
@@ -769,6 +1055,7 @@ impl State {
             edit_failed: None,
             animation: None,
             animation_frame_at: Instant::now(),
+            revision_generation: 0,
             animation_scenario: AnimationScenario::TrailingUnion,
             animation_pending: None,
             live: true,
@@ -778,6 +1065,16 @@ impl State {
             camera_dirty: true,
             render_needed: true,
             frame_index: 0,
+            trace,
+            edit_trace,
+            gpu_span_trace,
+            stamp_seq: 0,
+            pending_brush_stamps: Vec::new(),
+            last_presented_revision: 0,
+            last_rendered_revision: 0,
+            fixed_brush: None,
+            pipelined: std::env::var("SDF_VIEWER_PIPELINED").as_deref() == Ok("1"),
+            pending_gpu_frame: None,
             status: "building renderer…".to_string(),
             last_ms: 0.0,
             history: VecDeque::with_capacity(HISTORY_LEN),
@@ -790,6 +1087,21 @@ impl State {
                 .and_then(|value| value.parse::<u64>().ok())
                 .filter(|limit| *limit > 0),
         };
+        // Select the scenario before autostart: the demo captures the scenario
+        // name when it starts, so reading the environment afterwards would
+        // start the default trailing-union route instead of the requested one.
+        if let Ok(name) = std::env::var("SDF_ANIM_SCENARIO") {
+            match AnimationScenario::from_name(name.trim()) {
+                Some(scenario) => state.animation_scenario = scenario,
+                None => eprintln!(
+                    "SDF_ANIM_SCENARIO={name:?} matched no scenario; keeping {}",
+                    state.animation_scenario.name()
+                ),
+            }
+        }
+        if std::env::var("SDF_ANIM_AUTOSTART").as_deref() == Ok("1") {
+            state.start_animation(state.animation_scenario);
+        }
         state.set_title();
         if state.first_person {
             // `SDF_FIRST_PERSON=1` starts with the first-person presentation
@@ -800,8 +1112,8 @@ impl State {
         // `SDF_EDIT_AT` is set they wait for a live frame, which exercises the
         // streaming edit path rather than the startup build.
         if scripted_frame.is_none() {
-            for (subtract, centre, radius) in scripted {
-                state.apply_edit(subtract, centre, radius);
+            for (op, centre, radius) in scripted {
+                state.apply_edit(op, centre, radius);
             }
         }
         Ok(state)
@@ -909,12 +1221,17 @@ impl State {
     /// Toggle edit mode off and back to the last add/cut tool.
     fn toggle_edit_tool(&mut self) {
         self.tool = self.tool.toggled(self.last_tool);
-        if self.tool != EditTool::Off {
+        if self.tool == EditTool::Off {
+            self.next_spray = None;
+        } else {
             self.last_tool = self.tool;
         }
         self.status = match self.tool {
             EditTool::Off => "edit mode: off".to_string(),
-            tool => format!("edit mode: {} · click a surface", tool.label()),
+            tool => format!(
+                "edit mode: {} · press to place, hold to spray",
+                tool.label()
+            ),
         };
         self.window.request_redraw();
     }
@@ -924,12 +1241,15 @@ impl State {
         let tool = self.last_tool.swapped();
         self.last_tool = tool;
         self.tool = tool;
-        self.status = format!("edit mode: {} · click a surface", tool.label());
+        self.status = format!(
+            "edit mode: {} · press to place, hold to spray",
+            tool.label()
+        );
         self.window.request_redraw();
     }
 
     fn load_scene(&mut self, id: SceneId) {
-        if id == self.scene_id {
+        if id == self.scene_id || self.animation.is_some() {
             return;
         }
         match scenes::build(id) {
@@ -949,6 +1269,7 @@ impl State {
                             }
                         }
                     };
+                    self.pending_brush_stamps.clear();
                     self.last_edit = None;
                     self.scene_dirty = false;
                     self.stream_working = false;
@@ -1019,7 +1340,7 @@ impl State {
     /// The click path is awkward to drive from a script, so this is how an edit
     /// sequence gets captured or smoke-tested headlessly. It goes through the
     /// same [`Self::apply_edit`] the tool uses.
-    fn edits_from_env() -> Vec<(bool, Vec3, f64)> {
+    fn edits_from_env() -> Vec<(EditOp, Vec3, f64)> {
         let Ok(spec) = std::env::var("SDF_EDITS") else {
             return Vec::new();
         };
@@ -1035,8 +1356,13 @@ impl State {
             if numbers.len() != 4 {
                 continue;
             }
+            let op = if kind.trim().eq_ignore_ascii_case("cut") {
+                EditOp::Subtract
+            } else {
+                EditOp::Union
+            };
             edits.push((
-                kind.trim().eq_ignore_ascii_case("cut"),
+                op,
                 Vec3::new(numbers[0], numbers[1], numbers[2]),
                 numbers[3],
             ));
@@ -1057,7 +1383,11 @@ impl State {
             return true;
         }
         let started = Instant::now();
-        let scene = self.session.scene();
+        let scene = self
+            .animation
+            .as_ref()
+            .map_or(&self.session, |demo| &demo.session)
+            .scene();
         match renderer::compile_tape(&scene, self.scene_id) {
             Ok(tape) => {
                 self.scene = scene;
@@ -1077,34 +1407,44 @@ impl State {
     ///
     /// A streaming clipmap publishes the new revision in place. Every other
     /// backend keeps the Phase 7 behavior and rebuilds.
-    fn apply_edit(&mut self, subtract: bool, centre: Vec3, radius: f64) {
-        let op = if subtract {
-            EditOp::Subtract
-        } else {
-            EditOp::Union
-        };
+    fn apply_edit(&mut self, op: EditOp, centre: Vec3, radius: f64) -> Option<u64> {
+        if !self.allow_authored_edit() {
+            return None;
+        }
+        self.flush_brush_batch();
+        self.author_sphere(op, centre, radius);
+        self.after_edit()
+    }
+
+    fn author_sphere(&mut self, op: EditOp, centre: Vec3, radius: f64) {
         let node = Node::translate(centre, Node::sphere(radius));
         self.session.add(op, node);
-        self.last_edit = Some(LastEdit {
-            subtract,
-            centre,
-            radius,
-        });
-        self.after_edit();
+        self.last_edit = Some(LastEdit { op, centre, radius });
+        self.scene_dirty = true;
     }
 
     /// Undo the most recent edit command (which may be an add, cut, move, or a
     /// parameter change) by applying its inverse.
-    fn undo_edit(&mut self) {
+    fn undo_edit(&mut self) -> Option<u64> {
+        if !self.allow_authored_edit() {
+            return None;
+        }
+        self.flush_brush_batch();
         if self.session.undo() {
             self.last_edit = None;
-            self.after_edit();
+            let revision = self.after_edit();
             self.window.request_redraw();
+            revision
+        } else {
+            None
         }
     }
 
     /// Reset the session to the loaded scene.
     fn clear_edits(&mut self) {
+        if !self.allow_authored_edit() {
+            return;
+        }
         let session = if self.scene_id == SceneId::LargeWorld {
             Ok(EditSession::from_edit_list(
                 scenes::large_world_edit_list().clone(),
@@ -1115,6 +1455,7 @@ impl State {
         match session {
             Ok(session) => {
                 self.session = session;
+                self.pending_brush_stamps.clear();
                 self.last_edit = None;
                 self.edit_failed = None;
                 self.scene_dirty = true;
@@ -1130,8 +1471,16 @@ impl State {
         }
     }
 
-    /// Route a command to the live stream when possible, otherwise to a rebuild.
-    /// Start/stop the continuous-animation demo (A).
+    fn allow_authored_edit(&mut self) -> bool {
+        if self.animation.is_some() {
+            self.status = "stop animation before editing the scene".to_string();
+            self.window.request_redraw();
+            return false;
+        }
+        true
+    }
+
+    /// Start/stop the continuous-animation demo (N).
     fn toggle_animation(&mut self) {
         if self.animation.is_some() {
             self.stop_animation();
@@ -1146,6 +1495,16 @@ impl State {
         if self.animation.is_some() {
             return;
         }
+        self.flush_brush_batch();
+        // The capsule fixture is authored against the generated seed-0 world's
+        // ground and hero pose; switch there instead of cutting empty space in
+        // an unrelated preset.
+        if scenario.is_capsule() && self.scene_id != SceneId::LargeWorld {
+            self.load_scene(SceneId::LargeWorld);
+            if self.scene_id != SceneId::LargeWorld {
+                return;
+            }
+        }
         if self.backend != Backend::Clipmap {
             self.backend = Backend::Clipmap;
             self.needs_rebuild = true;
@@ -1156,8 +1515,22 @@ impl State {
             self.clipmap_streaming = true;
             self.needs_rebuild = true;
         }
+        // A camera-only transaction is fine. An unpublished authored command
+        // requires a fresh baseline so a rejected first pose cannot drop it.
+        if let Some(renderer) = self.renderer.as_mut() {
+            if renderer
+                .clipmap_published_revision()
+                .as_ref()
+                .map(|revision| revision.number)
+                != Some(self.revision_generation)
+                || renderer.clipmap_edit_failed().is_some()
+            {
+                self.needs_rebuild = true;
+            }
+            renderer.set_edit_plan_chunk(self.stream_budget.min(4096));
+        }
         self.animation_scenario = scenario;
-        let demo = AnimationDemo::new(scenario, &mut self.session);
+        let demo = AnimationDemo::new(scenario, &self.session, self.revision_generation);
         self.scene_dirty = true;
         self.animation = Some(demo);
         self.animation_frame_at = Instant::now();
@@ -1166,9 +1539,9 @@ impl State {
         self.render_needed = true;
         self.camera_dirty = true;
         self.status = format!(
-            "animation · {} · {} mover(s) · 60 Hz desired",
+            "animation · {} · {} object(s) · 60 Hz desired",
             scenario.name(),
-            scenario.mover_count()
+            scenario.mover_count() + scenario.cutter_count()
         );
         self.egui_ctx.request_repaint();
         self.window.request_redraw();
@@ -1200,6 +1573,7 @@ impl State {
 
     fn animation_row(&mut self, ui: &mut egui::Ui) {
         let active = self.animation.is_some();
+        let choices = viewer_animation_choices(self.scene_id == SceneId::LargeWorld);
         let mut toggle = false;
         let mut chosen = None;
         let mut play = false;
@@ -1242,21 +1616,13 @@ impl State {
                     .on_hover_text("Drive the camera from the scenario route");
                 ui.checkbox(&mut demo.overlay, "Dirty bricks")
                     .on_hover_text("Tint regenerated bricks in the viewport");
-                ui.label(format!("{} mover(s)", demo.objects()));
-                if let Some(scenario) = animation_scenario_choice(
-                    ui,
-                    demo.scenario,
-                    &[
-                        AnimationScenario::TrailingUnion,
-                        AnimationScenario::FourMovers,
-                        AnimationScenario::SixteenMovers,
-                    ],
-                ) {
+                ui.label(format!("{} object(s)", demo.objects()));
+                if let Some(scenario) = animation_scenario_choice(ui, demo.scenario, &choices) {
                     chosen = Some(scenario);
                 }
             } else {
                 if let Some(scenario) =
-                    animation_scenario_choice(ui, self.animation_scenario, &AnimationScenario::ALL)
+                    animation_scenario_choice(ui, self.animation_scenario, &choices)
                 {
                     chosen = Some(scenario);
                 }
@@ -1282,15 +1648,49 @@ impl State {
         }
     }
 
-    fn after_edit(&mut self) {
-        self.scene_dirty = true;
-        let live = !self.needs_rebuild
+    fn freeze_authored_revision(&mut self) -> sdf_core::revision::RevisionRef {
+        let mut revision = self.session.freeze();
+        self.revision_generation += 1;
+        Arc::get_mut(&mut revision).expect("fresh revision").number = self.revision_generation;
+        revision
+    }
+
+    fn can_stream_edits(&self) -> bool {
+        !self.needs_rebuild
             && self
                 .renderer
                 .as_ref()
-                .is_some_and(|renderer| renderer.supports_live_edits());
-        if live {
-            let revision = self.session.freeze();
+                .is_some_and(Renderer::supports_live_edits)
+    }
+
+    fn authored_edit_in_flight(&self) -> bool {
+        self.renderer
+            .as_ref()
+            .and_then(Renderer::clipmap_revision)
+            .is_some_and(|published| published < self.revision_generation)
+    }
+
+    fn finish_brush_batch(&mut self, revision: Option<u64>) {
+        for stamp in std::mem::take(&mut self.pending_brush_stamps) {
+            self.note_edit_queued(stamp, revision);
+        }
+    }
+
+    fn flush_brush_batch(&mut self) {
+        if !self.pending_brush_stamps.is_empty() {
+            let revision = self.after_edit();
+            self.finish_brush_batch(revision);
+        }
+    }
+
+    /// Route a command to the live stream when possible, otherwise to a rebuild.
+    /// Apply the session's pending change. Returns the authored revision number
+    /// when it was queued for live streaming publication.
+    fn after_edit(&mut self) -> Option<u64> {
+        self.scene_dirty = true;
+        if self.can_stream_edits() {
+            let revision = self.freeze_authored_revision();
+            let number = revision.number;
             let queued = self
                 .renderer
                 .as_mut()
@@ -1299,18 +1699,18 @@ impl State {
                 self.edit_failed = None;
                 self.status = format!(
                     "edit queued · revision {} · {} commands · streaming",
-                    revision.number,
+                    number,
                     self.session.len()
                 );
                 self.stream_working = true;
                 self.render_needed = true;
                 self.egui_ctx.request_repaint();
                 self.window.request_redraw();
-                return;
+                return Some(number);
             }
         }
         if !self.ensure_scene() {
-            return;
+            return None;
         }
         self.needs_rebuild = true;
         self.render_needed = true;
@@ -1323,6 +1723,7 @@ impl State {
             )
         };
         self.window.request_redraw();
+        None
     }
 
     /// The brick crop to bake, or `None` when the scene is not a world crop.
@@ -1388,7 +1789,11 @@ impl State {
         };
         // Pass the composed ordered list so a clipmap build never re-flattens
         // the scene (and so the flat large-world base keeps its edit ids).
-        let composed = self.session.composed_list();
+        let composed = self
+            .animation
+            .as_ref()
+            .map_or(&self.session, |demo| &demo.session)
+            .composed_list();
         match Renderer::create(
             &self.device,
             &self.queue,
@@ -1403,12 +1808,18 @@ impl State {
                 brickmap_domain: domain,
                 clipmap_focus,
                 clipmap_streaming: self.clipmap_streaming,
+                clipmap_coverage: clipmap_coverage(self.scene_id, self.clipmap_streaming),
                 detail_regions: &detail_regions,
                 edit_list: Some(&composed),
             },
+            &sdf_platform_native::NATIVE,
         ) {
             Ok(mut renderer) => {
-                let revision = self.session.freeze();
+                let revision = match self.animation.as_mut() {
+                    Some(demo) => demo.rebuild_revision(),
+                    None => self.freeze_authored_revision(),
+                };
+                self.revision_generation = self.revision_generation.max(revision.number);
                 if let Err(error) = renderer.adopt_built_revision(revision) {
                     self.status = format!("renderer revision adoption failed: {error}");
                     self.needs_rebuild = true;
@@ -1419,8 +1830,19 @@ impl State {
                 }
                 renderer.set_stream_max_edge(self.stream_max_edge);
                 renderer.set_combine_edit_limit(self.stream_combine_limit);
+                renderer.set_interleave_camera_edits(self.interleave_camera_edits);
+                renderer.set_split_recenter(self.split_recenter);
+                renderer.set_latest_camera(self.latest_camera);
+                if self.animation.is_some() {
+                    renderer.set_edit_plan_chunk(self.stream_budget.min(4096));
+                }
                 renderer.set_focus_bias(self.focus_bias);
                 renderer.set_stream_focus_step(self.stream_focus_step);
+                renderer.set_stream_plan_budget_ms(self.stream_plan_budget_ms);
+                renderer.set_plan_timing(self.trace.is_some());
+                renderer.set_edit_alias_coincident(self.edit_alias_coincident);
+                renderer.set_edit_worker_threads(self.edit_worker_threads);
+                renderer.set_camera_work_budget(self.camera_work_budget_ms);
                 self.last_stream_skipped = 0;
                 if let Some(old) = self.texture_id.take() {
                     self.retired_textures.push(old);
@@ -1466,6 +1888,8 @@ impl State {
                     ),
                 };
                 self.renderer = Some(renderer);
+                let revision = self.renderer.as_ref().and_then(Renderer::clipmap_revision);
+                self.finish_brush_batch(revision);
                 self.history.clear();
                 self.edit_failed = None;
                 self.stream_working = false;
@@ -1486,9 +1910,8 @@ impl State {
         self.render_needed = true;
     }
 
-    /// Render one frame and block until the GPU is done, so the timing (and the
-    /// displayed image) correspond to work that actually finished.
-    fn render_scene(&mut self) {
+    /// Submit one scene render. The serial path also waits for GPU completion.
+    fn render_scene(&mut self, mut trace: Option<&mut FrameTrace>) {
         let Some(renderer) = self.renderer.as_ref() else {
             return;
         };
@@ -1509,11 +1932,49 @@ impl State {
         };
         let started = Instant::now();
         let camera = self.camera.to_camera();
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.render_start = Some(trace.at(started));
+        }
         let result = renderer.render(&camera, &settings, self.debug);
         if result.is_ok() {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.render_submitted = Some(trace.now());
+                trace.render_revision = renderer.clipmap_revision();
+                trace.render_cutter_sequence = self
+                    .animation
+                    .as_ref()
+                    .and_then(|demo| demo.published_cutter_sequence);
+            }
+            self.last_rendered_revision = renderer.clipmap_revision().unwrap_or(0);
             self.last_camera = camera;
-            if let Err(e) = self.device.poll(wgpu::PollType::Wait) {
-                self.status = format!("GPU poll failed: {e:?}");
+            let mut image_valid = true;
+            if !self.pipelined {
+                match self.device.poll(wgpu::PollType::Wait) {
+                    Ok(_) => {
+                        if let Some(trace) = trace.as_deref_mut() {
+                            trace.render_completed = Some(trace.now());
+                        }
+                    }
+                    Err(e) => {
+                        self.status = format!("GPU poll failed: {e:?}");
+                        image_valid = false;
+                    }
+                }
+            }
+            if let Some(trace) = trace {
+                if let Some(writer) = self.trace.as_mut() {
+                    writer.image =
+                        self.texture_id
+                            .filter(|_| image_valid)
+                            .map(|texture| RenderedImage {
+                                texture,
+                                render_frame: trace.frame,
+                                revision: trace.render_revision,
+                                cutter_sequence: trace.render_cutter_sequence,
+                                width: renderer.width(),
+                                height: renderer.height(),
+                            });
+                }
             }
         }
         self.record_frame(started.elapsed().as_secs_f64() * 1000.0);
@@ -1548,9 +2009,10 @@ impl State {
 
     fn top_panel(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("controls").show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Scene");
-                egui::ComboBox::from_id_salt("scene")
+                ui.add_enabled_ui(self.animation.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("scene")
                     .width(230.0)
                     .selected_text(self.scene_id.label())
                     .show_ui(ui, |ui| {
@@ -1564,6 +2026,7 @@ impl State {
                             }
                         }
                     });
+                }).response.on_disabled_hover_text("Stop animation before changing scenes");
 
                 if self.scene_id == SceneId::LargeWorld && self.backend == Backend::Brickmap {
                     ui.separator();
@@ -1604,7 +2067,8 @@ impl State {
                 }
 
                 ui.separator();
-                egui::ComboBox::from_id_salt("backend")
+                ui.add_enabled_ui(self.animation.is_none(), |ui| {
+                    egui::ComboBox::from_id_salt("backend")
                     .width(210.0)
                     .selected_text(self.backend.label())
                     .show_ui(ui, |ui| {
@@ -1618,6 +2082,7 @@ impl State {
                             }
                         }
                     });
+                }).response.on_disabled_hover_text("Stop animation before changing backends");
 
                 ui.separator();
                 if self.backend == Backend::Brickmap {
@@ -1694,15 +2159,24 @@ impl State {
                         .prefix("r ")
                         .suffix(" m"),
                 )
-                .on_hover_text("Radius of the sphere a click places");
+                .on_hover_text("Sphere radius. Press to place, hold to spray.");
+                if matches!(self.tool, EditTool::SmoothUnion | EditTool::SmoothSubtract) {
+                    ui.add(
+                        egui::Slider::new(&mut self.brush_smoothness, 0.0..=100.0)
+                            .integer()
+                            .suffix("%")
+                            .text("Smoothness"),
+                    )
+                    .on_hover_text("Blend radius as a percentage of the sphere radius.");
+                }
                 if ui
-                    .button("Undo edit")
+                    .add_enabled(self.animation.is_none(), egui::Button::new("Undo edit"))
                     .on_hover_text("Remove the last edit (Z)")
                     .clicked()
                 {
                     self.undo_edit();
                 }
-                if !self.session.is_empty() && ui.button("Clear edits").clicked() {
+                if !self.session.is_empty() && ui.add_enabled(self.animation.is_none(), egui::Button::new("Clear edits")).clicked() {
                     self.clear_edits();
                 }
 
@@ -1730,10 +2204,14 @@ impl State {
                     .selected_text(self.debug.label())
                     .show_ui(ui, |ui| {
                         for debug in DebugView::ALL {
-                            if ui
-                                .selectable_value(&mut self.debug, debug, debug.label())
-                                .clicked()
-                            {
+                            let mut response =
+                                ui.selectable_value(&mut self.debug, debug, debug.label());
+                            if debug == DebugView::BrickUpdates {
+                                response = response.on_hover_text(
+                                    "Streaming clipmap: new bricks change hue on each publication. Older updates dim to gray.",
+                                );
+                            }
+                            if response.clicked() {
                                 self.render_needed = true;
                             }
                         }
@@ -1768,6 +2246,7 @@ impl State {
                 let Some(id) = self.texture_id else {
                     // No image to steer yet; do not bank mouse motion for later.
                     self.raw_look = (0.0, 0.0);
+                    self.next_spray = None;
                     ui.centered_and_justified(|ui| {
                         ui.label(if self.renderer.is_none() {
                             "Building renderer…"
@@ -1803,14 +2282,15 @@ impl State {
 
                 let dt = ctx.input(|i| i.stable_dt as f64).clamp(1.0 / 240.0, 0.1);
                 let look_delta = std::mem::take(&mut self.raw_look);
+                let editing = self.tool != EditTool::Off && self.animation.is_none();
                 if camera::apply_input(
                     &mut self.camera,
-                    ctx,
                     &response,
                     dt,
                     self.fly_speed,
                     self.first_person,
                     look_delta,
+                    editing,
                 ) {
                     self.camera_dirty = true;
                     self.maybe_recenter_world();
@@ -1832,42 +2312,198 @@ impl State {
                     self.centre_pointer();
                 }
 
-                // Click to place an edit sphere at the surface under the cursor.
-                // In first person the hidden cursor is not a useful aim point,
-                // so the crosshair at the viewport centre is.
-                if self.tool != EditTool::Off && response.clicked() {
-                    let aim = if self.first_person {
-                        Some((width as usize / 2, height as usize / 2))
-                    } else {
-                        response.interact_pointer_pos().and_then(|pos| {
-                            let u = ((pos.x - rect.min.x) / rect.width()) as f64;
-                            let v = ((pos.y - rect.min.y) / rect.height()) as f64;
-                            ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then(|| {
-                                (
-                                    ((u * width as f64) as usize).min(width as usize - 1),
-                                    ((v * height as f64) as usize).min(height as usize - 1),
-                                )
-                            })
-                        })
-                    };
-                    if let Some((px, py)) = aim {
-                        if let Some(depth) = self.renderer.as_ref().and_then(|r| r.depth_at(px, py))
-                        {
-                            let camera = self.last_camera;
-                            let ray = camera.ray(
-                                (px as f64 + 0.5) / width as f64,
-                                (py as f64 + 0.5) / height as f64,
-                                width as f64 / height as f64,
-                            );
-                            let centre = ray.at(f64::from(depth));
-                            self.apply_edit(self.tool == EditTool::Difference, centre, self.brush);
-                            self.window.request_redraw();
-                        } else {
-                            self.status = "edit: the click ray missed".to_string();
-                        }
-                    }
+                if self.tool == EditTool::Off {
+                    self.next_spray = None;
+                    return;
+                }
+                if let Some(pos) = viewport_brush_position(
+                    &response,
+                    &mut self.next_spray,
+                    Instant::now(),
+                    editing,
+                    self.first_person,
+                ) {
+                    self.place_viewport_edit(rect, pos, width, height);
                 }
             });
+    }
+
+    fn place_viewport_edit(&mut self, rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) {
+        let Some(op) = self.tool.op(self.brush * (self.brush_smoothness / 100.0)) else {
+            return;
+        };
+        let (px, py) = if self.first_person {
+            (width as usize / 2, height as usize / 2)
+        } else {
+            let u = (pos.x - rect.min.x) / rect.width();
+            let v = (pos.y - rect.min.y) / rect.height();
+            (
+                ((u as f64 * width as f64) as usize).min(width as usize - 1),
+                ((v as f64 * height as f64) as usize).min(height as usize - 1),
+            )
+        };
+        self.place_brush_pixel(px, py, width, height, op);
+    }
+
+    /// World-space stamp list for the deterministic held brush: the ground point
+    /// under the centre pixel at the first stamp, then 0.5 m steps along the walk.
+    ///
+    /// Both configurations then author the same edits in the same order, so
+    /// their held-brush numbers compare like for like.
+    fn fixed_brush_plan(&self) -> FixedBrush {
+        let (width, height) = self.output.dims();
+        let camera = self.last_camera;
+        let ray = camera.ray(0.5, 0.5, width as f64 / height as f64);
+        let hit = if ray.dir.y.abs() > 1e-6 {
+            let t = (WORLD_SURFACE_Y - camera.eye.y) / ray.dir.y;
+            (t.is_finite() && t > 0.0).then(|| camera.eye + ray.dir * t)
+        } else {
+            None
+        };
+        let origin = hit.unwrap_or_else(|| camera.eye + ray.dir * 5.0);
+        let horizontal = Vec3::new(ray.dir.x, 0.0, ray.dir.z).normalize_or_zero();
+        let dir = if horizontal.length() < 1e-9 {
+            Vec3::Z
+        } else {
+            horizontal
+        };
+        let every = std::env::var("SDF_BRUSH_EVERY")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(6);
+        let limit = std::env::var("SDF_BRUSH_STAMPS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(20);
+        FixedBrush {
+            origin,
+            dir,
+            next: 0,
+            every,
+            limit,
+        }
+    }
+
+    fn place_brush_pixel(&mut self, px: usize, py: usize, width: u32, height: u32, op: EditOp) {
+        let stamp = self.begin_edit_stamp(brush_stamp_name(op));
+        let started = Instant::now();
+        let depth = self.renderer.as_ref().and_then(|r| r.depth_at(px, py));
+        let pick = started.elapsed();
+        let mut authored = None;
+        if let Some(depth) = depth {
+            let started = Instant::now();
+            let ray = self.last_camera.ray(
+                (px as f64 + 0.5) / width as f64,
+                (py as f64 + 0.5) / height as f64,
+                width as f64 / height as f64,
+            );
+            let centre = ray.at(f64::from(depth));
+            self.apply_sphere_stamp(stamp, op, centre, self.brush);
+            self.window.request_redraw();
+            authored = Some(started.elapsed());
+        } else {
+            self.note_edit_queued(stamp, None);
+            self.status = "edit: the brush ray missed".to_string();
+        }
+        if self.trace.is_some() {
+            self.brush_trace = Some((pick, authored));
+        }
+    }
+
+    /// Author a stamp at a world position without a depth pick, for the fixed
+    /// held-brush sequence.
+    fn stamp_edit_at(&mut self, centre: Vec3) {
+        let stamp = self.begin_edit_stamp("fixed");
+        self.apply_sphere_stamp(stamp, EditOp::Union, centre, self.brush);
+        self.window.request_redraw();
+    }
+
+    fn apply_sphere_stamp(&mut self, stamp: u64, op: EditOp, centre: Vec3, radius: f64) {
+        if !self.can_stream_edits() || self.animation.is_some() {
+            let revision = self.apply_edit(op, centre, radius);
+            self.note_edit_queued(stamp, revision);
+            return;
+        }
+        // Store each stamp as its own undo command. Freezing their shared
+        // revision waits only for the previous authored edit to publish.
+        self.author_sphere(op, centre, radius);
+        self.pending_brush_stamps.push(stamp);
+        if !self.authored_edit_in_flight() {
+            self.flush_brush_batch();
+        }
+    }
+
+    /// Record one edit-pipeline event.
+    fn write_edit_event(&mut self, event: EditEvent) {
+        write_trace_event(&mut self.edit_trace, event);
+    }
+
+    /// Count and timestamp one edit attempt (a brush stamp or a scripted edit).
+    fn begin_edit_stamp(&mut self, note: &'static str) -> u64 {
+        self.stamp_seq = self.stamp_seq.wrapping_add(1);
+        let stamp = self.stamp_seq;
+        if self.edit_trace.is_some() {
+            self.write_edit_event(EditEvent {
+                event: "stamp",
+                frame: self.frame_index,
+                stamp: Some(stamp),
+                note,
+                ..Default::default()
+            });
+        }
+        stamp
+    }
+
+    /// Record that a stamp's revision was accepted by the stream queue.
+    fn note_edit_queued(&mut self, stamp: u64, revision: Option<u64>) {
+        if self.edit_trace.is_none() {
+            return;
+        }
+        self.write_edit_event(EditEvent {
+            event: "queued",
+            frame: self.frame_index,
+            stamp: Some(stamp),
+            revision,
+            note: if revision.is_some() {
+                "accepted"
+            } else {
+                "rebuild"
+            },
+            ..Default::default()
+        });
+    }
+
+    /// Write a finished GPU span batch as JSON lines.
+    fn write_gpu_spans(&mut self, spans: Vec<sdf_gpu::GpuSpan>) {
+        let Some(writer) = self.gpu_span_trace.as_mut() else {
+            return;
+        };
+        use std::io::Write as _;
+        for span in spans {
+            let level = span
+                .kind
+                .level()
+                .map(|level| level.to_string())
+                .unwrap_or_else(|| "null".to_string());
+            let line = format!(
+                "{{\"frame\":{},\"revision\":{},\"kind\":\"{}\",\"level\":{},\
+                 \"start_ns\":{},\"duration_ns\":{},\"jobs\":{}}}",
+                span.frame,
+                span.revision,
+                span.kind.label(),
+                level,
+                span.start_ns,
+                span.duration_ns,
+                span.jobs,
+            );
+            if let Err(error) = writeln!(writer, "{line}") {
+                eprintln!("GPU span log write failed: {error}");
+                self.gpu_span_trace = None;
+                return;
+            }
+        }
     }
 
     fn hud(&mut self, ctx: &egui::Context) {
@@ -1902,18 +2538,22 @@ impl State {
                     width,
                     height
                 ));
-                ui.monospace(format!("last  {:>8.2} ms", self.last_ms));
-                ui.monospace(format!(
-                    "avg   {:>8.2} ms  ({fps:>5.1} fps, n={})",
-                    avg,
-                    self.history.len()
-                ));
+                if self.pipelined {
+                    ui.monospace(format!("render submit {:.2} ms last · {avg:.2} ms avg", self.last_ms));
+                } else {
+                    ui.monospace(format!("last  {:>8.2} ms", self.last_ms));
+                    ui.monospace(format!(
+                        "avg   {:>8.2} ms  ({fps:>5.1} fps, n={})",
+                        avg,
+                        self.history.len()
+                    ));
+                }
                 ui.monospace(format!("build {:>8.2} ms", build_ms));
                 if let Some(last) = self.last_edit {
                     ui.monospace(format!(
                         "edits {} (last {} r={:.2} at {:.1}, {:.1}, {:.1})",
                         self.session.len(),
-                        if last.subtract { "cut" } else { "add" },
+                        brush_stamp_name(last.op),
                         last.radius,
                         last.centre.x,
                         last.centre.y,
@@ -2011,7 +2651,7 @@ impl State {
                 if let Some(demo) = self.animation.as_ref() {
                     ui.separator();
                     ui.monospace(format!(
-                        "animate  {} · {} mover(s) · t {:.2}s · {}",
+                        "animate  {} · {} object(s) · t {:.2}s · {}",
                         demo.scenario.name(),
                         demo.objects(),
                         demo.time,
@@ -2207,53 +2847,124 @@ impl State {
     }
 
     fn render_frame(&mut self) -> Result<(), wgpu::SurfaceError> {
+        let mut trace = self.trace.as_mut().map(ViewerTrace::begin);
+        let result = self.render_frame_inner(trace.as_mut());
+        if let (Some(writer), Some(trace)) = (self.trace.as_mut(), trace) {
+            if let Err(error) = writer.write(trace) {
+                eprintln!("viewer trace write failed: {error}");
+                self.trace = None;
+            }
+        }
+        result
+    }
+
+    fn render_frame_inner(
+        &mut self,
+        mut trace: Option<&mut FrameTrace>,
+    ) -> Result<(), wgpu::SurfaceError> {
+        let previous_image = self.trace.as_ref().and_then(|trace| trace.image);
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.surface_size = [self.config.width, self.config.height];
+            trace.stream_budget = self.stream_budget;
+            trace.stream_plan_budget_ms = self.stream_plan_budget_ms;
+            trace.stream_focus_step = self.stream_focus_step;
+            trace.pipelined = self.pipelined;
+        }
+        if self
+            .pending_gpu_frame
+            .as_ref()
+            .is_some_and(|pending| pending.timed_out)
+        {
+            // A timed-out wait gets retried before doing more update work.
+            self.wait_for_previous_frame(trace.as_deref_mut())?;
+        }
+
         // Live scripted edits: the same `apply_edit` path a viewport click uses,
         // but at a frame after the renderer has been built.
+        if self.autopilot_brush
+            && self.fixed_brush.is_none()
+            && std::env::var("SDF_BRUSH_FIXED").as_deref() == Ok("1")
+            && self.frame_index >= 15
+        {
+            self.fixed_brush = Some(self.fixed_brush_plan());
+        }
         if self.scripted_frame == Some(self.frame_index) {
-            for (subtract, centre, radius) in std::mem::take(&mut self.scripted_edits) {
-                self.apply_edit(subtract, centre, radius);
+            for (op, centre, radius) in std::mem::take(&mut self.scripted_edits) {
+                let stamp = self.begin_edit_stamp(brush_stamp_name(op));
+                self.apply_sphere_stamp(stamp, op, centre, radius);
             }
         }
         if self.undo_frame == Some(self.frame_index) {
-            self.undo_edit();
+            let stamp = self.begin_edit_stamp("undo");
+            let revision = self.undo_edit();
+            self.note_edit_queued(stamp, revision);
         }
         let raw_input = self.egui_state.take_egui_input(self.window.as_ref());
         // Clone the context handle so the UI closure can borrow `self` mutably.
         let egui_ctx = self.egui_ctx.clone();
         let full_output = egui_ctx.run(raw_input, |ctx| self.ui(ctx));
 
-        if self.camera_dirty {
-            self.still_frames = 0;
-        } else {
-            self.still_frames = self.still_frames.saturating_add(1);
-        }
         if let Some(speed) = self.autopilot {
             let moving = self
                 .autopilot_stop
                 .is_none_or(|stop| self.frame_index < stop);
             if moving {
-                self.camera.translate(speed / 60.0, 0.0, 0.0);
-                self.camera_dirty = true;
-                self.still_frames = 0;
-            }
-        }
-        if self.backend == Backend::Clipmap {
-            // Safety net: if the camera outruns the published stack, rebuild
-            // around it rather than rendering past the stack's draw distance.
-            let eye = self.camera.eye();
-            if let Some(renderer) = self.renderer.as_ref() {
-                if let (Some(focus), Some(reach)) =
-                    (renderer.clipmap_focus(), renderer.clipmap_draw_distance())
-                {
-                    if (eye - focus).length() > reach * 0.75 {
-                        self.needs_rebuild = true;
+                if self.autopilot_level {
+                    let forward = self.camera.forward();
+                    self.camera.target +=
+                        Vec3::new(forward.x, 0.0, forward.z).normalize() * (speed / 60.0);
+                } else {
+                    self.camera.translate(speed / 60.0, 0.0, 0.0);
+                }
+                if self.autopilot_brush {
+                    if self.fixed_brush.is_some() {
+                        let ready = self.fixed_brush.as_ref().is_some_and(|brush| {
+                            self.frame_index >= 15
+                                && (self.frame_index - 15) % brush.every == 0
+                                && brush.next < brush.limit
+                        });
+                        if ready {
+                            let centre = {
+                                let brush = self.fixed_brush.as_ref().expect("fixed brush");
+                                brush.origin + brush.dir * (0.5 * brush.next as f64)
+                            };
+                            if let Some(brush) = self.fixed_brush.as_mut() {
+                                brush.next += 1;
+                            }
+                            self.stamp_edit_at(centre);
+                        }
+                    } else {
+                        let now = Instant::now();
+                        if self.frame_index >= 15
+                            && self.next_autopilot_spray.is_none_or(|next| now >= next)
+                        {
+                            self.next_autopilot_spray = Some(now + SPRAY_INTERVAL);
+                            let (width, height) = self.output.dims();
+                            self.place_brush_pixel(
+                                width as usize / 2,
+                                height as usize / 2,
+                                width,
+                                height,
+                                EditOp::Union,
+                            );
+                        }
                     }
                 }
+                self.camera_dirty = true;
+            } else if self.autopilot_look_back && self.autopilot_stop == Some(self.frame_index) {
+                let eye = self.camera.eye();
+                let forward = self.camera.forward();
+                let behind = Vec3::new(-forward.x, forward.y, -forward.z);
+                self.camera
+                    .look_from(eye, eye + behind * self.camera.distance);
+                self.camera_dirty = true;
             }
         }
-        if self.needs_rebuild {
-            self.needs_rebuild = false;
-            self.rebuild_renderer();
+        if let Some((pick, authored)) = self.brush_trace.take() {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.brush_pick_us = Some(pick.as_micros());
+                trace.brush_authored_us = authored.map(|time| time.as_micros());
+            }
         }
         // A queued scenario change waits for the previous removals to drain, so
         // the new movers never share a conservative transaction with them.
@@ -2276,22 +2987,56 @@ impl State {
             .as_secs_f64();
         self.animation_frame_at = frame_at;
         if let Some(demo) = self.animation.as_mut() {
+            demo.advance(animation_dt);
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.scenario = demo.scenario.name();
+                trace.animation_clock = Some(trace.at(frame_at));
+                trace.animation_time = Some(demo.time);
+                trace.desired_sequence = Some(demo.desired_sequence());
+            }
             if demo.follow_camera && !demo.is_stopping() {
                 let camera = demo.camera();
-                if (self.camera.eye() - camera.eye).length() > 1e-6
-                    || (self.camera.target - camera.target).length() > 1e-6
-                {
-                    self.camera.look_from(camera.eye, camera.target);
+                if self.camera.apply_scripted_sample(camera) {
                     self.camera_dirty = true;
-                    self.still_frames = 0;
                 }
             }
-            if let Some(revision) = demo.step(&mut self.session, animation_dt) {
+        }
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.clipmap_needs_camera_rebuild(self.camera.eye()))
+        {
+            self.needs_rebuild = true;
+        }
+        if self.needs_rebuild {
+            self.needs_rebuild = false;
+            let rebuild_start = trace.as_ref().map(|trace| trace.now());
+            self.rebuild_renderer();
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.rebuild_us = rebuild_start.map(|start| trace.now() - start);
+            }
+        } else if !self.authored_edit_in_flight() {
+            self.flush_brush_batch();
+        }
+        if let Some(demo) = self.animation.as_mut() {
+            let prepare_start = trace.as_ref().map(|trace| trace.now());
+            let prepared = demo.prepare();
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.prepare_us = prepare_start.map(|start| trace.now() - start);
+            }
+            if let Some(revision) = prepared {
+                let revision_number = revision.number;
+                self.revision_generation = self.revision_generation.max(revision.number);
                 let queued = self
                     .renderer
                     .as_mut()
                     .is_some_and(|renderer| renderer.queue_revision(revision));
                 if queued {
+                    if let Some(trace) = trace.as_deref_mut() {
+                        trace.queued_us = Some(trace.now());
+                        trace.queued_revision = Some(revision_number);
+                        trace.queued_cutter_sequence = demo.prepared_cutter_sequence();
+                    }
                     self.stream_working = true;
                     self.render_needed = true;
                 } else {
@@ -2308,22 +3053,45 @@ impl State {
             .is_some_and(AnimationDemo::is_stopped)
         {
             self.animation = None;
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_edit_plan_chunk(sdf_core::clipmap_stream::MAX_EDIT_PLAN_CHUNK);
+            }
             self.scene_dirty = true;
             self.status = "animation stopped".to_string();
+        }
+        if let Some(renderer) = self.renderer.as_ref() {
+            let revision = renderer.clipmap_revision().unwrap_or(0);
+            renderer.begin_gpu_frame(self.frame_index, revision);
         }
         if self.backend == Backend::Clipmap {
             let eye = self.camera.eye();
             let forward = (self.camera.target - eye).normalize_or_zero();
             let budget = self.stream_budget;
             if let Some(renderer) = self.renderer.as_mut() {
-                match renderer.clipmap_stream_step(
+                let stream_start = trace.as_ref().map(|trace| trace.now());
+                let result = renderer.clipmap_stream_step(
                     &self.scene,
                     eye,
                     forward,
                     self.camera.fov_y,
                     budget,
-                ) {
+                );
+                if let (Some(trace), Some(result)) = (trace.as_deref_mut(), result.as_ref()) {
+                    trace.stream_start = stream_start;
+                    trace.stream_end = Some(trace.now());
+                    trace.stream = result.as_ref().ok().map(Into::into);
+                    trace.stream_error = result.is_err();
+                    if let Ok(step) = result {
+                        trace.stream_plan_budget_ms = step.plan_budget_ms;
+                    }
+                    trace.requested_focus_offset = result
+                        .as_ref()
+                        .ok()
+                        .map(|step| (step.requested_focus - eye).length());
+                }
+                match result {
                     Some(Ok(step)) => {
+                        record_edit_step(&mut self.edit_trace, self.frame_index, &step);
                         if step.planned > 0 || step.detail_baked > 0 || step.published.is_some() {
                             self.render_needed = true;
                         }
@@ -2336,7 +3104,7 @@ impl State {
                             self.stream_working = false;
                             let restored = if let Some(demo) = self.animation.as_mut() {
                                 let published = renderer.clipmap_published_revision();
-                                demo.on_failure(&mut self.session, published.as_deref())
+                                demo.on_failure(published.as_deref())
                             } else {
                                 false
                             };
@@ -2350,7 +3118,7 @@ impl State {
                             }
                         } else if step.stream.skipped > self.last_stream_skipped {
                             self.status = format!(
-                                "fast flight: edge band over the {}k cap · slow down or press B to rebuild",
+                                "stream catching up · edge band over the {}k cap · retrying incrementally",
                                 self.stream_max_edge / 1000
                             );
                         } else if step.focus_lag > 4.0 {
@@ -2359,21 +3127,6 @@ impl State {
                                 step.focus_lag,
                                 step.recenter_ms + step.plan_ms + step.bake_ms
                             );
-                        }
-                        // A camera that outran the update while moving should
-                        // recover once it stops: rebuild around the current
-                        // position instead of leaving the stale stack up.
-                        if self.still_frames >= 45 && step.stream.skipped > 0 {
-                            let drift = self
-                                .renderer
-                                .as_ref()
-                                .and_then(|renderer| renderer.clipmap_focus())
-                                .map(|focus| (eye - focus).length())
-                                .unwrap_or(0.0);
-                            if drift > 2.0 {
-                                self.needs_rebuild = true;
-                                self.status = "rebuilding at rest after fast flight…".to_string();
-                            }
                         }
                         if let Some(published) = &step.published {
                             if let Some(demo) = self.animation.as_mut() {
@@ -2396,8 +3149,10 @@ impl State {
                         // Keep pumping even in on-demand mode while any edit or
                         // recenter work is still queued.
                         let working = step.pending > 0
+                            || step.camera_pending
                             || step.queued_revisions > 0
-                            || step.detail_remaining > 0;
+                            || step.detail_remaining > 0
+                            || !self.pending_brush_stamps.is_empty();
                         if working {
                             self.stream_working = true;
                             self.render_needed = true;
@@ -2409,13 +3164,27 @@ impl State {
                     Some(Err(error)) => {
                         self.status = format!("stream: {error}");
                         self.stream_working = false;
+                        if !self.pending_brush_stamps.is_empty() {
+                            self.needs_rebuild = true;
+                            self.window.request_redraw();
+                        }
                     }
                     None => self.stream_working = false,
                 }
             }
         }
+        // The update can run while the previous image is in flight. Its GPU
+        // writes use the same queue and follow that image's trace and blit.
+        // Finish the previous frame before submitting another scene trace.
+        self.wait_for_previous_frame(trace.as_deref_mut())?;
         if self.live || self.render_needed || self.camera_dirty || self.stream_working {
-            self.render_scene();
+            self.render_scene(trace.as_deref_mut());
+            let spans = self
+                .renderer
+                .as_ref()
+                .map(|renderer| renderer.poll_gpu_spans())
+                .unwrap_or_default();
+            self.write_gpu_spans(spans);
             self.render_needed = false;
             self.camera_dirty = false;
             if !self.live {
@@ -2470,7 +3239,36 @@ impl State {
             None
         };
 
-        let frame = self.surface.get_current_texture()?;
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.acquire_start = Some(trace.now());
+        }
+        let frame = self.surface.get_current_texture();
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.acquire_end = Some(trace.now());
+            trace.surface_status = match &frame {
+                Ok(_) => "ok",
+                Err(wgpu::SurfaceError::Timeout) => "timeout",
+                Err(wgpu::SurfaceError::Outdated) => "outdated",
+                Err(wgpu::SurfaceError::Lost) => "lost",
+                Err(wgpu::SurfaceError::OutOfMemory) => "out_of_memory",
+                Err(wgpu::SurfaceError::Other) => "other",
+            };
+        }
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(error) => {
+                if self.pipelined {
+                    // A trace may already be queued. Preserve the one-frame
+                    // limit even when there is no compositor submission.
+                    self.pending_gpu_frame = Some(PendingGpuFrame {
+                        submission: self.queue.submit([]),
+                        trace_frame: trace.as_ref().map(|trace| trace.frame),
+                        timed_out: false,
+                    });
+                }
+                return Err(error);
+            }
+        };
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -2504,12 +3302,68 @@ impl State {
         }
 
         self.window.pre_present_notify();
-        self.queue.submit(
+        let submission = self.queue.submit(
             user_cmds
                 .into_iter()
                 .chain(std::iter::once(encoder.finish())),
         );
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.compositor_submitted = Some(trace.now());
+        }
+        if self.pipelined {
+            self.pending_gpu_frame = Some(PendingGpuFrame {
+                submission,
+                trace_frame: trace.as_ref().map(|trace| trace.frame),
+                timed_out: false,
+            });
+        }
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.present_call = Some(trace.now());
+        }
         frame.present();
+        // Egui composed the old texture if it built its viewport before a
+        // rebuild during this redraw. Attribute the submitted image by texture
+        // id, or leave it empty when this frame only painted UI.
+        let presented_image = {
+            let current = self.trace.as_ref().and_then(|trace| trace.image);
+            let retired = previous_image.filter(|image| Some(image.texture) != self.texture_id);
+            current.into_iter().chain(retired).find(|image| {
+                clipped.iter().any(|primitive| {
+                    matches!(&primitive.primitive, egui::epaint::Primitive::Mesh(mesh)
+                        if mesh.texture_id == image.texture)
+                })
+            })
+        };
+        if let Some(trace) = trace {
+            trace.present_submitted = Some(trace.now());
+            trace.present_image = presented_image;
+        }
+        // The first presented image showing a new revision is the edit's
+        // visible latency endpoint. Recorded even without a frame trace, where
+        // the last rendered revision stands in for the attributed image.
+        let presented_revision = presented_image
+            .and_then(|image| image.revision)
+            .or_else(|| {
+                self.trace
+                    .is_none()
+                    .then_some(self.last_rendered_revision)
+                    .filter(|revision| *revision > 0)
+            });
+        if let Some(revision) = presented_revision {
+            if revision > self.last_presented_revision {
+                self.last_presented_revision = revision;
+                write_trace_event(
+                    &mut self.edit_trace,
+                    EditEvent {
+                        event: "present",
+                        frame: self.frame_index,
+                        revision: Some(revision),
+                        note: "first",
+                        ..Default::default()
+                    },
+                );
+            }
+        }
 
         // The previous renderer's texture was retired after this frame's egui
         // pass referenced it, so it is safe to drop now.
@@ -2525,6 +3379,83 @@ impl State {
         }
         self.frame_index = self.frame_index.saturating_add(1);
         Ok(())
+    }
+
+    fn wait_for_previous_frame(
+        &mut self,
+        trace: Option<&mut FrameTrace>,
+    ) -> Result<(), wgpu::SurfaceError> {
+        let Some(mut pending) = self.pending_gpu_frame.take() else {
+            return Ok(());
+        };
+        let start = trace.as_ref().map(|trace| trace.now());
+        let result = self.device.poll(wgpu::PollType::WaitForSubmissionIndex(
+            pending.submission.clone(),
+        ));
+        if let Some(trace) = trace {
+            let observed = trace.now();
+            trace.prior_wait_us = start.map(|start| observed - start);
+            trace.prior_gpu_frame = pending.trace_frame;
+            trace.prior_gpu_completion_observed = result.is_ok().then_some(observed);
+        }
+        if let Err(error) = result {
+            self.status = format!("previous GPU frame wait failed: {error}");
+            pending.timed_out = true;
+            self.pending_gpu_frame = Some(pending);
+            return Err(wgpu::SurfaceError::Timeout);
+        }
+        Ok(())
+    }
+}
+
+fn viewport_brush_position(
+    response: &egui::Response,
+    next_spray: &mut Option<Instant>,
+    now: Instant,
+    can_repeat: bool,
+    first_person: bool,
+) -> Option<egui::Pos2> {
+    let rect = response.rect;
+    let primary = egui::PointerButton::Primary;
+    let (press, held, cursor) = response.ctx.input(|input| {
+        // The adapter can report an unfocused initial state before delivering
+        // a focus event. A real focus loss still cancels the stroke.
+        if input
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::WindowFocused(false)))
+        {
+            return (None, false, None);
+        }
+        let press = input.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            } => Some((*pos, modifiers.shift)),
+            _ => None,
+        });
+        let held = input.pointer.primary_down() && !input.modifiers.shift;
+        (press, held, input.pointer.hover_pos())
+    });
+
+    // A short press and release can arrive in the same egui frame.
+    // In that case clicked_by still identifies the press owner.
+    if let Some((pos, false)) = press.filter(|(pos, _)| {
+        rect.contains(*pos)
+            && (response.is_pointer_button_down_on() || response.clicked_by(primary))
+    }) {
+        *next_spray = (held && can_repeat).then_some(now + SPRAY_INTERVAL);
+        Some(pos)
+    } else if !held || !can_repeat {
+        *next_spray = None;
+        None
+    } else if next_spray.is_some_and(|next| now >= next) {
+        *next_spray = Some(now + SPRAY_INTERVAL);
+        cursor.filter(|pos| first_person || (rect.contains(*pos) && response.contains_pointer()))
+    } else {
+        None
     }
 }
 
@@ -2596,6 +3527,14 @@ fn paint_dirty_bricks(
     }
 }
 
+fn viewer_animation_choices(on_generated_world: bool) -> Vec<AnimationScenario> {
+    AnimationScenario::ALL
+        .iter()
+        .copied()
+        .filter(|scenario| on_generated_world || !scenario.is_capsule())
+        .collect()
+}
+
 fn animation_scenario_choice(
     ui: &mut egui::Ui,
     current: AnimationScenario,
@@ -2622,8 +3561,8 @@ fn animation_scenario_choice(
 fn paint_crosshair(painter: &egui::Painter, centre: egui::Pos2) {
     const ARM: f32 = 9.0;
     const GAP: f32 = 3.0;
-    let shadow = egui::Stroke::new(3.0, egui::Color32::from_black_alpha(160));
-    let line = egui::Stroke::new(1.5, egui::Color32::from_white_alpha(230));
+    let shadow = egui::Stroke::new(3.0_f32, egui::Color32::from_black_alpha(160));
+    let line = egui::Stroke::new(1.5_f32, egui::Color32::from_white_alpha(230));
     for (a, b) in [
         (centre - egui::vec2(ARM, 0.0), centre - egui::vec2(GAP, 0.0)),
         (centre + egui::vec2(GAP, 0.0), centre + egui::vec2(ARM, 0.0)),
@@ -2632,6 +3571,33 @@ fn paint_crosshair(painter: &egui::Painter, centre: egui::Pos2) {
     ] {
         painter.line_segment([a, b], shadow);
         painter.line_segment([a, b], line);
+    }
+}
+
+fn clipmap_coverage(scene: SceneId, streaming: bool) -> sdf_core::Coverage {
+    if !streaming {
+        return sdf_core::Coverage::Ring;
+    }
+    if let Ok(value) = std::env::var("SDF_STREAM_REGION_LEVELS") {
+        match value.parse::<u32>() {
+            Ok(0) => return sdf_core::Coverage::Ring,
+            Ok(count) => return sdf_core::Coverage::RingRegions(count),
+            Err(_) => log::warn!("SDF_STREAM_REGION_LEVELS expects a nonnegative level count"),
+        }
+    }
+    let enabled = match std::env::var("SDF_STREAM_L0_REGIONS").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => scene == SceneId::LargeWorld,
+    };
+    if enabled {
+        if std::env::var("SDF_STREAM_L1_REGIONS").as_deref() == Ok("1") {
+            sdf_core::Coverage::RingRegions(2)
+        } else {
+            sdf_core::Coverage::RingRegions(1)
+        }
+    } else {
+        sdf_core::Coverage::Ring
     }
 }
 
@@ -2776,6 +3742,70 @@ mod tests {
 
 #[cfg(test)]
 mod edit_tool_tests {
+    use super::{SPRAY_INTERVAL, viewport_brush_position};
+    use std::time::Instant;
+
+    #[test]
+    fn viewport_brush_handles_a_trackpad_tap_and_a_held_press() {
+        let ctx = egui::Context::default();
+        let pos = egui::pos2(200.0, 150.0);
+        let start = Instant::now();
+        let mut next_spray = None;
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut frame = |events, now| {
+            let input = egui::RawInput {
+                // The native adapter starts here until it receives a focus event.
+                focused: false,
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut placement = None;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+                    placement =
+                        viewport_brush_position(&response, &mut next_spray, now, true, false);
+                });
+            });
+            placement
+        };
+
+        assert_eq!(frame(vec![egui::Event::PointerMoved(pos)], start), None);
+        assert_eq!(frame(vec![button(true), button(false)], start), Some(pos));
+        assert_eq!(frame(vec![], start + SPRAY_INTERVAL), None);
+
+        let press_time = start + SPRAY_INTERVAL * 2;
+        assert_eq!(frame(vec![button(true)], press_time), Some(pos));
+        assert_eq!(frame(vec![], press_time + SPRAY_INTERVAL / 2), None);
+        assert_eq!(frame(vec![], press_time + SPRAY_INTERVAL), Some(pos));
+        assert_eq!(
+            frame(vec![button(false)], press_time + SPRAY_INTERVAL * 2),
+            None
+        );
+        assert_eq!(frame(vec![], press_time + SPRAY_INTERVAL * 3), None);
+
+        let press_time = press_time + SPRAY_INTERVAL * 4;
+        assert_eq!(frame(vec![button(true)], press_time), Some(pos));
+        assert_eq!(
+            frame(
+                vec![egui::Event::WindowFocused(false)],
+                press_time + SPRAY_INTERVAL
+            ),
+            None
+        );
+        assert_eq!(frame(vec![], press_time + SPRAY_INTERVAL * 2), None);
+    }
+
     use super::EditTool;
 
     #[test]
@@ -2802,8 +3832,26 @@ mod edit_tool_tests {
     fn swap_switches_add_and_cut() {
         assert_eq!(EditTool::Union.swapped(), EditTool::Difference);
         assert_eq!(EditTool::Difference.swapped(), EditTool::Union);
+        assert_eq!(EditTool::SmoothUnion.swapped(), EditTool::SmoothSubtract);
+        assert_eq!(EditTool::SmoothSubtract.swapped(), EditTool::SmoothUnion);
         // X with editing off starts in cut mode rather than doing nothing.
         assert_eq!(EditTool::Off.swapped(), EditTool::Difference);
+    }
+
+    #[test]
+    fn smooth_tools_pass_the_blend_radius_to_the_edit() {
+        use sdf_core::EditOp;
+
+        assert_eq!(
+            EditTool::SmoothUnion.op(0.25),
+            Some(EditOp::SmoothUnion { k: 0.25 })
+        );
+        assert_eq!(
+            EditTool::SmoothSubtract.op(0.5),
+            Some(EditOp::SmoothSubtract { k: 0.5 })
+        );
+        assert_eq!(EditTool::SmoothUnion.op(0.0), Some(EditOp::Union));
+        assert_eq!(EditTool::SmoothSubtract.op(0.0), Some(EditOp::Subtract));
     }
 }
 

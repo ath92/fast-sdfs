@@ -32,6 +32,7 @@ pub mod interval;
 pub mod large_world;
 pub mod math;
 pub mod ops;
+pub mod platform;
 pub mod presets;
 pub mod primitive;
 pub mod render;
@@ -59,7 +60,8 @@ pub use clipmap::{
     Coverage, LevelSegment, MAX_LEVELS, atlas_capacity, fitted, focus_point,
 };
 pub use clipmap_stream::{
-    BrickLattice, ClipmapStream, PublishStats, RecenterStats, StreamJob, StreamStats, StreamView,
+    BrickLattice, ClipmapStream, EditWorkerReport, PublishStats, RecenterStats, StreamJob,
+    StreamStats, StreamView, UNRESOLVED_SLOT,
 };
 pub use detail::{
     DetailBakeJob, DetailDelta, DetailPatch, DetailPatchState, DetailPlan, DetailRuntime,

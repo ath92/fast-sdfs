@@ -1,8 +1,8 @@
 //! Viewer-side continuous-animation demo.
 //!
 //! The demo drives the same [`AnimationScenario`] generator as
-//! `clipmap_animation`, through the viewer's single [`EditSession`]. It owns
-//! only the presentation state (clock, play/pause, speed, camera path); the
+//! `clipmap_animation`, through a dedicated [`EditSession`] forked from the
+//! authored scene. Undo history and recovery are isolated from the user; the
 //! revision, coalescing, and publication machinery is the ordinary streaming
 //! path.
 //!
@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 
 use sdf_core::PublishStats;
 use sdf_core::animation_workload::{
-    AnimationInstance, AnimationScenario, CameraSample, FIXED_STEP_S, sequence_at,
+    AnimationInstance, AnimationScenario, CameraSample, FIXED_STEP_S, sample_time, sequence_at,
 };
 use sdf_core::revision::{EditSession, RevisionRef, SceneRevision};
 
@@ -25,7 +25,8 @@ const RATE_WINDOW_S: f64 = 2.0;
 
 pub struct AnimationDemo {
     pub scenario: AnimationScenario,
-    pub instance: AnimationInstance,
+    instance: AnimationInstance,
+    pub session: EditSession,
     /// Simulation time of the desired pose.
     pub time: f64,
     pub playing: bool,
@@ -44,6 +45,7 @@ pub struct AnimationDemo {
     pending_removal: bool,
     pending_time: f64,
     published_time: f64,
+    pub published_cutter_sequence: Option<u64>,
     publication_events: VecDeque<f64>,
     pub last_dirty_cells: Vec<(u32, [u32; 3])>,
     pub last_dirty_total: u64,
@@ -54,11 +56,21 @@ pub struct AnimationDemo {
 
 impl AnimationDemo {
     /// Install `scenario` on top of the session's current authored edits.
-    pub fn new(scenario: AnimationScenario, session: &mut EditSession) -> Self {
-        let instance = AnimationInstance::install(scenario, session);
+    pub fn new(scenario: AnimationScenario, authored: &EditSession, generation: u64) -> Self {
+        let baseline = SceneRevision::build(
+            generation,
+            authored.composed_list(),
+            authored.base_list().len(),
+            Vec::new(),
+            authored.handles().collect(),
+        );
+        let mut session = EditSession::from_edit_list(authored.base_list().clone());
+        assert!(session.restore_from_revision(&baseline));
+        let instance = AnimationInstance::install(scenario, &mut session);
         Self {
             scenario,
             instance,
+            session,
             time: 0.0,
             playing: true,
             speed: 1.0,
@@ -74,6 +86,7 @@ impl AnimationDemo {
             pending_removal: false,
             pending_time: 0.0,
             published_time: 0.0,
+            published_cutter_sequence: None,
             publication_events: VecDeque::new(),
             last_dirty_cells: Vec::new(),
             last_dirty_total: 0,
@@ -84,20 +97,33 @@ impl AnimationDemo {
     }
 
     pub fn objects(&self) -> usize {
-        self.scenario.mover_count()
+        self.scenario.mover_count() + self.scenario.cutter_count()
     }
 
     pub fn camera(&self) -> CameraSample {
-        self.instance.camera_at(self.time)
+        self.instance.camera_at(self.desired_sample_time())
     }
 
-    /// Advance the clock and, when the previous target published, freeze one.
+    fn desired_sample_time(&self) -> f64 {
+        sample_time(self.desired_sequence())
+    }
+
+    pub fn desired_sequence(&self) -> u64 {
+        sequence_at(self.time)
+    }
+
+    pub fn prepared_cutter_sequence(&self) -> Option<u64> {
+        (self.instance.cutter.is_some() && !self.pending_removal)
+            .then(|| sequence_at(self.pending_time))
+    }
+
+    /// Advance the clock before the frame samples the camera or cutter.
     ///
     /// `dt` is app seconds. Simulation time advances even while a target bakes:
     /// slowing the desired motion to the publication rate would make overload
     /// look smooth. Only the *latest* sample is applied, so there is no
     /// unbounded catch-up burst after a stall.
-    pub fn step(&mut self, session: &mut EditSession, dt: f64) -> Option<RevisionRef> {
+    pub fn advance(&mut self, dt: f64) {
         // Caller clocks can pause or receive invalid input; never fabricate a
         // minimum step or discard a long frame's elapsed wall time.
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
@@ -116,6 +142,10 @@ impl AnimationDemo {
             self.time += FIXED_STEP_S;
             self.step_once = false;
         }
+    }
+
+    /// Freeze one target for the same source sample the frame camera used.
+    pub fn prepare(&mut self) -> Option<RevisionRef> {
         if self.in_flight {
             return None;
         }
@@ -131,21 +161,18 @@ impl AnimationDemo {
         }
         self.pending_removal = self.stopping;
         if self.stopping {
-            self.remove_movers(session);
+            self.remove_movers();
         } else {
-            let sample_time = sequence_at(self.time) as f64 * FIXED_STEP_S;
-            let sample = self.instance.sample_at(sample_time);
-            for pose in &sample.movers {
-                session.replace_transient(pose.handle, pose.op, pose.node());
-            }
+            let sample = self.instance.sample_at(self.desired_sample_time());
+            self.instance.apply(&mut self.session, &sample);
         }
-        let Some(revision) = session.freeze_if_changed() else {
+        let Some(revision) = self.session.freeze_if_changed() else {
             // After rejection, the published snapshot may already contain none
             // of our handles. That is a completed stop, requiring no new work.
             self.stopped = self.stopping;
             return None;
         };
-        self.pending_time = sequence_at(self.time) as f64 * FIXED_STEP_S;
+        self.pending_time = self.desired_sample_time();
         self.in_flight = true;
         self.queued_revision = Some(revision.number);
         self.prepared_revision = Some(revision.clone());
@@ -167,38 +194,51 @@ impl AnimationDemo {
         self.prepared_revision = None;
         self.stopped = self.pending_removal;
         self.published_time = self.pending_time;
+        self.published_cutter_sequence = self.prepared_cutter_sequence();
         self.publications += 1;
         self.publication_events.push_back(self.elapsed);
     }
 
-    /// A full rebuild rendered the session's current authored state. The old
+    /// A rebuild reuses an immutable prepared target if it includes one.
+    pub fn rebuild_revision(&mut self) -> RevisionRef {
+        self.prepared_revision
+            .clone()
+            .unwrap_or_else(|| self.session.freeze())
+    }
+
+    /// A full rebuild adopted the session's current authored state. The old
     /// stream no longer owns an admitted target, so release its slot as well.
     pub fn observe_rebuilt(&mut self) {
-        if let Some(revision) = self.queued_revision {
+        if let Some(revision) = &self.prepared_revision {
+            let revision = revision.number;
+            self.queued_revision = Some(revision);
             self.observe_published(&PublishStats {
                 revision,
                 ..PublishStats::default()
             });
+        } else if let Some(cutter) = self.instance.cutter {
+            // Installation (including after a rejected initial target)
+            // creates pose zero before the first prepared sample.
+            self.published_cutter_sequence = self
+                .session
+                .edit(cutter.handle)
+                .map(|_| self.published_cutter_sequence.unwrap_or(0));
         }
     }
 
     /// The renderer rejected or canceled the in-flight target.
     ///
-    /// Restore the session from the published revision, so the next [`Self::step`]
+    /// Restore the session from the published revision, so the next [`Self::prepare`]
     /// computes a published-to-latest difference. Returns true when a published
     /// revision was available and restored.
-    pub fn on_failure(
-        &mut self,
-        session: &mut EditSession,
-        published: Option<&SceneRevision>,
-    ) -> bool {
+    pub fn on_failure(&mut self, published: Option<&SceneRevision>) -> bool {
         self.in_flight = false;
         self.queued_revision = None;
         self.prepared_revision = None;
         let Some(published) = published else {
             return false;
         };
-        if !session.restore_from_revision(published) {
+        if !self.session.restore_from_revision(published) {
             return false;
         }
         self.rebases += 1;
@@ -209,17 +249,17 @@ impl AnimationDemo {
             && (self
                 .instance
                 .handles()
-                .any(|handle| session.edit(handle).is_none())
+                .any(|handle| self.session.edit(handle).is_none())
                 || self
                     .instance
                     .suffix
                     .iter()
-                    .any(|(handle, _, _)| session.edit(*handle).is_none()))
+                    .any(|(handle, _, _)| self.session.edit(*handle).is_none()))
         {
-            self.remove_movers(session);
+            self.remove_movers();
             // Reinstall the whole ordered scenario. Dropping the later cut
             // would silently change MoversThenCut into a trailing union.
-            self.instance = AnimationInstance::install(self.scenario, session);
+            self.instance = AnimationInstance::install(self.scenario, &mut self.session);
         }
         true
     }
@@ -255,13 +295,13 @@ impl AnimationDemo {
         self.stopped
     }
 
-    fn remove_movers(&self, session: &mut EditSession) {
+    fn remove_movers(&mut self) {
         for (handle, _, _) in self.instance.suffix.iter().rev() {
-            session.remove(*handle);
+            self.session.remove(*handle);
         }
         let handles: Vec<_> = self.instance.handles().collect();
         for handle in handles.into_iter().rev() {
-            session.remove(handle);
+            self.session.remove(handle);
         }
     }
 
@@ -298,6 +338,11 @@ mod tests {
         EditSession::new(Node::sphere(1.0)).unwrap()
     }
 
+    fn step(demo: &mut AnimationDemo, dt: f64) -> Option<RevisionRef> {
+        demo.advance(dt);
+        demo.prepare()
+    }
+
     fn publish(demo: &mut AnimationDemo, revision: &RevisionRef) {
         demo.observe_published(&PublishStats {
             revision: revision.number,
@@ -307,58 +352,61 @@ mod tests {
 
     #[test]
     fn paused_demo_drains_then_stays_idle_and_single_steps_once() {
-        let mut session = session();
-        let mut demo = AnimationDemo::new(AnimationScenario::FourMovers, &mut session);
-        let revision = demo.step(&mut session, FIXED_STEP_S).unwrap();
+        let session = session();
+        let mut demo =
+            AnimationDemo::new(AnimationScenario::FourMovers, &session, session.number());
+        let revision = step(&mut demo, FIXED_STEP_S).unwrap();
         demo.playing = false;
-        assert!(demo.step(&mut session, 1.0).is_none());
+        assert!(step(&mut demo, 1.0).is_none());
         publish(&mut demo, &revision);
         for _ in 0..20 {
-            assert!(demo.step(&mut session, 1.0).is_none());
+            assert!(step(&mut demo, 1.0).is_none());
         }
-        let history = session.history_len();
+        let history = demo.session.history_len();
         demo.step_once();
-        let stepped = demo.step(&mut session, 1.0).unwrap();
+        let stepped = step(&mut demo, 1.0).unwrap();
         publish(&mut demo, &stepped);
-        assert!(demo.step(&mut session, 1.0).is_none());
-        assert_eq!(session.history_len(), history);
+        assert!(step(&mut demo, 1.0).is_none());
+        assert_eq!(demo.session.history_len(), history);
     }
 
     #[test]
     fn stop_before_first_publication_keeps_removal_until_acknowledged() {
-        let mut session = session();
-        let mut demo = AnimationDemo::new(AnimationScenario::FourMovers, &mut session);
-        let target = demo.step(&mut session, FIXED_STEP_S).unwrap();
+        let session = session();
+        let mut demo =
+            AnimationDemo::new(AnimationScenario::FourMovers, &session, session.number());
+        let target = step(&mut demo, FIXED_STEP_S).unwrap();
         demo.request_stop();
-        assert!(demo.step(&mut session, 0.5).is_none());
+        assert!(step(&mut demo, 0.5).is_none());
         assert!(!demo.is_stopped());
-        assert_eq!(session.len(), 4, "in-flight handles remain owned");
+        assert_eq!(demo.session.len(), 4, "in-flight handles remain owned");
         publish(&mut demo, &target);
-        let removal = demo.step(&mut session, 0.0).unwrap();
+        let removal = step(&mut demo, 0.0).unwrap();
         assert!(removal.authored.is_empty());
         assert!(!demo.is_stopped());
-        assert!(demo.step(&mut session, 0.5).is_none());
+        assert!(step(&mut demo, 0.5).is_none());
         publish(&mut demo, &removal);
         assert!(demo.is_stopped());
     }
 
     #[test]
     fn stop_during_later_pose_and_scenario_switch_wait_for_removal() {
-        let mut session = session();
-        let mut old = AnimationDemo::new(AnimationScenario::TrailingUnion, &mut session);
-        let first = old.step(&mut session, FIXED_STEP_S).unwrap();
+        let session = session();
+        let mut old =
+            AnimationDemo::new(AnimationScenario::TrailingUnion, &session, session.number());
+        let first = step(&mut old, FIXED_STEP_S).unwrap();
         publish(&mut old, &first);
-        let second = old.step(&mut session, FIXED_STEP_S).unwrap();
+        let second = step(&mut old, FIXED_STEP_S).unwrap();
         old.request_stop();
-        assert!(old.step(&mut session, 1.0).is_none());
+        assert!(step(&mut old, 1.0).is_none());
         publish(&mut old, &second);
-        let removal = old.step(&mut session, 0.0).unwrap();
+        let removal = step(&mut old, 0.0).unwrap();
         assert!(removal.number > second.number);
         assert!(!old.is_stopped());
         publish(&mut old, &removal);
         assert!(old.is_stopped());
-        let mut next = AnimationDemo::new(AnimationScenario::FourMovers, &mut session);
-        let installed = next.step(&mut session, 0.0).unwrap();
+        let mut next = AnimationDemo::new(AnimationScenario::FourMovers, &session, removal.number);
+        let installed = step(&mut next, 0.0).unwrap();
         assert_eq!(installed.authored.len(), 4);
         assert!(installed.number > removal.number);
     }
@@ -367,12 +415,13 @@ mod tests {
     fn initial_failure_restores_complete_ordered_scenario_suffix() {
         let mut session = session();
         let baseline = session.freeze();
-        let mut demo = AnimationDemo::new(AnimationScenario::MoversThenCut, &mut session);
-        let intended = session.composed_list();
-        assert!(demo.step(&mut session, 0.0).is_some());
-        assert!(demo.on_failure(&mut session, Some(&baseline)));
+        let mut demo =
+            AnimationDemo::new(AnimationScenario::MoversThenCut, &session, session.number());
+        let intended = demo.session.composed_list();
+        assert!(step(&mut demo, 0.0).is_some());
+        assert!(demo.on_failure(Some(&baseline)));
         assert_eq!(demo.instance.suffix.len(), 1);
-        let recovered = demo.step(&mut session, 0.0).unwrap();
+        let recovered = step(&mut demo, 0.0).unwrap();
         assert_eq!(intended.len(), recovered.list.len());
         for (a, b) in intended.edits().iter().zip(recovered.list.edits()) {
             assert_eq!(a.op, b.op);
@@ -387,76 +436,109 @@ mod tests {
     fn stop_after_initial_rejection_does_not_reinstall_movers() {
         let mut session = session();
         let baseline = session.freeze();
-        let mut demo = AnimationDemo::new(AnimationScenario::MoversThenCut, &mut session);
-        demo.step(&mut session, 0.0).unwrap();
+        let mut demo =
+            AnimationDemo::new(AnimationScenario::MoversThenCut, &session, session.number());
+        step(&mut demo, 0.0).unwrap();
         demo.request_stop();
-        assert!(demo.on_failure(&mut session, Some(&baseline)));
-        assert!(demo.step(&mut session, 0.0).is_none());
+        assert!(demo.on_failure(Some(&baseline)));
+        assert!(step(&mut demo, 0.0).is_none());
         assert!(demo.is_stopped());
-        assert!(session.is_empty());
+        assert!(demo.session.is_empty());
     }
 
     #[test]
     fn queue_refusal_retries_same_target_even_while_paused_or_stopping() {
-        let mut session = session();
-        let mut demo = AnimationDemo::new(AnimationScenario::TrailingUnion, &mut session);
+        let session = session();
+        let mut demo =
+            AnimationDemo::new(AnimationScenario::TrailingUnion, &session, session.number());
         demo.playing = false;
-        let target = demo.step(&mut session, 0.0).unwrap();
+        let target = step(&mut demo, 0.0).unwrap();
         demo.on_queue_rejected();
         demo.request_stop();
-        let retried = demo.step(&mut session, 1.0).unwrap();
+        let retried = step(&mut demo, 1.0).unwrap();
         assert!(Arc::ptr_eq(&target, &retried));
         publish(&mut demo, &retried);
-        let removal = demo.step(&mut session, 0.0).unwrap();
+        let removal = step(&mut demo, 0.0).unwrap();
         assert!(removal.authored.is_empty());
     }
 
     #[test]
     fn reset_waits_for_admitted_pose_and_does_not_fake_publication() {
-        let mut session = session();
-        let mut demo = AnimationDemo::new(AnimationScenario::TrailingUnion, &mut session);
-        let admitted = demo.step(&mut session, 1.0).unwrap();
+        let session = session();
+        let mut demo =
+            AnimationDemo::new(AnimationScenario::TrailingUnion, &session, session.number());
+        let admitted = step(&mut demo, 1.0).unwrap();
         demo.playing = false;
         demo.reset();
-        assert!(demo.step(&mut session, 0.0).is_none());
+        assert!(step(&mut demo, 0.0).is_none());
         publish(&mut demo, &admitted);
         assert_eq!(demo.published_time, 1.0);
-        let reset = demo.step(&mut session, 0.0).unwrap();
+        let reset = step(&mut demo, 0.0).unwrap();
         assert_ne!(reset.list.edits()[1].node, admitted.list.edits()[1].node);
         publish(&mut demo, &reset);
         assert_eq!(demo.published_time, 0.0);
-        assert!(demo.step(&mut session, 0.0).is_none());
+        assert!(step(&mut demo, 0.0).is_none());
     }
 
     #[test]
     fn continuous_samples_do_not_grow_undo_and_clock_uses_full_elapsed_time() {
-        let mut session = session();
-        let mut demo = AnimationDemo::new(AnimationScenario::FourMovers, &mut session);
-        let history = session.history_len();
+        let session = session();
+        let mut demo =
+            AnimationDemo::new(AnimationScenario::FourMovers, &session, session.number());
+        let history = demo.session.history_len();
         for _ in 0..600 {
-            let revision = demo.step(&mut session, FIXED_STEP_S).unwrap();
+            let revision = step(&mut demo, FIXED_STEP_S).unwrap();
             publish(&mut demo, &revision);
         }
-        assert_eq!(session.history_len(), history);
+        assert_eq!(demo.session.history_len(), history);
         let before = demo.time;
-        let revision = demo.step(&mut session, 2.0).unwrap();
+        let revision = step(&mut demo, 2.0).unwrap();
         assert!((demo.time - before - 2.0).abs() < 1e-9);
         publish(&mut demo, &revision);
-        assert!(demo.step(&mut session, f64::NAN).is_none());
-        assert!(demo.step(&mut session, -1.0).is_none());
+        assert!(step(&mut demo, f64::NAN).is_none());
+        assert!(step(&mut demo, -1.0).is_none());
         assert!(demo.time.is_finite());
     }
 
     #[test]
     fn rebuild_releases_old_stream_target_before_removal() {
-        let mut session = session();
-        let mut demo = AnimationDemo::new(AnimationScenario::FourMovers, &mut session);
-        demo.step(&mut session, FIXED_STEP_S).unwrap();
+        let session = session();
+        let mut demo =
+            AnimationDemo::new(AnimationScenario::FourMovers, &session, session.number());
+        step(&mut demo, FIXED_STEP_S).unwrap();
         demo.request_stop();
         demo.observe_rebuilt();
-        let removal = demo.step(&mut session, 0.0).unwrap();
+        let removal = step(&mut demo, 0.0).unwrap();
         assert!(removal.authored.is_empty());
         publish(&mut demo, &removal);
         assert!(demo.is_stopped());
+    }
+
+    #[test]
+    fn cutter_sequence_follows_published_geometry_through_rebuild_and_removal() {
+        let session = session();
+        let mut demo =
+            AnimationDemo::new(AnimationScenario::CapsuleWalk, &session, session.number());
+        assert_eq!(demo.published_cutter_sequence, None);
+        demo.rebuild_revision();
+        demo.observe_rebuilt();
+        assert_eq!(demo.published_cutter_sequence, Some(0));
+
+        let pose = step(&mut demo, FIXED_STEP_S).unwrap();
+        assert_eq!(demo.prepared_cutter_sequence(), Some(1));
+        assert_eq!(demo.published_cutter_sequence, Some(0));
+        publish(&mut demo, &pose);
+        assert_eq!(demo.published_cutter_sequence, Some(1));
+
+        let pose = step(&mut demo, FIXED_STEP_S).unwrap();
+        assert_eq!(demo.rebuild_revision().number, pose.number);
+        demo.observe_rebuilt();
+        assert_eq!(demo.published_cutter_sequence, Some(2));
+
+        demo.request_stop();
+        let removal = demo.prepare().unwrap();
+        assert_eq!(demo.prepared_cutter_sequence(), None);
+        publish(&mut demo, &removal);
+        assert_eq!(demo.published_cutter_sequence, None);
     }
 }

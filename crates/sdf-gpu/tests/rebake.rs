@@ -13,7 +13,7 @@ use sdf_gpu::{
 };
 
 #[test]
-fn rebaking_dirty_bricks_reproduces_the_atlas() {
+fn gpu_rebaking_dirty_bricks_reproduces_the_atlas() {
     let ctx = GpuContext::new_metal().expect("Metal adapter required");
     let scene = Node::difference(
         Node::smooth_union(

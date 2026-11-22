@@ -100,6 +100,7 @@ pub struct BuildRequest<'a> {
     /// Follow the camera with the budgeted incremental clipmap update instead of
     /// making `B` the only way to move the stack.
     pub clipmap_streaming: bool,
+    pub clipmap_coverage: Coverage,
     pub detail_regions: &'a [sdf_core::Aabb],
     /// The composed ordered edit list when the caller already owns it (the
     /// viewer's edit session). Using it avoids re-flattening the scene.
@@ -129,6 +130,7 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         request: BuildRequest<'_>,
+        platform: &'static dyn sdf_core::platform::Platform,
     ) -> Result<Self, String> {
         let BuildRequest {
             scene,
@@ -141,6 +143,7 @@ impl Renderer {
             brickmap_domain,
             clipmap_focus,
             clipmap_streaming,
+            clipmap_coverage,
             detail_regions,
             edit_list,
         } = request;
@@ -186,7 +189,7 @@ impl Renderer {
                     &scene.aabb(),
                     clipmap_focus,
                     sdf_core::clipmap::DEFAULT_LEVEL_COUNT,
-                    Coverage::Ring,
+                    clipmap_coverage,
                 );
                 let clipmap = Clipmap::around(clipmap_config, focus)
                     .map_err(|error| format!("clipmap: {error}"))?;
@@ -208,7 +211,7 @@ impl Renderer {
                         .unwrap_or_default(),
                 };
                 let mut renderer = if !detail_regions.is_empty() {
-                    ClipmapRenderer::new_refined_list(
+                    ClipmapRenderer::new_refined_list_with_platform(
                         device,
                         queue,
                         scene,
@@ -217,10 +220,13 @@ impl Renderer {
                         config,
                         detail_regions,
                         clipmap_streaming,
+                        platform,
                     )?
                 } else if clipmap_streaming {
-                    ClipmapRenderer::new_streaming_list(device, queue, &list, plan, config)
-                        .map_err(|error| format!("clipmap stream: {error}"))?
+                    ClipmapRenderer::new_streaming_list_with_platform(
+                        device, queue, &list, plan, config, platform,
+                    )
+                    .map_err(|error| format!("clipmap stream: {error}"))?
                 } else {
                     let mut renderer =
                         ClipmapRenderer::new(device, queue, &list, &index, plan, config)
@@ -292,6 +298,22 @@ impl Renderer {
     }
 
     /// Revision the streaming clipmap now renders.
+    /// Start GPU timestamp collection for this redraw (no-op unless
+    /// `SDF_GPU_TIMESTAMPS` enabled it).
+    pub fn begin_gpu_frame(&self, frame: u64, revision: u64) {
+        if let Kind::Clipmap(renderer) = &self.kind {
+            renderer.begin_gpu_frame(frame, revision);
+        }
+    }
+
+    /// Resolved GPU timestamp spans since the previous call.
+    pub fn poll_gpu_spans(&self) -> Vec<sdf_gpu::GpuSpan> {
+        match &self.kind {
+            Kind::Clipmap(renderer) => renderer.poll_gpu_spans(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn clipmap_revision(&self) -> Option<u64> {
         match &self.kind {
             Kind::Clipmap(renderer) if renderer.is_streaming() => Some(renderer.revision_number()),
@@ -372,10 +394,40 @@ impl Renderer {
         }
     }
 
+    pub fn set_split_recenter(&mut self, enabled: bool) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_split_recenter(enabled);
+        }
+    }
+
+    pub fn set_latest_camera(&mut self, enabled: bool) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_latest_camera(enabled);
+        }
+    }
+
+    pub fn set_plan_timing(&mut self, enabled: bool) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_plan_timing(enabled);
+        }
+    }
+
+    pub fn set_camera_work_budget(&mut self, budget_ms: Option<f64>) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_camera_work_budget(budget_ms);
+        }
+    }
+
     /// Largest focus chase step for the streaming clipmap, in metres.
     pub fn set_stream_focus_step(&mut self, step: f64) {
         if let Kind::Clipmap(renderer) = &mut self.kind {
             renderer.set_max_focus_step(step);
+        }
+    }
+
+    pub fn set_stream_plan_budget_ms(&mut self, budget_ms: f64) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_stream_plan_budget_ms(budget_ms);
         }
     }
 
@@ -393,12 +445,36 @@ impl Renderer {
         }
     }
 
-    /// Radius the clipmap can still cover from its published focus.
-    pub fn clipmap_draw_distance(&self) -> Option<f64> {
-        match &self.kind {
-            Kind::Clipmap(renderer) => Some(renderer.draw_distance()),
-            _ => None,
+    pub fn set_interleave_camera_edits(&mut self, enabled: bool) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_interleave_camera_edits(enabled);
         }
+    }
+
+    /// Edit cells one planning call may schedule.
+    pub fn set_edit_alias_coincident(&mut self, enabled: bool) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_edit_alias_coincident(enabled);
+        }
+    }
+
+    pub fn set_edit_worker_threads(&mut self, threads: usize) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_edit_worker_threads(threads);
+        }
+    }
+
+    pub fn set_edit_plan_chunk(&mut self, chunk: usize) {
+        if let Kind::Clipmap(renderer) = &mut self.kind {
+            renderer.set_edit_plan_chunk(chunk);
+        }
+    }
+
+    /// Whether the camera has outrun a clipmap without fixed world coverage.
+    pub fn clipmap_needs_camera_rebuild(&self, eye: Vec3) -> bool {
+        matches!(&self.kind, Kind::Clipmap(renderer)
+            if !renderer.has_world_fallback()
+                && (eye - renderer.focus()).length() > renderer.draw_distance() * 0.75)
     }
 
     /// Focus the clipmap was built around, or `None` for other backends.
@@ -465,7 +541,7 @@ impl Renderer {
     pub fn depth_at(&self, x: usize, y: usize) -> Option<f32> {
         let gbuffer = match &self.kind {
             Kind::Brickmap(renderer) => renderer.read_frame().ok()?.gbuffer,
-            Kind::Clipmap(renderer) => renderer.read_frame().ok()?.gbuffer,
+            Kind::Clipmap(renderer) => return renderer.read_depth_at(x, y).ok().flatten(),
             Kind::Dense(renderer) => renderer.read_frame().ok()?.gbuffer,
             Kind::Teacher(teacher) => teacher.read_gbuffer().ok()?,
         };
@@ -502,9 +578,13 @@ impl Renderer {
             }
             Kind::Clipmap(r) => {
                 let stats = r.stats();
+                let levels = if r.has_world_fallback() {
+                    format!("{} moving levels + fixed world map", stats.levels - 1)
+                } else {
+                    format!("{} levels", stats.levels)
+                };
                 format!(
-                    "{} levels · {} bricks · atlas {:.1}% · ring · plan {:.0} ms · bake {:.0} ms ·                      {:.0} MiB",
-                    stats.levels,
+                    "{levels} · {} bricks · atlas {:.1}% · plan {:.0} ms · bake {:.0} ms · {:.0} MiB",
                     stats.total_slots,
                     stats.occupancy() * 100.0,
                     stats.plan_ms,

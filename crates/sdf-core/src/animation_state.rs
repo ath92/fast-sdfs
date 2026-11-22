@@ -610,6 +610,21 @@ impl RevisionDriver {
         applied
     }
 
+    /// Apply one complete simulation sample, including a moving cutter.
+    ///
+    /// The cutter is a single trailing `Subtract` replacement, which is exactly
+    /// the shape the local interval proof handles. Applying it through
+    /// [`Self::replace_transient`] keeps simulation poses out of user undo.
+    pub fn apply_sample(&mut self, sample: &crate::animation_workload::AnimationSample) -> usize {
+        let mut applied = self.apply_poses(&sample.movers);
+        if let Some(cutter) = &sample.cutter {
+            if self.replace_transient(cutter.handle, EditOp::Subtract, cutter.node()) {
+                applied += 1;
+            }
+        }
+        applied
+    }
+
     pub fn undo(&mut self) -> bool {
         let in_flight = self.admitted.is_some();
         let undone = self.desired.undo();
@@ -882,7 +897,7 @@ mod tests {
         assert_eq!(revision.changes.len(), 2);
         assert_eq!(revision.changes[0].handle, b);
         assert_eq!(revision.changes[1].handle, c);
-        assert_eq!(revision.scope, RevisionScope::Conservative);
+        assert_eq!(revision.scope, RevisionScope::Batch);
     }
 
     #[test]

@@ -534,7 +534,8 @@ fn gpu_brickmap_atlas_values_match_teacher() {
 /// `cargo test --workspace -- --skip gpu_`. That makes the `gpu_` prefix a real
 /// contract: a test that needs an adapter but is not named `gpu_*` fails CI on a
 /// runner with no GPU instead of being skipped, which is exactly what happened
-/// when the counters and false-positive tests were first added.
+/// when the counters and false-positive tests were first added. The scan covers
+/// every file under `tests/`, so a new file has to be added here too.
 #[test]
 fn test_names_follow_the_linux_skip_convention() {
     const GPU_FREE: [&str; 2] = [
@@ -568,10 +569,17 @@ fn test_names_follow_the_linux_skip_convention() {
         names
     }
 
-    let files: [(&str, &str); 4] = [
+    let files: [(&str, &str); 11] = [
+        ("bake_source.rs", include_str!("bake_source.rs")),
         ("brickmap.rs", include_str!("brickmap.rs")),
+        ("clipmap.rs", include_str!("clipmap.rs")),
+        ("clipmap_edits.rs", include_str!("clipmap_edits.rs")),
+        ("clipmap_stream.rs", include_str!("clipmap_stream.rs")),
         ("dense.rs", include_str!("dense.rs")),
         ("gbuffer.rs", include_str!("gbuffer.rs")),
+        ("pick.rs", include_str!("pick.rs")),
+        ("rebake.rs", include_str!("rebake.rs")),
+        ("selective_detail.rs", include_str!("selective_detail.rs")),
         ("teacher.rs", include_str!("teacher.rs")),
     ];
     let mut offenders = Vec::new();

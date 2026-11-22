@@ -1,8 +1,27 @@
 use sdf_core::brickmap::{
-    BRICK_GRID, BrickmapDomain, EMPTY_SLOT, NODE_LEAF, TREE_NODE_COUNT, build_brickmap,
-    plan_brickmap, plan_bricks_in_domain, plan_cells_in_domain,
+    BRICK_GRID, BoxOccupancyProfile, BrickmapDomain, CellPlanner, EMPTY_SLOT, NODE_LEAF,
+    TREE_NODE_COUNT, build_brickmap, plan_brickmap, plan_bricks_in_domain, plan_cells_in_domain,
 };
 use sdf_core::golden_scenes;
+
+#[test]
+fn box_occupancy_profile_counts_only_cells_inside_the_requested_slab() {
+    let domain = BrickmapDomain::new(sdf_core::Vec3::splat(100.0), BRICK_GRID, 1.0).unwrap();
+    let mut planner = CellPlanner::new(&sdf_core::Node::sphere(1.0), domain).unwrap();
+    let min = [1, 1, 1];
+    let max = [1, 8, 8];
+    let unprofiled = planner.occupied_in_box(min, max).unwrap();
+    let mut profile = BoxOccupancyProfile::default();
+    let profiled = planner
+        .occupied_in_box_with_profile(min, max, Some(&mut profile))
+        .unwrap();
+    assert_eq!(profiled, unprofiled);
+    assert_eq!(profile.candidate_cells, 64);
+    assert_eq!(profile.surviving_cells, 0);
+    assert_eq!(profile.rejected_blocks, 1);
+    assert_eq!(profile.large_rejected_blocks, 1);
+    assert_eq!(profile.large_rejected_cells, 64);
+}
 
 #[test]
 fn sphere_plan_allocates_compact_slots_and_tree() {

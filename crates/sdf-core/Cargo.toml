@@ -11,3 +11,4 @@ glam = { workspace = true }
 
 [dev-dependencies]
 naga = { version = "25", features = ["wgsl-in"] }
+sdf-platform-native = { path = "../sdf-platform-native" }

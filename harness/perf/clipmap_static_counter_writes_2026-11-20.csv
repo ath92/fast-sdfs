@@ -1,0 +1,7 @@
+pose,width,height,counter_writes,render_p50_ms,render_p95_ms,render_p99_ms,render_max_ms
+hero_eye,1920,1080,true,21.547,22.735,22.831,22.860
+hero_eye,1920,1080,false,21.552,22.685,22.832,22.892
+hero_air,1920,1080,true,16.498,17.808,17.843,23.980
+hero_air,1920,1080,false,16.495,17.799,17.826,17.843
+cave,1920,1080,true,6.434,9.052,10.448,13.055
+cave,1920,1080,false,6.423,7.782,10.390,22.026

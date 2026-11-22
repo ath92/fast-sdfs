@@ -33,6 +33,7 @@ use crate::brickmap::{BRICK_SAMPLES, BrickmapDomain, EMPTY_SLOT};
 use crate::edit::{Edit, EditId, EditList, EditOp};
 use crate::interval::Interval;
 use crate::math::{Aabb, Vec3};
+use crate::scene::Node;
 
 /// Samples per brick, per axis.
 const SIDE: usize = BRICK_SAMPLES as usize;
@@ -282,11 +283,11 @@ pub fn dominance_active_edits_prefix(
     // union; the list guarantees its first edit is one.
     let mut acc = Interval::infinite();
     for (index, edit) in edits.iter().take(end).enumerate() {
-        if index > 0 && dominated(edit, &acc, &brick) {
+        let Some(interval) = undominated_interval(edit, acc, &brick) else {
             continue;
-        }
+        };
         out.push(index as EditId);
-        acc = fold_interval(acc, edit.op, edit.node.interval(&brick));
+        acc = fold_interval(acc, edit.op, interval);
     }
     (out, acc)
 }
@@ -304,49 +305,33 @@ pub fn extend_dominance(
 ) -> Interval {
     let edits = list.edits();
     for (index, edit) in edits.iter().enumerate().skip(start) {
-        if dominated(edit, &acc, brick) {
+        let Some(interval) = undominated_interval(edit, acc, brick) else {
             continue;
-        }
+        };
         out.push(index as EditId);
-        acc = fold_interval(acc, edit.op, edit.node.interval(brick));
+        acc = fold_interval(acc, edit.op, interval);
     }
     acc
 }
 
-/// True when `edit` provably cannot change the fold over `brick`.
-///
-/// Every branch uses a *lower* bound on the edit's field (the distance from the
-/// brick to the edit's box) or an *upper* bound where the operator needs one.
-fn dominated(edit: &Edit, acc: &Interval, brick: &Aabb) -> bool {
-    let lower = box_distance(brick, &edit.aabb);
-    match edit.op {
-        // min(acc, b) = acc when b >= acc everywhere.
-        EditOp::Union => lower >= acc.hi,
-        // The blend is inactive and the min is unchanged.
-        EditOp::SmoothUnion { k } => lower >= acc.hi + k,
-        // max(acc, -b) = acc when -b <= acc, i.e. b >= -acc.
-        EditOp::Subtract => lower >= -acc.lo,
-        EditOp::SmoothSubtract { k } => lower >= k - acc.lo,
-        // max(acc, b) = acc when b <= acc everywhere; needs an upper bound.
-        EditOp::Intersect => edit_upper(edit, brick) <= acc.lo,
-        EditOp::SmoothIntersect { k } => edit_upper(edit, brick) <= acc.lo - k,
-    }
-}
-
-/// Upper bound on an edit's field over the brick, from its box only.
-fn edit_upper(edit: &Edit, brick: &Aabb) -> f64 {
-    let centre = edit.aabb.center();
-    let mut far = 0.0f64;
-    for x in [brick.min.x, brick.max.x] {
-        for y in [brick.min.y, brick.max.y] {
-            for z in [brick.min.z, brick.max.z] {
-                far = far.max((Vec3::new(x, y, z) - centre).length());
-            }
+/// The operand's interval, or `None` if it cannot change the ordered fold.
+fn undominated_interval(edit: &Edit, acc: Interval, brick: &Aabb) -> Option<Interval> {
+    let blend = edit.op.blend();
+    let lower_limit = match edit.op {
+        EditOp::Union | EditOp::SmoothUnion { .. } => acc.hi + blend,
+        EditOp::Subtract | EditOp::SmoothSubtract { .. } => blend - acc.lo,
+        EditOp::Intersect | EditOp::SmoothIntersect { .. } => {
+            let interval = edit.node.interval(brick);
+            return (interval.hi > acc.lo - blend).then_some(interval);
         }
+    };
+
+    let distance = brick.distance_to(&edit.aabb);
+    if distance > 0.0 && distance >= lower_limit && edit.node.has_aabb_distance_bound() {
+        return None;
     }
-    // Any point inside the box is at most half a diagonal from the shape, and
-    // the field is 1-Lipschitz.
-    far + edit.aabb.size().length() * 0.5
+    let interval = edit.node.interval(brick);
+    (interval.lo < lower_limit).then_some(interval)
 }
 
 fn fold_interval(acc: Interval, op: EditOp, b: Interval) -> Interval {
@@ -366,13 +351,6 @@ fn fold_interval(acc: Interval, op: EditOp, b: Interval) -> Interval {
             Interval::new(acc.lo.max(b.lo), acc.hi.max(b.hi) + k * 0.25)
         }
     }
-}
-
-fn box_distance(a: &Aabb, b: &Aabb) -> f64 {
-    let dx = (b.min.x - a.max.x).max(a.min.x - b.max.x).max(0.0);
-    let dy = (b.min.y - a.max.y).max(a.min.y - b.max.y).max(0.0);
-    let dz = (b.min.z - a.max.z).max(a.min.z - b.max.z).max(0.0);
-    (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
 /// Every edit id in the list, in order: the unpruned bake.
@@ -396,36 +374,86 @@ pub fn active_interval(list: &EditList, active: &[EditId], bounds: &Aabb) -> Int
     acc
 }
 
-/// Sound field bounds over `bounds` from a handful of exact evaluations.
+/// Sound field bounds over `bounds` from samples and the ordered interval fold.
 ///
 /// The interval fold is conservative but can be very loose for a brick that
 /// sits inside a large primitive: a 60 m ground slab gives a `-30` lower bound
 /// even for a brick one cell below its top face, which makes an edit-reuse
-/// proof useless. Sampling the active fold at the box centre and corners and
-/// expanding by `L * half_diagonal` is exact at the probes and tight between
-/// them for the 1-Lipschitz (or scaled) fields the product path allows.
+/// proof useless. The 3³ probe grid includes the box endpoints and midpoint
+/// on each axis. Every point is within half the largest probe gap per axis of
+/// some probe. With exact midpoints this is one quarter of the box diagonal.
+/// Intersect the two enclosures so either can rule out a change to the brick.
 pub fn field_bounds(
     list: &EditList,
     active: &[EditId],
     bounds: &Aabb,
     lipschitz: f64,
 ) -> (f64, f64) {
-    let centre = bounds.center();
-    let half = bounds.size() * 0.5;
+    let interval = active_interval(list, active, bounds);
+    let folded = if interval.lo.is_finite() && interval.hi.is_finite() && interval.lo <= interval.hi
+    {
+        pad_field_bounds(interval.lo, interval.hi)
+    } else {
+        (f64::NEG_INFINITY, f64::INFINITY)
+    };
+    if active
+        .iter()
+        .any(|&id| contains_repeat(&list.edits()[id as usize].node))
+    {
+        // A wrapped asymmetric field can jump at a cell boundary.
+        return folded;
+    }
+
+    let centre = bounds.min * 0.5 + bounds.max * 0.5;
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
-    for x in [-1.0, 0.0, 1.0] {
-        for y in [-1.0, 0.0, 1.0] {
-            for z in [-1.0, 0.0, 1.0] {
-                let p = centre + Vec3::new(x * half.x, y * half.y, z * half.z);
-                let value = fold_active(list, active, p);
+    for x in [bounds.min.x, centre.x, bounds.max.x] {
+        for y in [bounds.min.y, centre.y, bounds.max.y] {
+            for z in [bounds.min.z, centre.z, bounds.max.z] {
+                let value = fold_active(list, active, Vec3::new(x, y, z));
                 lo = lo.min(value);
                 hi = hi.max(value);
             }
         }
     }
-    let radius = half.length() * lipschitz.max(1.0);
-    (lo - radius, hi + radius)
+    // Use the actual gap on either side of the rounded midpoint. Pad the
+    // finite radius outward for rounding in the distance and bound arithmetic.
+    let gap = (centre - bounds.min).max(bounds.max - centre);
+    let radius = gap.x.hypot(gap.y).hypot(gap.z) * (0.5 * lipschitz.max(1.0));
+    if !radius.is_finite() || !lo.is_finite() || !hi.is_finite() {
+        return folded;
+    }
+    let sampled = pad_field_bounds(lo - radius, hi + radius);
+    let combined = (sampled.0.max(folded.0), sampled.1.min(folded.1));
+    if combined.0 > combined.1 {
+        // A disagreement cannot prove reuse safely.
+        (f64::NEG_INFINITY, f64::INFINITY)
+    } else {
+        combined
+    }
+}
+
+fn contains_repeat(node: &Node) -> bool {
+    match node {
+        Node::Primitive(_) => false,
+        Node::Repeat { .. } | Node::RepeatMod { .. } => true,
+        Node::Transform { child, .. }
+        | Node::ScaleExact { child, .. }
+        | Node::Offset { child, .. }
+        | Node::Shell { child, .. } => contains_repeat(child),
+        Node::Union(children) | Node::Intersection(children) => {
+            children.iter().any(contains_repeat)
+        }
+        Node::Difference { a, b }
+        | Node::SmoothUnion { a, b, .. }
+        | Node::SmoothIntersection { a, b, .. }
+        | Node::SmoothDifference { a, b, .. } => contains_repeat(a) || contains_repeat(b),
+    }
+}
+
+fn pad_field_bounds(lo: f64, hi: f64) -> (f64, f64) {
+    let padding = (8.0 * f64::EPSILON * lo.abs().max(hi.abs())).max(f64::from_bits(1));
+    (lo - padding, hi + padding)
 }
 
 /// Bake a whole level from active lists, for timing and for level-wide tests.
@@ -473,6 +501,45 @@ pub fn prune_domain(domain: &BrickmapDomain, cell: u32) -> crate::math::Aabb {
 mod tests {
     use super::*;
     use crate::{EditList, Node};
+
+    #[test]
+    fn field_bounds_cover_a_scaled_sphere_between_probes() {
+        let bounds = Aabb::new(Vec3::ZERO, Vec3::new(8.0, 4.0, 2.0));
+        let sphere = Node::translate(
+            bounds.max * 0.25,
+            Node::scale(Vec3::splat(0.5), Node::sphere(1.0)),
+        );
+        let lipschitz = sphere.lipschitz();
+        let list = EditList::new(sphere);
+        let (lo, hi) = field_bounds(&list, &all_edits(&list), &bounds, lipschitz);
+
+        // The centre is farther from the nearest probe than any other point
+        // in the box. Applying the correct radius and L recovers its minimum.
+        assert!((-1.0 - 1e-12..=-1.0).contains(&lo));
+        for x in 0..=8 {
+            for y in 0..=8 {
+                for z in 0..=8 {
+                    let p = Vec3::new(f64::from(x), f64::from(y), f64::from(z)) * bounds.max / 8.0;
+                    let distance = list.eval(p);
+                    assert!((lo..=hi).contains(&distance), "{distance} at {p:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn field_bounds_cover_jumps_at_asymmetric_repeat_seams() {
+        let repeat = Node::repeat_mod(
+            Vec3::splat(10.0),
+            Node::translate(Vec3::new(4.0, 0.0, 0.0), Node::sphere(0.25)),
+        );
+        let lipschitz = repeat.lipschitz();
+        let list = EditList::new(repeat);
+        let bounds = Aabb::new(Vec3::new(4.9, 0.0, 0.0), Vec3::new(5.4, 0.0, 0.0));
+        let (lo, hi) = field_bounds(&list, &all_edits(&list), &bounds, lipschitz);
+        let just_after_wrap = list.eval(Vec3::new(5.0, 0.0, 0.0));
+        assert!((lo..=hi).contains(&just_after_wrap));
+    }
 
     #[test]
     fn a_flat_field_quantises_symmetrically() {

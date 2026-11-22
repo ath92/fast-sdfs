@@ -279,8 +279,7 @@ fn ring_plan_drops_bricks_owned_by_the_finer_level() {
     );
 
     let inner = ring.clipmap.level(0).expect("level 0").aabb();
-    for level in 1..ring.levels.len() {
-        let brick_plan = &ring.levels[level];
+    for (level, brick_plan) in ring.levels.iter().enumerate().skip(1) {
         for &cell in &brick_plan.brick_cells {
             let brick = brick_plan.brick_aabb(cell);
             let inside = brick.min.x >= inner.min.x

@@ -109,6 +109,8 @@ Statuses: **Safe** = no extra work; **Watch** = needs a fallback or discipline; 
 | 23 | Native crash reporting / telemetry | Useful | Different APIs on web | Optional platform crate; no-op fallback | **Watch** |
 | 24 | Native snapshot readback: blocking `poll(Wait)` + `std::fs` | Simple UI-buffer capture | WebGPU mapping is async; blocking poll is a no-op; browser needs download/OPFS | Snapshot code is confined to the native `sdf-app` shell; a web shell uses async `map_async` and a download/OPFS sink. Core is unaffected. | **Watch** |
 | 25 | GPU teacher headless readback: blocking `poll(Wait)` + `std::fs` | Simple CLI/test path | Same async mapping issue on web | `GpuTeacher::read_rgb` is harness-only; the app displays the native texture without readback. A web shell uses async readback + download. Core/shader remain portable. | **Watch** |
+| 26 | Hosts supply an optional edit-planning `Executor` | `std::thread` in core | A host without workers advances a retained occupancy cursor within a count budget and can yield between calls | The desktop viewer passes `sdf-platform-native` to its renderer. Worker zero retains the warm planner between edits. | **Watch** |
+| 27 | Hosts supply an optional monotonic `Clock` for deadlines and CPU timings | `std::time::Instant` in core | A web host can provide a monotonic clock independently of its executor. A host without a clock uses count budgets. | The renderer constructs deadlines from the stream’s clock. The native clock lives in `sdf-platform-native`. | **Watch** |
 
 ---
 

@@ -18,12 +18,14 @@ struct TraceParams {
     resolution: vec4<u32>,
     // tan(fov/2), aspect, epsilon, max distance
     misc: vec4<f32>,
-    // atlas side in texels, atlas bricks per axis, level count, ring flag
+    // atlas side in texels, atlas bricks per axis, level count, 0
     atlas_info: vec4<u32>,
-    // 1 / Lipschitz scale factor, 0, 0, 0
+    // 1 / Lipschitz scale factor, atlas normals, skip counter writes, 0
     step_scale: vec4<f32>,
     focus: vec4<f32>,
     detail: vec4<f32>,
+    // Latest brick-bearing stream publication.
+    debug_info: vec4<u32>,
 };
 
 struct LevelDesc {
@@ -50,6 +52,7 @@ struct Hit {
     steps: u32,
     d: f32,
     level: u32,
+    slot: u32,
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;
@@ -75,8 +78,13 @@ struct DetailNode {
 // Per-corner normals, RGB = n * 0.5 + 0.5. Only sampled when
 // params.step_scale.y selects the atlas; the texture is 1^3 otherwise.
 @group(0) @binding(12) var normal_atlas: texture_3d<f32>;
+@group(0) @binding(13) var<storage, read> brick_updates: array<u32>;
 
 const EMPTY: u32 = 0xffffffffu;
+const UNRESOLVED: u32 = 0xfffffffeu;
+override COUNT_TRACE_WORK: bool = false;
+// Per-ray counters used only by the diagnostic pipeline.
+var<private> trace_work: vec4<u32>;
 
 fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {
     let inv = vec3<f32>(1.0) / rd;
@@ -250,12 +258,14 @@ fn scan_field_hit(
     let span = max(hi - lo, 0.0);
     let count = min(u32(max(ceil(span / max(step, 1e-6)), 1.0)), 64u);
     var prev_t = lo;
+    if (COUNT_TRACE_WORK) { trace_work.w++; }
     var prev_d = sample_brick(ro + rd * lo, desc, cell, slot, scale);
     if (prev_d < epsilon) {
         return lo;
     }
     for (var i: u32 = 1u; i <= count; i = i + 1u) {
         let t = lo + span * (f32(i) / f32(count));
+        if (COUNT_TRACE_WORK) { trace_work.w++; }
         let d = sample_brick(ro + rd * t, desc, cell, slot, scale);
         if (d < epsilon) {
             return field_crossing(prev_t, prev_d, t, d, epsilon);
@@ -278,11 +288,11 @@ fn lossy_hit(
 ) -> Hit {
     let p = ro + rd * t;
     let field = sample_normal_brick(p, desc, cell, slot, m.scale);
-    return Hit(true, t, p, field.normal, steps, field.d, desc.info.y);
+    return Hit(true, t, p, field.normal, steps, field.d, desc.info.y, slot);
 }
 
 fn miss(steps: u32) -> Hit {
-    return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), steps, 0.0, 0u);
+    return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), steps, 0.0, 0u, EMPTY);
 }
 
 fn march_brick(
@@ -301,6 +311,7 @@ fn march_brick(
     let epsilon = params.misc.z;
     var t = max(t_entry, 0.0);
     var prev_t = t;
+    if (COUNT_TRACE_WORK) { trace_work.z++; }
     var prev_d = sample_brick(ro + rd * t, desc, cell, slot, m.scale);
     var min_grid_d = abs(prev_d);
     for (var i: u32 = 0u; i < params.resolution.w; i = i + 1u) {
@@ -308,6 +319,7 @@ fn march_brick(
         if (t > t_exit) {
             break;
         }
+        if (COUNT_TRACE_WORK) { trace_work.z++; }
         let d = sample_brick(ro + rd * t, desc, cell, slot, m.scale);
         min_grid_d = min(min_grid_d, abs(d));
         if (d < epsilon) {
@@ -384,10 +396,11 @@ fn trace_level(
             cell.x >= grid || cell.y >= grid || cell.z >= grid) {
             break;
         }
+        if (COUNT_TRACE_WORK) { trace_work.x++; }
 
-        // Skip an empty 4³ block outright on the coarse levels. On levels 0–1
-        // the ground fills most traversed blocks, so the extra load costs more
-        // than the skip saves; the far levels are where empty space dominates.
+        // Jump only over resolved-empty blocks. Unresolved cells still need
+        // ancestor traversal. On levels 0–1 the extra load costs more than
+        // the skip saves.
         if (level_index >= 2u) {
             let block = cell / 4;
             let blocks = grid / 4;
@@ -420,13 +433,35 @@ fn trace_level(
         }
 
         let map_z = i32(desc.info.x + u32(cell.z));
-        let slot = textureLoad(brick_maps, vec3<i32>(cell.x, cell.y, map_z), 0).r;
-        if (slot != EMPTY) {
+        var slot = textureLoad(brick_maps, vec3<i32>(cell.x, cell.y, map_z), 0).r;
+        var sample_desc = desc;
+        var sample_cell = cell;
+        let cell_min = brick_min(desc, vec3<u32>(cell));
+        if (slot == UNRESOLVED) {
+            // Each finer cell lies inside one brick per ancestor lattice.
+            // Keep the original cell's ray interval as the ownership bound.
+            let centre = cell_min + vec3<f32>(0.5 * cell_size);
+            for (var ancestor = level_index + 1u; ancestor < params.atlas_info.z; ancestor++) {
+                sample_desc = levels[ancestor];
+                sample_cell = vec3<i32>(floor(
+                    (centre - sample_desc.origin_extent.xyz) / sample_desc.cell.x
+                ));
+                // The last map can be fixed to the scene instead of following
+                // the camera, so it need not contain the moving coarsest cube.
+                if (any(sample_cell < vec3<i32>(0)) ||
+                    any(sample_cell >= vec3<i32>(i32(sample_desc.info.z)))) {
+                    continue;
+                }
+                let parent_z = i32(sample_desc.info.x) + sample_cell.z;
+                slot = textureLoad(brick_maps, vec3<i32>(sample_cell.xy, parent_z), 0).r;
+                if (slot != UNRESOLVED) { break; }
+            }
+        }
+        if (slot < UNRESOLVED) {
             let m = brick_meta[slot];
             // The level grid is focus-relative but the baked metadata is in
             // world coordinates. The brick AABB is exactly the cell box, so
             // derive it from the level descriptor instead of mixing frames.
-            let cell_min = brick_min(desc, vec3<u32>(cell));
             let bb = intersect_aabb(ro, rd, cell_min, cell_min + vec3<f32>(desc.cell.z));
             if (bb.x <= bb.y && bb.y >= 0.0) {
                 let bt = max(bb.x, t_enter);
@@ -436,8 +471,8 @@ fn trace_level(
                     let hit = march_brick(
                         ro,
                         rd,
-                        desc,
-                        vec3<u32>(cell),
+                        sample_desc,
+                        vec3<u32>(sample_cell),
                         slot,
                         m,
                         bt,
@@ -485,6 +520,7 @@ fn trace_detail(ro: vec3<f32>, rd: vec3<f32>, node: DetailNode, lo: f32, hi: f32
     // A patch is at most 64 cells on each axis, hence <= 192 DDA steps.
     for (var i = 0u; i < 196u; i++) {
         if (t >= hi || any(cell < vec3<i32>(0)) || any(cell >= dims)) { break; }
+        if (COUNT_TRACE_WORK) { trace_work.y++; }
         let end = min(hi, min(tmax.x, min(tmax.y, tmax.z)));
         let index = u32(cell.x) + node.dims.x * (u32(cell.y) + node.dims.y * u32(cell.z));
         let slot = detail_maps[node.map + index];
@@ -638,6 +674,22 @@ fn level_color(level: u32) -> vec3<f32> {
     return 0.15 + 0.85 * bits;
 }
 
+fn brick_update_color(hit: Hit) -> vec3<f32> {
+    let publication = brick_updates[hit.slot];
+    let age = params.debug_info.x - publication;
+    let gray = vec3<f32>(0.13);
+    var color = gray;
+    if (publication != 0u && age < 4u) {
+        // Spread successive publication hues around the color wheel.
+        let hue = fract(f32(publication % 16u) * 0.618034);
+        let rgb = clamp(abs(fract(hue + vec3<f32>(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0,
+            vec3<f32>(0.0), vec3<f32>(1.0));
+        let tint = mix(vec3<f32>(0.045), vec3<f32>(0.95), rgb);
+        color = mix(gray, tint, 1.0 - f32(age) * 0.22);
+    }
+    return color * (0.55 + 0.45 * max(dot(hit.normal, params.light.xyz), 0.0));
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = params.resolution.xy;
@@ -671,10 +723,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             color = vec3<f32>(1.0);
         } else if (debug == 5u) {
             color = vec3<f32>(abs(hit.d) / max(params.misc.z, 1e-8));
+        } else if (debug == 7u) {
+            color = brick_update_color(hit);
         } else {
             color = level_color(hit.level) * (0.35 + 0.65 * max(hit.normal.y, 0.0));
         }
-    } else if (debug == 4u || debug == 6u) {
+    } else if (debug == 4u || debug == 6u || debug == 7u) {
         color = vec3<f32>(0.0);
     }
     let hit_flag = select(0.0, 1.0, hit.hit);
@@ -684,6 +738,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec4<f32>(select(-1.0, hit.t, hit.hit), hit_flag, f32(hit.steps), hit.d),
     );
     textureStore(normal_out, vec2<i32>(gid.xy), vec4<f32>(hit.normal * hit_flag, 0.0));
-    textureStore(counters_out, vec2<i32>(gid.xy), counters);
+    if (COUNT_TRACE_WORK) {
+        textureStore(counters_out, vec2<i32>(gid.xy), trace_work);
+    } else if (params.step_scale.z == 0.0) {
+        textureStore(counters_out, vec2<i32>(gid.xy), counters);
+    }
     textureStore(output, vec2<i32>(gid.xy), vec4<f32>(gamma(color), 1.0));
 }

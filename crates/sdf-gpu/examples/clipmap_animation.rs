@@ -13,13 +13,22 @@
 //! Environment:
 //! - `SDF_ANIM_SCENARIO` — scenario name (default `trailing_union`); see
 //!   `AnimationScenario::ALL`
-//! - `SDF_ANIM_FRAMES` — measured frames (default 600, ten seconds at 60 Hz)
+//! - `SDF_ANIM_FRAMES` — measured frames (default 600)
+//! - `SDF_ANIM_WARMUP_S` / `SDF_ANIM_MEASURE_S` — realtime warm-up and optional
+//!   time-based measurement (default zero warm-up and frame-count measurement)
 //! - `SDF_ANIM_WIDTH` / `SDF_ANIM_HEIGHT` — output size (default 1280×720)
 //! - `SDF_ANIM_BUDGET` — planned/baked level bricks per frame (default 4096)
 //! - `SDF_ANIM_SCENE` — `world` (default) or `stress` (~10k edits)
 //! - `SDF_ANIM_DETAIL` — `0` disables the world's default fine patches
 //! - `SDF_ANIM_MODE` — `replay` (default) or `realtime`
 //! - `SDF_ANIM_SPEED` — realtime playback speed multiplier (default 1.0)
+//! - `SDF_ANIM_FOCUS_BIAS` — gaze bias as a fraction of the L0 extent
+//!   (default 0, centred on the eye)
+//! - `SDF_ANIM_SPLIT_RECENTER=1` — publish the near camera levels first
+//! - `SDF_ANIM_LATEST_CAMERA=1` — redirect stale camera work and adapt catch-up steps
+//! - `SDF_ANIM_PLAN_TIMINGS=1` — time occupancy, active-edit selection and field bounds
+//! - `SDF_ANIM_OCCUPANCY_PROFILE=1` — time block rejection and pruning inside box occupancy
+//! - `SDF_ANIM_CAMERA_WORK_BUDGET=1` — budget camera work by octree checks instead of cell volume
 //! - `SDF_ANIM_CAPTURE` — write a PPM every `SDF_ANIM_CAPTURE_EVERY` frames
 //!
 //! Replay samples a fixed `frame / 60` simulation clock and reports throughput;
@@ -31,6 +40,7 @@
 //! Timings are CPU submit and device-completion separated; there are no GPU
 //! timestamp queries yet, so GPU bake time is reported as an explicit wait,
 //! not as an on-device measurement.
+//! L0 reach is the geometric distance to the published grid's edge along the gaze.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -39,10 +49,13 @@ use std::time::{Duration, Instant};
 use sdf_core::animation_state::RevisionDriver;
 use sdf_core::animation_workload::{
     AnimationInstance, AnimationScenario, CameraSample, FIXED_STEP_S, recenter_crossings,
+    sample_time, sequence_at,
 };
+use sdf_core::brickmap::BoxOccupancyProfile;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
+use sdf_core::clipmap_stream::PlanTimings;
 use sdf_core::large_world::{LargeWorld, LargeWorldParams};
-use sdf_core::revision::EditHandle;
+use sdf_core::revision::{EditHandle, RevisionScope};
 use sdf_core::{Camera, Node, RenderSettings, Vec3};
 use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext};
 
@@ -135,25 +148,60 @@ struct FrameTrace {
     desired_ms: f64,
     admitted_ms: f64,
     published_ms: f64,
+    admitted_scope: &'static str,
+    admitted_revision: Option<u64>,
+    admitted_sequence: Option<u64>,
+    admitted_wall_ms: Option<f64>,
+    publication_wall_ms: Option<f64>,
+    render_submitted_wall_ms: f64,
+    render_cpu_submit_ms: f64,
+    failure_reason: Option<String>,
     geometry_age_ms: Option<f64>,
     visible_geometry_age_ms: Option<f64>,
+    cutter_sequence: Option<u64>,
+    cutter_displayed_sequence: Option<u64>,
+    cutter_age_ms: Option<f64>,
+    cutter_advanced: bool,
+    cutter_repeat_ms: f64,
+    first_render_after_publish: bool,
+    publish_to_render_ms: f64,
     unpublished_handles: usize,
     replay_lag_samples: Option<f64>,
     completed_wall_ms: f64,
     focus_lag_m: f64,
+    requested_focus_lead_m: f64,
+    l0_gaze_reach_m: Option<f64>,
+    gate: &'static str,
     prepare_ms: f64,
+    admit_ms: f64,
     update_cpu_ms: f64,
     update_gpu_ms: f64,
+    recenter_ms: f64,
+    corpus_ms: f64,
+    detail_ms: f64,
+    plan_ms: f64,
+    plan_timings: Option<PlanTimings>,
+    bake_ms: f64,
+    publish_ms: f64,
+    recenter_levels: u32,
+    recenter_edge: u64,
+    recenter_edit_changes: u32,
+    recenter_dirty_cells: u64,
+    conservative_admission: bool,
     render_ms: f64,
     frame_ms: f64,
     publication: bool,
     revision: u64,
+    render_revision: u64,
     dirty_levels: usize,
     dirty_cells: u64,
     upload_bytes: u64,
     reused: u64,
     baked: u64,
     rebaked: u64,
+    planned: usize,
+    detail_baked: usize,
+    detail_remaining: usize,
     queued: usize,
     pending: usize,
     conservative: bool,
@@ -164,6 +212,12 @@ fn optional_number(value: Option<f64>) -> String {
     value
         .filter(|v| v.is_finite())
         .map(|v| format!("{v:.3}"))
+        .unwrap_or_else(|| "null".into())
+}
+
+fn optional_u64(value: Option<u64>) -> String {
+    value
+        .map(|v| v.to_string())
         .unwrap_or_else(|| "null".into())
 }
 
@@ -181,46 +235,169 @@ fn oldest_age_ms(
     })
 }
 
-fn camera_caught_up(renderer: &ClipmapRenderer, eye: Vec3) -> bool {
+fn camera_caught_up(renderer: &ClipmapRenderer, eye: Vec3, latest_camera: bool) -> bool {
     let Some(stream) = renderer.stream() else {
         return true;
     };
+    if latest_camera {
+        // The live scheduler can accept an eye offset when every candidate
+        // still snaps to the published lattice, including diagonal offsets.
+        return !stream.has_deferred_camera_work(eye);
+    }
     // Match the stream's own recenter policy. Exact snap equality is stricter
     // than the threshold the scheduler uses, so drain could wait forever on a
     // sub-brick offset the stream correctly considers covered.
     (eye - stream.clipmap().focus()).length() < stream.recenter_threshold()
+        && !stream.has_deferred_camera_work(eye)
+}
+
+/// Distance from an L0-covered point to a cube face in a given direction.
+/// This measures the published lattice, independent of scene content.
+fn l0_reach(bounds: sdf_core::Aabb, point: Vec3, direction: Vec3) -> Option<f64> {
+    if !bounds.contains(point) || direction == Vec3::ZERO {
+        return None;
+    }
+    let direction = direction.normalize();
+    let mut reach = f64::INFINITY;
+    for axis in 0..3 {
+        let speed = direction[axis];
+        let exit = if speed > 0.0 {
+            (bounds.max[axis] - point[axis]) / speed
+        } else if speed < 0.0 {
+            (bounds.min[axis] - point[axis]) / speed
+        } else {
+            continue;
+        };
+        reach = reach.min(exit);
+    }
+    Some(reach)
+}
+
+fn scope_name(scope: RevisionScope) -> &'static str {
+    match scope {
+        RevisionScope::Unchanged => "unchanged",
+        RevisionScope::Local => "local",
+        RevisionScope::Batch => "batch",
+        RevisionScope::Conservative => "conservative",
+    }
+}
+
+/// Which stream stage held the gate when the frame ended. `published` and
+/// `failed` are outcomes; the rest name the remaining job category.
+fn gate_name(step: &sdf_gpu::StreamStep) -> &'static str {
+    if step.failed.is_some() {
+        "failed"
+    } else if step.published.is_some() {
+        "published"
+    } else if step.pending > 0 {
+        "bake"
+    } else if step.detail_remaining > 0 {
+        "detail"
+    } else if step.queued_revisions > 0 {
+        "admission"
+    } else if step.started.is_some() {
+        "plan"
+    } else {
+        "idle"
+    }
 }
 
 fn json_line(trace: &FrameTrace) -> String {
     format!(
         "{{\"frame\":{},\"time_ms\":{:.3},\"sequence\":{},\"desired_ms\":{:.3},\
-         \"admitted_ms\":{:.3},\"published_ms\":{:.3},\"geometry_age_ms\":{},\
-         \"visible_geometry_age_ms\":{},\"prepare_ms\":{:.3},\"update_cpu_ms\":{:.3},\
-         \"update_gpu_ms\":{:.3},\"render_ms\":{:.3},\"frame_ms\":{:.3},\
-         \"publication\":{},\"revision\":{},\"dirty_levels\":{},\"dirty_cells\":{},\
-         \"upload_bytes\":{},\"reused\":{},\"baked\":{},\"rebaked\":{},\"queued\":{},\
-         \"pending\":{},\"conservative\":{},\"failed\":{},\"unpublished_handles\":{},\"replay_lag_samples\":{},\"completed_wall_ms\":{:.3},\"focus_lag_m\":{:.4}}}",
+         \"admitted_ms\":{:.3},\"admitted_scope\":\"{}\",\"published_ms\":{:.3},\
+         \"admitted_revision\":{},\"admitted_sequence\":{},\"admitted_wall_ms\":{},\
+         \"publication_wall_ms\":{},\"render_submitted_wall_ms\":{:.3},\
+         \"render_cpu_submit_ms\":{:.3},\"failure_reason\":{},\
+         \"geometry_age_ms\":{},\"visible_geometry_age_ms\":{},\
+         \"cutter_sequence\":{},\"cutter_displayed_sequence\":{},\"cutter_age_ms\":{},\
+         \"cutter_advanced\":{},\"cutter_repeat_ms\":{:.3},\
+         \"first_render_after_publish\":{},\"publish_to_render_ms\":{:.3},\
+         \"prepare_ms\":{:.3},\"admit_ms\":{:.3},\"update_cpu_ms\":{:.3},\
+         \"update_gpu_ms\":{:.3},\"recenter_ms\":{:.3},\"corpus_ms\":{:.3},\
+         \"detail_ms\":{:.3},\"plan_ms\":{:.3},\
+         \"plan_occupancy_ms\":{},\"plan_active_edits_ms\":{},\"plan_field_bounds_ms\":{},\
+         \"bake_ms\":{:.3},\"publish_ms\":{:.3},\"recenter_levels\":{},\
+         \"recenter_edge\":{},\"recenter_edit_changes\":{},\"recenter_dirty_cells\":{},\
+         \"conservative_admission\":{},\"render_ms\":{:.3},\"frame_ms\":{:.3},\
+         \"gate\":\"{}\",\"publication\":{},\"revision\":{},\"render_revision\":{},\
+         \"dirty_levels\":{},\"dirty_cells\":{},\"upload_bytes\":{},\"reused\":{},\
+         \"baked\":{},\"rebaked\":{},\"planned\":{},\"detail_baked\":{},\
+         \"detail_remaining\":{},\"queued\":{},\"pending\":{},\"conservative\":{},\
+         \"failed\":{},\"unpublished_handles\":{},\"replay_lag_samples\":{},\
+         \"completed_wall_ms\":{:.3},\"focus_lag_m\":{:.4},\
+         \"requested_focus_lead_m\":{:.4},\"l0_gaze_reach_m\":{}}}",
         trace.frame,
         trace.time_ms,
         trace.sequence,
         trace.desired_ms,
         trace.admitted_ms,
+        trace.admitted_scope,
         trace.published_ms,
+        optional_u64(trace.admitted_revision),
+        optional_u64(trace.admitted_sequence),
+        optional_number(trace.admitted_wall_ms),
+        optional_number(trace.publication_wall_ms),
+        trace.render_submitted_wall_ms,
+        trace.render_cpu_submit_ms,
+        trace.failure_reason.as_ref().map_or_else(
+            || "null".to_string(),
+            |reason| format!("\"{}\"", json_escape(reason)),
+        ),
         optional_number(trace.geometry_age_ms),
         optional_number(trace.visible_geometry_age_ms),
+        optional_u64(trace.cutter_sequence),
+        optional_u64(trace.cutter_displayed_sequence),
+        optional_number(trace.cutter_age_ms),
+        trace.cutter_advanced,
+        trace.cutter_repeat_ms,
+        trace.first_render_after_publish,
+        trace.publish_to_render_ms,
         trace.prepare_ms,
+        trace.admit_ms,
         trace.update_cpu_ms,
         trace.update_gpu_ms,
+        trace.recenter_ms,
+        trace.corpus_ms,
+        trace.detail_ms,
+        trace.plan_ms,
+        optional_number(
+            trace
+                .plan_timings
+                .map(|t| t.occupancy.as_secs_f64() * 1000.0)
+        ),
+        optional_number(
+            trace
+                .plan_timings
+                .map(|t| t.active_edits.as_secs_f64() * 1000.0)
+        ),
+        optional_number(
+            trace
+                .plan_timings
+                .map(|t| t.field_bounds.as_secs_f64() * 1000.0)
+        ),
+        trace.bake_ms,
+        trace.publish_ms,
+        trace.recenter_levels,
+        trace.recenter_edge,
+        trace.recenter_edit_changes,
+        trace.recenter_dirty_cells,
+        trace.conservative_admission,
         trace.render_ms,
         trace.frame_ms,
+        trace.gate,
         trace.publication,
         trace.revision,
+        trace.render_revision,
         trace.dirty_levels,
         trace.dirty_cells,
         trace.upload_bytes,
         trace.reused,
         trace.baked,
         trace.rebaked,
+        trace.planned,
+        trace.detail_baked,
+        trace.detail_remaining,
         trace.queued,
         trace.pending,
         trace.conservative,
@@ -229,6 +406,8 @@ fn json_line(trace: &FrameTrace) -> String {
         optional_number(trace.replay_lag_samples),
         trace.completed_wall_ms,
         trace.focus_lag_m,
+        trace.requested_focus_lead_m,
+        optional_number(trace.l0_gaze_reach_m),
     )
 }
 
@@ -244,6 +423,11 @@ struct BenchConfig {
     scene: String,
     capture: Option<String>,
     capture_every: usize,
+    warmup: Duration,
+    measure: Option<Duration>,
+    flythrough: bool,
+    flythrough_seconds: f64,
+    flythrough_cutter_t: f64,
 }
 
 impl BenchConfig {
@@ -256,6 +440,29 @@ impl BenchConfig {
                 names.join(", ")
             )
         })?;
+        let realtime = env_string("SDF_ANIM_MODE", "replay") == "realtime";
+        let capture = std::env::var("SDF_ANIM_CAPTURE").ok();
+        let seconds = |name| -> Result<Duration, String> {
+            Duration::try_from_secs_f64(env_f64(name, 0.0))
+                .map_err(|_| format!("{name} must be a finite nonnegative duration"))
+        };
+        let warmup = seconds("SDF_ANIM_WARMUP_S")?;
+        let measure = seconds("SDF_ANIM_MEASURE_S")?;
+        if !realtime && (!warmup.is_zero() || !measure.is_zero()) {
+            return Err("time-based warm-up and measurement require realtime mode".into());
+        }
+        if realtime && capture.is_some() {
+            return Err(
+                "capture readback changes cadence; capture in a separate replay run".into(),
+            );
+        }
+        let flythrough = std::env::var("SDF_ANIM_FLYTHROUGH").as_deref() == Ok("1");
+        if flythrough && scenario != AnimationScenario::CapsuleFixed {
+            return Err(
+                "SDF_ANIM_FLYTHROUGH=1 requires SDF_ANIM_SCENARIO=capsule_fixed: the path                  follows that scenario's cutter axis"
+                    .into(),
+            );
+        }
         Ok(Self {
             scenario,
             frames: env_usize("SDF_ANIM_FRAMES", 600).max(1),
@@ -263,11 +470,16 @@ impl BenchConfig {
             height: env_usize("SDF_ANIM_HEIGHT", 720) as u32,
             budget: env_usize("SDF_ANIM_BUDGET", 4096).max(1),
             detail: std::env::var("SDF_ANIM_DETAIL").as_deref() != Ok("0"),
-            realtime: env_string("SDF_ANIM_MODE", "replay") == "realtime",
+            realtime,
+            warmup,
+            measure: (!measure.is_zero()).then_some(measure),
             speed: env_f64("SDF_ANIM_SPEED", 1.0).max(0.01),
             scene: env_string("SDF_ANIM_SCENE", "world"),
-            capture: std::env::var("SDF_ANIM_CAPTURE").ok(),
+            capture,
             capture_every: env_usize("SDF_ANIM_CAPTURE_EVERY", 30).max(1),
+            flythrough,
+            flythrough_seconds: env_f64("SDF_ANIM_FLYTHROUGH_SECONDS", 7.0).max(0.5),
+            flythrough_cutter_t: env_f64("SDF_ANIM_FLYTHROUGH_CUTTER_T", 0.5).max(0.0),
         })
     }
 }
@@ -325,6 +537,18 @@ fn install(
                 .map_err(|error| format!("install mover: {error}"))?,
         );
     }
+    let cutter = match scenario.cutter() {
+        Some(spec) => {
+            let camera = scenario.camera_path().sample_at(0.0, scenario.fov_y());
+            let node = spec.sample_at(&camera, 0.0).node();
+            Some(
+                driver
+                    .add(spec.op(), node)
+                    .map_err(|error| format!("install cutter: {error}"))?,
+            )
+        }
+        None => None,
+    };
     let mut suffix = Vec::new();
     for (op, node) in scenario.suffix_ops() {
         let handle = driver
@@ -332,12 +556,56 @@ fn install(
             .map_err(|error| format!("install suffix: {error}"))?;
         suffix.push((handle, op, node));
     }
-    let instance = AnimationInstance::bind(scenario, handles, suffix);
+    let instance = AnimationInstance::bind(scenario, handles, cutter, suffix);
     let times = instance
         .handles()
         .map(|handle| (handle, 0.0))
         .collect::<BTreeMap<_, _>>();
     Ok((instance, times))
+}
+
+/// Smoothstep on `[0, 1]`.
+fn smoothstep(u: f64) -> f64 {
+    let u = u.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// A deterministic first-person dive through the fixed capsule's cavity.
+///
+/// `a`/`b` are the cutter endpoints at the frozen pose and `seconds` is the
+/// total path length. The camera starts at the hero eye (one metre before `a`),
+/// looks down the capsule axis, flies to just short of the far cap, backs out,
+/// then rises to an overview. The page is separate from the cutter clock, so
+/// the cavity stays put while the camera moves through it.
+fn flythrough_camera(a: Vec3, b: Vec3, fov_y: f64, elapsed: f64, seconds: f64) -> CameraSample {
+    let aim = (b - a).normalize_or_zero();
+    let start = a - aim * 1.0;
+    let inside = b - aim * 0.4;
+    // Where the capsule axis crosses the ground plane. That is the hole the
+    // viewer sees from above, not the endpoint one metre under the surface.
+    let ground = if aim.y.abs() > 1e-9 {
+        a + aim * (a.y / -aim.y)
+    } else {
+        a
+    };
+    let overview = ground - aim * 2.0 + Vec3::new(0.0, 1.8, 0.0);
+    let hold = (seconds * 0.12).max(0.1);
+    let dive = (seconds * 0.36).max(hold);
+    let rise = (seconds * 0.22).max(hold);
+    let (eye, target) = if elapsed < hold {
+        (start, b)
+    } else if elapsed < hold + dive {
+        let u = smoothstep((elapsed - hold) / dive);
+        (start + (inside - start) * u, b)
+    } else if elapsed < hold + dive + rise {
+        let u = smoothstep((elapsed - hold - dive) / rise);
+        (inside + (start - inside) * u, ground)
+    } else {
+        let u =
+            smoothstep((elapsed - hold - dive - rise) / (seconds - hold - dive - rise).max(0.1));
+        (start + (overview - start) * u, ground)
+    };
+    CameraSample { eye, target, fov_y }
 }
 
 fn age_ms(desired: f64, published: &BTreeMap<EditHandle, f64>) -> f64 {
@@ -354,7 +622,6 @@ fn main() -> Result<(), String> {
     let scenario = config.scenario;
     let width = config.width;
     let height = config.height;
-    let frames = config.frames;
     let budget = config.budget;
     let speed = config.speed;
 
@@ -362,9 +629,20 @@ fn main() -> Result<(), String> {
     println!("{}", world.summary);
 
     let plan_deadline_ms = env_f64("SDF_ANIM_PLAN_MS", 2.0).max(0.1);
+    let profile_box_occupancy = std::env::var("SDF_ANIM_OCCUPANCY_PROFILE").as_deref() == Ok("1");
+    let camera_work_budget = std::env::var("SDF_ANIM_CAMERA_WORK_BUDGET").as_deref() == Ok("1");
+    let measure_plan_timings =
+        profile_box_occupancy || std::env::var("SDF_ANIM_PLAN_TIMINGS").as_deref() == Ok("1");
     let focus_step = env_f64("SDF_ANIM_FOCUS_STEP", 0.5).max(0.01);
     let combine_limit = env_usize("SDF_ANIM_COMBINE", 65_536).max(1);
+    let split_recenter = std::env::var("SDF_ANIM_SPLIT_RECENTER").as_deref() == Ok("1");
+    let latest_camera = std::env::var("SDF_ANIM_LATEST_CAMERA").as_deref() == Ok("1");
+    let interleave_camera_edits = std::env::var("SDF_ANIM_INTERLEAVE").as_deref() == Ok("1");
     let max_edge = env_usize("SDF_ANIM_MAX_EDGE", 32_768).max(1);
+    let focus_bias = env_f64("SDF_ANIM_FOCUS_BIAS", 0.0);
+    if !focus_bias.is_finite() || !(0.0..=0.75).contains(&focus_bias) {
+        return Err("SDF_ANIM_FOCUS_BIAS must be in 0..=0.75".into());
+    }
     let ctx = GpuContext::new_metal().map_err(|error| format!("Metal context: {error}"))?;
     let info = ctx.adapter_info();
 
@@ -444,9 +722,20 @@ fn main() -> Result<(), String> {
     );
     renderer.set_plan_ms(plan_ms);
     renderer.set_stream_plan_budget_ms(plan_deadline_ms);
+    renderer.set_plan_timing(measure_plan_timings);
+    renderer.set_box_occupancy_profile(profile_box_occupancy);
+    renderer.set_camera_work_budget(camera_work_budget.then_some(plan_deadline_ms));
     renderer.set_max_focus_step(focus_step);
+    renderer.set_focus_bias(focus_bias);
     renderer.set_combine_edit_limit(combine_limit);
+    renderer.set_split_recenter(split_recenter);
+    renderer.set_latest_camera(latest_camera);
+    renderer.set_interleave_camera_edits(interleave_camera_edits);
     renderer.set_stream_max_edge(max_edge);
+    // One animation pose is one target: let its dirty set fit inside a frame
+    // instead of publishing across a dozen 256-cell chunks.
+    let edit_plan_chunk = env_usize("SDF_ANIM_EDIT_CHUNK", 4096).max(1);
+    renderer.set_edit_plan_chunk(edit_plan_chunk);
     println!(
         "plan {plan_ms:.0} ms · build {build_ms:.0} ms · per-frame planning deadline {plan_deadline_ms:.2} ms"
     );
@@ -489,68 +778,171 @@ fn main() -> Result<(), String> {
     let mut last_stream = renderer.stream().expect("stream").stats();
     let mut previous_sequence = 0u64;
     let mut last_sim_time = 0.0f64;
+    let mut last_sample_time = 0.0f64;
+    let mut last_camera = camera0;
+    let flythrough_axis = config.flythrough.then(|| {
+        let cutter = scenario.cutter().expect("flythrough scenario has a cutter");
+        let sample = cutter.sample_at(&camera0, config.flythrough_cutter_t);
+        (sample.a, sample.b, sample.radius)
+    });
+    if let Some((a, b, radius)) = flythrough_axis {
+        println!(
+            "flythrough · frozen cutter t {:.2}s · axis {a:?} → {b:?} · radius {radius:.2} · \
+             {:.1}s",
+            config.flythrough_cutter_t, config.flythrough_seconds
+        );
+    }
     let mut frames_with_missing_geometry = 0usize;
     let mut last_publication_render_age = None;
     let mut peak_focus_lag_m = 0.0_f64;
 
+    // Cutter-specific freshness. The controls have no cutter, so every one of
+    // these stays empty and the summary reports null/zero rather than a fake
+    // zero-age pose.
+    let cutter_handle = instance.cutter.map(|cutter| cutter.handle);
+    let mut desired_sequences: BTreeMap<EditHandle, u64> = BTreeMap::new();
+    let mut admitted_sequences: BTreeMap<EditHandle, u64> = BTreeMap::new();
+    let mut published_cutter_sequence: Option<u64> = None;
+    let mut displayed_cutter_sequence: Option<u64> = None;
+    let mut cutter_repeat_started: Option<f64> = None;
+    let mut longest_cutter_repeat_ms = 0.0_f64;
+    let mut cutter_advances = 0usize;
+    let mut cutter_publications = 0usize;
+    let mut first_render_publications = 0usize;
+    let mut cutter_missing_frames = 0usize;
+    let mut cutter_ages: Vec<f64> = Vec::with_capacity(config.frames);
+    let serial_fences = std::env::var("SDF_SERIAL_FENCES").as_deref() == Ok("1");
+    let mut scope_counts = [0usize; 4];
+    let mut recenter_times = Vec::with_capacity(config.frames);
+    let mut corpus_times = Vec::with_capacity(config.frames);
+    let mut detail_times = Vec::with_capacity(config.frames);
+    let mut plan_times = Vec::with_capacity(config.frames);
+    let mut plan_totals = PlanTimings::default();
+    let mut occupancy_totals = BoxOccupancyProfile::default();
+    let mut plan_total_ms = 0.0;
+    let mut bake_times = Vec::with_capacity(config.frames);
+    let mut publish_times_ms = Vec::with_capacity(config.frames);
+    let mut publish_to_render_times = Vec::with_capacity(config.frames);
+    let mut gate_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut admit_times = Vec::with_capacity(config.frames);
+
     let playback_started = Instant::now();
+    let camera_at = |time_s: f64| match flythrough_axis {
+        Some((a, b, _)) => {
+            flythrough_camera(a, b, scenario.fov_y(), time_s, config.flythrough_seconds)
+        }
+        None => instance.camera_at(if scenario.is_capsule() {
+            sample_time(sequence_at(time_s))
+        } else {
+            time_s
+        }),
+    };
     let mut last_sequence = 0u64;
     let mut next_frame_at = playback_started;
 
-    for frame in 0..config.frames {
+    let mut measurement_started = None;
+    let mut last_measured_completion = playback_started;
+    let mut frame = 0;
+    loop {
         if config.realtime {
             std::thread::sleep(next_frame_at.saturating_duration_since(Instant::now()));
         }
         let frame_started = Instant::now();
+        let warming_up = frame_started.duration_since(playback_started) < config.warmup;
+        if !warming_up {
+            let start = *measurement_started.get_or_insert_with(|| {
+                // Retain the displayed sequence across the boundary but don't
+                // charge a measured repeat for time spent in warm-up.
+                cutter_repeat_started = displayed_cutter_sequence
+                    .map(|_| frame_started.duration_since(playback_started).as_secs_f64());
+                frame_started
+            });
+            if frame > 0
+                && config.measure.map_or(frame >= config.frames, |duration| {
+                    frame_started.duration_since(start) >= duration
+                })
+            {
+                break;
+            }
+        }
         let sim_time = if config.realtime {
             playback_started.elapsed().as_secs_f64() * config.speed
         } else {
             frame as f64 * FIXED_STEP_S
         };
         next_frame_at = frame_started + Duration::from_secs_f64(FIXED_STEP_S);
-        let sequence = sdf_core::animation_workload::sequence_at(sim_time);
+        let sim_sequence = sdf_core::animation_workload::sequence_at(sim_time);
+        let (sequence, sample_time) = if config.flythrough {
+            // Keep the cutter at one pose so the path has a stable cavity; the
+            // camera runs on its own clock.
+            (
+                sequence_at(config.flythrough_cutter_t),
+                config.flythrough_cutter_t,
+            )
+        } else {
+            (sim_sequence, sample_time(sim_sequence))
+        };
         last_sim_time = sim_time;
-        if config.realtime && sequence > last_sequence + 1 {
-            skipped_samples += sequence - last_sequence - 1;
+        last_sample_time = sample_time;
+        if !warming_up && config.realtime && !config.flythrough && sim_sequence > last_sequence + 1
+        {
+            skipped_samples += sim_sequence - last_sequence - 1;
         }
-        last_sequence = sequence;
+        last_sequence = sim_sequence;
 
         // Desired state: one latest sample per frame, never a catch-up burst.
-        let sample_time = sdf_core::animation_workload::sample_time(sequence);
         let latest_sample = instance.sample_at(sample_time);
         let prepare_started = Instant::now();
-        if sequence != previous_sequence || frame == 0 {
-            driver.apply_poses(&latest_sample.movers);
-            for pose in &latest_sample.movers {
-                desired_times.insert(pose.handle, latest_sample.time_s);
-                let wall_time = if config.realtime {
-                    sample_time / config.speed
-                } else {
-                    frame_started.duration_since(playback_started).as_secs_f64()
-                };
-                desired_wall_times.insert(pose.handle, wall_time);
+        if sequence != previous_sequence || desired_wall_times.is_empty() {
+            driver.apply_sample(&latest_sample);
+            let wall_time = if config.realtime {
+                sample_time / config.speed
+            } else {
+                frame_started.duration_since(playback_started).as_secs_f64()
+            };
+            for handle in instance.handles() {
+                desired_times.insert(handle, latest_sample.time_s);
+                desired_wall_times.insert(handle, wall_time);
+                desired_sequences.insert(handle, latest_sample.sequence);
             }
             previous_sequence = sequence;
         }
-        let camera_sample = instance.camera_at(sim_time);
+        let camera_sample = camera_at(sim_time);
+        last_camera = camera_sample;
+        let admit_started = Instant::now();
         let mut admission = None;
         if !driver.has_target() {
             match driver.admit() {
                 Ok(Some(revision)) => {
                     admitted_times = desired_times.clone();
                     admitted_wall_times = desired_wall_times.clone();
+                    admitted_sequences = desired_sequences.clone();
+                    let slot = match revision.scope {
+                        RevisionScope::Unchanged => 0,
+                        RevisionScope::Local => 1,
+                        RevisionScope::Batch => 2,
+                        RevisionScope::Conservative => 3,
+                    };
+                    if !warming_up {
+                        scope_counts[slot] += 1;
+                    }
                     admission = Some(revision);
                 }
                 Ok(None) => {}
                 Err(error) => return Err(format!("frame {frame}: admit: {error}")),
             }
         }
-        let prepare_ms = prepare_started.elapsed().as_secs_f64() * 1000.0;
+        // Preparation is the desired-state apply before admission; admission is
+        // the immutable target construction (index refit plus composition).
+        let admit_ms = admit_started.elapsed().as_secs_f64() * 1000.0;
+        let prepare_ms = admit_started.duration_since(prepare_started).as_secs_f64() * 1000.0;
 
-        if let Some(revision) = &admission {
-            if !renderer.queue_revision(revision.clone()) {
-                driver.on_canceled("revision queue rejected the target");
-            }
+        let queue_failure = admission.as_ref().and_then(|revision| {
+            (!renderer.queue_revision(revision.clone()))
+                .then_some("revision queue rejected the target")
+        });
+        if let Some(reason) = queue_failure {
+            driver.on_canceled(reason);
         }
 
         let update_started = Instant::now();
@@ -569,44 +961,38 @@ fn main() -> Result<(), String> {
             }
         };
         let update_ms = update_started.elapsed().as_secs_f64() * 1000.0;
-        ctx.wait()
-            .map_err(|error| format!("frame {frame}: update wait: {error}"))?;
-        let update_gpu_ms = update_started.elapsed().as_secs_f64() * 1000.0 - update_ms;
-
-        let mut publication = false;
-        let mut published_revision = 0u64;
-        let mut dirty_levels = 0usize;
-        let mut dirty_cells = 0u64;
-        let mut upload_bytes = 0u64;
+        let step_finished = Instant::now();
+        // The update's atlas copies and the trace are submitted on the same
+        // queue, so the render waits for them in submission order. Only a
+        // diagnostic run pays the serial fence here.
+        if serial_fences {
+            ctx.wait()
+                .map_err(|error| format!("frame {frame}: update wait: {error}"))?;
+        }
+        let update_gpu_ms = if serial_fences {
+            update_started.elapsed().as_secs_f64() * 1000.0 - update_ms
+        } else {
+            0.0
+        };
+        let publication = step.published.is_some();
+        let published_revision = step.published.as_ref().map_or(0, |p| p.revision);
+        let edited = step.published.as_ref().is_some_and(|p| p.edited);
+        let dirty_levels = step.published.as_ref().map_or(0, |p| p.dirty_count());
+        let dirty_cells = step.published.as_ref().map_or(0, |p| p.dirty_cells_total);
+        let upload_bytes = step.published.as_ref().map_or(0, |p| p.upload_bytes);
+        let failure_reason = step
+            .failed
+            .clone()
+            .or_else(|| queue_failure.map(str::to_owned));
         if let Some(reason) = &step.failed {
-            failures += 1;
             driver.on_canceled(reason.clone());
-            if failures <= 4 {
-                eprintln!("frame {frame}: edit failed: {reason}");
-            }
         }
-        if let Some(published) = &step.published {
-            publications += 1;
-            frames_with_publication += 1;
-            publication = true;
-            published_revision = published.revision;
-            dirty_levels = published.dirty_count();
-            dirty_cells = published.dirty_cells_total;
-            upload_bytes = published.upload_bytes;
-            dirty_cells_total += dirty_cells;
-            upload_bytes_total += upload_bytes;
-            if published.edited {
-                edit_publications += 1;
-            }
-            if driver.on_published(published.revision) {
-                published_times = admitted_times.clone();
-                published_wall_times = admitted_wall_times.clone();
-            }
-        }
-        max_queued = max_queued.max(step.queued_revisions);
-        max_pending = max_pending.max(step.pending);
-        if let Some(atlas) = renderer.atlas_stats() {
-            peak_atlas_in_use = peak_atlas_in_use.max(atlas.in_use);
+        let edit_acknowledged = edited && driver.on_published(published_revision);
+        if edit_acknowledged {
+            published_times = admitted_times.clone();
+            published_wall_times = admitted_wall_times.clone();
+            published_cutter_sequence =
+                cutter_handle.and_then(|handle| admitted_sequences.get(&handle).copied());
         }
 
         let render_started = Instant::now();
@@ -616,14 +1002,96 @@ fn main() -> Result<(), String> {
             Vec3::Y,
             camera_sample.fov_y,
         );
+        let render_revision = renderer.revision_number();
+        let render_cutter_sequence = published_cutter_sequence;
         renderer
             .render(&camera, &settings, DebugView::Shaded)
             .map_err(|error| format!("frame {frame}: render: {error}"))?;
+        let render_submitted = Instant::now();
         ctx.wait()
             .map_err(|error| format!("frame {frame}: render wait: {error}"))?;
-        let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
-        let frame_ms = frame_started.elapsed().as_secs_f64() * 1000.0;
-        let completed_wall_s = playback_started.elapsed().as_secs_f64();
+        let completed = Instant::now();
+        let render_ms = completed.duration_since(render_started).as_secs_f64() * 1000.0;
+        let frame_ms = completed.duration_since(frame_started).as_secs_f64() * 1000.0;
+        let completed_wall_s = completed.duration_since(playback_started).as_secs_f64();
+        let cutter_advanced = render_cutter_sequence.is_some_and(|sequence| {
+            displayed_cutter_sequence.is_none_or(|previous| sequence > previous)
+        });
+        displayed_cutter_sequence = render_cutter_sequence;
+        if warming_up {
+            last_stream = renderer.stream().expect("stream").stats();
+            continue;
+        }
+        last_measured_completion = completed;
+        if cutter_advanced {
+            if let Some(started) = cutter_repeat_started.replace(completed_wall_s) {
+                longest_cutter_repeat_ms =
+                    longest_cutter_repeat_ms.max((completed_wall_s - started) * 1000.0);
+            }
+            cutter_advances += 1;
+        }
+        cutter_publications += usize::from(edit_acknowledged && cutter_handle.is_some());
+        publications += usize::from(publication);
+        frames_with_publication += usize::from(publication);
+        edit_publications += usize::from(edited);
+        dirty_cells_total += dirty_cells;
+        upload_bytes_total += upload_bytes;
+        if let Some(reason) = &failure_reason {
+            failures += 1;
+            if failures <= 4 {
+                eprintln!("frame {frame}: edit failed: {reason}");
+            }
+        }
+        max_queued = max_queued.max(step.queued_revisions);
+        max_pending = max_pending.max(step.pending);
+        if let Some(atlas) = renderer.atlas_stats() {
+            peak_atlas_in_use = peak_atlas_in_use.max(atlas.in_use);
+        }
+        admit_times.push(admit_ms);
+        prepare_times.push(prepare_ms);
+        recenter_times.push(step.recenter_ms);
+        corpus_times.push(step.corpus_ms);
+        detail_times.push(step.detail_ms);
+        plan_times.push(step.plan_ms);
+        if let Some(times) = step.plan_timings {
+            plan_total_ms += step.plan_ms;
+            plan_totals.occupancy += times.occupancy;
+            plan_totals.active_edits += times.active_edits;
+            plan_totals.field_bounds += times.field_bounds;
+            if let Some(profile) = times.box_occupancy {
+                occupancy_totals += profile;
+            }
+        }
+        bake_times.push(step.bake_ms);
+        publish_times_ms.push(step.publish_ms);
+        // Cutter latency: from the source sample emission to render completion.
+        // A missing handle is never reported as zero age.
+        let cutter_age = cutter_handle
+            .and_then(|handle| published_wall_times.get(&handle))
+            .map(|at| (completed_wall_s - at).max(0.0) * 1000.0);
+        if cutter_handle.is_some() {
+            if displayed_cutter_sequence.is_none() {
+                cutter_missing_frames += 1;
+            }
+            if let Some(age) = cutter_age {
+                cutter_ages.push(age);
+            }
+        }
+        let cutter_repeat_ms = cutter_repeat_started
+            .map(|started| (completed_wall_s - started).max(0.0) * 1000.0)
+            .unwrap_or(0.0);
+        longest_cutter_repeat_ms = longest_cutter_repeat_ms.max(cutter_repeat_ms);
+        let publish_to_render_ms = if publication {
+            render_started.duration_since(step_finished).as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
+        let first_render_after_publish = edited && render_revision == published_revision;
+        if first_render_after_publish {
+            first_render_publications += 1;
+            publish_to_render_times.push(publish_to_render_ms);
+        }
+        *gate_counts.entry(gate_name(&step)).or_default() += 1;
         // Measure after the render's completion fence. Replay measures time
         // since sample emission; realtime includes sample-clock quantization.
         let all_age = oldest_age_ms(completed_wall_s, &handles, &published_wall_times);
@@ -669,11 +1137,13 @@ fn main() -> Result<(), String> {
                     .map(|ms| ms / 1000.0 / FIXED_STEP_S)
             })
             .flatten();
-        let focus_lag_m =
-            (camera_sample.eye - renderer.stream().expect("stream").clipmap().focus()).length();
+        let published_clipmap = renderer.stream().expect("stream").clipmap();
+        let focus_lag_m = step.focus_lag;
         peak_focus_lag_m = peak_focus_lag_m.max(focus_lag_m);
+        let l0 = published_clipmap.level(0).expect("L0").aabb();
+        let l0_gaze_reach_m = l0_reach(l0, camera_sample.eye, camera_sample.forward());
 
-        if frame_ms > 16.7 {
+        if frame_ms > FIXED_STEP_S * 1000.0 {
             deadline_misses += 1;
         }
         if prepare_ms + update_ms > plan_deadline_ms {
@@ -700,6 +1170,22 @@ fn main() -> Result<(), String> {
                 .as_ref()
                 .map(|_| latest_sample.time_s * 1000.0)
                 .unwrap_or(0.0),
+            admitted_scope: admission.as_ref().map_or("none", |r| scope_name(r.scope)),
+            admitted_revision: admission.as_ref().map(|r| r.number),
+            admitted_sequence: admission.as_ref().map(|_| sequence),
+            admitted_wall_ms: admission
+                .as_ref()
+                .map(|_| admit_started.duration_since(playback_started).as_secs_f64() * 1000.0),
+            publication_wall_ms: publication
+                .then(|| step_finished.duration_since(playback_started).as_secs_f64() * 1000.0),
+            render_submitted_wall_ms: render_submitted
+                .duration_since(playback_started)
+                .as_secs_f64()
+                * 1000.0,
+            render_cpu_submit_ms: render_submitted
+                .duration_since(render_started)
+                .as_secs_f64()
+                * 1000.0,
             published_ms: if publication {
                 published_times.values().copied().next().unwrap_or(0.0) * 1000.0
             } else {
@@ -707,61 +1193,111 @@ fn main() -> Result<(), String> {
             },
             geometry_age_ms: all_age,
             visible_geometry_age_ms: visible_age,
+            cutter_sequence: cutter_handle.map(|_| latest_sample.sequence),
+            cutter_displayed_sequence: displayed_cutter_sequence,
+            cutter_age_ms: cutter_age,
+            cutter_advanced,
+            cutter_repeat_ms,
+            first_render_after_publish,
+            publish_to_render_ms,
             unpublished_handles,
             replay_lag_samples,
             completed_wall_ms: completed_wall_s * 1000.0,
             focus_lag_m,
+            requested_focus_lead_m: (step.requested_focus - camera_sample.eye).length(),
+            l0_gaze_reach_m,
+            gate: gate_name(&step),
             prepare_ms,
+            admit_ms,
             update_cpu_ms: update_ms,
             update_gpu_ms,
+            recenter_ms: step.recenter_ms,
+            corpus_ms: step.corpus_ms,
+            detail_ms: step.detail_ms,
+            plan_ms: step.plan_ms,
+            plan_timings: step.plan_timings,
+            bake_ms: step.bake_ms,
+            publish_ms: step.publish_ms,
+            recenter_levels: step.started.map(|started| started.level_moves).unwrap_or(0),
+            recenter_edge: step.started.map(|started| started.edge).unwrap_or(0),
+            recenter_edit_changes: step
+                .started
+                .map(|started| started.edit_changes)
+                .unwrap_or(0),
+            recenter_dirty_cells: step
+                .started
+                .map(|started| started.dirty_edit_cells)
+                .unwrap_or(0),
+            conservative_admission: admission
+                .as_ref()
+                .is_some_and(|r| r.scope == RevisionScope::Conservative),
             render_ms,
             frame_ms,
             publication,
             revision: published_revision,
+            render_revision,
             dirty_levels,
             dirty_cells,
             upload_bytes,
             reused: delta(stream.reused, last_stream.reused),
             baked: delta(stream.baked, last_stream.baked),
             rebaked: delta(stream.rebaked, last_stream.rebaked),
+            planned: step.planned,
+            detail_baked: step.detail_baked,
+            detail_remaining: step.detail_remaining,
             queued: step.queued_revisions,
             pending: step.pending,
             conservative: step.stream.conservative > last_stream.conservative,
-            failed: step.failed.is_some(),
+            failed: failure_reason.is_some(),
+            failure_reason,
         });
         last_stream = stream;
         frame_times.push(frame_ms);
         update_times.push(update_ms);
         update_gpu_times.push(update_gpu_ms);
         render_times.push(render_ms);
-        prepare_times.push(prepare_ms);
         let memory = renderer.stats();
         peak_bytes = peak_bytes.max(memory.persistent_bytes);
         peak_corpus_cache_bytes = peak_corpus_cache_bytes.max(memory.corpus_cache_cpu_bytes);
         peak_corpus_entries = peak_corpus_entries.max(memory.corpus_cache_entries);
         peak_stream_corpus_bytes = peak_stream_corpus_bytes.max(memory.stream_corpus_gpu_bytes);
+        frame += 1;
     }
 
-    let measured_seconds = playback_started.elapsed().as_secs_f64().max(1e-6);
+    let frames = frame;
+    let measured_seconds = last_measured_completion
+        .duration_since(measurement_started.expect("completed a measured frame"))
+        .as_secs_f64()
+        .max(1e-6);
+    let completed_wall_s = last_measured_completion
+        .duration_since(playback_started)
+        .as_secs_f64();
+    // Close the final displayed-pose run at the end of the measured interval;
+    // drain time is excluded from the freshness gates.
+    if let Some(started) = cutter_repeat_started {
+        longest_cutter_repeat_ms =
+            longest_cutter_repeat_ms.max((completed_wall_s - started).max(0.0) * 1000.0);
+    }
+    let measured_failures = failures;
     let measured_stream = renderer.stream().expect("stream").stats();
     let measured_driver = driver.stats().clone();
 
     // Drain: desired state is frozen at the last sample; keep rendering until
     // the publication catches up. This is the convergence the plan requires.
+    renderer.set_focus_bias(0.0);
     let drain_started = Instant::now();
     let mut drain_frames = 0usize;
     while drain_frames < 4000 && drain_started.elapsed().as_secs_f64() < 60.0 {
         let stream = renderer.stream().expect("stream");
         let idle = driver.is_converged()
-            && !stream.has_pending_update()
+            && !stream.has_pending_work()
             && stream.queued_revisions() == 0
-            && camera_caught_up(&renderer, instance.camera_at(last_sim_time).eye);
+            && camera_caught_up(&renderer, last_camera.eye, latest_camera);
         if idle {
             break;
         }
         // Desired state was frozen at the last measured sample; both clocks must
         // report the same time or a converged run looks one sample old.
-        let sim_time = last_sim_time;
         // Publish the final desired state: the measured loop may have stopped
         // while a pose was coalesced behind an in-flight target.
         if !driver.has_target() && !driver.is_converged() {
@@ -777,7 +1313,7 @@ fn main() -> Result<(), String> {
                 Err(error) => return Err(format!("drain: admit: {error}")),
             }
         }
-        let camera_sample = instance.camera_at(sim_time);
+        let camera_sample = last_camera;
         let step = renderer.stream_step(
             &world.scene,
             camera_sample.eye,
@@ -794,7 +1330,7 @@ fn main() -> Result<(), String> {
                 step.queued_revisions,
                 renderer.stream().expect("stream").clipmap().focus(),
                 camera_sample.eye,
-                camera_caught_up(&renderer, camera_sample.eye)
+                camera_caught_up(&renderer, camera_sample.eye, latest_camera)
             );
         }
         if let Some(reason) = &step.failed {
@@ -805,7 +1341,7 @@ fn main() -> Result<(), String> {
             }
         }
         if let Some(published) = &step.published {
-            if driver.on_published(published.revision) {
+            if published.edited && driver.on_published(published.revision) {
                 published_times = admitted_times.clone();
                 published_wall_times = admitted_wall_times.clone();
             }
@@ -830,10 +1366,10 @@ fn main() -> Result<(), String> {
         &published_wall_times,
     );
     let geometry_converged = driver.is_converged();
-    let camera_converged = camera_caught_up(&renderer, instance.camera_at(last_sim_time).eye);
+    let camera_converged = camera_caught_up(&renderer, last_camera.eye, latest_camera);
     let stream_idle = renderer
         .stream()
-        .is_some_and(|stream| !stream.has_pending_update() && stream.queued_revisions() == 0);
+        .is_some_and(|stream| !stream.has_pending_work() && stream.queued_revisions() == 0);
     let converged = geometry_converged && camera_converged && stream_idle;
     println!(
         "drained in {drain_frames} frames · converged {converged} · final desired-pose lag \
@@ -844,6 +1380,74 @@ fn main() -> Result<(), String> {
         .validate_stream()
         .map_err(|error| format!("published stream invalid: {error}"))?;
 
+    // Publish removal after the final desired pose has drained. Its work and
+    // final render are deliberately excluded from the measured interval.
+    let mut cutter_removal_revision = None;
+    if let Some(handle) = cutter_handle.filter(|_| converged) {
+        if !driver.remove(handle) {
+            return Err("missing cutter handle at teardown".into());
+        }
+        let revision = driver
+            .admit()
+            .map_err(|e| e.to_string())?
+            .ok_or("cutter removal was not admitted")?;
+        let number = revision.number;
+        if !renderer.queue_revision(revision) {
+            return Err("cutter removal queue rejected the target".into());
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut idle = 0;
+        for _ in 0..4000 {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let step = renderer.stream_step(
+                &world.scene,
+                last_camera.eye,
+                last_camera.forward(),
+                last_camera.fov_y,
+                budget,
+            )?;
+            if let Some(reason) = step.failed {
+                eprintln!("cutter removal failed: {reason}");
+                break;
+            }
+            if step
+                .published
+                .as_ref()
+                .is_some_and(|p| p.edited && p.revision == number)
+            {
+                if !driver.on_published(number) || driver.published().spec(handle).is_some() {
+                    return Err("cutter removal publication was not acknowledged".into());
+                }
+                let camera = Camera::new(
+                    last_camera.eye,
+                    last_camera.target,
+                    Vec3::Y,
+                    last_camera.fov_y,
+                );
+                renderer.render(&camera, &settings, DebugView::Shaded)?;
+                ctx.wait()?;
+                renderer.validate_stream()?;
+                cutter_removal_revision = Some(number);
+                break;
+            }
+            if step.started.is_none()
+                && step.pending == 0
+                && step.queued_revisions == 0
+                && step.published.as_ref().is_none()
+            {
+                idle += 1;
+                if idle >= 3 {
+                    break;
+                }
+            } else {
+                idle = 0;
+            }
+            ctx.wait()?;
+        }
+    }
+
     let (f50, f95, f99, fmax) = stats(&mut frame_times);
     let (u50, u95, u99, _) = stats(&mut update_times);
     let (g50, g95, g99, _) = stats(&mut update_gpu_times);
@@ -851,6 +1455,21 @@ fn main() -> Result<(), String> {
     let (p50, p95, p99, _) = stats(&mut prepare_times);
     let (a50, a95, a99, amax) = stats(&mut ages);
     let (v50, v95, v99, _) = stats(&mut visible_ages);
+    let (ad50, ad95, ad99, _) = stats(&mut admit_times);
+    let (rc50, rc95, rc99, _) = stats(&mut recenter_times);
+    let (co50, co95, co99, _) = stats(&mut corpus_times);
+    let (dt50, dt95, dt99, _) = stats(&mut detail_times);
+    let (pl50, pl95, pl99, _) = stats(&mut plan_times);
+    let (bk50, bk95, bk99, _) = stats(&mut bake_times);
+    let (pb50, pb95, pb99, _) = stats(&mut publish_times_ms);
+    let (pr50, pr95, _pr99, _) = stats(&mut publish_to_render_times);
+    let (ca50, ca95, ca99, camax) = stats(&mut cutter_ages);
+    let cutter_enabled = cutter_handle.is_some();
+    let cutter_advance_share = if cutter_enabled {
+        cutter_advances as f64 / frames as f64
+    } else {
+        0.0
+    };
     let stream = measured_stream;
     let driver_stats = measured_driver;
     let atlas = renderer.atlas_stats().unwrap_or_default();
@@ -859,9 +1478,9 @@ fn main() -> Result<(), String> {
     let simulation_seconds = if config.realtime {
         elapsed * config.speed
     } else {
-        config.frames as f64 * FIXED_STEP_S
+        frames as f64 * FIXED_STEP_S
     };
-    let frame_count = config.frames as f64;
+    let frame_count = frames as f64;
     let deadline_miss_rate = deadline_misses as f64 / frame_count;
     let update_budget_miss_rate = update_budget_misses as f64 / frame_count;
     let publication_frame_share = frames_with_publication as f64 / frame_count;
@@ -872,6 +1491,8 @@ fn main() -> Result<(), String> {
         AnimationScenario::MoversAndCamera
             | AnimationScenario::CameraOnly
             | AnimationScenario::FastFlight
+            | AnimationScenario::CapsuleWalk
+            | AnimationScenario::CapsuleWalkControl
     ) && camera_crossings > 0;
     let camera_progress = !requires_camera_progress || (stream.level_moves > 0 && stream.edge > 0);
     let mover_speeds = scenario
@@ -901,6 +1522,27 @@ fn main() -> Result<(), String> {
     println!(
         "geometry age p50 {a50:.2} p95 {a95:.2} p99 {a99:.2} max {amax:.2} ms · visible p50 \
          {v50:.2} p95 {v95:.2} p99 {v99:.2}"
+    );
+    if cutter_enabled {
+        println!(
+            "cutter {cutter_advances} advances ({:.1}% of frames, {} publications, {} missing) · \
+             age p50 {ca50:.2} p95 {ca95:.2} p99 {ca99:.2} max {camax:.2} ms · longest repeat \
+             {longest_cutter_repeat_ms:.1} ms · first render after publish p50 {pr50:.3} p95 \
+             {pr95:.3} ms",
+            cutter_advance_share * 100.0,
+            cutter_publications,
+            cutter_missing_frames,
+        );
+    }
+    println!(
+        "stages admit p50 {ad50:.3} p95 {ad95:.3} · recenter p50 {rc50:.3} p95 {rc95:.3} · \
+         corpus p50 {co50:.3} p95 {co95:.3} · detail p50 {dt50:.3} p95 {dt95:.3} · plan p50 \
+         {pl50:.3} p95 {pl95:.3} · bake p50 {bk50:.3} p95 {bk95:.3} · publish p50 {pb50:.3} \
+         p95 {pb95:.3} ms"
+    );
+    println!(
+        "admission scopes: {} local · {} batch · {} conservative · gate {:?}",
+        scope_counts[1], scope_counts[2], scope_counts[3], gate_counts,
     );
     println!(
         "{publications} publications ({edit_publications} edits, {publication_rate:.1}/s, \
@@ -975,13 +1617,51 @@ fn main() -> Result<(), String> {
     let v50 = optional_number((!visible_ages.is_empty()).then_some(v50));
     let v95 = optional_number((!visible_ages.is_empty()).then_some(v95));
     let v99 = optional_number((!visible_ages.is_empty()).then_some(v99));
+    let cutter_age_samples = cutter_ages.len();
+    let ca50 = optional_number((cutter_age_samples > 0).then_some(ca50));
+    let ca95 = optional_number((cutter_age_samples > 0).then_some(ca95));
+    let ca99 = optional_number((cutter_age_samples > 0).then_some(ca99));
+    let camax = optional_number((cutter_age_samples > 0).then_some(camax));
+    let cutter_final_desired =
+        cutter_handle.map(|_| sdf_core::animation_workload::sequence_at(last_sample_time));
+    let cutter_refresh = if cutter_enabled {
+        format!("{cutter_advance_share:.4}")
+    } else {
+        "null".to_string()
+    };
+    let cutter_age_p50 = if cutter_enabled {
+        ca50
+    } else {
+        "null".to_string()
+    };
+    let cutter_age_p95 = if cutter_enabled {
+        ca95
+    } else {
+        "null".to_string()
+    };
+    let cutter_age_p99 = if cutter_enabled {
+        ca99
+    } else {
+        "null".to_string()
+    };
+    let cutter_age_max = if cutter_enabled {
+        camax
+    } else {
+        "null".to_string()
+    };
     let mut json = String::new();
     json.push_str("{\n");
     json.push_str("  \"version\": 2,\n  \"phase\": 9,\n");
-    json.push_str(&format!("  \"timing_mode\": \"serial_completion_fences\",\n  \"geometry_age_clock\": \"wall_time_at_render_completion\",\n  \"final_render_age_ms\": {final_render_age},\n  \"last_publication_render_age_ms\": {},\n  \"age_samples\": {age_samples},\n  \"frames_with_missing_geometry\": {frames_with_missing_geometry},\n  \"peak_focus_lag_m\": {peak_focus_lag_m:.4},\n  \"geometry_converged\": {geometry_converged},\n  \"camera_converged\": {camera_converged},\n  \"camera_progress\": {camera_progress},\n  \"requested_plan_budget_ms\": {plan_deadline_ms:.3},\n",
+    let timing_mode = if serial_fences {
+        "serial_completion_fences"
+    } else {
+        "same_queue_render_completion_fence"
+    };
+    json.push_str(&format!("  \"timing_mode\": \"{timing_mode}\",\n  \"geometry_age_clock\": \"wall_time_at_render_completion\",\n  \"final_render_age_ms\": {final_render_age},\n  \"last_publication_render_age_ms\": {},\n  \"age_samples\": {age_samples},\n  \"frames_with_missing_geometry\": {frames_with_missing_geometry},\n  \"peak_focus_lag_m\": {peak_focus_lag_m:.4},\n  \"geometry_converged\": {geometry_converged},\n  \"camera_converged\": {camera_converged},\n  \"camera_progress\": {camera_progress},\n  \"requested_plan_budget_ms\": {plan_deadline_ms:.3},\n",
         optional_number(last_publication_render_age),
     ));
     json.push_str(&format!("  \"scenario\": \"{}\",\n", scenario.name()));
+    json.push_str(&format!("  \"camera_focus_bias\": {focus_bias},\n"));
     json.push_str(&format!(
         "  \"purpose\": \"{}\",\n",
         json_escape(scenario.purpose())
@@ -998,8 +1678,43 @@ fn main() -> Result<(), String> {
     ));
     json.push_str(&format!("  \"width\": {width},\n"));
     json.push_str(&format!("  \"height\": {height},\n"));
-    json.push_str(&format!("  \"frames\": {frames},\n"));
+    let nominal_refreshes = config
+        .realtime
+        .then(|| (measured_seconds / FIXED_STEP_S).ceil().max(frame_count) as u64);
+    let nominal_cutter_share = nominal_refreshes
+        .filter(|_| cutter_enabled)
+        .map(|refreshes| cutter_advances as f64 / refreshes as f64);
+    json.push_str(&format!("  \"frames\": {frames},\n  \"warmup_seconds_requested\": {:.3},\n  \"measurement_seconds_requested\": {},\n  \"nominal_60hz_refreshes\": {},\n  \"nominal_60hz_cutter_advance_share_proxy\": {},\n  \"presentation_measured\": false,\n",
+        config.warmup.as_secs_f64(), optional_number(config.measure.map(|duration| duration.as_secs_f64())),
+        optional_u64(nominal_refreshes), nominal_cutter_share.map_or_else(|| "null".to_string(), |v| format!("{v:.4}")),
+    ));
+    json.push_str(&format!(
+        "  \"world_fingerprint\": \"{:#018x}\",\n  \"levels\": 9,\n",
+        world.base_list.fingerprint()
+    ));
     json.push_str(&format!("  \"budget\": {budget},\n"));
+    json.push_str(&format!("  \"focus_step_m\": {focus_step:.3},\n"));
+    json.push_str(&format!("  \"combine_limit\": {combine_limit},\n"));
+    json.push_str(&format!("  \"split_recenter\": {split_recenter},\n"));
+    json.push_str(&format!("  \"latest_camera\": {latest_camera},\n"));
+    json.push_str(&format!(
+        "  \"interleave_camera_edits\": {interleave_camera_edits},\n"
+    ));
+    json.push_str(&format!(
+        "  \"camera_pauses\": {},\n  \"camera_rebases\": {},\n",
+        stream.camera_pauses, stream.camera_rebases
+    ));
+    json.push_str(&format!(
+        "  \"camera_retargets\": {},\n  \"camera_retained_bricks\": {},\n",
+        stream.camera_retargets, stream.camera_retained_bricks
+    ));
+    json.push_str(&format!("  \"max_edge\": {max_edge},\n"));
+    json.push_str(&format!("  \"edit_plan_chunk\": {edit_plan_chunk},\n"));
+    json.push_str(&format!(
+        "  \"flythrough\": {}, \"flythrough_seconds\": {:.2}, \"flythrough_cutter_t\": {:.2},\n",
+        config.flythrough, config.flythrough_seconds, config.flythrough_cutter_t,
+    ));
+    json.push_str("  \"atlas_side\": 512,\n  \"normals\": \"atlas_corner\",\n");
     json.push_str(&format!("  \"detail\": {detail},\n"));
     json.push_str("  \"coverage\": \"ring\",\n");
     json.push_str(&format!(
@@ -1018,6 +1733,75 @@ fn main() -> Result<(), String> {
     json.push_str(&format!(
         "  \"camera_recenter_crossings\": {camera_crossings},\n"
     ));
+    json.push_str(&format!("  \"cutters\": {},\n", scenario.cutter_count()));
+    json.push_str(&format!(
+        "  \"cutter_removal_revision\": {},\n  \"drain_failures\": {},\n",
+        optional_u64(cutter_removal_revision),
+        failures - measured_failures
+    ));
+    json.push_str(&format!(
+        "  \"cutter\": {{\"enabled\": {cutter_enabled}, \"advances\": {cutter_advances}, \
+         \"advance_share\": {cutter_refresh}, \"missing_frames\": {cutter_missing_frames}, \
+         \"publications\": {cutter_publications}, \"age_samples\": {cutter_age_samples}, \
+         \"age_p50_ms\": {cutter_age_p50}, \"age_p95_ms\": {cutter_age_p95}, \
+         \"age_p99_ms\": {cutter_age_p99}, \"age_max_ms\": {cutter_age_max}, \
+         \"longest_repeated_pose_ms\": {longest_cutter_repeat_ms:.3}, \
+         \"first_render_after_publish\": {first_render_publications}, \
+         \"publish_to_render_p95_ms\": {pr95:.3}, \
+         \"final_desired_sequence\": {}, \"final_displayed_sequence\": {}}},\n",
+        optional_u64(cutter_final_desired),
+        optional_u64(displayed_cutter_sequence),
+    ));
+    json.push_str(&format!(
+        "  \"scope_admissions\": {{\"local\": {}, \"batch\": {}, \"conservative\": {}}},\n",
+        scope_counts[1], scope_counts[2], scope_counts[3],
+    ));
+    json.push_str(&format!(
+        "  \"stages_ms\": {{\"admit_p50\": {ad50:.3}, \"admit_p95\": {ad95:.3}, \
+         \"admit_p99\": {ad99:.3}, \"recenter_p50\": {rc50:.3}, \"recenter_p95\": {rc95:.3}, \
+         \"recenter_p99\": {rc99:.3}, \"corpus_p50\": {co50:.3}, \"corpus_p95\": {co95:.3}, \
+         \"corpus_p99\": {co99:.3}, \"detail_p50\": {dt50:.3}, \"detail_p95\": {dt95:.3}, \
+         \"detail_p99\": {dt99:.3}, \"plan_p50\": {pl50:.3}, \"plan_p95\": {pl95:.3}, \
+         \"plan_p99\": {pl99:.3}, \"bake_p50\": {bk50:.3}, \"bake_p95\": {bk95:.3}, \
+         \"bake_p99\": {bk99:.3}, \"publish_p50\": {pb50:.3}, \"publish_p95\": {pb95:.3}, \
+         \"publish_p99\": {pb99:.3}}},\n"
+    ));
+    json.push_str(&format!(
+        "  \"camera_work_budget\": {camera_work_budget},\n"
+    ));
+    if measure_plan_timings {
+        json.push_str(&format!(
+            "  \"plan_breakdown_ms\": {{\"total\": {plan_total_ms:.3}, \"occupancy\": {:.3}, \
+             \"active_edits\": {:.3}, \"field_bounds\": {:.3}}},\n",
+            plan_totals.occupancy.as_secs_f64() * 1000.0,
+            plan_totals.active_edits.as_secs_f64() * 1000.0,
+            plan_totals.field_bounds.as_secs_f64() * 1000.0,
+        ));
+    }
+    if profile_box_occupancy {
+        let profile = occupancy_totals;
+        json.push_str(&format!(
+            "  \"box_occupancy\": {{\"candidate_cells\": {}, \"surviving_cells\": {}, \
+             \"rejected_blocks\": {}, \"large_rejected_blocks\": {}, \"large_rejected_cells\": {}, \
+             \"rejected_ms\": {:.3}, \"large_rejected_ms\": {:.3}, \
+             \"surviving_interval_ms\": {:.3}, \"prune_ms\": {:.3}}},\n",
+            profile.candidate_cells,
+            profile.surviving_cells,
+            profile.rejected_blocks,
+            profile.large_rejected_blocks,
+            profile.large_rejected_cells,
+            profile.rejected_time.as_secs_f64() * 1000.0,
+            profile.large_rejected_time.as_secs_f64() * 1000.0,
+            profile.surviving_interval_time.as_secs_f64() * 1000.0,
+            profile.prune_time.as_secs_f64() * 1000.0,
+        ));
+    }
+    let gates = gate_counts
+        .iter()
+        .map(|(gate, count)| format!("\"{gate}\": {count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    json.push_str(&format!("  \"gates\": {{{gates}}},\n"));
     json.push_str(&format!(
         "  \"adapter\": \"{}\",\n  \"backend\": \"{:?}\",\n  \"commit\": \"{}\",\n  \
          \"worktree_dirty\": {},\n",
@@ -1075,7 +1859,7 @@ fn main() -> Result<(), String> {
         "  \"dirty_cells\": {dirty_cells_total},\n  \"upload_bytes\": {upload_bytes_total},\n  \
          \"skipped_samples\": {skipped_samples},\n  \"drain_frames\": {drain_frames},\n  \
          \"converged\": {converged},\n  \
-         \"failures\": {failures},\n  \"max_queued\": {max_queued},\n  \
+         \"failures\": {measured_failures},\n  \"max_queued\": {max_queued},\n  \
          \"max_pending\": {max_pending},\n"
     ));
     json.push_str(&format!(
@@ -1172,6 +1956,9 @@ fn main() -> Result<(), String> {
     if requires_camera_progress && !camera_converged {
         return Err("camera failed to catch up during drain; see recorded focus lag".into());
     }
+    if cutter_enabled && cutter_removal_revision.is_none() {
+        return Err("cutter removal did not publish".into());
+    }
     Ok(())
 }
 
@@ -1206,6 +1993,22 @@ mod measurement_tests {
             50.0
         );
         assert_eq!(age_ms(1.05, &published).round(), 50.0);
+    }
+
+    #[test]
+    fn flythrough_stays_on_the_capsule_axis_and_ends_above_the_hole() {
+        let a = Vec3::new(0.0, 1.0, 10.0);
+        let b = Vec3::new(0.0, -1.0, 8.0);
+        let axis = (b - a).normalize();
+        let start = flythrough_camera(a, b, 0.7, 0.0, 7.0);
+        assert!((start.eye - (a - axis * 1.0)).length() < 1e-9);
+        assert!(start.forward().dot(axis) > 0.99);
+        let mid = flythrough_camera(a, b, 0.7, 2.0, 7.0);
+        let offset = mid.eye - (a - axis * 1.0);
+        assert!((offset - axis * offset.dot(axis)).length() < 1e-6);
+        let end = flythrough_camera(a, b, 0.7, 10.0, 7.0);
+        assert!(end.eye.y > 0.0);
+        assert!((end.fov_y - 0.7).abs() < 1e-12);
     }
 
     #[test]

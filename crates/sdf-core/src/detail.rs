@@ -13,12 +13,13 @@
 
 use crate::atlas::SlotAllocator;
 use crate::bake::{ActivePolicy, active_edits_with, field_bounds};
-use crate::brickmap::{BrickmapDomain, EMPTY_SLOT};
+use crate::brickmap::{BrickmapDomain, CellPlanner, EMPTY_SLOT};
 use crate::dirty_region::project_dirty_regions;
-use crate::edit::EditList;
+use crate::edit::{EditList, EditOp};
 use crate::edit_index::EditIndex;
 use crate::math::{Aabb, Vec3};
-use crate::revision::{EditChange, RevisionScope};
+use crate::platform::Clock;
+use crate::revision::{EditChange, EditProof, PublishedBounds, RevisionScope};
 use crate::scene::Node;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -240,10 +241,38 @@ pub struct PendingDetail {
     pub leaving: Vec<u32>,
     /// Field intervals for the slots this transaction bakes.
     pub bounds: Vec<(u32, (f64, f64))>,
+    dirty_tiles: Vec<[i64; 3]>,
+}
+
+struct DetailTile {
+    cells: Vec<([i64; 3], usize)>,
+    bounds: PublishedBounds,
+}
+
+impl DetailTile {
+    fn refresh_bounds(&mut self, map: &[u32], slot_bounds: &HashMap<u32, (f64, f64)>) {
+        // Include zero so one tile interval also protects unallocated cells.
+        let (mut lo, mut hi) = (0.0_f64, 0.0_f64);
+        self.bounds = PublishedBounds::SurfaceFree;
+        for &(_, entry) in &self.cells {
+            let slot = map[entry];
+            if slot == EMPTY_SLOT {
+                continue;
+            }
+            let Some(&(slot_lo, slot_hi)) = slot_bounds.get(&slot) else {
+                self.bounds = PublishedBounds::Unknown;
+                return;
+            };
+            lo = lo.min(slot_lo);
+            hi = hi.max(slot_hi);
+            self.bounds = PublishedBounds::Known(lo, hi);
+        }
+    }
 }
 
 /// Retained fine-patch layout plus its authoritative map state.
 pub struct DetailRuntime {
+    clock: Option<&'static dyn Clock>,
     brick_size: f64,
     tile_side: f64,
     patches: Vec<DetailPatchState>,
@@ -256,10 +285,11 @@ pub struct DetailRuntime {
     initial: Vec<([i64; 3], u32, u32)>,
     /// Conservative field interval per baked fine slot.
     slot_bounds: HashMap<u32, (f64, f64)>,
-    /// Every lattice cell a patch covers, with one map entry that aliases it.
-    /// Used by the outside-seed proof to visit cells that no influence box
-    /// reaches.
-    cells: Vec<([i64; 3], usize)>,
+    /// Fine lattice cells and published field intervals, grouped by 64³ tile.
+    cells_by_tile: HashMap<[i64; 3], DetailTile>,
+    /// Lowered scene reused across revisions and tiles. Building this from
+    /// scratch per edit cost several milliseconds on the 1 500-edit world.
+    planner: Option<CellPlanner>,
 }
 
 impl DetailRuntime {
@@ -358,7 +388,24 @@ impl DetailRuntime {
                 }
             }
         }
+        let mut cells_by_tile = HashMap::new();
+        for (world, entry) in unique {
+            let tile = [
+                world[0].div_euclid(i64::from(DETAIL_TILE_CELLS)),
+                world[1].div_euclid(i64::from(DETAIL_TILE_CELLS)),
+                world[2].div_euclid(i64::from(DETAIL_TILE_CELLS)),
+            ];
+            cells_by_tile
+                .entry(tile)
+                .or_insert_with(|| DetailTile {
+                    cells: Vec::new(),
+                    bounds: PublishedBounds::Unknown,
+                })
+                .cells
+                .push((world, entry));
+        }
         Ok(Self {
+            clock: None,
             brick_size: plan.brick_size,
             tile_side,
             patches,
@@ -367,8 +414,15 @@ impl DetailRuntime {
             slots: plan.slots,
             initial,
             slot_bounds: HashMap::new(),
-            cells: unique.into_iter().collect(),
+            cells_by_tile,
+            planner: None,
         })
+    }
+
+    /// Provide a host clock for detail planning diagnostics.
+    pub fn with_clock(mut self, clock: Option<&'static dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn brick_size(&self) -> f64 {
@@ -430,6 +484,9 @@ impl DetailRuntime {
         for job in jobs {
             self.slot_bounds.insert(job.slot, job.bounds);
         }
+        for tile in self.cells_by_tile.values_mut() {
+            tile.refresh_bounds(&self.map, &self.slot_bounds);
+        }
     }
 
     /// Baked fine slots and their retained intervals, for tests and diagnostics.
@@ -461,12 +518,12 @@ impl DetailRuntime {
     /// scope seeds from the changes' old/new influence boxes and then proves
     /// every other resident fine cell unchanged with the same interval
     /// dominance the clipmap levels use: a union operand farther than the
-    /// stored maximum cannot be the minimum, and a subtraction operand below
-    /// the stored minimum cannot be the maximum. Cells without a recorded
+    /// stored maximum or a subtraction operand below the stored minimum is
+    /// inert when the gap exceeds its blend radius. Cells without a recorded
     /// interval are conservatively rebound.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_changes(
-        &self,
+        &mut self,
         scene: &Node,
         list: &EditList,
         index: &EditIndex,
@@ -474,9 +531,19 @@ impl DetailRuntime {
         scope: RevisionScope,
         lipschitz: f64,
         revision: u64,
+        proof_edits: &[(EditOp, Node)],
         allocator: &mut SlotAllocator,
     ) -> Result<PendingDetail, String> {
+        let profile = std::env::var_os("SDF_DETAIL_PROFILE").is_some();
+        let clock = self.clock.filter(|_| profile);
+        let started = clock.map(Clock::now);
+        let profile_elapsed_ms = || {
+            clock.zip(started).map_or(0.0, |(clock, start)| {
+                clock.elapsed_since(start).as_secs_f64() * 1000.0
+            })
+        };
         let next_map = self.map.clone();
+        let profile_map = profile_elapsed_ms();
         let mut cells: BTreeMap<[i64; 3], BTreeSet<u32>> = BTreeMap::new();
         if scope == RevisionScope::Unchanged {
             return Ok(PendingDetail {
@@ -484,9 +551,7 @@ impl DetailRuntime {
                 ..Default::default()
             });
         }
-        let homogeneous_hard =
-            !changes.is_empty() && changes.iter().all(|change| change.op.blend() == 0.0);
-        let conservative = scope == RevisionScope::Conservative || !homogeneous_hard;
+        let conservative = scope == RevisionScope::Conservative || changes.is_empty();
 
         if conservative {
             for patch in &self.patches {
@@ -527,33 +592,16 @@ impl DetailRuntime {
                     ..Default::default()
                 });
             }
-            let lo = influences
-                .iter()
-                .fold(Vec3::splat(f64::INFINITY), |acc, b| acc.min(b.min));
-            let hi = influences
-                .iter()
-                .fold(Vec3::splat(f64::NEG_INFINITY), |acc, b| acc.max(b.max));
-            let tile_lo = (lo / self.tile_side).floor().as_i64vec3().to_array();
-            let tile_hi = (hi / self.tile_side).floor().as_i64vec3().to_array();
-            for z in tile_lo[2]..=tile_hi[2] {
-                for y in tile_lo[1]..=tile_hi[1] {
-                    for x in tile_lo[0]..=tile_hi[0] {
-                        let tile = [x, y, z];
-                        if !self.tiles.contains_key(&tile) {
-                            continue;
-                        }
-                        let domain = self.tile_domain(tile)?;
-                        let projected = project_dirty_regions(&domain, &influences)
-                            .map_err(|error| error.to_string())?;
-                        for region in projected {
-                            for cz in region.min[2]..=region.max[2] {
-                                for cy in region.min[1]..=region.max[1] {
-                                    for cx in region.min[0]..=region.max[0] {
-                                        let cell =
-                                            cx + DETAIL_TILE_CELLS * (cy + DETAIL_TILE_CELLS * cz);
-                                        cells.entry(tile).or_default().insert(cell);
-                                    }
-                                }
+            for &tile in self.tiles.keys() {
+                let domain = self.tile_domain(tile)?;
+                let projected = project_dirty_regions(&domain, &influences)
+                    .map_err(|error| error.to_string())?;
+                for region in projected {
+                    for z in region.min[2]..=region.max[2] {
+                        for y in region.min[1]..=region.max[1] {
+                            for x in region.min[0]..=region.max[0] {
+                                let cell = x + DETAIL_TILE_CELLS * (y + DETAIL_TILE_CELLS * z);
+                                cells.entry(tile).or_default().insert(cell);
                             }
                         }
                     }
@@ -561,40 +609,45 @@ impl DetailRuntime {
             }
         }
 
-        if !conservative {
-            let influences: Vec<Aabb> = changes
+        if !conservative && !proof_edits.is_empty() {
+            let edit_proofs: Vec<_> = proof_edits
                 .iter()
-                .flat_map(|change| change.old_aabb.into_iter().chain(change.new_aabb))
+                .map(|(op, node)| EditProof::new(*op, node))
                 .collect();
-            let subtract = changes
-                .first()
-                .is_some_and(|change| change.op.is_subtract());
-            for &(world, entry) in &self.cells {
-                let slot = next_map[entry];
-                let origin =
-                    Vec3::new(world[0] as f64, world[1] as f64, world[2] as f64) * self.brick_size;
-                let brick = Aabb::new(origin, origin + Vec3::splat(self.brick_size));
-                let distance = influences
+            for (&tile, detail) in &self.cells_by_tile {
+                let domain = self.tile_domain(tile)?;
+                let origin = domain.origin();
+                let world_tile = Aabb::new(origin, origin + Vec3::splat(self.tile_side));
+                let clean = edit_proofs
                     .iter()
-                    .map(|influence| brick.distance_to(influence))
-                    .fold(f64::INFINITY, f64::min);
-                let clean = if slot == EMPTY_SLOT {
-                    // A positive-distance hard operand cannot create or remove
-                    // a surface in a brick that had none.
-                    distance > 0.0
-                } else {
-                    match self.slot_bounds.get(&slot).copied() {
-                        Some((lo, _)) if subtract => distance > -lo,
-                        Some((_, hi)) => distance > hi,
-                        None => false,
+                    .all(|proof| proof.leaves_unchanged(&world_tile, detail.bounds));
+                if clean {
+                    continue;
+                }
+                for &(world, entry) in &detail.cells {
+                    let origin = Vec3::new(world[0] as f64, world[1] as f64, world[2] as f64)
+                        * self.brick_size;
+                    let brick = Aabb::new(origin, origin + Vec3::splat(self.brick_size));
+                    let slot = next_map[entry];
+                    let published = if slot == EMPTY_SLOT {
+                        PublishedBounds::SurfaceFree
+                    } else {
+                        match self.slot_bounds.get(&slot).copied() {
+                            Some((lo, hi)) => PublishedBounds::Known(lo, hi),
+                            None => PublishedBounds::Unknown,
+                        }
+                    };
+                    let clean = edit_proofs
+                        .iter()
+                        .all(|proof| proof.leaves_unchanged(&brick, published));
+                    if !clean {
+                        Self::mark_world(world, &mut cells);
                     }
-                };
-                if !clean {
-                    Self::mark_world(world, &mut cells);
                 }
             }
         }
 
+        let profile_seed = profile_elapsed_ms();
         // Drop cells that no patch covers; they belong to the coarse clipmap.
         for (tile, set) in &mut cells {
             let patches = match self.tiles.get(tile) {
@@ -621,15 +674,28 @@ impl DetailRuntime {
             });
         }
         cells.retain(|_, set| !set.is_empty());
+        let profile_filter = profile_elapsed_ms();
 
         let mut pending = PendingDetail {
             map: next_map,
             ..Default::default()
         };
-        let mut planner = CellPlannerCache::new();
+        if let Some(planner) = self.planner.as_mut() {
+            planner
+                .rebind_scene(scene)
+                .map_err(|error| error.to_string())?;
+        }
+        let mut tile_plans = Vec::with_capacity(cells.len());
+        let mut needed = 0;
         for (tile, set) in cells {
             let domain = self.tile_domain(tile)?;
-            let planner = planner.get(scene, domain)?;
+            if let Some(planner) = self.planner.as_mut() {
+                planner.reseat(domain).map_err(|error| error.to_string())?;
+            } else {
+                self.planner =
+                    Some(CellPlanner::new(scene, domain).map_err(|error| error.to_string())?);
+            }
+            let planner = self.planner.as_mut().expect("planner installed");
             let min = [
                 set.iter().map(|c| c % DETAIL_TILE_CELLS).min().unwrap_or(0),
                 set.iter()
@@ -652,19 +718,32 @@ impl DetailRuntime {
                     .max()
                     .unwrap_or(0),
             ];
-            let occupied: BTreeSet<u32> = planner
+            // A batched `CellPlanner::occupied` over `set` was tried on
+            // 2026-11-19; the projected candidate set is large, so the batch
+            // descent did not beat this box descent. Shrink the set with a
+            // finer proof before retrying.
+            let mut occupied: Vec<u32> = planner
                 .occupied_in_box(min, max)
                 .map_err(|error| error.to_string())?
                 .into_iter()
                 .filter(|cell| set.contains(cell))
                 .collect();
-            let needed = occupied.len();
-            let slots = allocator
-                .allocate_many(needed)
-                .map_err(|error| format!("detail edit slots: {error}"))?;
-            pending.allocations.extend_from_slice(&slots);
+            occupied.sort_unstable();
+            needed += occupied.len();
+            tile_plans.push((tile, set, domain, occupied));
+        }
+
+        // Reserve the complete revision once all fallible tile planning has
+        // finished. A rejected revision cannot strand any unpublished slots.
+        pending.allocations = allocator
+            .allocate_many(needed)
+            .map_err(|error| format!("detail edit slots: {error}"))?;
+        let mut slots = pending.allocations.iter().copied();
+        let mut dirty_spans: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+        for (tile, set, domain, occupied) in tile_plans {
+            pending.dirty_tiles.push(tile);
             let mut slot_for = HashMap::new();
-            for (cell, slot) in occupied.iter().copied().zip(slots.iter().copied()) {
+            for (cell, slot) in occupied.into_iter().zip(&mut slots) {
                 slot_for.insert(cell, slot);
                 let active = active_edits_with(list, index, &domain, cell, ActivePolicy::Interval);
                 let bounds = field_bounds(list, &active, &domain.brick_aabb(cell), lipschitz);
@@ -706,12 +785,39 @@ impl DetailRuntime {
                         pending.leaving.push(old);
                     }
                     pending.map[entry] = new_slot;
+                    let span = dirty_spans.entry(patch_index).or_insert((usize::MAX, 0));
+                    span.0 = span.0.min(local_index);
+                    span.1 = span.1.max(local_index);
                 }
             }
         }
+        debug_assert!(slots.next().is_none());
         pending.leaving.sort_unstable();
         pending.leaving.dedup();
-        pending.deltas = self.diff(&pending.map);
+        // The changed entries are known from the loop above, so publication
+        // does not need to scan every patch's whole map to find them. This is
+        // the difference between a few microseconds and several milliseconds
+        // per animated edit on a world with thousands of fine bricks.
+        let profile_plan = profile_elapsed_ms();
+        pending.deltas = dirty_spans
+            .into_iter()
+            .map(|(patch_index, (first, last))| {
+                let start = self.patches[patch_index].map_offset;
+                let offset = start + first;
+                let count = last - first + 1;
+                DetailDelta {
+                    map_offset: offset,
+                    cells: pending.map[offset..offset + count].to_vec(),
+                }
+            })
+            .collect();
+        if profile {
+            eprintln!(
+                "detail profile: map {profile_map:.1} · seed {profile_seed:.1} · filter                  {profile_filter:.1} · plan+bake {profile_plan:.1} · total {:.1} ms · {} cells",
+                profile_elapsed_ms(),
+                pending.jobs.len(),
+            );
+        }
         Ok(pending)
     }
 
@@ -724,6 +830,11 @@ impl DetailRuntime {
             self.slot_bounds.insert(*slot, *bounds);
         }
         self.map = pending.map;
+        for tile in pending.dirty_tiles {
+            if let Some(tile) = self.cells_by_tile.get_mut(&tile) {
+                tile.refresh_bounds(&self.map, &self.slot_bounds);
+            }
+        }
         pending.deltas
     }
 
@@ -738,36 +849,6 @@ impl DetailRuntime {
         reclaimed
     }
 
-    fn diff(&self, next: &[u32]) -> Vec<DetailDelta> {
-        let mut deltas = Vec::new();
-        for patch in &self.patches {
-            let start = patch.map_offset;
-            let end =
-                start + patch.dims[0] as usize * patch.dims[1] as usize * patch.dims[2] as usize;
-            let mut first = None;
-            let mut last = 0usize;
-            for (index, (&a, &b)) in self.map[start..end]
-                .iter()
-                .zip(&next[start..end])
-                .enumerate()
-            {
-                if a != b {
-                    first.get_or_insert(index);
-                    last = index;
-                }
-            }
-            if let Some(first) = first {
-                let offset = start + first;
-                let count = last - first + 1;
-                deltas.push(DetailDelta {
-                    map_offset: offset,
-                    cells: next[offset..offset + count].to_vec(),
-                });
-            }
-        }
-        deltas
-    }
-
     fn tile_domain(&self, tile: [i64; 3]) -> Result<BrickmapDomain, String> {
         BrickmapDomain::new(
             Vec3::new(tile[0] as f64, tile[1] as f64, tile[2] as f64) * self.tile_side,
@@ -778,9 +859,9 @@ impl DetailRuntime {
     }
 }
 
-/// One planner re-seated per tile, so a revision lowers its scene once.
+/// One planner re-seated per tile, used only by the immutable startup plan.
 struct CellPlannerCache {
-    planner: Option<crate::brickmap::CellPlanner>,
+    planner: Option<CellPlanner>,
 }
 
 impl CellPlannerCache {
@@ -788,19 +869,12 @@ impl CellPlannerCache {
         Self { planner: None }
     }
 
-    fn get(
-        &mut self,
-        scene: &Node,
-        domain: BrickmapDomain,
-    ) -> Result<&mut crate::brickmap::CellPlanner, String> {
-        match &mut self.planner {
-            Some(planner) => planner.reseat(domain).map_err(|error| error.to_string())?,
-            None => {
-                self.planner = Some(
-                    crate::brickmap::CellPlanner::new(scene, domain)
-                        .map_err(|error| error.to_string())?,
-                )
-            }
+    fn get(&mut self, scene: &Node, domain: BrickmapDomain) -> Result<&mut CellPlanner, String> {
+        if let Some(planner) = self.planner.as_mut() {
+            planner.reseat(domain).map_err(|error| error.to_string())?;
+        } else {
+            self.planner =
+                Some(CellPlanner::new(scene, domain).map_err(|error| error.to_string())?);
         }
         Ok(self.planner.as_mut().expect("planner installed"))
     }

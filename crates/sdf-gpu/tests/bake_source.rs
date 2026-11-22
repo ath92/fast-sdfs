@@ -23,7 +23,7 @@ fn domain_for(scene: &Node) -> BrickmapDomain {
 }
 
 #[test]
-fn edit_bake_matches_the_tape_bake() {
+fn gpu_edit_bake_matches_the_tape_bake() {
     let ctx = GpuContext::new_metal().expect("Metal adapter required");
     let scene = sdf_core::Node::difference(
         sdf_core::Node::smooth_union(
