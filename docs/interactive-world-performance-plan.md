@@ -155,6 +155,13 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > ~97 ms p95). Detail off lowered p95 to 11.5 ms but not cutter age. Reverted;
 > the cutter is transaction-latency bound, not detail-bound.
 
+> **Cutter cadence 2026-11-22.** The production walking cutter publishes ~100
+> times per 300 frames (~60 ms per revision, age p95 ~97 ms). Detail off lowers
+> frame p95 from 19.2 to 11.5 ms but leaves cadence unchanged; worker thread
+> counts, edit-first, and interleaving do not help. The limiter is the
+> per-revision scene rebind/planning path, so the next step is incremental
+> planner updates for stable handles rather than scheduling tuning.
+
 > **Rejected probes.** A gated camera-velocity lead and a dense publication
 > bitset were tried and reverted; neither improved camera throughput. The lead
 > and bitset probes ran during a battery-degraded session, so their numbers are

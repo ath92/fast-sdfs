@@ -753,6 +753,26 @@ extra shell of empty bricks — the exact regression the plan calls out for
 wrong direction, so it is reverted. A correct version needs the smooth-interval
 rule tightened first.
 
+### Cutter cadence is revision-bound (2026-11-22)
+
+Under production region coverage the walking cutter publishes 99–101 times per
+300 frames, about one revision every 60 ms, with display age p95 around 97 ms.
+These changes did not move it:
+
+| Change | Cutter advances | Age p95 | Frame p95 |
+|---|---:|---:|---:|
+| baseline | 100 | 97.3 ms | 19.2 ms |
+| detail off | 100 | 100.0 ms | **11.5 ms** |
+| edit-first (`SDF_ANIM_COMBINE=1`) | 99 | 97.9 ms | 19.3 ms |
+| one edit worker thread | 101 | 99.9 ms | 20.6 ms |
+| two/four/eight worker threads | 99–100 | 97.3–99.7 ms | 19.2–20.4 ms |
+| interleaving on | 94–95 | 107 ms | 19.0 ms |
+
+Detail improves the frame tail but not cadence. Worker thread count is
+immaterial once the planner rebind is included. The limiter is the
+per-revision scene rebind/planning path, so the next step is incremental
+planner updates for changed handles rather than more scheduling tuning.
+
 ### Separate fine-detail frame budget — reverted
 
 Capping fine-patch bakes per stream step at 256/512/1024/4096 jobs left frame

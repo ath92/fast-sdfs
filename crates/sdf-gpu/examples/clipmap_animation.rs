@@ -23,6 +23,7 @@
 //! - `SDF_ANIM_MODE` — `replay` (default) or `realtime`
 //! - `SDF_ANIM_SPEED` — realtime playback speed multiplier (default 1.0)
 //! - `SDF_ANIM_FOCUS_BIAS` — gaze bias as a fraction of the L0 extent
+//! - `SDF_EDIT_WORKER_THREADS` — edit-planning worker threads (0 = auto)
 //!   (default 0, centred on the eye)
 //! - `SDF_ANIM_SPLIT_RECENTER` — publish near camera levels first (default 1;
 //!   set `0` for a whole-stack recenter)
@@ -664,6 +665,7 @@ fn main() -> Result<(), String> {
     let interleave_camera_edits = std::env::var("SDF_ANIM_INTERLEAVE").as_deref() == Ok("1");
     let max_edge = env_usize("SDF_ANIM_MAX_EDGE", 32_768).max(1);
     let focus_bias = env_f64("SDF_ANIM_FOCUS_BIAS", 0.0);
+    let edit_worker_threads = env_usize("SDF_EDIT_WORKER_THREADS", 0);
     if !focus_bias.is_finite() || !(0.0..=0.75).contains(&focus_bias) {
         return Err("SDF_ANIM_FOCUS_BIAS must be in 0..=0.75".into());
     }
@@ -758,6 +760,7 @@ fn main() -> Result<(), String> {
     renderer.set_camera_work_budget(camera_work_budget.then_some(camera_budget_ms));
     renderer.set_max_focus_step(focus_step);
     renderer.set_focus_bias(focus_bias);
+    renderer.set_edit_worker_threads(edit_worker_threads);
     renderer.set_combine_edit_limit(combine_limit);
     renderer.set_split_recenter(split_recenter);
     renderer.set_latest_camera(latest_camera);
