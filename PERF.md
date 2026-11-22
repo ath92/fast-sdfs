@@ -578,10 +578,14 @@ exhausting its cap while the worker was still planning, so removal never
 published. The loop now sleeps 1 ms while a removal worker is pending and has a
 60 s/60,000-iteration bound.
 
-A 300-frame `RingRegions(1)` run and a 240-frame whole-ring run both exited 0
-and validated the removal. Removal work and its render remain excluded from the
-measured interval. The live viewer stop path uses the redraw loop rather than
-this tight drain, so its stop pacing was not re-measured. Raw summaries:
+The loop also gated `ctx.wait()` on actual submissions. A removal worker runs
+on the CPU, and waiting on an empty GPU queue could block past the 60 s deadline.
+
+A 300-frame `RingRegions(1)` run on AC now completes in **14.8 s** and a
+240-frame whole-ring run in **13.6 s**, both exit 0 and validate the removal.
+Removal work and its render remain excluded from the measured interval. The
+live viewer stop path uses the redraw loop rather than this tight drain, so its
+stop pacing was not re-measured. Raw summaries:
 [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
 ### 15. Near-first camera publications (default, 2026-11-22)

@@ -1489,7 +1489,12 @@ fn main() -> Result<(), String> {
             } else {
                 idle = 0;
             }
-            ctx.wait()?;
+            // Only wait when this step submitted GPU work. A removal edit
+            // worker runs on the CPU; waiting on an empty queue can block past
+            // the loop deadline.
+            if step.baked > 0 || step.detail_baked > 0 || step.published.is_some() {
+                ctx.wait()?;
+            }
         }
     }
 

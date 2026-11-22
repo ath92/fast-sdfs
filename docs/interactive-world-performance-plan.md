@@ -146,9 +146,11 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > **Stop-path teardown fixed 2026-11-22.** The final cutter removal is a local
 > ~1.4k-cell edit planned off-thread. The benchmark drain spun 4,000 iterations
 > in ~20 ms and exhausted its cap before the worker finished. It now waits
-> 1 ms while a removal worker is pending, with a 60 s bound. A 300-frame region
-> run and a 240-frame ring run both exited 0 and validated removal. The live
-> viewer stop path uses the redraw loop and was not re-timed.
+> 1 ms while a removal worker is pending, with a 60 s bound, and only calls
+> `ctx.wait()` when the step actually submitted GPU work. A 300-frame region
+> run completes in 14.8 s and a 240-frame ring run in 13.6 s, both exit 0 and
+> validate removal. The live viewer stop path uses the redraw loop and was not
+> re-timed.
 
 > **Detail budget probe 2026-11-22.** Capping fine-patch jobs per step at
 > 256–4096 did not change frame p95 (~19 ms) or cutter freshness (99 advances,
