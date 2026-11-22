@@ -751,6 +751,12 @@ pub struct ClipmapStream {
     force_conservative: bool,
     /// Conservative interval of the published field per global slot.
     slot_bounds: Vec<Option<(f64, f64)>>,
+    /// Publication epoch stamped into the slot tables below.
+    publish_epoch: u32,
+    /// Slots referenced by the newly published grids this epoch.
+    slot_marks: Vec<u32>,
+    /// Slots already retired this epoch.
+    retire_marks: Vec<u32>,
     /// Active ids and fold interval of the static base per world brick.
     base_active: HashMap<BaseActiveKey, BaseActiveEntry>,
     /// Base prefix length the cache was built for.
@@ -875,6 +881,9 @@ impl ClipmapStream {
             queued: VecDeque::new(),
             force_conservative: false,
             slot_bounds: vec![None; atlas_capacity],
+            publish_epoch: 0,
+            slot_marks: Vec::new(),
+            retire_marks: Vec::new(),
             base_active: HashMap::new(),
             base_active_len: None,
             max_edge: 60_000,
@@ -3116,7 +3125,20 @@ impl ClipmapStream {
         };
         let mut dirty = Vec::new();
         let mut leaving = Vec::new();
-        let mut published_slots = BTreeSet::new();
+        // Generation-stamped slot tables avoid rebuilding two BTreeSets on
+        // every publication; a camera recenter publishes ~100k slots.
+        let slot_capacity = self.allocator.capacity();
+        if self.slot_marks.len() < slot_capacity {
+            self.slot_marks.resize(slot_capacity, 0);
+            self.retire_marks.resize(slot_capacity, 0);
+        }
+        self.publish_epoch = self.publish_epoch.wrapping_add(1);
+        if self.publish_epoch == 0 {
+            self.slot_marks.fill(0);
+            self.retire_marks.fill(0);
+            self.publish_epoch = 1;
+        }
+        let publish_epoch = self.publish_epoch;
         let occupancy_blocks = blocks;
         let mut dirty_cells: Vec<(u32, [u32; 3])> = Vec::new();
         let mut dirty_cells_total = 0u64;
@@ -3168,16 +3190,13 @@ impl ClipmapStream {
                         continue;
                     }
                 }
-                let count = next_cells
-                    .iter()
-                    .filter(|slot| **slot < UNRESOLVED_SLOT)
-                    .count();
-                published_slots.extend(
-                    next_cells
-                        .iter()
-                        .copied()
-                        .filter(|slot| *slot < UNRESOLVED_SLOT),
-                );
+                let mut count = 0usize;
+                for &slot in &next_cells {
+                    if slot < UNRESOLVED_SLOT {
+                        count += 1;
+                        self.slot_marks[slot as usize] = publish_epoch;
+                    }
+                }
                 if index < region_levels && moved {
                     self.missing_regions[index] =
                         missing_regions(&next_cells, pending.origin, grid);
@@ -3207,11 +3226,15 @@ impl ClipmapStream {
         // Retire each slot exactly once, and only when the new published grids
         // no longer reference it. A slot can appear in `leaving` once per cell,
         // but a defensive skip keeps a shared reference from being reclaimed.
-        let mut retired = BTreeSet::new();
         for slot in leaving {
-            if published_slots.contains(&slot) || !retired.insert(slot) {
+            let slot_index = slot as usize;
+            if self.slot_marks[slot_index] == publish_epoch
+                || self.retire_marks[slot_index] == publish_epoch
+            {
                 continue;
             }
+            self.retire_marks[slot_index] = publish_epoch;
+            self.slot_bounds[slot_index] = None;
             if self.allocator.is_in_use(slot) {
                 self.allocator
                     .retire(slot)

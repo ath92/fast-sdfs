@@ -660,6 +660,24 @@ compact fBM world keeps its 2-level setting for its much smaller L0 bricks.
 Raw summaries:
 [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
+### 18. Generation-stamped publication slot tables (2026-11-22)
+
+`ClipmapStream::publish` previously rebuilt two `BTreeSet`s for every
+publication: one for every slot the new grids reference (~100k on a camera
+recenter) and one to deduplicate retirements. It now stamps reusable `u32`
+generation arrays, so a publication performs no per-slot tree allocation and
+retirement clears bounds in place.
+
+| Measurement | Before | After |
+|---|---:|---:|
+| Ring publish core | 1.6–2.5 ms | **0.5–1.1 ms** |
+| Region-mode camera runs | 237 publications, p50 9.26 / p95 12.09 ms | 193–265 publications, p50 7.52–9.02 / p95 11.65–12.08 ms |
+
+The host publish stage is materially cheaper and median CPU is lower; camera
+publication count stays within the existing run-to-run spread, so this is not a
+throughput claim. The core and GPU retirement/recenter suites pass. Raw
+summaries: [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
+
 ### Clipmap edit bake: coincident fixed-fallback copies (nine levels)
 
 Instrumented with GPU timestamps and an edit event log; see

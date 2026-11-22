@@ -138,6 +138,11 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > regions, against 120 at 12.71 ms and 21.5k for rings. Product pacing should
 > still be judged from the pipelined viewer trace.
 
+> **Publication bookkeeping 2026-11-22.** `ClipmapStream::publish` now uses
+> reusable generation-stamped slot tables instead of two `BTreeSet`s. Ring
+> publish-core fell from 1.6–2.5 ms to 0.5–1.1 ms; region-mode p95 was
+> unchanged and median CPU lower.
+
 > **Stop-path teardown fixed 2026-11-22.** The final cutter removal is a local
 > ~1.4k-cell edit planned off-thread. The benchmark drain spun 4,000 iterations
 > in ~20 ms and exhausted its cap before the worker finished. It now waits
