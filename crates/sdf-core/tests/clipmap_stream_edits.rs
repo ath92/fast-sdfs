@@ -692,18 +692,45 @@ fn a_steep_base_surface_outside_two_bricks_of_the_edit_is_still_rebaked() {
     );
     let revision = session.freeze();
     assert_eq!(revision.scope, RevisionScope::Local);
+    let level = stream.clipmap().level(0).expect("level 0");
+    let domain = level.domain().expect("domain");
+    let cell_at = |x| {
+        let (x, y, z) = level
+            .brick_coords(Vec3::new(x, 0.0, 0.0))
+            .expect("base surface cell");
+        domain.index(x, y, z)
+    };
+    let inside = cell_at(9.99);
+    let outside = cell_at(10.0);
+    let base_list = EditList::from_node(&base).expect("base list");
+    assert_ne!(
+        cpu_bake(&base_list, &domain, inside),
+        cpu_bake(&revision.list, &domain, inside),
+        "the inside brick's stored field changes"
+    );
+    assert_eq!(
+        cpu_bake(&base_list, &domain, outside),
+        cpu_bake(&revision.list, &domain, outside),
+        "the outside brick's stored field is unchanged"
+    );
+
+    let outside_slot = stream.published_cells(0).unwrap()[outside as usize];
+    assert_ne!(
+        outside_slot, EMPTY_SLOT,
+        "fixture must have a retained brick"
+    );
     let scheduled = apply_revision(&mut stream, &revision, 512);
     assert_matches_fresh(&stream, &revision.scene, 2, 16.0);
-    // Occupancy alone cannot catch a stale bake: the retained base brick keeps
-    // its slot either way. Require the retained surface brick to be rescheduled.
-    let level = stream.clipmap().level(0).expect("level 0");
-    let (x, y, z) = level
-        .brick_coords(Vec3::new(10.0, 0.0, 0.0))
-        .expect("base surface cell");
-    let cell = level.domain().expect("domain").index(x, y, z);
+    // The tighter interval keeps the unchanged half of the boundary while
+    // still detecting the change two metres beyond the cutter's AABB.
     assert!(
-        scheduled.contains(&(0, cell)),
-        "the retained base surface cell {cell} was not rebaked"
+        scheduled.contains(&(0, inside)),
+        "the retained base surface cell {inside} was not rebaked"
+    );
+    assert_eq!(
+        stream.published_cells(0).unwrap()[outside as usize],
+        outside_slot,
+        "the unchanged outside brick should keep its slot"
     );
 }
 

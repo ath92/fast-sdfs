@@ -4,6 +4,7 @@
 use sdf_core::animation_workload::AnimationScenario;
 use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT};
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
+use sdf_core::clipmap_stream::UNRESOLVED_SLOT;
 use sdf_core::detail::{DetailPatchState, DetailPlan};
 use sdf_core::revision::{EditSession, RevisionRef, RevisionScope};
 use sdf_core::{
@@ -545,6 +546,112 @@ fn gpu_rebased_camera_keeps_a_cut_published_during_its_bakes() {
     assert_eq!(stream.stats().camera_rebases, 1);
     assert!(!stream.has_pending_work());
     stream.validate_published().unwrap();
+}
+
+#[test]
+fn gpu_coarse_sphere_edit_preserves_every_brick_against_a_fresh_bake() {
+    let ctx = context();
+    let eye = Vec3::ZERO;
+    let base = Node::translate(
+        Vec3::new(0.0, -32.5, 0.0),
+        Node::cuboid(Vec3::new(156.0, 32.0, 156.0)),
+    );
+    // Exercise the production 64 m coarse lattice in a compact fixture.
+    let clipmap = Clipmap::around(
+        ClipmapConfig {
+            coverage: Coverage::RingRegions(2),
+            ..config(2, 2048.0)
+        },
+        eye,
+    )
+    .expect("clipmap");
+    let plan = ClipmapPlan::plan(&base, clipmap, atlas_capacity(512)).expect("initial plan");
+    let config = ClipmapRenderConfig {
+        normals: sdf_gpu::ClipmapNormalSource::Field,
+        ..render_config(64, 48, 1.0)
+    };
+    let mut session = EditSession::new(base.clone()).expect("session");
+    let mut renderer =
+        ClipmapRenderer::new_streaming(ctx.device(), ctx.queue(), &base, plan, config)
+            .expect("streaming renderer");
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(0.0, 7.0, 0.0), Node::sphere(0.5)),
+    );
+    let revision = session.freeze();
+    let coarse = 1;
+    let fallback = 2;
+    let old_cells = renderer
+        .stream()
+        .unwrap()
+        .published_cells(coarse)
+        .unwrap()
+        .to_vec();
+    publish(&mut renderer, &revision, eye, -Vec3::Z, 4096);
+    let stream = renderer.stream().unwrap();
+    let clipmap = stream.clipmap().clone();
+    assert_eq!(clipmap.level(coarse as u32).unwrap().brick_size(), 64.0);
+    assert_eq!(clipmap.world_fallback().unwrap().brick_size(), 64.0);
+    let coarse_cells = stream.published_cells(coarse).unwrap();
+    assert!(
+        coarse_cells
+            .iter()
+            .zip(&old_cells)
+            .any(|(&new, &old)| new == old && new < UNRESOLVED_SLOT),
+        "the edit must reuse some coarse bricks"
+    );
+    assert!(
+        coarse_cells
+            .iter()
+            .zip(&old_cells)
+            .any(|(&new, &old)| new != old && new < UNRESOLVED_SLOT),
+        "the edit must bake some coarse bricks"
+    );
+    let mut streamed_bricks = Vec::new();
+    for level in [coarse, fallback] {
+        for (cell, &slot) in stream.published_cells(level).unwrap().iter().enumerate() {
+            if slot < UNRESOLVED_SLOT {
+                let payload = renderer.read_brick(slot).expect("streamed brick");
+                streamed_bricks.push((level as u32, cell as u32, payload));
+            }
+        }
+    }
+    drop(renderer);
+
+    let plan =
+        ClipmapPlan::plan(&revision.scene, clipmap, atlas_capacity(512)).expect("fresh plan");
+    let fresh_count = plan.levels[coarse].slots() + plan.levels[fallback].slots();
+    assert_eq!(streamed_bricks.len(), fresh_count, "coarse occupancy");
+    let mut fresh = ClipmapRenderer::new(
+        ctx.device(),
+        ctx.queue(),
+        &revision.list,
+        &revision.index,
+        plan,
+        config,
+    )
+    .expect("fresh renderer");
+    fresh.build().expect("fresh bake");
+    for (level, cell, actual) in streamed_bricks {
+        let coords = (
+            cell % BRICK_GRID,
+            cell / BRICK_GRID % BRICK_GRID,
+            cell / BRICK_GRID.pow(2),
+        );
+        let slot = fresh
+            .slot_of(level, coords)
+            .expect("fresh brick is occupied");
+        let expected = fresh.read_brick(slot).expect("fresh brick");
+        assert_eq!(
+            actual.1.to_bits(),
+            expected.1.to_bits(),
+            "level {level} cell {cell} scale"
+        );
+        assert!(
+            actual.0 == expected.0,
+            "level {level} cell {cell} distance bytes"
+        );
+    }
 }
 
 #[test]
