@@ -3,7 +3,7 @@ use sdf_core::{Camera, EditIndex, EditList, Node, RenderSettings, Tape, Vec3, co
 use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext, GpuTeacher};
 
 #[test]
-fn fence_survives_coarse_levels_csg_cuts_and_stream_publications() {
+fn gpu_fence_survives_coarse_levels_csg_cuts_and_stream_publications() {
     let ctx = GpuContext::new().unwrap();
     let rail = Node::translate(
         Vec3::new(0.0, 1.07, 0.07),
@@ -147,7 +147,7 @@ fn fence_survives_coarse_levels_csg_cuts_and_stream_publications() {
 }
 
 #[test]
-fn an_eye_outside_the_fine_cube_hits_the_near_coarse_occluder_first() {
+fn gpu_an_eye_outside_the_fine_cube_hits_the_near_coarse_occluder_first() {
     let ctx = GpuContext::new().unwrap();
     let scene = Node::union([
         Node::sphere(2.0),

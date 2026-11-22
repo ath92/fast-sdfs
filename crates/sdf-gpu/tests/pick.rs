@@ -17,7 +17,7 @@ fn settings() -> RenderSettings {
 }
 
 #[test]
-fn the_gbuffer_reports_the_hit_distance_under_a_pixel() {
+fn gpu_the_gbuffer_reports_the_hit_distance_under_a_pixel() {
     let ctx = GpuContext::new_metal().expect("Metal adapter required");
     let scene = sdf_core::Node::sphere(1.0);
     let config = BrickmapConfig {
