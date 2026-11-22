@@ -196,6 +196,10 @@ pub struct StreamStats {
     pub empty: u64,
     /// Bricks baked (planned cells with a surface).
     pub baked: u64,
+    /// Completed independent-region publications. Region updates advance the
+    /// camera without moving a whole level origin, so they are the camera
+    /// progress signal under region coverage.
+    pub region_publications: u64,
     /// Retained bricks rebaked because an edit could change their field.
     pub rebaked: u64,
     /// Bricks retired because they left the window, lost ring ownership, or were
@@ -3285,6 +3289,9 @@ impl ClipmapStream {
             self.pending = None;
         }
         self.allocator.advance_epoch();
+        if !completed.is_empty() {
+            self.stats.region_publications += 1;
+        }
         PublishStats {
             dirty_levels: vec![index as u32],
             revision: self.revision_number(),

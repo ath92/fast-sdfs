@@ -571,6 +571,14 @@ interleaving now slightly reduces cutter advances and worsens age. Interleaving
 stays opt-in; it is not the production default. Data:
 [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
+**Teardown caveat.** The final cutter-removal transaction can fail to publish
+within the benchmark's 60 s drain on both ring and region runs. Removal work and
+its render are deliberately excluded from the measured interval, so the cadence
+tables above are still valid; this is a pre-existing stop-path issue, not a
+camera-streaming result. The benchmark now treats a region publication as camera
+progress, so region runs no longer fail the level-movement assertion before
+reaching teardown.
+
 ### 15. Near-first camera publications (default, 2026-11-22)
 
 The near-first recenter publishes L0/L1 and the affected L2 seam before moving

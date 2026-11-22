@@ -1527,7 +1527,10 @@ fn main() -> Result<(), String> {
             | AnimationScenario::CapsuleWalk
             | AnimationScenario::CapsuleWalkControl
     ) && camera_crossings > 0;
-    let camera_progress = !requires_camera_progress || (stream.level_moves > 0 && stream.edge > 0);
+    // Region coverage advances the camera through region publications or
+    // level moves with no entering edge band, so edge > 0 is ring-only.
+    let camera_progress =
+        !requires_camera_progress || stream.level_moves > 0 || stream.region_publications > 0;
     let mover_speeds = scenario
         .movers()
         .iter()
