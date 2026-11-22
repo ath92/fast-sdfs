@@ -1,6 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/sdf-core", "crates/sdf-cli", "crates/sdf-app", "crates/sdf-gpu", "crates/sdf-harness"]
+members = [
+    "crates/sdf-core",
+    "crates/sdf-cli",
+    "crates/sdf-app",
+    "crates/sdf-gpu",
+    "crates/sdf-harness",
+    "crates/sdf-platform-native",
+]
 
 [workspace.package]
 version = "0.1.0"

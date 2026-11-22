@@ -1630,6 +1630,7 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "naga",
+ "sdf-platform-native",
 ]
 
 [[package]]
@@ -1641,11 +1642,19 @@ dependencies = [
  "pollster",
  "sdf-core",
  "sdf-harness",
+ "sdf-platform-native",
  "wgpu",
 ]
 
 [[package]]
 name = "sdf-harness"
+version = "0.1.0"
+dependencies = [
+ "sdf-core",
+]
+
+[[package]]
+name = "sdf-platform-native"
 version = "0.1.0"
 dependencies = [
  "sdf-core",

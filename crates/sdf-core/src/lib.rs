@@ -32,6 +32,7 @@ pub mod interval;
 pub mod large_world;
 pub mod math;
 pub mod ops;
+pub mod platform;
 pub mod presets;
 pub mod primitive;
 pub mod render;

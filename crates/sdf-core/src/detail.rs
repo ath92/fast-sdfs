@@ -526,7 +526,7 @@ impl DetailRuntime {
         allocator: &mut SlotAllocator,
     ) -> Result<PendingDetail, String> {
         let profile = std::env::var_os("SDF_DETAIL_PROFILE").is_some();
-        let profile_started = std::time::Instant::now();
+        let profile_started = crate::platform::now();
         let next_map = self.map.clone();
         let profile_map = profile_started.elapsed().as_secs_f64() * 1000.0;
         let mut cells: BTreeMap<[i64; 3], BTreeSet<u32>> = BTreeMap::new();

@@ -28,7 +28,9 @@
 
 use std::collections::HashMap;
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use crate::platform::now;
 
 use crate::atlas::SlotAllocator;
 use crate::error::CompileError;
@@ -1192,7 +1194,7 @@ impl CellPlanner {
         let h = self.domain.h();
         let margin = h * PRUNE_MARGIN_H;
         let brick_size = self.domain.brick_size();
-        let started = PROFILE.then(Instant::now);
+        let started = PROFILE.then(now);
         let block = self.planner.block_aabb(child, half);
         let key = (index, brick_size.to_bits(), interval_box_key(&block));
         if !PROFILE {
@@ -1226,7 +1228,7 @@ impl CellPlanner {
         if !survives {
             return Ok(None);
         }
-        let prune_started = PROFILE.then(Instant::now);
+        let prune_started = PROFILE.then(now);
         let pruned = match self.cache.get(&key) {
             Some(&pruned) => pruned,
             None => {

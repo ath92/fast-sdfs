@@ -109,6 +109,8 @@ Statuses: **Safe** = no extra work; **Watch** = needs a fallback or discipline; 
 | 23 | Native crash reporting / telemetry | Useful | Different APIs on web | Optional platform crate; no-op fallback | **Watch** |
 | 24 | Native snapshot readback: blocking `poll(Wait)` + `std::fs` | Simple UI-buffer capture | WebGPU mapping is async; blocking poll is a no-op; browser needs download/OPFS | Snapshot code is confined to the native `sdf-app` shell; a web shell uses async `map_async` and a download/OPFS sink. Core is unaffected. | **Watch** |
 | 25 | GPU teacher headless readback: blocking `poll(Wait)` + `std::fs` | Simple CLI/test path | Same async mapping issue on web | `GpuTeacher::read_rgb` is harness-only; the app displays the native texture without readback. A web shell uses async readback + download. Core/shader remain portable. | **Watch** |
+| 26 | Edit planning runs on native threads behind `Platform::run_workers` / `Platform::spawn` | `std::thread` in core | A web build runs the same plan serially until a worker pool is installed; no `SharedArrayBuffer` requirement | `sdf-platform-native` owns the thread pool and is installed by `GpuContext`; `sdf-core` holds only the trait and a serial fallback, and `ci/gate.sh` scans for native calls. | **Watch** |
+| 27 | Plan deadlines and CPU timings use `platform::Instant` | `std::time::Instant` in core | Without a clock the serial fallback reports zero, so time budgets never expire and the count budgets bound each step | `Platform::now` is installed by `sdf-platform-native`; the web build installs `web-time` instead. | **Watch** |
 
 ---
 

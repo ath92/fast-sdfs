@@ -28,11 +28,10 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::atlas::SlotAllocator;
 use crate::bake::{
@@ -49,6 +48,7 @@ use crate::edit::{EditList, EditOp};
 use crate::edit_index::EditIndex;
 use crate::interval::Interval;
 use crate::math::{Aabb, Vec3};
+use crate::platform::{Instant, Task, now, platform};
 use crate::revision::{
     ChangeKind, EditChange, EditProof, PublishedBounds, RevisionRef, RevisionScope,
     proof_edits_for, scope_for_list,
@@ -276,7 +276,7 @@ pub enum PlanBudget {
 
 fn measure_plan_work<T>(total: Option<&mut Duration>, work: impl FnOnce() -> T) -> T {
     if let Some(total) = total {
-        let started = Instant::now();
+        let started = now();
         let result = work();
         *total += started.elapsed();
         result
@@ -543,12 +543,18 @@ pub struct WorkerTimings {
     pub threads: usize,
 }
 
+type EditWorkerResult = Result<Option<PreparedEdit>, ClipmapError>;
+type WorkerOutcome = Result<Option<PlannedSlice>, ClipmapError>;
+
 struct EditWorker {
-    handle: Option<JoinHandle<Result<Option<PreparedEdit>, ClipmapError>>>,
+    /// `None` when the platform ran the worker inline.
+    handle: Option<Box<dyn Task>>,
+    /// Filled by the worker body, whichever thread ran it.
+    result: Arc<Mutex<Option<EditWorkerResult>>>,
     cancelled: Arc<AtomicBool>,
     /// Revision the worker is classifying bricks for.
     revision: u64,
-    /// When the worker thread was spawned.
+    /// When the worker was spawned.
     started: Instant,
 }
 
@@ -2386,24 +2392,28 @@ impl ClipmapStream {
             return Ok(None);
         };
         if let Some(worker) = &update.edit_worker {
-            if !worker
+            if worker
                 .handle
                 .as_ref()
-                .expect("running worker")
-                .is_finished()
+                .is_some_and(|handle| !handle.is_finished())
             {
                 return Ok(Some(Vec::new()));
             }
             let mut worker = update.edit_worker.take().expect("finished worker");
             let worker_revision = worker.revision;
             let worker_ms = worker.started.elapsed().as_secs_f64() * 1000.0;
-            let result = worker
-                .handle
-                .take()
-                .unwrap()
-                .join()
-                .map_err(|_| ClipmapError::EditRejected {
+            if let Some(handle) = worker.handle.take() {
+                handle.join().map_err(|_| ClipmapError::EditRejected {
                     reason: "edit planning worker stopped".into(),
+                })?;
+            }
+            let result = worker
+                .result
+                .lock()
+                .expect("edit worker result")
+                .take()
+                .ok_or_else(|| ClipmapError::EditRejected {
+                    reason: "edit planning worker returned no result".into(),
                 })??
                 .expect("an active edit was not cancelled");
             self.edit_worker_report = Some(EditWorkerReport {
@@ -2473,27 +2483,31 @@ impl ClipmapStream {
             let worker_threads = self.edit_worker_threads;
             let cancelled = Arc::new(AtomicBool::new(false));
             let worker_cancelled = cancelled.clone();
-            let handle = std::thread::Builder::new()
-                .name("sdf-edit-plan".into())
-                .spawn(move || {
-                    prepare_local_edit(
-                        planner,
-                        base_active,
-                        revision,
-                        targets,
-                        &worker_cancelled,
-                        alias_duplicates,
-                        worker_threads,
-                    )
-                })
-                .map_err(|error| ClipmapError::EditRejected {
-                    reason: error.to_string(),
-                })?;
+            let result: Arc<Mutex<Option<EditWorkerResult>>> = Arc::new(Mutex::new(None));
+            let worker_result = Arc::clone(&result);
+            let handle = platform()
+                .spawn(
+                    "sdf-edit-plan",
+                    Box::new(move || {
+                        let planned = prepare_local_edit(
+                            planner,
+                            base_active,
+                            revision,
+                            targets,
+                            &worker_cancelled,
+                            alias_duplicates,
+                            worker_threads,
+                        );
+                        *worker_result.lock().expect("edit worker result") = Some(planned);
+                    }),
+                )
+                .map_err(|reason| ClipmapError::EditRejected { reason })?;
             update.edit_worker = Some(EditWorker {
-                handle: Some(handle),
+                handle,
+                result,
                 cancelled,
                 revision: revision_number,
-                started: Instant::now(),
+                started: now(),
             });
             return Ok(Some(Vec::new()));
         } else if update.prepared_edit.is_empty() {
@@ -2565,7 +2579,7 @@ impl ClipmapStream {
                 (checks, camera_checks.then_some(deadline), camera_checks)
             }
         };
-        if budget == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
+        if budget == 0 || deadline.is_some_and(|end| now() >= end) {
             return Ok(Vec::new());
         }
         if let Some(jobs) = self.plan_local_edit(deadline.is_some() && !camera_checks, budget)? {
@@ -2611,7 +2625,7 @@ impl ClipmapStream {
         let mut edit_remaining = self.edit_plan_chunk;
         let mut jobs = Vec::new();
         for level_index in 0..update.levels.len() {
-            if remaining == 0 || deadline.is_some_and(|end| Instant::now() >= end) {
+            if remaining == 0 || deadline.is_some_and(|end| now() >= end) {
                 break;
             }
             if !update.levels[level_index].has_camera_work()
@@ -2671,10 +2685,7 @@ impl ClipmapStream {
             // `field_bounds` is conservative. Splitting resident cells out of
             // this batch was measured on 2026-11-19 and disagreed with a fresh
             // plan, so keep every proven cell in the occupancy batch.
-            while remaining > 0
-                && edit_remaining > 0
-                && deadline.is_none_or(|end| Instant::now() < end)
-            {
+            while remaining > 0 && edit_remaining > 0 && deadline.is_none_or(|end| now() < end) {
                 let pending = &mut update.levels[level_index];
                 let take = remaining
                     .min(edit_remaining)
@@ -2770,7 +2781,7 @@ impl ClipmapStream {
                 .boxes
                 .sort_unstable_by(by_priority);
 
-            while remaining > 0 && deadline.is_none_or(|end| Instant::now() < end) {
+            while remaining > 0 && deadline.is_none_or(|end| now() < end) {
                 let (volume, occupied, completed_region) = if camera_checks
                     || update.levels[level_index].camera_scan.is_some()
                 {
@@ -3571,7 +3582,7 @@ fn plan_task(
     cancelled: &AtomicBool,
     bricks: &mut Vec<(usize, PreparedBrick)>,
 ) -> Result<Option<()>, ClipmapError> {
-    let reseat_started = Instant::now();
+    let reseat_started = now();
     planner.reseat(task.domain)?;
     stats.planner_reuses += 1;
     timings.planner_ms += reseat_started.elapsed().as_secs_f64() * 1000.0;
@@ -3590,7 +3601,7 @@ fn plan_task(
         if cancelled.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let occupancy_started = Instant::now();
+        let occupancy_started = now();
         let resolved = planner.advance_target_cursor(&mut cursor, 8)?;
         timings.occupancy_ms += occupancy_started.elapsed().as_secs_f64() * 1000.0;
         for (cell, occupied) in resolved {
@@ -3604,7 +3615,7 @@ fn plan_task(
                 stats.empty += 1;
                 continue;
             }
-            let active_started = Instant::now();
+            let active_started = now();
             let active = base_active_for(
                 base_active,
                 &revision.list,
@@ -3614,7 +3625,7 @@ fn plan_task(
                 stats,
             );
             timings.active_ms += active_started.elapsed().as_secs_f64() * 1000.0;
-            let bounds_started = Instant::now();
+            let bounds_started = now();
             let bounds = field_bounds(
                 &revision.list,
                 &active,
@@ -3702,35 +3713,28 @@ fn prepare_local_edit(
         index = end;
     }
     let available = if threads == 0 {
-        std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(1)
-            .min(8)
+        platform().available_parallelism().clamp(1, 8)
     } else {
         threads
     };
     let thread_count = available.min(tasks.len()).max(1);
-    let mut warm_planner = planner;
-    let mut warm_cache = Some(base_active);
-    let mut outcomes: Vec<Option<PlannedSlice>> = Vec::with_capacity(thread_count);
+    // The first worker inherits the warm planner and base-active cache;
+    // take() leaves them for nobody else, so later workers start cold.
+    let warm = Mutex::new((planner, Some(base_active)));
+    let outcome_slots: Mutex<Vec<Option<WorkerOutcome>>> =
+        Mutex::new((0..thread_count).map(|_| None).collect());
     let next_task = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| -> Result<(), ClipmapError> {
-        let mut handles: Vec<
-            std::thread::ScopedJoinHandle<'_, Result<Option<PlannedSlice>, ClipmapError>>,
-        > = Vec::with_capacity(thread_count);
-        for _ in 0..thread_count {
-            // The first thread inherits the warm planner and base-active cache;
-            // take() leaves them for nobody else, so later threads start cold.
-            let planner = warm_planner.take();
-            let cache = warm_cache.take().unwrap_or_default();
-            let revision = &revision;
-            let tasks = &tasks;
-            let next_task = &next_task;
-            handles.push(scope.spawn(move || {
+    platform()
+        .run_workers(thread_count, &|worker| {
+            let (planner, cache) = {
+                let mut warm = warm.lock().expect("warm planner");
+                (warm.0.take(), warm.1.take().unwrap_or_default())
+            };
+            let outcome = (|| -> WorkerOutcome {
                 let mut stats = StreamStats::default();
                 let mut timings = WorkerTimings::default();
                 let mut base_active = cache;
-                let planner_started = Instant::now();
+                let planner_started = now();
                 let mut planner = match planner {
                     Some(mut planner) => {
                         let rebind = planner.rebind_scene(&revision.scene)?;
@@ -3757,7 +3761,7 @@ fn prepare_local_edit(
                         break;
                     };
                     let planned = plan_task(
-                        revision,
+                        &revision,
                         &mut planner,
                         &mut base_active,
                         task,
@@ -3777,16 +3781,18 @@ fn prepare_local_edit(
                     base_active,
                     timings,
                 }))
-            }));
-        }
-        for handle in handles {
-            let outcome = handle.join().map_err(|_| ClipmapError::EditRejected {
-                reason: "edit planning worker stopped".into(),
-            })??;
-            outcomes.push(outcome);
-        }
-        Ok(())
-    })?;
+            })();
+            outcome_slots.lock().expect("worker outcomes")[worker] = Some(outcome);
+        })
+        .map_err(|_| ClipmapError::EditRejected {
+            reason: "edit planning worker stopped".into(),
+        })?;
+    let outcomes: Vec<Option<PlannedSlice>> = outcome_slots
+        .into_inner()
+        .expect("worker outcomes")
+        .into_iter()
+        .map(|outcome| outcome.expect("worker outcome"))
+        .collect::<Result<Vec<_>, ClipmapError>>()?;
 
     let mut stats = StreamStats::default();
     let mut timings = WorkerTimings {

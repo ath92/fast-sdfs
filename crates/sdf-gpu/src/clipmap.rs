@@ -2136,7 +2136,8 @@ impl ClipmapRenderer {
                 .can_budget_camera_work()
         });
         let plan_budget_ms = camera_work_budget_ms.unwrap_or(self.stream_plan_budget_ms);
-        let deadline = plan_started + std::time::Duration::from_secs_f64(plan_budget_ms / 1000.0);
+        let deadline =
+            sdf_core::platform::now() + std::time::Duration::from_secs_f64(plan_budget_ms / 1000.0);
         let mut jobs: Vec<StreamJob> = Vec::new();
         let mut bake_levels: Vec<LevelBakeStats> = Vec::new();
         let mut plan_ms = 0.0;
@@ -2172,7 +2173,7 @@ impl ClipmapRenderer {
                 .as_ref()
                 .expect("checked above")
                 .pending_bricks();
-            while remaining > 0 && Instant::now() < deadline {
+            while remaining > 0 && sdf_core::platform::now() < deadline {
                 let budget = if budget_camera_work {
                     PlanBudget::CameraWork {
                         checks: remaining,
@@ -2230,7 +2231,7 @@ impl ClipmapRenderer {
                     "profile plan loop: {plan_calls} calls · {plan_consumed}/{pending_before_loop} \
                      cells in {plan_call_ms:.1} ms · loop total {plan_ms:.1} ms · remaining {} · deadline now {}",
                     self.stream.as_ref().expect("stream").pending_bricks(),
-                    Instant::now() < deadline,
+                    sdf_core::platform::now() < deadline,
                 );
             }
             let bake_wall_started = Instant::now();

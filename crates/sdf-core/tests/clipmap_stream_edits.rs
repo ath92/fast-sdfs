@@ -143,6 +143,7 @@ fn a_parallel_planning_worker_schedules_the_same_bricks_as_a_serial_one() {
     // The edit-planning worker splits its occupancy descent across threads. The
     // split is scheduling only: the same cells, levels, and active lists must be
     // scheduled, in the same deterministic order.
+    sdf_platform_native::install();
     let scene = Node::intersection([
         Node::sphere(12.0),
         Node::plane(Vec3::new(0.0, 1.0, 0.0), 0.0),
@@ -164,7 +165,7 @@ fn a_parallel_planning_worker_schedules_the_same_bricks_as_a_serial_one() {
             if stream.ready_to_publish() {
                 break;
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2);
+            let deadline = sdf_core::platform::now() + std::time::Duration::from_millis(2);
             let batch = stream
                 .plan_pending_with_budget(
                     &scene,
