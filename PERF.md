@@ -664,6 +664,43 @@ So build-time work should start at the descent (leaf interval evaluation), not a
 tape compilation. The AABB fast path above was the right target and needs the
 smooth-interval fix to be usable.
 
+## Simple sun shadows (opt-in)
+
+Implemented 2026-11-22 as one hard visibility ray per primary hit, inline in
+`clipmap_trace.wgsl`. No G-buffer, history, or extra pass. `SDF_SHADOWS=1`
+enables it; `SDF_SHADOW_DISTANCE`, `SDF_SHADOW_BIAS`, and
+`SDF_SHADOW_FADE_H` tune the cap, normal offset, and coarse-level fade.
+
+`clipmap_measure`, 1280x720, `hero_eye`, three renders per run:
+
+| Run | render p50 | p95 |
+|---|---:|---:|
+| Shadows off | 12.8 ms | 17.6 ms |
+| Shadows on | 13.9 ms | 22.6 ms |
+| Shadows on, shadow debug capture | 13.9 ms | 19.4 ms |
+
+The 3-sample p95 is noisy; the p50 delta is ~1.1 ms. At 1920x1080 the
+12-warm-up/72-frame static profile measured **23.9 ms p50 / 25.1 ms p95**
+without shadows and **33.8 ms p50 / 34.1 ms p95** with them: the full-res ray
+adds ~9.9 ms p50, so 1080p is not a 60 fps target for this version. The
+720p result is the usable tier. Next optimization is an any-hit, no-normal
+traversal; the current implementation reuses the nearest-hit `trace` and
+pays for a blocker normal.
+
+Captures: `artifacts/clipmap_shadow_demo_{off,on,mask}.png` (ground box +
+resting sphere), plus `artifacts/clipmap_shadow_hero_eye_off.png`,
+`clipmap_shadow_hero_eye_on.png`, and `clipmap_shadow_mask_hero_eye.png`
+(debug mask). The GPU test `crates/sdf-gpu/tests/shadows.rs` covers flat-ground
+acne and a sphere shadow.
+
+```sh
+SDF_SHADOWS=1 SDF_CLIPMAP_POSE=hero_eye SDF_CLIPMAP_WIDTH=1280   SDF_CLIPMAP_HEIGHT=720 SDF_CLIPMAP_CAPTURE=artifacts/clipmap_shadow_hero_eye_on.ppm   cargo run --release -p sdf-gpu --example clipmap_measure -- /tmp/shadow.json
+
+SDF_SHADOWS=1 SDF_CLIPMAP_DEBUG=shadow SDF_CLIPMAP_POSE=hero_eye   SDF_CLIPMAP_WIDTH=1280 SDF_CLIPMAP_HEIGHT=720   SDF_CLIPMAP_CAPTURE=artifacts/clipmap_shadow_mask_hero_eye.ppm   cargo run --release -p sdf-gpu --example clipmap_measure -- /tmp/shadow-mask.json
+
+SDF_SHADOWS=1 cargo run --release -p sdf-gpu --example clipmap_static_profile -- --native hero_eye
+```
+
 ## Next steps, in order
 
 1. **Tighten the smooth interval rule** so a tight lower bound cannot invent a

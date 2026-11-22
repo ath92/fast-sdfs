@@ -159,7 +159,7 @@ Every frame has two independent jobs:
 | Work | Budget | Notes |
 |---|---:|---|
 | Clipmap ray traversal | 9–12 ms | Dominant at 1080p; field-only hits |
-| Shading | 2–3 ms | Clay/direct light first |
+| Shading | 2–3 ms | Clay/direct light; simple sun shadows are inline in the trace ([plan](docs/sun-shadows-plan.md)) |
 | Update bake/upload | 2–4 ms | Dirty bricks only; budgeted |
 | CPU edit/BVH/recenter | 1–2 ms | Parallelized if needed |
 | Headroom | 1–2 ms | OS, presentation, spikes |
@@ -677,6 +677,12 @@ Start simple:
 
 Later game presentation can add materials, shadows, and post-processing. Do not block clipmap/60 fps work on material parity.
 
+The current scope is a **simple sun-shadow visibility ray** per hit, inline in
+the existing trace ([plan](docs/sun-shadows-plan.md)). It reuses the clipmap
+traversal, needs no G-buffer/history/second pass, and stays off by default.
+AO and one-bounce GI are a later track ([long-term plan](docs/shadows-gi-plan.md));
+do not mix them into the first shadow slice.
+
 ### 8.4 Anti-aliasing and resolution
 
 - 1 spp at native 1080p first.
@@ -851,13 +857,36 @@ far-camera no-holes against the teacher. Design, limits, and reproduce commands:
 - Final 1080p60 p50/p95, memory, and visual review captures.
 - **Done:** targets in §9.1 met or explicitly documented with a reduced-scope fallback.
 
-### Phase 10 — Game presentation (2–3 weeks, later)
+### Phase 10 — Game presentation: simple sun shadows first, richer lighting later
 
-- Simple materials/shading, shadows/AO from the field, tone mapping, AA.
+**Current scope (implemented 2026-11-22, opt-in, pending visual review):** a
+single hard sun-shadow visibility ray per primary hit, inline in the existing
+trace shader. This is the "just march toward the sun
+and see if it is occluded" approach: no G-buffer split, no history, no extra
+pass, and no AO/GI. It is opt-in and off by default. Details, bias rules, cost,
+tests, and the half-res fallback are in
+[`docs/sun-shadows-plan.md`](docs/sun-shadows-plan.md).
+
+- **S1:** `Hit.voxel`, `TraceParams.shadow`, `sun_visibility()`, shade change,
+  env toggle.
+- **S2:** normal/voxel bias, coarse-LOD fade, shadow debug view.
+- **S3:** CPU/analytic tests, 720p/1080p measurements, captures, `PERF.md`.
+- **Acceptance:** shadows add ≤4 ms p50 at 720p; no flat-surface acne; coarse
+  levels fade cleanly; shadows-off output is unchanged.
+
+**Later track (≈6–8 weeks):** AO and one-bounce diffuse GI per
+[`docs/shadows-gi-plan.md`](docs/shadows-gi-plan.md) (G-buffer/lighting split,
+half-res temporally accumulated shadows, sky AO, quarter-res GI, optional
+materials/probes). Do not start it until the simple shadow slice is accepted;
+the simple shadow can ship on its own.
+
 - Optional physics/collision mesh as a separate track (Jolt + CPU marching cubes), explicitly not part of the renderer milestone.
-- **Done:** the renderer looks presentable for the game prototype without regressing the 60 fps target.
+- **Done:** the renderer looks presentable for the game prototype without
+  regressing the 60 fps target. The 720p shadow measurement is the first
+  acceptance target; 1080p shadows need either the Phase 9 primary wins or a
+  half-res mask/render scale.
 
-**First visible slice:** end of Phase 6 (~6–7 weeks from the Phase 5 start): a 2 km, multi-level, field-only render with a free camera. **Playable-feeling slice:** end of Phase 8: camera movement + edits at 60 fps, even if presentation is still clay.
+**First world-scale visible slice:** end of Phase 6 (~6–7 weeks from the Phase 5 start): a 2 km, multi-level, field-only render with a free camera. **Playable-feeling slice:** end of Phase 8: camera movement + edits at 60 fps, even if presentation is still clay.
 
 **Not in this plan:** exact refinement as a product path, teacher parity gates, modeling UI/exports, path tracing, physics as a renderer dependency.
 
@@ -878,6 +907,8 @@ far-camera no-holes against the teacher. Design, limits, and reproduce commands:
 | f32 precision over kilometres | Medium | Medium | Focus/camera-relative coordinates; per-level local origins; f64 CPU checks |
 | Camera-following feedback/churn | Medium | Medium | Position-centering with hysteresis; direction only for culling/priority |
 | 60 fps target not met on M1 Max | Medium | Medium | Reduced draw distance/resolution tier; document the delta |
+| Shadows push 1080p over budget | High | Medium | 720p first; cap the ray and skip backfaces/far pixels; half-res shadow mask fallback; document the delta ([plan](docs/sun-shadows-plan.md)) |
+| Coarse-LOD shadows leak or detach | High | Medium | Bias by `voxel_h`, fade/skip above `SDF_SHADOW_FADE_H`, debug view and tests ([plan](docs/sun-shadows-plan.md) §3) |
 | Scope creep into modeling/physics | High | High | Non-goals list; defer physics/materials until renderer targets are met |
 
 ---
@@ -905,6 +936,11 @@ far-camera no-holes against the teacher. Design, limits, and reproduce commands:
 6. **Normal filtering** (raw analytic gradient vs dual-voxel/filtered).
 7. **Physics timing** and whether collision is needed for the first game slice.
 8. **Shading scope** for the first playable slice (clay vs simple materials).
+9. **Sun shadow scope:** the current plan is one hard visibility ray per hit,
+   inline in the trace, off by default. Soft shadows, half-res masks, AO, and GI
+   are follow-ups. See [`docs/sun-shadows-plan.md`](docs/sun-shadows-plan.md);
+   the later AO/GI track is in
+   [`docs/shadows-gi-plan.md`](docs/shadows-gi-plan.md) §13.
 
 No open question blocks Phase 5; the baseline assumes the recommended defaults.
 
@@ -912,7 +948,7 @@ No open question blocks Phase 5; the baseline assumes the recommended defaults.
 
 ## 13. References
 
-**Project documents:** [PLAN.md](PLAN.md) · [clipmap design and Phase 6 results](docs/clipmap.md) · [research notes](research/notes.md) · [Turitzin transcript](research/turitzin-dynamic-sdf-engine-video.md) · [brickmap design](docs/brickmap-design.md) · [portability contract](WEB_PORTABILITY.md) · [performance log](PERF.md)
+**Project documents:** [PLAN.md](PLAN.md) · [clipmap design and Phase 6 results](docs/clipmap.md) · [simple sun shadows plan](docs/sun-shadows-plan.md) · [shadows/GI plan](docs/shadows-gi-plan.md) · [research notes](research/notes.md) · [Turitzin transcript](research/turitzin-dynamic-sdf-engine-video.md) · [brickmap design](docs/brickmap-design.md) · [portability contract](WEB_PORTABILITY.md) · [performance log](PERF.md)
 
 **Video and production systems**
 

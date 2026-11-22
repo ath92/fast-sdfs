@@ -19,13 +19,14 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 - **Edit index** (`sdf-core::edit_index`): AABB tree over the ordered edit list; answers "which edits can touch this brick" in ascending order, which is what active-list baking needs. Measured 1–7 active edits per brick against 1,503 in the world.
 - **Atlas slot pool** (`sdf-core::atlas`): capacity gate, free list, retire list with an epoch delay, and occupancy counters — the mechanism shared levels and dirty rebakes will draw from.
 - **Multi-level clipmap** (`sdf-core::clipmap` + `sdf-gpu::ClipmapRenderer`): nine nested `64³` grids (16 m base, ±2048 m draw) on one 512³ R8 atlas. Level origins snap to whole bricks around a focus (compact scenes get a fitted, scene-centred stack); ring ownership drops bricks owned by the finer level (69,368 bricks at `hero_air`, 26.5 % of the atlas, versus 88,133 full-nested). One compiled edit corpus feeds per-brick active lists across all levels; traversal marches fine-to-coarse and always clips each level to its shell, so full-nested planning and ring planning render the same image. Torus holes are interval-bounded correctly, which keeps edits hidden inside a ring active (the `scaled_rings` gap fix). 1080p lossy renders are 6–33 ms on the M4 Pro (Phase 9 owns 60 fps). See [`docs/clipmap.md`](docs/clipmap.md).
+- **Opt-in hard sun shadows** (`sdf-gpu`): one visibility ray per clipmap hit toward the directional sun, applied to the direct term only. It reuses the existing traversal and needs no extra pass or history. `SDF_SHADOWS=1` enables it; `SDF_CLIPMAP_DEBUG=shadow` shows the mask. Measured +1.1 ms p50 at 720p on the M4 Pro; 1080p is not a 60 fps tier for this version. See [`docs/sun-shadows-plan.md`](docs/sun-shadows-plan.md).
 - **Camera-following streaming** (`sdf-core::clipmap_stream` + `ClipmapRenderer::stream_step`): a whole-brick recenter keeps the published stack on screen until every entering edge brick is baked. Bricks keep their world-lattice identity and atlas slot, leaving slots go through the retire list, and the edge band is planned with a shared octree descent. A 60k-brick cap keeps fast flight on the coarse levels instead of starting an update that cannot publish; the viewer falls back to a full rebuild past 75 % of the draw distance. A 1200-frame 1080p flythrough measures p50 11.4 ms / p95 16.5 ms, and a slowed 4800-frame run exercises 167 recenters. Update priority is fine-to-coarse, in-frustum before offscreen, then nearest. See [`docs/clipmap-streaming.md`](docs/clipmap-streaming.md).
 - **Brickmap** (`sdf-gpu`): exact tape refinement (library/CLI default) or a **field-only lossy mode** that renders straight from the interpolated R8 brick distances, following the Turitzin video. The viewer starts in lossy mode; press **M** to compare with exact.
 - **New product path:** field-only brickmap rendering with multi-level clipmap LOD, shared atlas, dynamic edits, and a 1080p60 / ~2 km target. The teacher, dense grid, and exact brickmap are optional debug/oracle paths, not correctness gates. See [`PLAN.md`](PLAN.md).
 - **G-buffer + metrics harness**: one-pass hit/depth/normal capture plus PSNR, SSIM, hit IoU, depth/normal percentiles, deterministic baselines, and a performance HUD.
 - **CPU reference renderer**: f64 sphere tracing, tetrahedral normals, PPM output.
 - **GPU teacher** (`sdf-gpu`): WGSL tape interpreter + compute-shader sphere tracer, matching the CPU renderer.
-- **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit, and clipmap level colouring.
+- **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit, clipmap level colouring, and the sun-shadow mask.
 - **Twenty-four golden scenes** used by CPU/GPU parity tests.
 - **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/clipmap/brickmap/dense backends, A/B exact vs lossy brickmap, read live frame times, and **edit the world in place**: click a surface to add or cut a sphere, with undo and clear. Press **F** for a locked-pointer first-person camera where moving the mouse looks around (no drag), **T** to toggle edit mode, **N** to start or stop the continuous-animation demo (movable spheres with geometry-age and publication HUD and a regenerated-brick overlay), and **P** to show the performance panel (hidden by default). The large world opens on the clipmap and follows the camera with budgeted edge updates; normal flight is 8 m/s (`SDF_FLY_SPEED`), Shift is 4x, `SDF_FOCUS_BIAS` shifts the stack toward the gaze, `B` is an explicit full rebuild, and `SDF_CLIPMAP_STREAM=0` restores the static build. The HUD shows recenters, pending edge bricks, and recenters skipped because the camera outran the entering-band cap.
 - **Clipmap verification**: a per-pose no-holes gate against the GPU teacher (160×90, block coverage), shell-face/corner/grazing tests, an occupancy panel in the viewer, and clipmap captures in `scripts/review.sh`; streaming adds core recenter-equivalence, GPU streamed-vs-fresh, and far-camera no-holes tests.
@@ -87,6 +88,9 @@ cargo run --release -p sdf-gpu --example clipmap_flythrough -- \
 
 # Clipmap GPU oracle + ring/full parity tests
 cargo test -p sdf-gpu --test clipmap
+
+# Opt-in hard sun shadows (clipmap path)
+SDF_SHADOWS=1 cargo run --release -p sdf-app
 
 # Interactive viewer (scene/backend/resolution pickers, orbit + WASD camera)
 #   In Edit, choose Add sphere, Cut sphere, Smooth union, or Smooth subtract.
@@ -475,7 +479,7 @@ The plan reset is in [`PLAN.md`](PLAN.md) v2. Phases 0–4 are the existing base
 | 7 — camera-following streaming/recenter | pending |
 | 8 — dynamic edits at 60 fps | pending |
 | 9 — 1080p60 / 2 km acceptance and tuning | pending |
-| 10 — game presentation (materials/shadows/AA; physics separate) | later |
+| 10 — game presentation: simple sun shadows (AO/GI later) | implemented opt-in; review: [sun shadows](docs/sun-shadows-plan.md) |
 
 ## Sandbox note
 

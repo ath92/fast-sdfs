@@ -26,6 +26,8 @@ struct TraceParams {
     detail: vec4<f32>,
     // Latest brick-bearing stream publication.
     debug_info: vec4<u32>,
+    // x = shadows enabled, y = max distance, z = bias scale, w = coarse fade voxel.
+    shadow: vec4<f32>,
 };
 
 struct LevelDesc {
@@ -53,6 +55,8 @@ struct Hit {
     d: f32,
     level: u32,
     slot: u32,
+    /// Owning level's voxel size (desc.cell.y), for shadow bias and LOD policy.
+    voxel: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;
@@ -288,11 +292,11 @@ fn lossy_hit(
 ) -> Hit {
     let p = ro + rd * t;
     let field = sample_normal_brick(p, desc, cell, slot, m.scale);
-    return Hit(true, t, p, field.normal, steps, field.d, desc.info.y, slot);
+    return Hit(true, t, p, field.normal, steps, field.d, desc.info.y, slot, desc.cell.y);
 }
 
 fn miss(steps: u32) -> Hit {
-    return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), steps, 0.0, 0u, EMPTY);
+    return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), steps, 0.0, 0u, EMPTY, 0.0);
 }
 
 fn march_brick(
@@ -603,14 +607,22 @@ fn trace_range(ro: vec3<f32>, rd: vec3<f32>, lo: f32, hi: f32, counters: ptr<fun
     return best;
 }
 
-fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hit {
+/// Nearest hit along the ray, capped at `tmax`. Primary rendering passes the
+/// camera max distance; secondary shadow/AO rays pass their own cap.
+fn trace_bounded(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    tmax: f32,
+    counters: ptr<function, vec4<u32>>,
+) -> Hit {
+    let limit = min(params.misc.w, max(tmax, 0.0));
     let count = u32(params.detail.z);
-    if (count == 0u) { return trace_range(ro, rd, 0.0, params.misc.w, counters); }
+    if (count == 0u) { return trace_range(ro, rd, 0.0, limit, counters); }
     var cursor = 0.0;
     var steps = 0u;
     // Each iteration consumes a patch exit, even with overlapping patches.
     for (var segment = 0u; segment <= count; segment++) {
-        var nearest = params.misc.w;
+        var nearest = limit;
         var end = cursor;
         var chosen = EMPTY;
         var index = 0u;
@@ -619,7 +631,7 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hi
             let node = detail_tree[index];
             let ab = intersect_aabb(ro, rd, node.bmin - params.focus.xyz, node.bmax - params.focus.xyz);
             let enter = max(ab.x, cursor);
-            let exit = min(ab.y, params.misc.w);
+            let exit = min(ab.y, limit);
             if (exit <= enter || enter > nearest) { index = node.escape; continue; }
             if (node.dims.x == 0u) { index++; continue; }
             if (enter < nearest || (enter == nearest && exit > end)) { nearest = enter; end = exit; chosen = index; }
@@ -635,18 +647,46 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hi
         steps += hit.steps;
         if (hit.hit) { return hit; }
         cursor = end;
-        if (cursor >= params.misc.w) { break; }
+        if (cursor >= limit) { break; }
     }
     return miss(steps);
 }
 
+fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hit {
+    return trace_bounded(ro, rd, params.misc.w, counters);
+}
 
-fn shade(normal: vec3<f32>) -> vec3<f32> {
+
+/// Sun visibility for a primary hit: one hard shadow ray.
+///
+/// The ray starts offset along the normal so the field's own surface cannot
+/// occlude it. The offset scales with the hit level's voxel size; a global
+/// epsilon is far too small at coarse levels. Coarse hits are treated as lit
+/// because their shadow is unreliable and subpixel at distance.
+fn sun_visibility(hit: Hit) -> f32 {
+    if (params.shadow.x < 0.5) { return 1.0; }
+    let n = hit.normal;
+    if (dot(n, params.light.xyz) <= 0.0) { return 0.0; }
+    if (hit.voxel > params.shadow.w) { return 1.0; }
+
+    let bias = max(
+        max(params.shadow.z * hit.voxel, -hit.d + 0.1 * hit.voxel),
+        1e-3,
+    );
+    let origin = hit.p + n * bias;
+    var counters = vec4<u32>(0u, 0u, 0u, 0u);
+    let blocker = trace_bounded(origin, params.light.xyz, params.shadow.y, &counters);
+    return select(1.0, 0.0, blocker.hit && blocker.t < params.shadow.y);
+}
+
+fn shade(hit: Hit) -> vec3<f32> {
+    let normal = hit.normal;
     let ndl = max(dot(normal, params.light.xyz), 0.0);
+    let visibility = sun_visibility(hit);
     let base = vec3<f32>(0.78, 0.73, 0.64);
     let ambient = vec3<f32>(0.10, 0.12, 0.16);
     let sky = vec3<f32>(0.16, 0.20, 0.28) * (0.5 + 0.5 * normal.y);
-    return base * (0.18 + 0.82 * ndl) + ambient + sky * 0.35;
+    return base * (0.18 + 0.82 * ndl * visibility) + ambient + sky * 0.35;
 }
 
 fn background(dir: vec3<f32>) -> vec3<f32> {
@@ -710,7 +750,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var color = background(dir);
     if (hit.hit) {
         if (debug == 0u) {
-            color = shade(hit.normal);
+            color = shade(hit);
         } else if (debug == 1u) {
             let x = clamp(hit.t / params.misc.w, 0.0, 1.0);
             color = vec3<f32>(x, x, x);
@@ -725,10 +765,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             color = vec3<f32>(abs(hit.d) / max(params.misc.z, 1e-8));
         } else if (debug == 7u) {
             color = brick_update_color(hit);
+        } else if (debug == 8u) {
+            color = vec3<f32>(sun_visibility(hit));
         } else {
             color = level_color(hit.level) * (0.35 + 0.65 * max(hit.normal.y, 0.0));
         }
-    } else if (debug == 4u || debug == 6u || debug == 7u) {
+    } else if (debug == 4u || debug == 6u || debug == 7u || debug == 8u) {
         color = vec3<f32>(0.0);
     }
     let hit_flag = select(0.0, 1.0, hit.hit);

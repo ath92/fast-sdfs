@@ -22,7 +22,7 @@ pub use brickmap::{
 };
 pub use clipmap::{
     ClipmapCounters, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, ClipmapStats,
-    ClipmapTraceWork, LevelBakeStats, StreamStep,
+    ClipmapTraceWork, LevelBakeStats, ShadowSettings, StreamStep,
 };
 pub use dense::DenseRenderer;
 pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
@@ -84,10 +84,12 @@ pub enum DebugView {
     Level = 6,
     /// Clipmap-only: colour bricks by the stream publication that baked them.
     BrickUpdates = 7,
+    /// Clipmap-only: sun visibility from the single shadow ray.
+    Shadow = 8,
 }
 
 impl DebugView {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Shaded,
         Self::Depth,
         Self::Normal,
@@ -96,6 +98,7 @@ impl DebugView {
         Self::Sdf,
         Self::Level,
         Self::BrickUpdates,
+        Self::Shadow,
     ];
 
     pub fn as_u32(self) -> u32 {
@@ -112,6 +115,7 @@ impl DebugView {
             "sdf" => Some(Self::Sdf),
             "level" | "levels" => Some(Self::Level),
             "updates" | "brick-updates" => Some(Self::BrickUpdates),
+            "shadow" | "shadows" => Some(Self::Shadow),
             _ => None,
         }
     }
@@ -126,6 +130,7 @@ impl DebugView {
             Self::Sdf => "SDF at hit",
             Self::Level => "Clipmap level",
             Self::BrickUpdates => "Brick updates",
+            Self::Shadow => "Sun shadow",
         }
     }
 }

@@ -105,6 +105,8 @@ struct ClipTraceParams {
     detail: [f32; 4],
     /// Latest brick-bearing stream publication, then padding.
     debug_info: [u32; 4],
+    /// `[shadows enabled, max distance, bias scale, coarse fade voxel]`.
+    shadow: [f32; 4],
 }
 
 #[repr(C)]
@@ -284,6 +286,56 @@ impl ClipmapRenderConfig {
     pub fn atlas_capacity(&self) -> usize {
         let per_axis = (self.atlas_side / 8) as usize;
         per_axis * per_axis * per_axis
+    }
+}
+
+/// Opt-in hard sun shadows.
+///
+/// One visibility ray is cast from each primary hit toward the directional sun.
+/// The ray is capped at `distance` and skipped on levels whose voxel is larger
+/// than `fade_voxel`, where the field cannot represent a reliable shadow.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowSettings {
+    pub enabled: bool,
+    pub distance: f32,
+    pub bias: f32,
+    pub fade_voxel: f32,
+}
+
+impl Default for ShadowSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            distance: 200.0,
+            bias: 0.5,
+            fade_voxel: 1.0,
+        }
+    }
+}
+
+impl ShadowSettings {
+    /// Read the opt-in switches from the process environment.
+    ///
+    /// `SDF_SHADOWS=1` enables the pass; the defaults are deliberately
+    /// conservative so an unset environment keeps the old image.
+    pub fn from_env() -> Self {
+        fn f32_env(name: &str, default: f32) -> f32 {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+                .unwrap_or(default)
+        }
+
+        let enabled = std::env::var("SDF_SHADOWS")
+            .map(|value| matches!(value.as_str(), "1" | "true" | "on" | "yes"))
+            .unwrap_or(false);
+        Self {
+            enabled,
+            distance: f32_env("SDF_SHADOW_DISTANCE", 200.0).max(1.0),
+            bias: f32_env("SDF_SHADOW_BIAS", 0.5).max(0.0),
+            fade_voxel: f32_env("SDF_SHADOW_FADE_H", 1.0).max(0.0),
+        }
     }
 }
 
@@ -508,6 +560,7 @@ pub struct ClipmapRenderer {
     width: u32,
     height: u32,
     step_scale: f32,
+    shadows: ShadowSettings,
     stats: ClipmapStats,
     detail_brick: f64,
     detail_nodes: usize,
@@ -1215,6 +1268,7 @@ impl ClipmapRenderer {
             width: config.width,
             height: config.height,
             step_scale: config.step_scale,
+            shadows: ShadowSettings::from_env(),
             stats,
             detail_brick: detail.brick_size,
             detail_nodes,
@@ -1504,6 +1558,25 @@ impl ClipmapRenderer {
     /// gaze direction. Keep it small: rotating the camera moves the focus too.
     pub fn set_focus_bias(&mut self, bias: f64) {
         self.focus_bias = bias.clamp(0.0, 0.75);
+    }
+
+    /// Enable or disable hard sun shadows for subsequent renders.
+    pub fn set_shadows(&mut self, enabled: bool) {
+        self.shadows.enabled = enabled;
+    }
+
+    /// Replace the shadow distance/bias/LOD settings.
+    pub fn set_shadow_settings(&mut self, settings: ShadowSettings) {
+        self.shadows = ShadowSettings {
+            distance: settings.distance.max(1.0),
+            bias: settings.bias.max(0.0),
+            fade_voxel: settings.fade_voxel.max(0.0),
+            ..settings
+        };
+    }
+
+    pub fn shadow_settings(&self) -> ShadowSettings {
+        self.shadows
     }
 
     /// Largest focus move one streaming recenter may chase, in metres.
@@ -3643,6 +3716,12 @@ impl ClipmapRenderer {
                 0.0,
             ],
             debug_info: [self.brick_update_number, 0, 0, 0],
+            shadow: [
+                if self.shadows.enabled { 1.0 } else { 0.0 },
+                self.shadows.distance,
+                self.shadows.bias,
+                self.shadows.fade_voxel,
+            ],
         };
         if debug == DebugView::BrickUpdates && self.brick_updates_dirty.load(Ordering::Relaxed) {
             self.queue.write_buffer(

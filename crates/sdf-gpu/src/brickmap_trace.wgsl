@@ -677,6 +677,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             color = vec3<f32>(x, 1.0 - x, 0.2);
         } else if (debug == 4u) {
             color = vec3<f32>(1.0);
+        } else if (debug == 8u) {
+            // Sun shadows are clipmap-only; fall back to the shaded view.
+            color = shade(hit.normal);
         } else {
             color = vec3<f32>(abs(hit.d) / max(params.misc.z, 1e-8));
         }

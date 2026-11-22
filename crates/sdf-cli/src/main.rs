@@ -61,7 +61,7 @@ Options:
   --epsilon <f64>                          Hit epsilon (default: 1e-4)
   --fov <degrees>                          Vertical field of view (default: 45)
   --backend <cpu|gpu|dense|brickmap>      Render backend (default: cpu)
-  --debug <shaded|depth|normal|steps|hit|sdf>  GPU/dense/brickmap debug view (default: shaded)
+  --debug <shaded|depth|normal|steps|hit|sdf|shadow>  GPU/dense/brickmap debug view (default: shaded)
   --grid <n>                               Dense grid resolution, 8..=512 (default: 256)
   --bricks <n>                             Brickmap top-level grid (Phase 4: 64)
   --brickmap-mode <exact|lossy>            Brickmap hit mode (default: exact)
@@ -129,7 +129,7 @@ fn parse_args() -> Result<Args, String> {
         return Err("--brickmap-mode must be exact or lossy".to_string());
     }
     if DebugView::from_name(&args.debug).is_none() {
-        return Err("--debug must be shaded|depth|normal|steps|hit|sdf".to_string());
+        return Err("--debug must be shaded|depth|normal|steps|hit|sdf|shadow".to_string());
     }
 
     Ok(args)
