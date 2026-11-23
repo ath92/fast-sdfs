@@ -229,10 +229,10 @@ redraw.
 The headless queue bound is backpressure, not loss: when 16 revisions are
 queued, `queue_revision` returns false and the benchmark retries the refused
 revision instead of dropping intermediates. Conservative revisions now verify
-per-brick reuse before reserving replacement slots. The held-brush route
-coalesces stamps into one revision per publication window: 40 one-per-frame
-stamps become 20 revisions, with no overflow, but frame p50/p95 rises to
-82/98 ms. Reducing batched-revision planning/bake cost is the next step.
+per-brick reuse before reserving replacement slots. Coalescing held stamps into
+one revision per publication window was tried and rejected: it lowered edit
+latency but raised frame p50/p95 to 82/98 ms. Reducing per-revision
+planning/bake cost without coalescing is the next step.
 
 `gpu_held_brush_backlog_publishes_every_revision_in_order` queues six stamps
 before publishing and checks every authored revision publishes in order. This

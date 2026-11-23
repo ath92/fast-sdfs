@@ -100,27 +100,17 @@ impl Workload {
         })
     }
 
-    /// Author one held-brush stamp without freezing it.
-    fn author_held_stamp(&mut self, focus: Vec3) {
-        let command = self.command;
-        self.command += 1;
-        let angle = command as f64 * 0.35;
-        let at = focus + Vec3::new(angle.sin() * 1.5, 0.05, angle.cos() * 0.6 - 0.6);
-        self.session
-            .add(EditOp::Union, Node::translate(at, Node::sphere(0.18)));
-    }
-
-    fn freeze(&mut self) -> sdf_core::revision::RevisionRef {
-        self.session.freeze()
-    }
-
     /// Issue the next deterministic command and return its frozen revision.
     fn next(&mut self, focus: Vec3) -> Result<sdf_core::revision::RevisionRef, String> {
         let command = self.command;
         self.command += 1;
         if self.held_brush {
-            self.command -= 1;
-            self.author_held_stamp(focus);
+            // A deterministic additive stroke anchored at the focus. Each stamp
+            // is its own authored command, like the viewer's held Add Sphere.
+            let angle = command as f64 * 0.35;
+            let at = focus + Vec3::new(angle.sin() * 1.5, 0.05, angle.cos() * 0.6 - 0.6);
+            self.session
+                .add(EditOp::Union, Node::translate(at, Node::sphere(0.18)));
             return Ok(self.session.freeze());
         }
         let at = focus + offset(command, 0);
@@ -407,8 +397,6 @@ fn main() -> Result<(), String> {
     let mut commands = 0usize;
     let mut pending_queue: Option<sdf_core::revision::RevisionRef> = None;
     let mut backpressure = 0usize;
-    let mut batch_waiting = false;
-    let mut batch_started: Option<Instant> = None;
 
     for frame in 0..frames {
         let angle = frame as f64 * orbit;
@@ -420,37 +408,12 @@ fn main() -> Result<(), String> {
         if let Some(revision) = pending_queue.take() {
             if renderer.queue_revision(revision.clone()) {
                 retried_pending = true;
-                batch_waiting = true;
             } else {
                 backpressure += 1;
                 pending_queue = Some(revision);
             }
         }
-        if frame % every == 0 && held_brush {
-            if let Some(workload) = workload.as_mut() {
-                workload.author_held_stamp(focus);
-                commands += 1;
-                batch_started.get_or_insert_with(Instant::now);
-            }
-        }
-        let should_freeze = held_brush
-            && frame % every == 0
-            && !batch_waiting
-            && pending_queue.is_none()
-            && batch_started.is_some();
-        if should_freeze {
-            if let Some(workload) = workload.as_mut() {
-                let revision = workload.freeze();
-                let issued = batch_started.take().unwrap_or_else(Instant::now);
-                workload.issued.insert(revision.number, issued);
-                if renderer.queue_revision(revision.clone()) {
-                    batch_waiting = true;
-                } else {
-                    backpressure += 1;
-                    pending_queue = Some(revision);
-                }
-            }
-        } else if !held_brush && frame % every == 0 && !retried_pending && pending_queue.is_none() {
+        if frame % every == 0 && !retried_pending && pending_queue.is_none() {
             if let Some(workload) = workload.as_mut() {
                 let revision = workload.next(focus)?;
                 workload.issued.insert(revision.number, Instant::now());
@@ -484,7 +447,6 @@ fn main() -> Result<(), String> {
             publications += 1;
             if published.edited {
                 edit_publications += 1;
-                batch_waiting = false;
             }
             let now = Instant::now();
             if let Some(workload) = workload.as_mut() {

@@ -768,13 +768,17 @@ backpressure run authored 20 commands, published all 20, had zero failures and
 zero Conservative transactions, and retried the full queue on 4 frames. Edit
 latency was p50/p95 177/321 ms.
 
-Coalescing the held stroke per publication window preserves all input: 40
-one-per-frame stamps became 20 revisions and 20 publications, with no overflow
-or backpressure. Edit latency improved to p50/p95 112/116 ms, but frame p50/p95
-rose to **82/98 ms** and update CPU p50 reached 50 ms. One stamp per frame is
-still not achieved; the next target is batched-revision planning/bake cost, not
-queue loss. Conservative invalidation now verifies per-brick reuse, but this
-diagnostic never reached that path. Raw:
+Coalescing the held stroke per publication window was tried and **rejected**:
+40 one-per-frame stamps became 20 revisions and 20 publications with no
+overflow, and edit latency improved to p50/p95 112/116 ms, but frame p50/p95
+rose to **82/98 ms**. That frame-time regression is unacceptable for an
+interactive brush, so the benchmark is back to one revision per publication
+with backpressure. A later static control also measured render p50 26.6 ms
+versus ~11.3 ms earlier, so the host was thermally degraded; absolute frame
+numbers from this period are not a clean A/B. The next target is reducing
+per-revision planning/bake cost without coalescing, not queue loss. Conservative
+invalidation now verifies per-brick reuse, but this diagnostic never reached
+that path. Raw:
 [`harness/perf/experiments/held_brush_2026-11-23`](harness/perf/experiments/held_brush_2026-11-23).
 
 ### Smooth batch scope (2026-11-23)
