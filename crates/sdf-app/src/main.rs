@@ -3128,7 +3128,9 @@ impl State {
                             // static interactive edit falls back to a rebuild.
                             self.edit_failed = Some(reason.clone());
                             self.stream_working = false;
-                            renderer.discard_queued_edits();
+                            if self.animation.is_some() {
+                                renderer.discard_queued_edits();
+                            }
                             let restored = if let Some(demo) = self.animation.as_mut() {
                                 let published = renderer.clipmap_published_revision();
                                 demo.on_failure(published.as_deref())
@@ -3159,9 +3161,11 @@ impl State {
                             if let Some(demo) = self.animation.as_mut() {
                                 demo.observe_published(published);
                             }
-                            let eye = self.camera.eye();
-                            let forward = (self.camera.target - eye).normalize_or_zero();
-                            renderer.prefetch_queued_edit(eye, forward, self.camera.fov_y);
+                            if self.animation.is_some() {
+                                let eye = self.camera.eye();
+                                let forward = (self.camera.target - eye).normalize_or_zero();
+                                renderer.prefetch_queued_edit(eye, forward, self.camera.fov_y);
+                            }
                         }
                         self.last_stream_skipped = step.stream.skipped;
                         if let Some(published) = &step.published {
