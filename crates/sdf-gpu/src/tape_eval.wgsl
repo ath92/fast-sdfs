@@ -3,7 +3,8 @@
 // Opcode numbers must match `sdf_core::tape::Op`:
 //   0 InputX, 1 InputY, 2 InputZ, 3 Const,
 //   4 Add, 5 Sub, 6 Mul, 7 Div, 8 Neg, 9 Abs, 10 Sqrt, 11 Square,
-//   12 Min, 13 Max, 14 SmoothMin, 15 SmoothMax, 16 Copy, 17 Floor.
+//   12 Min, 13 Max, 14 SmoothMin, 15 SmoothMax, 16 Copy, 17 Floor,
+//   18 FbmTerrain (see fbm_terrain.wgsl).
 
 const MAX_REGS: u32 = 128u;
 
@@ -94,6 +95,18 @@ fn eval_tape(p: vec3<f32>, output_reg: u32) -> f32 {
             }
             case 17u: {
                 regs[dst] = floor(regs[a]);
+            }
+            case 18u: {
+                let base = imm & 0xFFFFu;
+                let z = imm >> 16u;
+                regs[dst] = fbm_terrain(
+                    vec3<f32>(regs[a], regs[b], regs[z]),
+                    constants[base],
+                    constants[base + 1u],
+                    constants[base + 2u],
+                    u32(constants[base + 3u] + 0.5),
+                    u32(constants[base + 4u] + 0.5),
+                );
             }
             default: {
             }

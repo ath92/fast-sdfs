@@ -26,6 +26,7 @@ pub mod edit;
 pub mod edit_index;
 pub mod error;
 pub mod examples;
+pub mod fbm_world;
 pub mod gbuffer;
 pub mod golden;
 pub mod interval;
@@ -71,13 +72,17 @@ pub use edit::{Edit, EditError, EditId, EditList, EditOp};
 pub use edit_index::{EditIndex, EditIndexStats, EditNode, EditRefitStats};
 pub use error::{CompileError, SceneError, TapeError};
 pub use examples::{example_scenes, menger_mod};
+pub use fbm_world::{
+    CLIPMAP_BASE_EXTENT as FBM_WORLD_CLIPMAP_BASE_EXTENT,
+    CLIPMAP_LEVELS as FBM_WORLD_CLIPMAP_LEVELS, FbmWorld, FbmWorldParams,
+};
 pub use gbuffer::GBuffer;
 pub use golden::{GOLDEN_COUNT, golden_scenes, menger_sponge};
 pub use interval::Interval;
 pub use large_world::{BandCounts, CameraPose, LargeWorld, LargeWorldParams, default_poses};
 pub use math::{Aabb, Mat4, Quat, Ray, Transform, Vec3};
 pub use presets::Preset;
-pub use primitive::Primitive;
+pub use primitive::{FBM_TERRAIN_MAX_OCTAVES, FBM_TERRAIN_RELIEF, FbmTerrain, Primitive};
 pub use render::{
     Camera, Hit, Image, RenderFrame, RenderResult, RenderSettings, RenderStats, render,
     render_frame, trace_ray,

@@ -49,6 +49,18 @@ fn eval_tape_range(
             case 15u: { regs[dst] = smooth_max(regs[a], regs[b], pruned_consts[const_offset + imm]); }
             case 16u: { regs[dst] = regs[a]; }
             case 17u: { regs[dst] = floor(regs[a]); }
+            case 18u: {
+                let base = imm & 0xFFFFu;
+                let z = imm >> 16u;
+                regs[dst] = fbm_terrain(
+                    vec3<f32>(regs[a], regs[b], regs[z]),
+                    pruned_consts[const_offset + base],
+                    pruned_consts[const_offset + base + 1u],
+                    pruned_consts[const_offset + base + 2u],
+                    u32(pruned_consts[const_offset + base + 3u] + 0.5),
+                    u32(pruned_consts[const_offset + base + 4u] + 0.5),
+                );
+            }
             default: {}
         }
     }
@@ -96,6 +108,18 @@ fn eval_tape_range_small(
             case 15u: { regs[dst] = smooth_max(regs[a], regs[b], pruned_consts[const_offset + imm]); }
             case 16u: { regs[dst] = regs[a]; }
             case 17u: { regs[dst] = floor(regs[a]); }
+            case 18u: {
+                let base = imm & 0xFFFFu;
+                let z = imm >> 16u;
+                regs[dst] = fbm_terrain(
+                    vec3<f32>(regs[a], regs[b], regs[z]),
+                    pruned_consts[const_offset + base],
+                    pruned_consts[const_offset + base + 1u],
+                    pruned_consts[const_offset + base + 2u],
+                    u32(pruned_consts[const_offset + base + 3u] + 0.5),
+                    u32(pruned_consts[const_offset + base + 4u] + 0.5),
+                );
+            }
             default: {}
         }
     }

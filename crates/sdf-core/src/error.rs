@@ -25,6 +25,7 @@ pub enum SceneError {
     RepeatCell(Vec3),
     RepeatCount([u32; 3]),
     RepeatBounds(Vec3),
+    FbmTerrain(&'static str),
     EmptyCsg(&'static str),
     TooDeep(usize),
 }
@@ -83,6 +84,7 @@ impl fmt::Display for SceneError {
                     "repeat child must fit inside ±cell/2 when repeating; cell is {cell:?}"
                 )
             }
+            Self::FbmTerrain(reason) => write!(f, "invalid fBM terrain: {reason}"),
             Self::EmptyCsg(op) => write!(f, "{op} needs at least one child"),
             Self::TooDeep(depth) => write!(f, "scene nesting exceeds the {depth}-level limit"),
         }
@@ -96,6 +98,7 @@ impl std::error::Error for SceneError {}
 pub enum CompileError {
     Scene(SceneError),
     TooManyRegisters,
+    TooManyConstants,
     SingularTransform,
     InvalidTape(String),
 }
@@ -105,6 +108,9 @@ impl fmt::Display for CompileError {
         match self {
             Self::Scene(e) => write!(f, "scene validation failed: {e}"),
             Self::TooManyRegisters => write!(f, "tape needs more than u16::MAX registers"),
+            Self::TooManyConstants => {
+                write!(f, "tape needs more than 65535 constants")
+            }
             Self::SingularTransform => write!(f, "transform matrix is singular"),
             Self::InvalidTape(e) => write!(f, "tape validation failed: {e}"),
         }

@@ -154,6 +154,18 @@ fn eval_pruned_tape(p: vec3<f32>, index: u32) -> f32 {
             case 15u: { regs[dst] = smooth_max(regs[a], regs[b], tape_consts[info.const_offset + imm]); }
             case 16u: { regs[dst] = regs[a]; }
             case 17u: { regs[dst] = floor(regs[a]); }
+            case 18u: {
+                let base = imm & 0xFFFFu;
+                let z = imm >> 16u;
+                regs[dst] = fbm_terrain(
+                    vec3<f32>(regs[a], regs[b], regs[z]),
+                    tape_consts[info.const_offset + base],
+                    tape_consts[info.const_offset + base + 1u],
+                    tape_consts[info.const_offset + base + 2u],
+                    u32(tape_consts[info.const_offset + base + 3u] + 0.5),
+                    u32(tape_consts[info.const_offset + base + 4u] + 0.5),
+                );
+            }
             default: {}
         }
     }

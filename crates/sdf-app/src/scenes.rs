@@ -1,12 +1,18 @@
-//! Scene catalog for the viewer: the five small presets plus all committed
-//! golden scenes used by the parity/perf harness.
+//! Scene catalog for the viewer: the two generated worlds, the five small
+//! presets, all committed golden scenes used by the parity/perf harness, and the
+//! small example scenes.
 
 use std::sync::OnceLock;
 
-use sdf_core::large_world::{LargeWorld, LargeWorldParams};
-use sdf_core::{EditList, Node, Preset, example_scenes, golden_scenes};
+use sdf_core::fbm_world::{
+    CLIPMAP_BASE_EXTENT as FBM_CLIPMAP_BASE_EXTENT, CLIPMAP_LEVELS as FBM_CLIPMAP_LEVELS, FbmWorld,
+    FbmWorldParams,
+};
+use sdf_core::large_world::{CameraPose, LargeWorld, LargeWorldParams};
+use sdf_core::{Aabb, EditList, Node, Preset, example_scenes, golden_scenes};
 
 static WORLD: OnceLock<LargeWorld> = OnceLock::new();
+static FBM_WORLD: OnceLock<FbmWorld> = OnceLock::new();
 
 /// The generated benchmark world. It is not a fixed scene: it is rebuilt from a
 /// seed, and the viewer renders a *crop* of it because one 64³ brick grid cannot
@@ -18,10 +24,60 @@ pub fn large_world() -> &'static LargeWorld {
     WORLD.get_or_init(|| LargeWorld::generate(LargeWorldParams::default()))
 }
 
-/// The world's ordered edit list. This is the product representation; the
-/// viewer keeps it as the session base so a build never re-flattens the scene.
-pub fn large_world_edit_list() -> &'static EditList {
-    &large_world().edits
+/// The compact 500 m fBM world. Generated once for the same reason as the 2 km
+/// world: its ordered edit list is the viewer's editable base.
+pub fn fbm_world() -> &'static FbmWorld {
+    FBM_WORLD.get_or_init(|| FbmWorld::generate(FbmWorldParams::default()))
+}
+
+/// A world scene's shared description, so the viewer does not special-case each
+/// generated world when picking poses, clipmap shape, or its edit base.
+#[derive(Clone, Copy)]
+pub struct WorldScene {
+    pub edits: &'static EditList,
+    pub poses: &'static [CameraPose],
+    pub detail_regions: &'static [Aabb],
+    pub clipmap_base_extent: f64,
+    pub clipmap_levels: u32,
+    /// Finest levels that stream as independent world-aligned regions.
+    ///
+    /// One is enough when level-0 bricks are already large in world space. The
+    /// 500 m world's 6.25 cm level-0 bricks make a whole-level L1 fallback move
+    /// on every small camera step, so it regionizes L1 too and lets L2 be the
+    /// fallback.
+    pub stream_region_levels: u32,
+    pub fly_speed: f64,
+}
+
+/// The editable ordered list for a world scene.
+pub fn world_edit_list(id: SceneId) -> &'static EditList {
+    world(id)
+        .expect("world_edit_list is only called for world scenes")
+        .edits
+}
+
+pub fn world(id: SceneId) -> Option<WorldScene> {
+    match id {
+        SceneId::LargeWorld => Some(WorldScene {
+            edits: &large_world().edits,
+            poses: &large_world().poses,
+            detail_regions: &large_world().detail_regions,
+            clipmap_base_extent: sdf_core::clipmap::DEFAULT_BASE_EXTENT,
+            clipmap_levels: sdf_core::clipmap::DEFAULT_LEVEL_COUNT,
+            stream_region_levels: 1,
+            fly_speed: 8.0,
+        }),
+        SceneId::FbmWorld => Some(WorldScene {
+            edits: &fbm_world().edits,
+            poses: &fbm_world().poses,
+            detail_regions: &[],
+            clipmap_base_extent: FBM_CLIPMAP_BASE_EXTENT,
+            clipmap_levels: FBM_CLIPMAP_LEVELS,
+            stream_region_levels: 2,
+            fly_speed: 6.0,
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +87,8 @@ pub enum SceneId {
     Example(&'static str),
     /// `large_world_2km`, generated rather than stored.
     LargeWorld,
+    /// `fbm_world_500m`, generated rather than stored.
+    FbmWorld,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -43,10 +101,16 @@ pub struct SceneEntry {
 pub fn catalog() -> Vec<SceneEntry> {
     // The benchmark world goes first: it is the scene the renderer is being
     // built for, and everything else in the list is a small oracle case.
-    let mut entries: Vec<SceneEntry> = vec![SceneEntry {
-        id: SceneId::LargeWorld,
-        label: "large_world_2km",
-    }];
+    let mut entries: Vec<SceneEntry> = vec![
+        SceneEntry {
+            id: SceneId::LargeWorld,
+            label: "large_world_2km",
+        },
+        SceneEntry {
+            id: SceneId::FbmWorld,
+            label: "fbm_world_500m",
+        },
+    ];
     entries.extend(Preset::ALL.iter().map(|&preset| SceneEntry {
         id: SceneId::Preset(preset),
         label: preset.label(),
@@ -83,7 +147,15 @@ impl SceneId {
             SceneId::Golden(name) => name,
             SceneId::Example(name) => name,
             SceneId::LargeWorld => "large_world_2km",
+            SceneId::FbmWorld => "fbm_world_500m",
         }
+    }
+
+    /// Whether this scene is one of the generated worlds rather than a compact
+    /// preset. Worlds use the clipmap path, the committed camera poses, and the
+    /// ordered edit list as their editing base.
+    pub fn is_world(self) -> bool {
+        matches!(self, Self::LargeWorld | Self::FbmWorld)
     }
 }
 
@@ -103,6 +175,7 @@ pub fn build(id: SceneId) -> Result<Node, String> {
         // The product path evaluates the ordered edit list; the folded node is
         // what the current single-cascade planner and tape compiler consume.
         SceneId::LargeWorld => Ok(large_world().edits.to_node()),
+        SceneId::FbmWorld => Ok(fbm_world().edits.to_node()),
     }
 }
 
@@ -116,7 +189,7 @@ mod tests {
         let entries = catalog();
         assert_eq!(
             entries.len(),
-            1 + 5 + GOLDEN_COUNT + super::example_names().len()
+            2 + 5 + GOLDEN_COUNT + super::example_names().len()
         );
         assert_eq!(golden_names().len(), GOLDEN_COUNT);
     }
@@ -135,5 +208,30 @@ mod tests {
     fn known_ids_round_trip() {
         assert!(build(SceneId::Golden("menger2")).is_ok());
         assert!(build(SceneId::Golden("does_not_exist")).is_err());
+        assert!(build(SceneId::FbmWorld).is_ok());
+    }
+
+    #[test]
+    fn the_fbm_world_regionizes_two_near_levels() {
+        // Level-0 bricks are 6.25 cm; one region level made every camera step
+        // move the whole L1 fallback and re-plan a ~122k-cell terrain slab.
+        assert_eq!(
+            super::world(SceneId::FbmWorld)
+                .expect("fbm world")
+                .stream_region_levels,
+            2
+        );
+    }
+
+    #[test]
+    fn every_world_has_a_clipmap_shape_and_poses() {
+        for entry in catalog() {
+            if let Some(world) = super::world(entry.id) {
+                assert!(!world.poses.is_empty());
+                assert!(world.clipmap_base_extent > 0.0);
+                assert!(world.clipmap_levels > 0);
+                assert!(world.stream_region_levels > 0);
+            }
+        }
     }
 }

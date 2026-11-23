@@ -50,12 +50,16 @@ fn inradius(primitive: &Primitive) -> f64 {
         Primitive::Torus { major, minor } => (major - minor).max(0.0),
         Primitive::Plane { .. } => 0.0,
         Primitive::Slab { .. } => 0.0,
+        // The terrain has its own exact host-box interval plus the relief
+        // margin; the generic inradius path would be looser.
+        Primitive::FbmTerrain(_) => 0.0,
     }
 }
 
 fn primitive_interval(primitive: &Primitive, domain: &Aabb, centre: Vec3) -> Interval {
     match primitive {
         Primitive::Plane { .. } | Primitive::Slab { .. } => Interval::infinite(),
+        Primitive::FbmTerrain(terrain) => terrain.interval(domain),
         Primitive::Sphere { radius } => {
             // Exact: distance to the centre minus the radius.
             let low = box_distance(domain, &Aabb::from_center_half(centre, Vec3::ZERO)) - radius;
@@ -129,7 +133,9 @@ impl Node {
     /// harder to establish use their intervals instead.
     pub(crate) fn has_aabb_distance_bound(&self) -> bool {
         match self {
-            Self::Primitive(Primitive::Plane { .. } | Primitive::Slab { .. }) => false,
+            Self::Primitive(
+                Primitive::Plane { .. } | Primitive::Slab { .. } | Primitive::FbmTerrain(_),
+            ) => false,
             Self::Primitive(_) => true,
             Self::Transform { transform, child } => {
                 transform.scale.abs().max_element() <= 1.0 && child.has_aabb_distance_bound()

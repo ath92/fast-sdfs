@@ -264,3 +264,16 @@ SDF_EDIT_WORKER_THREADS=1 <same command> # serial planning worker
 # Summary
 python3 scripts/edit_perf.py --frames /tmp/iso-frames.csv --events /tmp/iso-events.csv
 ```
+
+
+## 7. Follow-up (2026-11-22): fBMSDF world edit locality
+
+The compact `fbm_world_500m` scene exposed a general edit-proof bug: the
+ordered field interval seeded its union fold with the whole line instead of the
+min identity, so a terrain-only brick's published bounds were
+`[-inf, +inf]`. One added sphere dirtied 114,285 of 142,972 bricks. The fix seeds
+`[+inf, +inf]`, uses the sign-only proof for surface-free bricks, and folds the
+edit interval into reused bounds. The same scripted add drops to 80 dirty
+cells / 32 baked bricks and ~70–95 ms to first presented image; streamed and cold
+renders are pixel-identical. See
+[`fbm-world-scene.md`](fbm-world-scene.md) §5.

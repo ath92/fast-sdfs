@@ -150,6 +150,14 @@ impl Node {
                         tag(hash, u64::from(axis));
                         f(hash, half_width);
                     }
+                    Primitive::FbmTerrain(terrain) => {
+                        tag(hash, 7);
+                        f(hash, terrain.half_width);
+                        f(hash, terrain.depth);
+                        f(hash, terrain.cell_size);
+                        tag(hash, u64::from(terrain.octaves));
+                        tag(hash, u64::from(terrain.seed));
+                    }
                 },
                 Node::Transform { transform, child } => {
                     tag(hash, 7);
@@ -259,6 +267,11 @@ impl Node {
     /// An axis-aligned slab `|p[axis]| <= half_width` (0/1/2 = x/y/z).
     pub fn slab(axis: u8, half_width: f64) -> Self {
         Self::Primitive(Primitive::slab(axis, half_width))
+    }
+
+    /// iq-style fBM SDF terrain, a finite island with its top at local y = 0.
+    pub fn fbm_terrain(terrain: crate::primitive::FbmTerrain) -> Self {
+        Self::Primitive(Primitive::fbm_terrain(terrain))
     }
 
     pub fn union(children: impl IntoIterator<Item = Node>) -> Self {

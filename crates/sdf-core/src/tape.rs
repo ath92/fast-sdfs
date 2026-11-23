@@ -36,7 +36,20 @@ pub enum Op {
     SmoothMax,
     Copy,
     Floor,
+    /// Evaluate a [`crate::primitive::FbmTerrain`] at the point held by
+    /// registers `a`, `b`, and the high byte of `imm`.
+    ///
+    /// `imm & 0xFFFF` is the first of six consecutive constants holding the
+    /// primitive's parameter block; `imm >> 16` is the z register. Packing three
+    /// inputs this way keeps the two-word GPU instruction format and avoids
+    /// adding thousands of scalar instructions for one terrain octave stack.
+    FbmTerrain,
 }
+
+/// Number of constants in an `Op::FbmTerrain` parameter block.
+pub const FBM_TERRAIN_PARAM_COUNT: u32 = 6;
+/// Mask that extracts the parameter-block base from an `Op::FbmTerrain` immediate.
+pub const FBM_TERRAIN_BASE_MASK: u32 = 0xFFFF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Instr {
@@ -125,6 +138,18 @@ impl Tape {
                 }
                 Op::Copy => regs[dst] = regs[ins.a as usize],
                 Op::Floor => regs[dst] = regs[ins.a as usize].floor(),
+                Op::FbmTerrain => {
+                    let base = (ins.imm & FBM_TERRAIN_BASE_MASK) as usize;
+                    let z = (ins.imm >> 16) as usize;
+                    let terrain = crate::primitive::FbmTerrain::from_constants(
+                        &self.constants[base..base + FBM_TERRAIN_PARAM_COUNT as usize],
+                    );
+                    regs[dst] = terrain.eval(Vec3::new(
+                        regs[ins.a as usize],
+                        regs[ins.b as usize],
+                        regs[z],
+                    ));
+                }
             }
         }
 
@@ -173,6 +198,19 @@ impl Tape {
                 }
                 Op::Copy => a(),
                 Op::Floor => Interval::new(a().lo.floor(), a().hi.floor()),
+                Op::FbmTerrain => {
+                    let base = (ins.imm & FBM_TERRAIN_BASE_MASK) as usize;
+                    let z = (ins.imm >> 16) as usize;
+                    let terrain = crate::primitive::FbmTerrain::from_constants(
+                        &self.constants[base..base + FBM_TERRAIN_PARAM_COUNT as usize],
+                    );
+                    let (x, y, w) = (a(), b(), regs[z]);
+                    let domain = crate::math::Aabb::new(
+                        Vec3::new(x.lo, y.lo, w.lo),
+                        Vec3::new(x.hi, y.hi, w.hi),
+                    );
+                    terrain.interval(&domain)
+                }
             };
             regs[ins.dst as usize] = value;
         }
@@ -240,6 +278,23 @@ impl Tape {
                 Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Copy | Op::Floor => {
                     check_reg(ins.a)?;
                     check_defined(ins.a)?;
+                }
+                Op::FbmTerrain => {
+                    let z = (ins.imm >> 16) as Reg;
+                    check_reg(ins.a)?;
+                    check_reg(ins.b)?;
+                    check_reg(z)?;
+                    check_defined(ins.a)?;
+                    check_defined(ins.b)?;
+                    check_defined(z)?;
+                    let base = ins.imm & FBM_TERRAIN_BASE_MASK;
+                    if base + FBM_TERRAIN_PARAM_COUNT > self.constants.len() as u32 {
+                        return Err(TapeError::ConstantOutOfRange {
+                            pc,
+                            index: base,
+                            constants: self.constants.len(),
+                        });
+                    }
                 }
             }
             defined[ins.dst as usize] = true;
@@ -372,6 +427,31 @@ impl TapeBuilder {
     pub fn const_reg(&mut self, value: f64) -> Result<Reg, CompileError> {
         let index = self.constant_index(value)?;
         self.emit(Op::Const, 0, 0, index)
+    }
+
+    /// Append a contiguous parameter block and return its first index.
+    ///
+    /// Unlike [`Self::constant_index`] this never deduplicates: an instruction
+    /// that reads `count` consecutive constants needs the block to stay
+    /// contiguous. Parameter blocks are rare (one per fBM terrain), so the few
+    /// duplicated values are not worth a second indirection.
+    pub fn constant_block(&mut self, values: &[f64]) -> Result<u32, CompileError> {
+        if values.len() > FBM_TERRAIN_BASE_MASK as usize {
+            return Err(CompileError::TooManyConstants);
+        }
+        for value in values {
+            if !value.is_finite() {
+                return Err(CompileError::Scene(SceneError::NonFinite(
+                    "fBM terrain constant",
+                )));
+            }
+        }
+        let base = self.constants.len() as u32;
+        if base + values.len() as u32 > FBM_TERRAIN_BASE_MASK {
+            return Err(CompileError::TooManyConstants);
+        }
+        self.constants.extend_from_slice(values);
+        Ok(base)
     }
 
     pub fn finish(self, output: Reg) -> Result<Tape, CompileError> {
@@ -764,6 +844,24 @@ impl Compiler {
             Primitive::Slab { axis, half_width } => {
                 let abs = self.builder.unary(Op::Abs, q[axis as usize])?;
                 self.sub_const(abs, half_width)
+            }
+            Primitive::FbmTerrain(terrain) => {
+                // The GPU packs the two-word instruction with 8-bit registers,
+                // and the z coordinate rides in the otherwise unused high half
+                // of the immediate.
+                if q[2] > 0xFF {
+                    return Err(CompileError::InvalidTape(
+                        "fBM terrain point register does not fit the 8-bit instruction packing"
+                            .to_string(),
+                    ));
+                }
+                let base = self.builder.constant_block(&terrain.constants())?;
+                let imm = base | (u32::from(q[2]) << 16);
+                let dst = self.builder.emit(Op::FbmTerrain, q[0], q[1], imm)?;
+                for reg in q {
+                    self.builder.free(reg);
+                }
+                Ok(dst)
             }
         }
     }

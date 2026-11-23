@@ -366,7 +366,11 @@ pub fn all_edits(list: &EditList) -> Vec<EditId> {
 /// wider prune domain, so dropping its edits leaves this sub-box unchanged.
 pub fn active_interval(list: &EditList, active: &[EditId], bounds: &Aabb) -> Interval {
     let edits = list.edits();
-    let mut acc = Interval::infinite();
+    // The identity of the union fold is `+inf`, not the whole line. Seeding
+    // with `Interval::infinite()` leaves `-inf` in every union's lower bound
+    // (a terrain-only brick used to seed as `[-inf, +inf]`), which makes every
+    // published brick bound useless to the edit-reuse proof.
+    let mut acc = Interval::new(f64::INFINITY, f64::INFINITY);
     for &id in active {
         let edit = &edits[id as usize];
         acc = fold_interval(acc, edit.op, edit.node.interval(bounds));
@@ -404,6 +408,15 @@ pub fn field_bounds(
         return folded;
     }
 
+    // The fBM terrain's interval is already a tight 1-Lipschitz enclosure
+    // (one centre evaluation plus the box radius). The 27-probe grid exists to
+    // tighten loose primitive bounds; for a terrain-only brick it costs 27 full
+    // octave-stack evaluations and can only shave a fraction of a cell. Skipping
+    // it can make the result more conservative, never unsound.
+    if active.len() == 1 && is_fbm_terrain(&list.edits()[active[0] as usize].node) {
+        return folded;
+    }
+
     let centre = bounds.min * 0.5 + bounds.max * 0.5;
     let mut lo = f64::INFINITY;
     let mut hi = f64::NEG_INFINITY;
@@ -430,6 +443,18 @@ pub fn field_bounds(
         (f64::NEG_INFINITY, f64::INFINITY)
     } else {
         combined
+    }
+}
+
+/// True when `node` is the fBMSDF terrain primitive, possibly wrapped.
+fn is_fbm_terrain(node: &Node) -> bool {
+    match node {
+        Node::Primitive(crate::primitive::Primitive::FbmTerrain(_)) => true,
+        Node::Transform { child, .. }
+        | Node::ScaleExact { child, .. }
+        | Node::Offset { child, .. }
+        | Node::Shell { child, .. } => is_fbm_terrain(child),
+        _ => false,
     }
 }
 

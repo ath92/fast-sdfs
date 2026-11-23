@@ -94,12 +94,14 @@ impl DenseRenderer {
         let grid_extent = Vec3::splat(side);
 
         let bake_source = format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
+            include_str!("fbm_terrain.wgsl"),
             include_str!("tape_eval.wgsl"),
             include_str!("dense_bake.wgsl")
         );
         let trace_source = format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
+            include_str!("fbm_terrain.wgsl"),
             include_str!("tape_eval.wgsl"),
             include_str!("dense_trace.wgsl")
         );

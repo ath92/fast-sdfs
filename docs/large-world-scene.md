@@ -4,6 +4,9 @@
 [`PLAN.md`](../PLAN.md) §9.3 / Appendix C, which name the scene but never
 describe it.
 
+**Sibling:** the compact [`fbm_world_500m`](fbm-world-scene.md) spends the same
+clipmap atlas over a 4 m base level on a 500 m fBMSDF island.
+
 **Role:** a Phase 5–9 *benchmark* scene, not a golden image. It exists to make
 atlas capacity, active-list width, LOD transitions, and the 2 km draw distance
 measurable. It is not a correctness gate and is never compared pixel-for-pixel
