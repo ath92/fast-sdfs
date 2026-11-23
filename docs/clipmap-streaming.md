@@ -226,6 +226,12 @@ The viewer's deterministic fixed brush uses `SDF_BRUSH_EVERY` redraws (default
 frame at 60 fps. `SDF_BRUSH_EVERY=1` makes the deterministic route stamp every
 redraw.
 
+The headless queue bound is backpressure, not loss: when 16 revisions are
+queued, `queue_revision` returns false and the benchmark retries the refused
+revision instead of dropping intermediates. Conservative revisions now verify
+per-brick reuse before reserving replacement slots. A 1-stamp/frame run still
+throttles input to the drain rate; coalescing the held stroke is the next step.
+
 `gpu_held_brush_backlog_publishes_every_revision_in_order` queues six stamps
 before publishing and checks every authored revision publishes in order. This
 is a correctness gate; timing remains a benchmark because it depends on the

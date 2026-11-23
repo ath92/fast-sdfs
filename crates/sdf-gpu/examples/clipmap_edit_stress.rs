@@ -395,6 +395,8 @@ fn main() -> Result<(), String> {
     let mut peak_bytes = renderer.stats().persistent_bytes;
     let mut peak_atlas_in_use = 0usize;
     let mut commands = 0usize;
+    let mut pending_queue: Option<sdf_core::revision::RevisionRef> = None;
+    let mut backpressure = 0usize;
 
     for frame in 0..frames {
         let angle = frame as f64 * orbit;
@@ -402,12 +404,24 @@ fn main() -> Result<(), String> {
         let camera = Camera::new(eye, target, Vec3::Y, 45.0_f64.to_radians());
         let forward = (target - eye).normalize_or_zero();
 
-        if frame % every == 0 {
+        let mut retried_pending = false;
+        if let Some(revision) = pending_queue.take() {
+            if renderer.queue_revision(revision.clone()) {
+                retried_pending = true;
+            } else {
+                backpressure += 1;
+                pending_queue = Some(revision);
+            }
+        }
+        if frame % every == 0 && !retried_pending && pending_queue.is_none() {
             if let Some(workload) = workload.as_mut() {
                 let revision = workload.next(focus)?;
                 workload.issued.insert(revision.number, Instant::now());
                 commands += 1;
-                let _ = renderer.queue_revision(revision);
+                if !renderer.queue_revision(revision.clone()) {
+                    backpressure += 1;
+                    pending_queue = Some(revision);
+                }
             }
         }
 
@@ -543,6 +557,10 @@ fn main() -> Result<(), String> {
         stream.rejected, stream.conservative
     );
     println!(
+        "queue high-water {} · {} full retries · {backpressure} author backpressure frames",
+        stream.max_queued_revisions, stream.queue_full
+    );
+    println!(
         "atlas {:.1}% · in use {} · high water {} · retired {} · peak {:.1} MiB · detail slots {}",
         atlas.occupancy() * 100.0,
         peak_atlas_in_use,
@@ -570,6 +588,8 @@ fn main() -> Result<(), String> {
          \"publications\": {publications},\n  \"edit_publications\": {edit_publications},\n  \
          \"max_queued\": {max_queued},\n  \"max_pending\": {max_pending},\n  \
          \"failures\": {failures},\n  \"rejected\": {},\n  \"conservative\": {},\n  \
+         \"queue_full\": {},\n  \"max_queued_revisions\": {},\n  \
+         \"author_backpressure\": {backpressure},\n  \
          \"stream\": {{\"updates\": {}, \"edits\": {}, \"level_moves\": {}, \"reused\": {}, \
          \"edge\": {}, \"empty\": {}, \"baked\": {}, \"rebaked\": {}, \"retired\": {}}},\n  \
          \"atlas\": {{\"capacity\": {}, \"in_use_peak\": {}, \"high_water\": {}, \
@@ -580,6 +600,8 @@ fn main() -> Result<(), String> {
         latencies.len(),
         stream.rejected,
         stream.conservative,
+        stream.queue_full,
+        stream.max_queued_revisions,
         stream.updates,
         stream.edits,
         stream.level_moves,

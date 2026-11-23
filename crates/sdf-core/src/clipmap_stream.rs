@@ -237,6 +237,10 @@ pub struct StreamStats {
     pub camera_retargets: u64,
     /// Acknowledged bricks kept across those camera retargets.
     pub camera_retained_bricks: u64,
+    /// Times a revision was refused because the queue was full.
+    pub queue_full: u64,
+    /// High-water mark of the queued revision count.
+    pub max_queued_revisions: u64,
 }
 
 /// What a started transaction changed.
@@ -752,7 +756,6 @@ pub struct ClipmapStream {
     queued: VecDeque<RevisionRef>,
     /// One queued revision was dropped; the next transaction must invalidate
     /// conservatively so the missing incremental change cannot be missed.
-    force_conservative: bool,
     /// Conservative interval of the published field per global slot.
     slot_bounds: Vec<Option<(f64, f64)>>,
     /// Publication epoch stamped into the slot tables below.
@@ -883,7 +886,6 @@ impl ClipmapStream {
             allocator,
             revision: None,
             queued: VecDeque::new(),
-            force_conservative: false,
             slot_bounds: vec![None; atlas_capacity],
             publish_epoch: 0,
             slot_marks: Vec::new(),
@@ -1053,16 +1055,18 @@ impl ClipmapStream {
         {
             return false;
         }
-        self.queued.push_back(revision);
-        if self.queued.len() > MAX_QUEUED_REVISIONS {
-            // Keep only the newest scene: the dropped revisions' incremental
-            // changes cannot be replayed, so the next transaction rebuilds the
-            // whole published stack from the newest revision.
-            let newest = self.queued.pop_back().expect("non-empty queue");
-            self.queued.clear();
-            self.queued.push_back(newest);
-            self.force_conservative = true;
+        if self.queued.len() >= MAX_QUEUED_REVISIONS {
+            // Backpressure: keep every authored revision and let the caller
+            // coalesce or retry. Dropping intermediate revisions would lose
+            // their incremental changes and force a whole-resident rebuild.
+            self.stats.queue_full += 1;
+            return false;
         }
+        self.queued.push_back(revision);
+        self.stats.max_queued_revisions = self
+            .stats
+            .max_queued_revisions
+            .max(self.queued.len() as u64);
         true
     }
 
@@ -1110,11 +1114,7 @@ impl ClipmapStream {
     /// The revision the next transaction will apply. An overflowing queue keeps
     /// only its newest revision and rebuilds conservatively from it.
     pub fn next_transaction_revision(&self) -> Option<&RevisionRef> {
-        if self.force_conservative {
-            self.queued.back()
-        } else {
-            self.queued.front()
-        }
+        self.queued.front()
     }
 
     /// The newest queued revision.
@@ -1883,20 +1883,19 @@ impl ClipmapStream {
     }
 
     fn interleavable_edit(&self) -> bool {
-        !self.force_conservative
-            && self.queued.front().is_some_and(|target| {
-                target.scope == RevisionScope::Local
-                    && matches!(
-                        target.changes.as_slice(),
-                        [EditChange {
-                            kind: ChangeKind::Replace,
-                            op: EditOp::Subtract,
-                            old_op: Some(EditOp::Subtract),
-                            last: true,
-                            ..
-                        }]
-                    )
-            })
+        self.queued.front().is_some_and(|target| {
+            target.scope == RevisionScope::Local
+                && matches!(
+                    target.changes.as_slice(),
+                    [EditChange {
+                        kind: ChangeKind::Replace,
+                        op: EditOp::Subtract,
+                        old_op: Some(EditOp::Subtract),
+                        last: true,
+                        ..
+                    }]
+                )
+        })
     }
 
     /// Take exactly the next command revision.
@@ -1906,19 +1905,6 @@ impl ClipmapStream {
     /// of composing them. Composition would turn a mixed add/replace/remove
     /// batch conservative and stall the queue.
     fn take_mutation(&mut self) -> Option<Mutation> {
-        if self.force_conservative {
-            // A revision was dropped from an overflowing queue; jump to the
-            // newest scene and rebuild everything so the missing incremental
-            // change cannot be skipped.
-            let revision = self.queued.pop_back()?;
-            self.queued.clear();
-            self.force_conservative = false;
-            return Some(Mutation {
-                changes: revision.changes.clone(),
-                scope: RevisionScope::Conservative,
-                revision,
-            });
-        }
         let revision = self.queued.pop_front()?;
         Some(Mutation {
             changes: revision.changes.clone(),
@@ -2168,6 +2154,8 @@ impl ClipmapStream {
                     &mutation.revision,
                     &mutation.changes,
                 );
+                let leaving_before: usize =
+                    update.levels.iter().map(|level| level.leaving.len()).sum();
                 let dirty = self.apply_revision(
                     &mut update.levels,
                     &mut update.bound_updates,
@@ -2178,35 +2166,30 @@ impl ClipmapStream {
                     &proof_edits,
                     mutation.scope,
                 )?;
+                let dirty_resident: usize = update
+                    .levels
+                    .iter()
+                    .map(|level| level.leaving.len())
+                    .sum::<usize>()
+                    .saturating_sub(leaving_before);
                 stats.edit_changes = mutation.changes.len() as u32;
                 stats.dirty_edit_cells = dirty;
                 stats.conservative = mutation.scope == RevisionScope::Conservative;
-                if mutation.scope == RevisionScope::Conservative {
-                    // A conservative edit needs a replacement slot for every
-                    // resident brick. Refuse before staging work that cannot fit;
-                    // the published stack stays up.
-                    let needed = self.resident_total();
-                    if self.allocator.available() < needed.saturating_add(self.edit_headroom) {
-                        return Err(ClipmapError::EditRejected {
-                            reason: format!(
-                                "conservative edit needs up to {needed} replacement slots, \
-                                 {} are free",
-                                self.allocator.available()
-                            ),
-                        });
-                    }
+                // Conservative is verification-driven now. Replacement slots
+                // are needed for dirty resident bricks; empty dirty cells only
+                // consume a slot if their bake finds a surface.
+                let needed = if mutation.scope == RevisionScope::Conservative {
+                    dirty_resident
                 } else {
-                    let needed = dirty as usize;
-                    if self.allocator.available()
-                        < needed.saturating_add(self.edit_headroom.min(needed))
-                    {
-                        return Err(ClipmapError::EditRejected {
-                            reason: format!(
-                                "edit dirties up to {needed} bricks, only {} slots are free",
-                                self.allocator.available()
-                            ),
-                        });
-                    }
+                    dirty as usize
+                };
+                if self.allocator.available() < needed.saturating_add(self.edit_headroom) {
+                    return Err(ClipmapError::EditRejected {
+                        reason: format!(
+                            "edit dirties up to {needed} bricks, only {} slots are free",
+                            self.allocator.available()
+                        ),
+                    });
                 }
             }
             update.revision = Some(mutation.revision);
@@ -2284,9 +2267,30 @@ impl ClipmapStream {
             let mut boxes: Vec<CellBox> = Vec::new();
             let mut direct_cells: Vec<u32> = Vec::new();
             if scope == RevisionScope::Conservative {
-                let full = CellBox::new([0, 0, 0], [grid as u32 - 1; 3])
-                    .ok_or(ClipmapError::InvalidConfig("empty window"))?;
-                boxes.extend(subtract_box(full, unowned));
+                if edit_proofs.is_empty() {
+                    let full = CellBox::new([0, 0, 0], [grid as u32 - 1; 3])
+                        .ok_or(ClipmapError::InvalidConfig("empty window"))?;
+                    boxes.extend(subtract_box(full, unowned));
+                } else {
+                    // The fallback still verifies every resident brick. Only
+                    // bricks that fail the unchanged proof are dirtied, so a
+                    // Conservative revision no longer reserves a replacement
+                    // slot for the whole published stack.
+                    let cells = levels[index].cells.as_deref().unwrap_or(&[]);
+                    direct_cells.extend(proof_blocks(
+                        level,
+                        &domain,
+                        grid,
+                        blocks,
+                        &block_bounds,
+                        bounds_known,
+                        &edit_proofs,
+                        unowned,
+                        cells,
+                        &self.slot_bounds,
+                        bound_updates,
+                    ));
+                }
             } else {
                 // Local or batch: project every changed edit's old/new box into
                 // this window and prove dominance outside the seed.
@@ -2351,8 +2355,7 @@ impl ClipmapStream {
             // region can be resolved against this same authored revision.
             direct_cells.retain(|&cell| cells[cell as usize] != UNRESOLVED_SLOT);
             let mut marked = vec![false; cells_per_level];
-            let mut patch_blocks = (!had_pending_grid && scope != RevisionScope::Conservative)
-                .then(|| vec![false; blocks.pow(3)]);
+            let mut patch_blocks = (!had_pending_grid).then(|| vec![false; blocks.pow(3)]);
             let mut dirty_here = 0u64;
             for box_ in &boxes {
                 for z in box_.min[2]..=box_.max[2] {
@@ -3497,21 +3500,10 @@ fn proof_blocks(
             (0..3).all(|axis| coord[axis] >= unowned.min[axis] && coord[axis] <= unowned.max[axis])
         })
     };
-    if !bounds_known {
-        // The level's published intervals were never seeded. Dirty every owned
-        // cell rather than assume a brick has no surface.
-        for z in 0..grid as u32 {
-            for y in 0..grid as u32 {
-                for x in 0..grid as u32 {
-                    let coord = [x, y, z];
-                    if !inside_unowned(coord) {
-                        out.push(grid_index(x as usize, y as usize, z as usize, grid) as u32);
-                    }
-                }
-            }
-        }
-        return out;
-    }
+    // A level without seeded block bounds still has per-cell slot bounds for
+    // resident bricks and implicitly surface-free empty bricks. Fall through to
+    // the cell checks instead of dirtying every owned cell.
+    let block_bounds_usable = bounds_known && !block_bounds.is_empty();
     let block_cells = PROOF_BLOCK_BRICKS as u32;
     for bz in 0..blocks {
         for by in 0..blocks {
@@ -3551,13 +3543,13 @@ fn proof_blocks(
                 let block_index = bx + blocks * (by + blocks * bz);
                 let block_published = block_bounds.get(block_index).copied().flatten();
                 let block_test = block_world.expand(margin);
-                let published = match block_published {
-                    Some((lo, hi)) => PublishedBounds::Known(lo.min(0.0), hi.max(0.0)),
-                    None => PublishedBounds::SurfaceFree,
-                };
-                let block_clean = proof_edits
-                    .iter()
-                    .all(|proof| proof.leaves_unchanged(&block_test, published));
+                let block_clean = block_bounds_usable
+                    && block_published.is_some_and(|(lo, hi)| {
+                        let published = PublishedBounds::Known(lo.min(0.0), hi.max(0.0));
+                        proof_edits
+                            .iter()
+                            .all(|proof| proof.leaves_unchanged(&block_test, published))
+                    });
                 if block_clean {
                     continue;
                 }

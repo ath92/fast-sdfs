@@ -40,12 +40,14 @@ headless mode and correctness test are in
 Remaining work is architectural:
 
 - manual held-brush at **one edit per frame**: keep up with a stamp every
-  redraw and reduce edit-to-visible p95 without adding a frame-p50 penalty. A
-  short 2026-11-23 diagnostic (40 frames, 1280×720, detail on, battery) published
-  20 of 37 commands, reached 16 queued revisions, and then rejected an edit
-  because a conservative transaction needed 100,343 replacement slots with
-  82,670 free. The headless `SDF_EDIT_HELD_BRUSH=1 SDF_EDIT_EVERY=1` route is
-  the target;
+  redraw and reduce edit-to-visible p95 without adding a frame-p50 penalty. Queue
+  overflow no longer drops revisions or forces a whole-resident Conservative
+  transaction; it applies backpressure. A short 2026-11-23 diagnostic (40
+  frames, 1280×720, detail on, battery) now publishes all 20 authored commands
+  with no failures, but throttles 40 frames of input to 20 commands. The next
+  step is coalescing stamps so backpressure does not reduce the authored
+  cadence. The headless `SDF_EDIT_HELD_BRUSH=1 SDF_EDIT_EVERY=1` route is the
+  target;
 - near-eye residency or a page table for bounded prefetch;
 - a per-frame actor path instead of clipmap edits for ordinary movers;
 - native 1080p render headroom (the static trace is still ~20 ms).

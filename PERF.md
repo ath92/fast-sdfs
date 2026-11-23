@@ -757,12 +757,19 @@ unit-tested but not headless-measured. Raw summaries:
 
 ### Held-brush one-edit-per-frame diagnostic (2026-11-23)
 
-Short, battery-backed diagnostic, not an AC baseline: 40 frames of
+Short, battery-backed diagnostic, not an AC baseline. 40 frames of
 `SDF_EDIT_HELD_BRUSH=1 SDF_EDIT_EVERY=1` on `large_world_2km` at 1280×720 with
-detail on. It published 20 of 37 commands, reached 16 queued revisions and edit
-latency p50/p95 141/263 ms, then rejected an edit because a conservative
-transaction needed 100,343 replacement slots with 82,670 free. One stamp per
-frame is a target, not current behavior. Raw:
+detail on exposed queue overflow as the cause of the Conservative rejection:
+one overflow dropped 16 revisions and forced a whole-resident transaction
+(100,343 replacement slots, 82,670 free).
+
+Queue overflow now applies backpressure instead of dropping revisions. The
+current run authored 20 commands, published all 20, had zero failures and zero
+Conservative transactions, and retried the full queue on 4 frames. Edit latency
+was p50/p95 177/321 ms. Input is throttled rather than one stamp per frame — the
+run authored 20 commands in 40 frames — so one edit per frame is still a target,
+not current behavior. Conservative invalidation now verifies per-brick reuse,
+but this diagnostic never reached that path. Raw:
 [`harness/perf/experiments/held_brush_2026-11-23`](harness/perf/experiments/held_brush_2026-11-23).
 
 ### Clipmap edit bake: coincident fixed-fallback copies (nine levels)
