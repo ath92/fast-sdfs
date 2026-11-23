@@ -867,6 +867,29 @@ admission→publication p50 **42.4–42.9 ms** and p95 **45.8–46.2 ms**, with
 frame cadence, not by worker throughput. Summaries:
 [`ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
+### Incremental stable-handle occupancy — not landed (2026-11-23)
+
+Three bounded implementations of option 2 were measured on the region walking
+cutter:
+
+| Attempt | Transaction p50 / p95 | Cutter advances | Correctness |
+|---|---:|---:|---|
+| baseline | 42.3 / 45.0 ms | 99–100 | green |
+| skip cells wholly inside the cutter, all levels | **38.6 / 41.3 ms** | 100 | **fails** two GPU fresh-build tests (3.1/3.9 m depth) |
+| same skip, levels 2+ only | 42.3 / 45.1 ms | 99–100 | green, no gain |
+| one warm `CellPlanner` per worker | 43.6 / 47.6 ms | 100 | green, slower |
+
+The full skip is field-exact — a debug check verified every skipped cell has
+negative cutter distance at all eight corners — but marking L0/L1 cells empty
+without invalidating their fine patches breaks streamed-vs-fresh parity. The
+detail-safe subset removes the gain. Planner pooling confirms worker planner
+construction is not the bottleneck.
+
+A correct version needs fine-patch ownership in the skip: either exempt
+protected detail cells, or invalidate the overlapping fine patches atomically
+with the skipped level cells. Without that, option 2 cannot be a local
+occupancy shortcut.
+
 ### Separate fine-detail frame budget — reverted
 
 Capping fine-patch bakes per stream step at 256/512/1024/4096 jobs left frame
