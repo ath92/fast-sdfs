@@ -281,6 +281,16 @@ impl Default for ClipmapRenderConfig {
     }
 }
 
+/// Largest cubic R8 atlas side that fits the adapter's 3D-texture limit.
+///
+/// The atlas side must stay divisible by 8 so one slot is one brick. Returns
+/// `None` when the adapter cannot hold even the smallest valid atlas.
+pub fn atlas_side_for_limits(limits: &wgpu::Limits, requested: u32) -> Option<u32> {
+    let max = limits.max_texture_dimension_3d.min(requested);
+    let side = (max / 8) * 8;
+    (side >= 8).then_some(side)
+}
+
 impl ClipmapRenderConfig {
     /// Slots the configured atlas holds.
     pub fn atlas_capacity(&self) -> usize {

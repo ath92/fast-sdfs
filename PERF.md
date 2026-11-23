@@ -777,6 +777,16 @@ queue loss. Conservative invalidation now verifies per-brick reuse, but this
 diagnostic never reached that path. Raw:
 [`harness/perf/experiments/held_brush_2026-11-23`](harness/perf/experiments/held_brush_2026-11-23).
 
+### Atlas capacity policy (2026-11-23)
+
+The viewer now chooses the atlas side from the adapter's
+`max_texture_dimension_3d`, rounded down to a multiple of 8 and capped at the
+requested 512. If the resulting atlas cannot hold the requested clipmap plan,
+coarse levels are dropped until it fits. Synthetic-limit test: 512 stays 512;
+a 300-texel 3D limit selects 296; below 8 returns no valid atlas. This is a
+desktop fallback, not a web-specific policy. Raw diagnostics are not needed for
+the synthetic limit checks.
+
 ### Clipmap edit bake: coincident fixed-fallback copies (nine levels)
 
 Instrumented with GPU timestamps and an edit event log; see

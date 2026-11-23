@@ -22,7 +22,7 @@ pub use brickmap::{
 };
 pub use clipmap::{
     ClipmapCounters, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, ClipmapStats,
-    ClipmapTraceWork, LevelBakeStats, ShadowSettings, StreamStep,
+    ClipmapTraceWork, LevelBakeStats, ShadowSettings, StreamStep, atlas_side_for_limits,
 };
 pub use dense::DenseRenderer;
 pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
@@ -171,7 +171,8 @@ impl GpuTeacher {
             return Err("GPU teacher size must be non-zero".to_string());
         }
         let source = format!(
-            "{}\n{}",
+            "{}\n{}\n{}",
+            include_str!("fbm_terrain.wgsl"),
             include_str!("tape_eval.wgsl"),
             include_str!("teacher.wgsl")
         );

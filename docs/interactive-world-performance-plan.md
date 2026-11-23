@@ -52,6 +52,10 @@ Remaining work is architectural:
 - a per-frame actor path instead of clipmap edits for ordinary movers;
 - native 1080p render headroom (the static trace is still ~20 ms).
 
+The renderer now derives the atlas side from the adapter's 3D-texture limit and
+drops coarse levels when that smaller atlas cannot hold the requested plan. This
+is a desktop capacity fallback; a web-specific budget is still undefined.
+
 ## 1. Baseline and scope
 
 The product path is the native viewer on `sdf-app`, using a nine-level field-only clipmap and selective detail on the generated 2 × 2 km seed-0 world. Level 0 spans 16 m with 0.25 m bricks. The 512³ atlas and its allocator serve the levels and fine detail. The CPU field and GPU teacher remain useful as correctness oracles, and dense and brickmap modes remain useful for experiments. The current target is native 1080p at 60 Hz with roughly 2 km visibility. [Project overview](../README.md) · [Clipmap design](clipmap.md) · [Main plan](../PLAN.md)

@@ -209,16 +209,32 @@ impl Renderer {
                         clipmap_coverage,
                     ),
                 };
-                let clipmap = Clipmap::around(clipmap_config, focus)
-                    .map_err(|error| format!("clipmap: {error}"))?;
                 let plan_started = Instant::now();
-                let plan = ClipmapPlan::plan(scene, clipmap, atlas_capacity(512))
-                    .map_err(|error| format!("clipmap plan: {error}"))?;
+                let atlas_side = sdf_gpu::atlas_side_for_limits(&device.limits(), 512)
+                    .ok_or_else(|| "adapter cannot hold an 8-texel 3D atlas".to_string())?;
+                let capacity = atlas_capacity(atlas_side);
+                // A smaller atlas may not hold the requested level count. Drop
+                // coarse levels until the plan fits rather than failing the
+                // whole renderer; the HUD reports the chosen level count.
+                let mut levels = clipmap_config.levels;
+                let plan = loop {
+                    let config = ClipmapConfig {
+                        levels,
+                        ..clipmap_config
+                    };
+                    let clipmap = Clipmap::around(config, focus)
+                        .map_err(|error| format!("clipmap: {error}"))?;
+                    match ClipmapPlan::plan(scene, clipmap, capacity) {
+                        Ok(plan) => break plan,
+                        Err(_) if levels > 1 => levels -= 1,
+                        Err(error) => return Err(format!("clipmap plan: {error}")),
+                    }
+                };
                 let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
                 let config = ClipmapRenderConfig {
                     width,
                     height,
-                    atlas_side: 512,
+                    atlas_side,
                     step_scale,
                     // Baked per-corner normals are the default. `field` keeps
                     // the cheaper analytic gradient (512 MiB less atlas; the

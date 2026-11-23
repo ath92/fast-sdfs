@@ -925,3 +925,13 @@ fn gpu_published_stack_covers_a_camera_that_flew_away() {
     );
     assert!(iou >= 0.97, "hit IoU {iou:.3} < 0.97");
 }
+
+#[test]
+fn atlas_side_tracks_the_3d_texture_limit() {
+    let mut limits = wgpu::Limits::default();
+    assert_eq!(sdf_gpu::atlas_side_for_limits(&limits, 512), Some(512));
+    limits.max_texture_dimension_3d = 300;
+    assert_eq!(sdf_gpu::atlas_side_for_limits(&limits, 512), Some(296));
+    limits.max_texture_dimension_3d = 7;
+    assert_eq!(sdf_gpu::atlas_side_for_limits(&limits, 512), None);
+}
