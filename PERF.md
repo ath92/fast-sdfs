@@ -764,12 +764,17 @@ one overflow dropped 16 revisions and forced a whole-resident transaction
 (100,343 replacement slots, 82,670 free).
 
 Queue overflow now applies backpressure instead of dropping revisions. The
-current run authored 20 commands, published all 20, had zero failures and zero
-Conservative transactions, and retried the full queue on 4 frames. Edit latency
-was p50/p95 177/321 ms. Input is throttled rather than one stamp per frame — the
-run authored 20 commands in 40 frames — so one edit per frame is still a target,
-not current behavior. Conservative invalidation now verifies per-brick reuse,
-but this diagnostic never reached that path. Raw:
+backpressure run authored 20 commands, published all 20, had zero failures and
+zero Conservative transactions, and retried the full queue on 4 frames. Edit
+latency was p50/p95 177/321 ms.
+
+Coalescing the held stroke per publication window preserves all input: 40
+one-per-frame stamps became 20 revisions and 20 publications, with no overflow
+or backpressure. Edit latency improved to p50/p95 112/116 ms, but frame p50/p95
+rose to **82/98 ms** and update CPU p50 reached 50 ms. One stamp per frame is
+still not achieved; the next target is batched-revision planning/bake cost, not
+queue loss. Conservative invalidation now verifies per-brick reuse, but this
+diagnostic never reached that path. Raw:
 [`harness/perf/experiments/held_brush_2026-11-23`](harness/perf/experiments/held_brush_2026-11-23).
 
 ### Clipmap edit bake: coincident fixed-fallback copies (nine levels)

@@ -43,11 +43,11 @@ Remaining work is architectural:
   redraw and reduce edit-to-visible p95 without adding a frame-p50 penalty. Queue
   overflow no longer drops revisions or forces a whole-resident Conservative
   transaction; it applies backpressure. A short 2026-11-23 diagnostic (40
-  frames, 1280×720, detail on, battery) now publishes all 20 authored commands
-  with no failures, but throttles 40 frames of input to 20 commands. The next
-  step is coalescing stamps so backpressure does not reduce the authored
-  cadence. The headless `SDF_EDIT_HELD_BRUSH=1 SDF_EDIT_EVERY=1` route is the
-  target;
+  frames, 1280×720, detail on, battery) publishes all 40 authored one-per-frame
+  stamps as 20 coalesced revisions with no overflow, no backpressure and no
+  failures. Edit latency is p50/p95 112/116 ms, but frame p50/p95 is 82/98 ms.
+  The next step is reducing batched-revision planning/bake cost, not queue loss.
+  The headless `SDF_EDIT_HELD_BRUSH=1 SDF_EDIT_EVERY=1` route is the target;
 - near-eye residency or a page table for bounded prefetch;
 - a per-frame actor path instead of clipmap edits for ordinary movers;
 - native 1080p render headroom (the static trace is still ~20 ms).
