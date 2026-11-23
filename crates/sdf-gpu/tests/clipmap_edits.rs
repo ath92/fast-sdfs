@@ -1183,3 +1183,49 @@ fn gpu_rejected_target_retry_bakes_the_new_field_not_the_rejected_one() {
     let fresh = fresh_stream_scene(&ctx, &retry.scene, eye, 2, 16.0, width, height, &cam);
     compare_frames(&streamed, &fresh, 0.999);
 }
+
+#[test]
+fn gpu_held_brush_backlog_publishes_every_revision_in_order() {
+    let ctx = context();
+    let base = scene();
+    let eye = Vec3::new(0.0, 5.0, 12.0);
+    let target = Vec3::ZERO;
+    let (width, height) = (160, 120);
+    let mut renderer = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &base,
+        plan_for(&base, eye, 3, 16.0),
+        render_config(width, height, step_scale(&base)),
+    )
+    .expect("streaming renderer");
+    let mut session = EditSession::new(base).expect("session");
+
+    // Held-brush input: author and queue every stamp before the first one
+    // publishes, so the stream carries a real backlog.
+    let mut revisions = Vec::new();
+    for i in 0..6 {
+        let at = Vec3::new(-0.75 + i as f64 * 0.3, 1.0, 0.0);
+        session.add(EditOp::Union, Node::translate(at, Node::sphere(0.16)));
+        let revision = session.freeze();
+        assert!(
+            renderer.queue_revision(revision.clone()),
+            "held-brush stamp {i} was not queued"
+        );
+        revisions.push(revision);
+    }
+
+    for (i, revision) in revisions.iter().enumerate() {
+        let step = publish(&mut renderer, revision, eye, target, 4096);
+        let published = step.published.as_ref().expect("publication");
+        assert_eq!(
+            published.revision, revision.number,
+            "held-brush stamp {i} published out of order"
+        );
+    }
+    assert_eq!(
+        renderer.revision_number(),
+        revisions.last().expect("stamps").number
+    );
+    renderer.validate_stream().expect("valid held-brush stream");
+}

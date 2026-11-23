@@ -30,14 +30,18 @@ Implemented in this pass, with AC measurements in
 - the animation teardown waits for off-thread removal planning and avoids
   blocking on an empty GPU queue; cutter runs finish in ~15 s with exit 0.
 
-Current default baseline (three AC runs, 300 frames): camera-only **259**
-publications at frame p50/p95 **8.09/11.48 ms**; walking cutter **99–100**
-advances at p95 **97–98 ms** with transaction p50 **42.3 ms**.
+The one-ahead revision pipeline is now implemented for animation and the live
+viewer: cutter advances rise from 96–97 to 151–156, age p95 falls from ~104 to
+~65 ms, and frame p95 falls from ~19.3 to ~16.3 ms, at ~1.5 ms higher frame p50.
+Manual held-brush authoring still uses the one-in-flight path; its deterministic
+headless mode and correctness test are in
+[`clipmap-streaming.md`](clipmap-streaming.md#watch-brick-updates-in-the-viewer).
 
 Remaining work is architectural:
 
-- stable-handle incremental planner/occupancy updates to cut the ~60 ms cutter
-  revision path;
+- manual held-brush latency: keep up with sustained additive stamps and reduce
+  edit-to-visible p95 without adding a frame-p50 penalty; the headless
+  `SDF_EDIT_HELD_BRUSH=1` route is the target;
 - near-eye residency or a page table for bounded prefetch;
 - a per-frame actor path instead of clipmap edits for ordinary movers;
 - native 1080p render headroom (the static trace is still ~20 ms).

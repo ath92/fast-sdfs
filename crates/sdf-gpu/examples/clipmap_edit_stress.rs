@@ -20,6 +20,8 @@
 //! - `SDF_EDIT_EVERY` — issue one edit command every N frames (default 6)
 //! - `SDF_EDIT_DETAIL` — `0` disables the world's default fine patches
 //! - `SDF_EDIT_CONTROL` — `1` runs the camera only (the Phase 7 baseline)
+//! - `SDF_EDIT_HELD_BRUSH` — `1` issues a deterministic additive sphere stroke
+//!   every `SDF_EDIT_EVERY` frames instead of the mixed commands
 //!
 //! The workload is deterministic: command `i` is chosen by `i % 6` and its
 //! position/size comes from a fixed hash of `i`, so two runs with the same
@@ -84,15 +86,17 @@ struct Workload {
     handles: Vec<u64>,
     issued: BTreeMap<u64, Instant>,
     command: usize,
+    held_brush: bool,
 }
 
 impl Workload {
-    fn new(list: &sdf_core::EditList) -> Result<Self, String> {
+    fn new(list: &sdf_core::EditList, held_brush: bool) -> Result<Self, String> {
         Ok(Self {
             session: EditSession::from_edit_list(list.clone()),
             handles: Vec::new(),
             issued: BTreeMap::new(),
             command: 0,
+            held_brush,
         })
     }
 
@@ -100,6 +104,15 @@ impl Workload {
     fn next(&mut self, focus: Vec3) -> Result<sdf_core::revision::RevisionRef, String> {
         let command = self.command;
         self.command += 1;
+        if self.held_brush {
+            // A deterministic additive stroke anchored at the focus. Each stamp
+            // is its own authored command, like the viewer's held Add Sphere.
+            let angle = command as f64 * 0.35;
+            let at = focus + Vec3::new(angle.sin() * 1.5, 0.05, angle.cos() * 0.6 - 0.6);
+            self.session
+                .add(EditOp::Union, Node::translate(at, Node::sphere(0.18)));
+            return Ok(self.session.freeze());
+        }
         let at = focus + offset(command, 0);
         match command % 6 {
             0 => {
@@ -203,6 +216,7 @@ fn main() -> Result<(), String> {
     let every = env_usize("SDF_EDIT_EVERY", 6).max(1);
     let detail = std::env::var("SDF_EDIT_DETAIL").as_deref() != Ok("0");
     let control = std::env::var("SDF_EDIT_CONTROL").as_deref() == Ok("1");
+    let held_brush = std::env::var("SDF_EDIT_HELD_BRUSH").as_deref() == Ok("1");
     let orbit = env_f64("SDF_EDIT_ORBIT", 0.0006);
     let max_edge = env_usize("SDF_EDIT_MAX_EDGE", 32768);
     let combine = env_usize("SDF_EDIT_COMBINE", 2048);
@@ -327,7 +341,7 @@ fn main() -> Result<(), String> {
     let build_ms = build_started.elapsed().as_secs_f64() * 1000.0;
     println!(
         "{} {:?} · {name} scene · {width}x{height} · {frames} frames · budget {budget} · every \
-         {every} frames · detail {} · control {control}",
+         {every} frames · detail {} · control {control} · held brush {held_brush}",
         info.name,
         info.backend,
         if regions.is_empty() { "off" } else { "on" },
@@ -364,7 +378,7 @@ fn main() -> Result<(), String> {
     let mut workload = if control {
         None
     } else {
-        Some(Workload::new(&base_list)?)
+        Some(Workload::new(&base_list, held_brush)?)
     };
     let focus = target;
 
@@ -543,6 +557,7 @@ fn main() -> Result<(), String> {
          \"control\": {control},\n  \"detail\": {detail},\n  \"adapter\": \"{}\",\n  \
          \"backend\": \"{:?}\",\n  \"width\": {width},\n  \"height\": {height},\n  \
          \"frames\": {frames},\n  \"budget\": {budget},\n  \"edit_every\": {every},\n  \
+         \"held_brush\": {held_brush},\n  \
          \"plan_ms\": {plan_ms:.3},\n  \"build_ms\": {build_ms:.3},\n  \
          \"frame_p50_ms\": {f50:.3},\n  \"frame_p95_ms\": {f95:.3},\n  \"frame_p99_ms\": {f99:.3},\n  \
          \"render_p50_ms\": {r50:.3},\n  \"render_p95_ms\": {r95:.3},\n  \"render_p99_ms\": {r99:.3},\n  \

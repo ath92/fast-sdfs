@@ -203,6 +203,22 @@ The CSV records which level published regions and how many, allocated atlas
 slots, brush pick and authoring times, and the stream planning, bake and
 publication times.
 
+For a deterministic headless held-brush target, issue an additive sphere stamp
+every six frames (~10 Hz at 60 fps) and record edit-to-visible latency, max
+queued, publications, and frame percentiles:
+
+```sh
+SDF_EDIT_HELD_BRUSH=1 SDF_EDIT_EVERY=6 SDF_EDIT_FRAMES=240 \
+SDF_EDIT_SCENE=world SDF_EDIT_WIDTH=1280 SDF_EDIT_HEIGHT=720 \
+cargo run --offline --release -p sdf-gpu --example clipmap_edit_stress -- \
+/tmp/held-brush.json
+```
+
+`gpu_held_brush_backlog_publishes_every_revision_in_order` queues six stamps
+before publishing and checks every authored revision publishes in order. This
+is a correctness gate; timing remains a benchmark because it depends on the
+host GPU.
+
 Local edits can prepare occupancy and brick bake inputs on a CPU worker.
 The viewer keeps tracing the published revision while the worker classifies
 the dirty cells. Other edit planning can pause between occupancy checks
