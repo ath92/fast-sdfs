@@ -1085,6 +1085,14 @@ impl ClipmapStream {
         )
     }
 
+    /// Drop revisions waiting behind the in-flight transaction. Used when a
+    /// viewer abandons its prepared-ahead target after a failure.
+    pub fn discard_queued_edits(&mut self) -> usize {
+        let count = self.queued.len();
+        self.queued.clear();
+        count
+    }
+
     pub fn queued_revisions(&self) -> usize {
         self.queued.len()
     }

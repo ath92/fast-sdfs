@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use sdf_core::clipmap::{Clipmap, ClipmapPlan, Coverage, atlas_capacity};
+use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
 use sdf_core::revision::RevisionRef;
 use sdf_core::{
     BrickmapDomain, Camera, EditIndex, EditList, Node, RenderSettings, Tape, Vec3, compile,
@@ -97,6 +97,11 @@ pub struct BuildRequest<'a> {
     /// Focus point for the multi-level clipmap. The viewer rebuilds on demand,
     /// so this is the camera position at build time.
     pub clipmap_focus: Vec3,
+    /// A world scene's fixed clipmap shape. Compact scenes let [`fitted`] pick
+    /// one from their bounds; a generated world spends the atlas on a known
+    /// near-field cell size instead.
+    pub clipmap_base_extent: Option<f64>,
+    pub clipmap_levels: u32,
     /// Follow the camera with the budgeted incremental clipmap update instead of
     /// making `B` the only way to move the stack.
     pub clipmap_streaming: bool,
@@ -142,6 +147,8 @@ impl Renderer {
             brickmap_mode,
             brickmap_domain,
             clipmap_focus,
+            clipmap_base_extent,
+            clipmap_levels,
             clipmap_streaming,
             clipmap_coverage,
             detail_regions,
@@ -185,12 +192,23 @@ impl Renderer {
                         .map_err(|error| format!("clipmap edit list: {error}"))?,
                 };
                 let index = EditIndex::build(&list);
-                let (clipmap_config, focus) = sdf_core::fitted(
-                    &scene.aabb(),
-                    clipmap_focus,
-                    sdf_core::clipmap::DEFAULT_LEVEL_COUNT,
-                    clipmap_coverage,
-                );
+                let (clipmap_config, focus) = match clipmap_base_extent {
+                    Some(base_extent) => (
+                        ClipmapConfig {
+                            base_extent,
+                            levels: clipmap_levels,
+                            coverage: clipmap_coverage,
+                            ..ClipmapConfig::default()
+                        },
+                        clipmap_focus,
+                    ),
+                    None => sdf_core::fitted(
+                        &scene.aabb(),
+                        clipmap_focus,
+                        sdf_core::clipmap::DEFAULT_LEVEL_COUNT,
+                        clipmap_coverage,
+                    ),
+                };
                 let clipmap = Clipmap::around(clipmap_config, focus)
                     .map_err(|error| format!("clipmap: {error}"))?;
                 let plan_started = Instant::now();
@@ -283,6 +301,22 @@ impl Renderer {
     pub fn queue_revision(&mut self, revision: RevisionRef) -> bool {
         match &mut self.kind {
             Kind::Clipmap(renderer) => renderer.queue_revision(revision),
+            _ => false,
+        }
+    }
+
+    /// Discard revisions waiting behind the in-flight clipmap transaction.
+    pub fn discard_queued_edits(&mut self) -> usize {
+        match &mut self.kind {
+            Kind::Clipmap(renderer) => renderer.discard_queued_edits(),
+            _ => 0,
+        }
+    }
+
+    /// Start the queued clipmap edit worker before the current frame renders.
+    pub fn prefetch_queued_edit(&mut self, eye: Vec3, forward: Vec3, fov_y: f64) -> bool {
+        match &mut self.kind {
+            Kind::Clipmap(renderer) => renderer.prefetch_queued_edit(eye, forward, fov_y),
             _ => false,
         }
     }

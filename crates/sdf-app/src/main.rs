@@ -1560,6 +1560,9 @@ impl State {
             return;
         };
         demo.request_stop();
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.discard_queued_edits();
+        }
         self.stream_working = true;
         self.render_needed = true;
         self.status = "animation stopping · draining published removals".to_string();
@@ -1651,6 +1654,11 @@ impl State {
             }
             if reset {
                 demo.reset();
+            }
+        }
+        if reset {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.discard_queued_edits();
             }
         }
     }
@@ -3033,6 +3041,7 @@ impl State {
         }
         if let Some(demo) = self.animation.as_mut() {
             let prepare_start = trace.as_ref().map(|trace| trace.now());
+            let prepared_ahead = demo.is_in_flight();
             let prepared = demo.prepare();
             if let Some(trace) = trace.as_deref_mut() {
                 trace.prepare_us = prepare_start.map(|start| trace.now() - start);
@@ -3048,12 +3057,16 @@ impl State {
                     if let Some(trace) = trace.as_deref_mut() {
                         trace.queued_us = Some(trace.now());
                         trace.queued_revision = Some(revision_number);
-                        trace.queued_cutter_sequence = demo.prepared_cutter_sequence();
+                        trace.queued_cutter_sequence = demo.queued_cutter_sequence();
                     }
                     self.stream_working = true;
                     self.render_needed = true;
                 } else {
-                    demo.on_queue_rejected();
+                    if prepared_ahead {
+                        demo.on_ahead_rejected();
+                    } else {
+                        demo.on_queue_rejected();
+                    }
                     self.status = "animation queue unavailable · retrying target".to_string();
                     self.stream_working = true;
                     self.render_needed = true;
@@ -3115,6 +3128,7 @@ impl State {
                             // static interactive edit falls back to a rebuild.
                             self.edit_failed = Some(reason.clone());
                             self.stream_working = false;
+                            renderer.discard_queued_edits();
                             let restored = if let Some(demo) = self.animation.as_mut() {
                                 let published = renderer.clipmap_published_revision();
                                 demo.on_failure(published.as_deref())
@@ -3145,6 +3159,9 @@ impl State {
                             if let Some(demo) = self.animation.as_mut() {
                                 demo.observe_published(published);
                             }
+                            let eye = self.camera.eye();
+                            let forward = (self.camera.target - eye).normalize_or_zero();
+                            renderer.prefetch_queued_edit(eye, forward, self.camera.fov_y);
                         }
                         self.last_stream_skipped = step.stream.skipped;
                         if let Some(published) = &step.published {

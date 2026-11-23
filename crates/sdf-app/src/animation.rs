@@ -40,6 +40,11 @@ pub struct AnimationDemo {
     in_flight: bool,
     queued_revision: Option<u64>,
     prepared_revision: Option<RevisionRef>,
+    /// One target prepared while the current target is in flight.
+    ahead_revision: Option<RevisionRef>,
+    ahead_time: f64,
+    /// A reset must not be prepared ahead of an already-admitted pose.
+    reset_pending: bool,
     stopping: bool,
     stopped: bool,
     pending_removal: bool,
@@ -81,6 +86,9 @@ impl AnimationDemo {
             in_flight: false,
             queued_revision: None,
             prepared_revision: None,
+            ahead_revision: None,
+            ahead_time: 0.0,
+            reset_pending: false,
             stopping: false,
             stopped: false,
             pending_removal: false,
@@ -117,6 +125,17 @@ impl AnimationDemo {
             .then(|| sequence_at(self.pending_time))
     }
 
+    /// Cutter sequence for the target just handed to the renderer, which may be
+    /// the prepared-ahead one rather than the currently displayed target.
+    pub fn queued_cutter_sequence(&self) -> Option<u64> {
+        let time = if self.ahead_revision.is_some() {
+            self.ahead_time
+        } else {
+            self.pending_time
+        };
+        (self.instance.cutter.is_some() && !self.pending_removal).then(|| sequence_at(time))
+    }
+
     /// Advance the clock before the frame samples the camera or cutter.
     ///
     /// `dt` is app seconds. Simulation time advances even while a target bakes:
@@ -147,7 +166,15 @@ impl AnimationDemo {
     /// Freeze one target for the same source sample the frame camera used.
     pub fn prepare(&mut self) -> Option<RevisionRef> {
         if self.in_flight {
-            return None;
+            if self.stopping || self.reset_pending || self.ahead_revision.is_some() {
+                return None;
+            }
+            let sample = self.instance.sample_at(self.desired_sample_time());
+            self.instance.apply(&mut self.session, &sample);
+            let revision = self.session.freeze_if_changed()?;
+            self.ahead_time = self.desired_sample_time();
+            self.ahead_revision = Some(revision.clone());
+            return Some(revision);
         }
         // A queue refusal did not undo freeze(): retry that exact immutable
         // target rather than waiting for another pose to create pending edits.
@@ -189,12 +216,22 @@ impl AnimationDemo {
         if published.revision != queued {
             return;
         }
-        self.in_flight = false;
-        self.queued_revision = None;
-        self.prepared_revision = None;
-        self.stopped = self.pending_removal;
-        self.published_time = self.pending_time;
-        self.published_cutter_sequence = self.prepared_cutter_sequence();
+        let published_time = self.pending_time;
+        let published_sequence = self.prepared_cutter_sequence();
+        self.reset_pending = false;
+        if let Some(ahead) = self.ahead_revision.take() {
+            self.pending_time = self.ahead_time;
+            self.in_flight = true;
+            self.queued_revision = Some(ahead.number);
+            self.prepared_revision = Some(ahead);
+        } else {
+            self.in_flight = false;
+            self.queued_revision = None;
+            self.prepared_revision = None;
+        }
+        self.stopped = self.pending_removal && !self.in_flight;
+        self.published_time = published_time;
+        self.published_cutter_sequence = published_sequence;
         self.publications += 1;
         self.publication_events.push_back(self.elapsed);
     }
@@ -209,6 +246,8 @@ impl AnimationDemo {
     /// A full rebuild adopted the session's current authored state. The old
     /// stream no longer owns an admitted target, so release its slot as well.
     pub fn observe_rebuilt(&mut self) {
+        self.ahead_revision = None;
+        self.reset_pending = false;
         if let Some(revision) = &self.prepared_revision {
             let revision = revision.number;
             self.queued_revision = Some(revision);
@@ -235,6 +274,8 @@ impl AnimationDemo {
         self.in_flight = false;
         self.queued_revision = None;
         self.prepared_revision = None;
+        self.ahead_revision = None;
+        self.reset_pending = false;
         let Some(published) = published else {
             return false;
         };
@@ -265,10 +306,22 @@ impl AnimationDemo {
     }
 
     /// The renderer's queue refused the revision (rare: queue missing).
+    /// The prepared-ahead target could not be queued. The current in-flight
+    /// target is untouched; restore the session to it so the next prepare
+    /// recomputes the true published-to-latest difference.
+    pub fn on_ahead_rejected(&mut self) {
+        self.queue_rejections += 1;
+        self.ahead_revision = None;
+        if let Some(current) = self.prepared_revision.clone() {
+            let _ = self.session.restore_from_revision(&current);
+        }
+    }
+
     pub fn on_queue_rejected(&mut self) {
         self.queue_rejections += 1;
         self.in_flight = false;
         self.queued_revision = None;
+        self.ahead_revision = None;
     }
 
     pub fn step_once(&mut self) {
@@ -285,6 +338,7 @@ impl AnimationDemo {
         self.stopping = true;
         self.playing = false;
         self.step_once = false;
+        self.ahead_revision = None;
     }
 
     pub fn is_stopping(&self) -> bool {
@@ -312,6 +366,8 @@ impl AnimationDemo {
         }
         self.time = 0.0;
         self.step_once = false;
+        self.ahead_revision = None;
+        self.reset_pending = self.in_flight;
     }
 
     pub fn is_in_flight(&self) -> bool {
@@ -460,6 +516,23 @@ mod tests {
         publish(&mut demo, &retried);
         let removal = step(&mut demo, 0.0).unwrap();
         assert!(removal.authored.is_empty());
+    }
+
+    #[test]
+    fn one_ahead_target_promotes_after_publication() {
+        let session = session();
+        let mut demo =
+            AnimationDemo::new(AnimationScenario::TrailingUnion, &session, session.number());
+        let first = step(&mut demo, FIXED_STEP_S).unwrap();
+        let ahead = step(&mut demo, FIXED_STEP_S).unwrap();
+        assert!(ahead.number > first.number);
+        assert!(demo.is_in_flight());
+        publish(&mut demo, &first);
+        assert_eq!(demo.publications, 1);
+        assert!(demo.is_in_flight(), "the ahead target is now in flight");
+        publish(&mut demo, &ahead);
+        assert_eq!(demo.publications, 2);
+        assert!(!demo.is_in_flight());
     }
 
     #[test]

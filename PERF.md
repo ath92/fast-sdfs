@@ -730,9 +730,10 @@ Three AC runs per mode on the region walking cutter:
 The pipeline trades ~1.5 ms of median frame time for ~55% more cutter
 revisions, a ~35 ms lower age p95, and a lower frame tail. The
 admission→publication metric rises (55 ms) because admission now happens a
-revision ahead; display age is the meaningful comparison here. The live viewer
-animation path is not yet wired to `admit_ahead`; only the headless benchmark is.
-Raw summaries:
+revision ahead; display age is the meaningful comparison here. The live viewer's
+`AnimationDemo` now prepares and promotes one target ahead, starts the promoted
+worker before rendering, and discards queued ahead work on failure/stop; this is
+unit-tested but not headless-measured. Raw summaries:
 [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
 ### 19. Forward focus bias default (2026-11-22)

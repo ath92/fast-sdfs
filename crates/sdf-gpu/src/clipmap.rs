@@ -1594,6 +1594,13 @@ impl ClipmapRenderer {
         self.stream.as_ref()
     }
 
+    /// Discard revisions waiting behind the in-flight transaction.
+    pub fn discard_queued_edits(&mut self) -> usize {
+        self.stream
+            .as_mut()
+            .map_or(0, |stream| stream.discard_queued_edits())
+    }
+
     /// Queue a frozen edit revision. The next [`Self::stream_step`] packs its
     /// corpus and starts one combined edit/recenter transaction.
     pub fn queue_revision(&mut self, revision: RevisionRef) -> bool {
