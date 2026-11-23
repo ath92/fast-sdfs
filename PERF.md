@@ -889,8 +889,11 @@ transaction.
 
 Planner pooling confirms worker planner construction is not the bottleneck.
 The premise that occupancy replanning dominates the 42 ms transaction is false
-in this configuration. A different incremental-planner design — parameterized
-stable leaves or finer occupancy metadata — would be needed, not a local skip.
+in this configuration. The trace breakdown per admitted revision is admission
+**0.43 ms p50**, stream update CPU **10.2 ms p50** (detail 4.8, corpus 1.3,
+plan 0.02), render **6.1 ms p50**, and the revision occupies about three
+display frames. A different incremental-planner design would not move those
+three frames; a one-revision-in-flight pipeline change is required.
 
 
 ### Separate fine-detail frame budget — reverted
