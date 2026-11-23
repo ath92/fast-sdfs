@@ -39,9 +39,13 @@ headless mode and correctness test are in
 
 Remaining work is architectural:
 
-- manual held-brush latency: keep up with sustained additive stamps and reduce
-  edit-to-visible p95 without adding a frame-p50 penalty; the headless
-  `SDF_EDIT_HELD_BRUSH=1` route is the target;
+- manual held-brush at **one edit per frame**: keep up with a stamp every
+  redraw and reduce edit-to-visible p95 without adding a frame-p50 penalty. A
+  short 2026-11-23 diagnostic (40 frames, 1280×720, detail on, battery) published
+  20 of 37 commands, reached 16 queued revisions, and then rejected an edit
+  because a conservative transaction needed 100,343 replacement slots with
+  82,670 free. The headless `SDF_EDIT_HELD_BRUSH=1 SDF_EDIT_EVERY=1` route is
+  the target;
 - near-eye residency or a page table for bounded prefetch;
 - a per-frame actor path instead of clipmap edits for ordinary movers;
 - native 1080p render headroom (the static trace is still ~20 ms).

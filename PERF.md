@@ -755,6 +755,16 @@ worker before rendering, and discards queued ahead work on failure/stop; this is
 unit-tested but not headless-measured. Raw summaries:
 [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
+### Held-brush one-edit-per-frame diagnostic (2026-11-23)
+
+Short, battery-backed diagnostic, not an AC baseline: 40 frames of
+`SDF_EDIT_HELD_BRUSH=1 SDF_EDIT_EVERY=1` on `large_world_2km` at 1280×720 with
+detail on. It published 20 of 37 commands, reached 16 queued revisions and edit
+latency p50/p95 141/263 ms, then rejected an edit because a conservative
+transaction needed 100,343 replacement slots with 82,670 free. One stamp per
+frame is a target, not current behavior. Raw:
+[`harness/perf/experiments/held_brush_2026-11-23`](harness/perf/experiments/held_brush_2026-11-23).
+
 ### Clipmap edit bake: coincident fixed-fallback copies (nine levels)
 
 Instrumented with GPU timestamps and an edit event log; see
