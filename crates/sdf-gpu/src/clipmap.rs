@@ -655,7 +655,8 @@ impl ClipmapRenderer {
 
         // --- shaders -----------------------------------------------------
         let bake_source = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
+            include_str!("fbm_terrain.wgsl"),
             include_str!("tape_eval.wgsl"),
             include_str!("bake_tape_eval.wgsl"),
             include_str!("clipmap_bake.wgsl")
@@ -2164,6 +2165,26 @@ impl ClipmapRenderer {
     /// The published stack keeps rendering until every level brick and fine
     /// patch of the frozen revision has been baked and submitted; only then are
     /// the pointer grids and the patch map published together.
+    /// Admit the queued revision and start its edit worker before the caller
+    /// renders the current published frame. Returns false when there is no
+    /// queued edit to start.
+    pub fn prefetch_queued_edit(&mut self, eye: Vec3, forward: Vec3, fov_y: f64) -> bool {
+        let Some(stream) = self.stream.as_mut() else {
+            return false;
+        };
+        let base_extent = self
+            .plan
+            .clipmap
+            .level(0)
+            .map_or(sdf_core::clipmap::DEFAULT_BASE_EXTENT, |level| {
+                level.extent()
+            });
+        let focus = eye + forward.normalize_or_zero() * (self.focus_bias * base_extent);
+        let view = StreamView::new(eye, forward, fov_y, self.width as f64 / self.height as f64);
+        stream.update_camera(view, focus);
+        stream.start_queued_edit_worker()
+    }
+
     pub fn stream_step(
         &mut self,
         _scene: &Node,

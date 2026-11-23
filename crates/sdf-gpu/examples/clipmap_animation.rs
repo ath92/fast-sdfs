@@ -25,6 +25,7 @@
 //! - `SDF_ANIM_FOCUS_BIAS` — gaze bias as a fraction of the L0 extent
 //!   (default 0.1, 1.6 m ahead; `0` centres on the eye)
 //! - `SDF_EDIT_WORKER_THREADS` — edit-planning worker threads (0 = auto)
+//! - `SDF_ANIM_PIPELINE=0` — disable one-ahead admission/pre-render worker start
 //! - `SDF_ANIM_SYNC_EDIT=1` — step a queued edit in-frame for up to
 //!   `SDF_ANIM_SYNC_EDIT_MS` (default 20) to probe the latency/frame tradeoff
 //! - `SDF_ANIM_SPLIT_RECENTER` — publish near camera levels first (default 1;
@@ -659,6 +660,7 @@ fn main() -> Result<(), String> {
     let profile_box_occupancy = std::env::var("SDF_ANIM_OCCUPANCY_PROFILE").as_deref() == Ok("1");
     let camera_work_budget = std::env::var("SDF_ANIM_CAMERA_WORK_BUDGET").as_deref() == Ok("1");
     let sync_edit = std::env::var("SDF_ANIM_SYNC_EDIT").as_deref() == Ok("1");
+    let pipeline = std::env::var("SDF_ANIM_PIPELINE").as_deref() != Ok("0");
     let sync_edit_ms = env_f64("SDF_ANIM_SYNC_EDIT_MS", 20.0).clamp(0.0, 100.0);
     let measure_plan_timings =
         profile_box_occupancy || std::env::var("SDF_ANIM_PLAN_TIMINGS").as_deref() == Ok("1");
@@ -951,8 +953,15 @@ fn main() -> Result<(), String> {
         last_camera = camera_sample;
         let admit_started = Instant::now();
         let mut admission = None;
-        if !driver.has_target() {
-            match driver.admit() {
+        {
+            let admitted = if pipeline {
+                driver.admit_ahead()
+            } else if !driver.has_target() {
+                driver.admit()
+            } else {
+                Ok(None)
+            };
+            match admitted {
                 Ok(Some(revision)) => {
                     admitted_times = desired_times.clone();
                     admitted_wall_times = desired_wall_times.clone();
@@ -1086,6 +1095,16 @@ fn main() -> Result<(), String> {
             .render(&camera, &settings, DebugView::Shaded)
             .map_err(|error| format!("frame {frame}: render: {error}"))?;
         let render_submitted = Instant::now();
+        // The driver promoted the next revision. Start its edit worker after
+        // the render is submitted so planning overlaps the GPU wait without
+        // competing with render encoding.
+        if pipeline && edit_acknowledged {
+            renderer.prefetch_queued_edit(
+                camera_sample.eye,
+                camera_sample.forward(),
+                camera_sample.fov_y,
+            );
+        }
         ctx.wait()
             .map_err(|error| format!("frame {frame}: render wait: {error}"))?;
         let completed = Instant::now();

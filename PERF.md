@@ -713,6 +713,28 @@ lane, 2 ms edit lane, near-first recenter, 0.1 focus bias, pipelined viewer):
 This is the phase endpoint for the camera-streaming tuning. Raw summaries:
 [`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
 
+### 21. One-ahead revision pipeline (2026-11-23)
+
+`RevisionDriver::admit_ahead` now prepares one target ahead of the in-flight
+revision, and the benchmark starts that revision's edit worker immediately
+after the published frame is submitted, while the GPU wait is still open. This
+does not introduce a second stream transaction or GPU work.
+
+Three AC runs per mode on the region walking cutter:
+
+| Mode | Advances | Cutter age p95 | Frame p50 / p95 | Publications |
+|---|---:|---:|---:|---:|
+| serial (`SDF_ANIM_PIPELINE=0`) | 96–97 | 101–107 ms | 9.4–9.7 / 19.3–19.9 ms | 96–97 |
+| **pipeline (default)** | **151–156** | **64.6–65.8 ms** | 10.7–11.2 / 16.2–16.9 ms | 151–156 |
+
+The pipeline trades ~1.5 ms of median frame time for ~55% more cutter
+revisions, a ~35 ms lower age p95, and a lower frame tail. The
+admission→publication metric rises (55 ms) because admission now happens a
+revision ahead; display age is the meaningful comparison here. The live viewer
+animation path is not yet wired to `admit_ahead`; only the headless benchmark is.
+Raw summaries:
+[`harness/perf/experiments/ac_streaming_2026-11-22`](harness/perf/experiments/ac_streaming_2026-11-22).
+
 ### 19. Forward focus bias default (2026-11-22)
 
 A small forward focus bias keeps fine coverage ahead of the eye. Three AC

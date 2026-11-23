@@ -508,6 +508,10 @@ struct PendingUpdate {
     /// Slots assigned to this transaction's edit bricks, keyed by world brick,
     /// so a coincident-lattice level can copy instead of baking.
     edit_slots: HashMap<WorldBrick, u32>,
+    /// Bounds for reused bricks, committed only on publication. Keeping them
+    /// out of `slot_bounds` until then makes an aborted transaction unable to
+    /// invalidate the published stack's proofs.
+    bound_updates: Vec<(u32, f64, f64)>,
 }
 
 struct PreparedBrick {
@@ -1060,6 +1064,25 @@ impl ClipmapStream {
             self.force_conservative = true;
         }
         true
+    }
+
+    /// Start the off-thread edit worker for an already-queued revision without
+    /// planning cells, baking, or publishing. Used to overlap the next
+    /// revision's preparation with the current frame's render.
+    pub fn start_queued_edit_worker(&mut self) -> bool {
+        let Some(executor) = self.platform.executor() else {
+            return false;
+        };
+        let Some(update) = self.pending.as_ref() else {
+            return false;
+        };
+        if update.edit_worker.is_some() || !update.prepared_edit.is_empty() {
+            return false;
+        }
+        matches!(
+            self.plan_local_edit(executor, true, self.edit_plan_chunk),
+            Ok(Some(_))
+        )
     }
 
     pub fn queued_revisions(&self) -> usize {
@@ -2124,6 +2147,7 @@ impl ClipmapStream {
             edit_worker: None,
             prepared_edit: VecDeque::new(),
             edit_slots: HashMap::new(),
+            bound_updates: Vec::new(),
         };
 
         if let Some(mutation) = mutation {
@@ -2138,6 +2162,7 @@ impl ClipmapStream {
                 );
                 let dirty = self.apply_revision(
                     &mut update.levels,
+                    &mut update.bound_updates,
                     &next,
                     grid,
                     &mutation.revision,
@@ -2190,6 +2215,7 @@ impl ClipmapStream {
     fn apply_revision(
         &self,
         levels: &mut [PendingLevel],
+        bound_updates: &mut Vec<(u32, f64, f64)>,
         next: &Clipmap,
         grid: usize,
         revision: &RevisionRef,
@@ -2302,6 +2328,7 @@ impl ClipmapStream {
                             unowned,
                             cells,
                             &self.slot_bounds,
+                            bound_updates,
                         )
                     };
                     direct_cells.extend(bounds_for_op);
@@ -3111,7 +3138,13 @@ impl ClipmapStream {
             edit_worker: _,
             prepared_edit: _,
             edit_slots: _,
+            bound_updates,
         } = update;
+        for (slot, lo, hi) in bound_updates {
+            if let Some(bound) = self.slot_bounds.get_mut(slot as usize) {
+                *bound = Some((lo, hi));
+            }
+        }
         let grid = next_clipmap
             .level(0)
             .ok_or(ClipmapError::InvalidConfig("clipmap has no level 0"))?
@@ -3243,9 +3276,6 @@ impl ClipmapStream {
                 self.stats.retired += 1;
             }
         }
-        for &slot in &retired {
-            self.slot_bounds[slot as usize] = None;
-        }
         self.allocator.advance_epoch();
         self.published = next_clipmap;
         if let Some(revision) = revision {
@@ -3307,6 +3337,11 @@ impl ClipmapStream {
             .boxes
             .retain(|candidate| !completed.contains(candidate));
         self.missing_regions[index].retain(|candidate| !completed.contains(candidate));
+        for (slot, lo, hi) in std::mem::take(&mut update.bound_updates) {
+            if let Some(bound) = self.slot_bounds.get_mut(slot as usize) {
+                *bound = Some((lo, hi));
+            }
+        }
         if batch.boxes.is_empty() {
             debug_assert!(update.allocations.is_empty());
             self.pending = None;
@@ -3440,6 +3475,7 @@ fn proof_blocks(
     unowned: Option<CellBox>,
     cells: &[u32],
     slot_bounds: &[Option<(f64, f64)>],
+    bound_updates: &mut Vec<(u32, f64, f64)>,
 ) -> Vec<u32> {
     if proof_edits.is_empty() {
         return Vec::new();
@@ -3558,7 +3594,28 @@ fn proof_blocks(
                             let clean = proof_edits
                                 .iter()
                                 .all(|proof| proof.leaves_unchanged(&brick_test, published));
-                            if !clean {
+                            if clean {
+                                // Reused samples keep their old bytes, but the
+                                // edit may have changed the field while leaving
+                                // the surface-free sign intact. Fold its
+                                // interval into the published bounds so later
+                                // edits still have a conservative enclosure.
+                                // A batch's proofs are individually inert, so
+                                // its field (and bounds) are unchanged.
+                                if slot != EMPTY_SLOT && proof_edits.len() == 1 {
+                                    if let (
+                                        PublishedBounds::Known(published_lo, published_hi),
+                                        Some(_),
+                                    ) = (published, slot_bounds[slot as usize])
+                                    {
+                                        let (lo, hi) = proof_edits[0]
+                                            .fold_bounds((published_lo, published_hi), &brick_test);
+                                        if (lo, hi) != (published_lo, published_hi) {
+                                            bound_updates.push((slot, lo, hi));
+                                        }
+                                    }
+                                }
+                            } else {
                                 out.push(cell as u32);
                             }
                         }
@@ -3936,9 +3993,6 @@ fn prepare_local_edit(
     if cache.len() > MAX_BASE_ACTIVE_ENTRIES {
         cache.clear();
     }
-    let planner = planner.ok_or_else(|| ClipmapError::EditRejected {
-        reason: "edit planning produced no planner".into(),
-    })?;
 
     // Alias bricks copy the planned brick's samples, so they take its published
     // bounds (they gate later proofs) and go after every primary brick: the
@@ -3958,6 +4012,9 @@ fn prepare_local_edit(
     let mut bricks = VecDeque::with_capacity(primaries.len() + alias_bricks.len());
     bricks.extend(planned.into_iter().flatten());
     bricks.extend(alias_bricks);
+    let planner = planner.ok_or_else(|| ClipmapError::EditRejected {
+        reason: "edit planning produced no planner".into(),
+    })?;
     Ok(Some(PreparedEdit {
         bricks,
         planner,

@@ -454,6 +454,10 @@ pub struct RevisionDriver {
     desired: AuthoredState,
     published: AuthoredState,
     admitted: Option<Admitted>,
+    /// One target prepared ahead of the in-flight revision. Promoted by
+    /// `on_published` so the renderer can start its worker before the current
+    /// frame renders.
+    queued: Option<Admitted>,
     next_revision: u64,
     published_number: u64,
     max_authored: usize,
@@ -477,6 +481,7 @@ impl RevisionDriver {
             desired: AuthoredState::new(),
             published: AuthoredState::new(),
             admitted: None,
+            queued: None,
             next_revision: 0,
             published_number: 0,
             max_authored,
@@ -547,7 +552,7 @@ impl RevisionDriver {
 
     /// True when the renderer has caught up with the latest desired state.
     pub fn is_converged(&self) -> bool {
-        self.admitted.is_none() && self.desired == self.published
+        self.admitted.is_none() && self.queued.is_none() && self.desired == self.published
     }
 
     pub fn add(&mut self, op: EditOp, node: Node) -> Result<EditHandle, DriverError> {
@@ -641,11 +646,26 @@ impl RevisionDriver {
     /// would starve publication forever. The desired state keeps changing while
     /// it bakes; the next admission diffs from whatever published.
     pub fn admit(&mut self) -> Result<Option<RevisionRef>, DriverError> {
-        if self.admitted.is_some() {
+        self.admit_internal(false)
+    }
+
+    /// Prepare one target ahead of the in-flight revision. This lets the
+    /// renderer start the next edit worker before the current frame renders.
+    pub fn admit_ahead(&mut self) -> Result<Option<RevisionRef>, DriverError> {
+        self.admit_internal(true)
+    }
+
+    fn admit_internal(&mut self, allow_ahead: bool) -> Result<Option<RevisionRef>, DriverError> {
+        if self.queued.is_some() || (self.admitted.is_some() && !allow_ahead) {
             self.stats.deferred_admissions += 1;
             return Ok(None);
         }
-        let changes = diff_authored(&self.published, &self.desired);
+        let baseline = self
+            .admitted
+            .as_ref()
+            .map(|admitted| &admitted.target)
+            .unwrap_or(&self.published);
+        let changes = diff_authored(baseline, &self.desired);
         if changes.is_empty() {
             return Ok(None);
         }
@@ -713,10 +733,15 @@ impl RevisionDriver {
         self.stats.admissions += 1;
         self.stats.admitted_changes += changes.len() as u64;
         let target = self.desired.clone();
-        self.admitted = Some(Admitted {
+        let admitted = Admitted {
             revision: revision.clone(),
             target,
-        });
+        };
+        if self.admitted.is_some() {
+            self.queued = Some(admitted);
+        } else {
+            self.admitted = Some(admitted);
+        }
         self.last_cancellation = None;
         Ok(Some(revision))
     }
@@ -739,6 +764,7 @@ impl RevisionDriver {
         }
         self.published_number = admitted.revision.number;
         self.published = admitted.target;
+        self.admitted = self.queued.take();
         self.stats.publications += 1;
         true
     }
@@ -752,6 +778,7 @@ impl RevisionDriver {
         if self.admitted.take().is_some() {
             self.stats.cancellations += 1;
         }
+        self.queued = None;
         self.last_cancellation = Some(reason.into());
     }
 
@@ -1051,6 +1078,23 @@ mod tests {
         assert_eq!(changes[0].handle, 2);
         assert_eq!(changes[0].position, 1);
         assert!(changes[0].last);
+    }
+
+    #[test]
+    fn admit_ahead_queues_one_target_and_promotes_it_on_publish() {
+        let mut driver = RevisionDriver::new(base());
+        let handle = driver.add(EditOp::Union, sphere(1.0, 0.5)).expect("add");
+        let first = driver.admit().expect("admit").expect("first");
+        driver.replace(handle, EditOp::Union, sphere(1.2, 0.5));
+        let second = driver.admit_ahead().expect("ahead").expect("second");
+        assert!(driver.has_target());
+        assert!(driver.admit().expect("queued").is_none());
+        assert!(driver.on_published(first.number));
+        assert_eq!(driver.published_revision(), first.number);
+        assert_eq!(driver.target_revision(), Some(second.number));
+        assert!(driver.on_published(second.number));
+        assert_eq!(driver.published_revision(), second.number);
+        assert!(driver.is_converged());
     }
 
     #[test]

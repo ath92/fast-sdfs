@@ -214,6 +214,13 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > advances at p50 15.9 ms but misses p95, while 20 ms yields 248 advances at
 > p50 33.8 ms. No default change.
 
+> **Option 1 first slice 2026-11-23.** One-ahead admission plus pre-render
+> worker start raises cutter advances from 96–97 to 151–156 and lowers age p95
+> from ~104 to ~65 ms; frame p95 falls from ~19.3 to ~16.3 ms, while frame p50
+> rises from ~9.5 to ~10.9 ms. The benchmark defaults to this pipeline;
+> `SDF_ANIM_PIPELINE=0` restores serial admission. The viewer animation path is
+> not yet wired to it.
+
 > **Cutter cadence 2026-11-22.** The production walking cutter publishes ~100
 > times per 300 frames (~60 ms per revision, age p95 ~97 ms). Detail off lowers
 > frame p95 from 19.2 to 11.5 ms but leaves cadence unchanged; worker thread
