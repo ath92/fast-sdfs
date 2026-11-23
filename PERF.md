@@ -777,6 +777,14 @@ queue loss. Conservative invalidation now verifies per-brick reuse, but this
 diagnostic never reached that path. Raw:
 [`harness/perf/experiments/held_brush_2026-11-23`](harness/perf/experiments/held_brush_2026-11-23).
 
+### Smooth batch scope (2026-11-23)
+
+A single trailing smooth Union/Smooth Difference is Local through the existing
+blend-aware dominance proof. An **appended** batch of smooth stamps is also
+Batch: `appended_suffix` accepts finite blend operators, and `proof_blocks`
+tests each brick with the blend margin. The hard-only homogeneous path still
+handles replacements/removals; an operator replacement or a mixed trailing
+batch remains Conservative by design.
 ### Atlas capacity policy (2026-11-23)
 
 The viewer now chooses the atlas side from the adapter's

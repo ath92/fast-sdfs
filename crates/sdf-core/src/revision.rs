@@ -918,24 +918,92 @@ impl<'a> EditProof<'a> {
         }
     }
 
-    /// A subtract is inert if its negated field stays below the published
-    /// minimum by at least the blend radius. A union is inert if its field
-    /// stays above the published maximum by that margin. For a surface-free
-    /// brick, proving the operator is inert at zero preserves signs.
+    /// Fold this edit's field interval into a published brick interval.
+    ///
+    /// Used when a brick is reused without baking: the samples stay, but the
+    /// stored bounds must describe the new field so later edits can still use
+    /// them. The result is a conservative enclosure of the changed field.
+    pub(crate) fn fold_bounds(&self, published: (f64, f64), world: &Aabb) -> (f64, f64) {
+        let interval = self.node.interval(world);
+        let (a, b) = (published.0, published.1);
+        let k = self.op.blend();
+        match self.op {
+            EditOp::Union | EditOp::SmoothUnion { .. } => {
+                (a.min(interval.lo) - k * 0.25, b.min(interval.hi))
+            }
+            EditOp::Subtract | EditOp::SmoothSubtract { .. } => {
+                (a.max(-interval.hi), b.max(-interval.lo) + k * 0.25)
+            }
+            EditOp::Intersect | EditOp::SmoothIntersect { .. } => {
+                (a.max(interval.lo), b.max(interval.hi) + k * 0.25)
+            }
+        }
+    }
+
+    /// True when the changed edit cannot alter this brick's rendered result.
+    ///
+    /// Two proofs are used:
+    ///
+    /// - **Surface-free bricks only need their sign preserved.** A positive,
+    ///   surface-free brick contains no zero crossing; a union that stays
+    ///   positive (or a subtract of a negative brick by a positive cutter)
+    ///   cannot create one. The stored distance magnitude may go stale, but the
+    ///   tracer clamps every step to the current brick's exit and enters every
+    ///   brick along the ray, so a stale positive step hint cannot skip a
+    ///   surface that lives in another brick. The stored bounds are still
+    ///   updated by folding the edit interval ([`Self::fold_bounds`]), so later
+    ///   edits keep a conservative enclosure. This is what keeps an added
+    ///   sphere local instead of re-baking the huge cone where `min(terrain,
+    ///   sphere)` changes a value but not the surface.
+    /// - **Bricks that straddle zero keep the value proof.** They are the only
+    ///   ones whose stored samples feed the hit surface, so the edit must be
+    ///   inert at the brick's published extreme.
     pub(crate) fn leaves_unchanged(&self, world: &Aabb, published: PublishedBounds) -> bool {
+        let margin = self.op.blend();
+        let edit_lo = self.node.interval(world).lo;
+        if let PublishedBounds::Known(lo, hi) = published {
+            let all_positive = lo > margin;
+            let all_negative = hi < -margin;
+            match self.op {
+                EditOp::Union | EditOp::SmoothUnion { .. } => {
+                    // min(negative, anything) stays negative.
+                    if all_negative {
+                        return true;
+                    }
+                    // Both sides are positive and at least a blend away from
+                    // zero, so smooth_min stays positive.
+                    if all_positive && edit_lo > margin {
+                        return true;
+                    }
+                }
+                EditOp::Subtract | EditOp::SmoothSubtract { .. } => {
+                    // max(positive, -anything) stays positive.
+                    if all_positive {
+                        return true;
+                    }
+                    // Both max operands are negative: the cutter is positive
+                    // here, so -edit is negative and smooth_max stays negative.
+                    if all_negative && edit_lo > margin {
+                        return true;
+                    }
+                }
+                EditOp::Intersect | EditOp::SmoothIntersect { .. } => {}
+            }
+        }
+
         let limit = match published {
             PublishedBounds::SurfaceFree => 0.0,
             PublishedBounds::Unknown => return false,
             PublishedBounds::Known(lo, _) if self.op.is_subtract() => -lo,
             PublishedBounds::Known(_, hi) => hi,
-        } + self.op.blend();
+        } + margin;
         // A certified box distance provides a lower field bound strictly
         // outside the box. Apply the same dominance threshold as the full
         // interval test, including for a resident brick.
         self.distance_bound.is_some_and(|bounds| {
             let distance = world.distance_to(&bounds);
             distance > 0.0 && distance > limit
-        }) || self.node.interval(world).lo > limit
+        }) || edit_lo > limit
     }
 }
 
@@ -972,6 +1040,36 @@ mod tests {
             let far = Vec3::new(2.0, 0.0, 0.0);
             assert!(proof.leaves_unchanged(&Aabb::new(far, far), bounds));
         }
+    }
+
+    #[test]
+    fn a_far_union_reuses_surface_free_bricks_but_not_a_surface() {
+        let far_node = sphere(Vec3::new(100.0, 0.0, 0.0), 0.5);
+        let far = EditProof::new(EditOp::Union, &far_node);
+        let world = Aabb::from_center_half(Vec3::ZERO, Vec3::splat(0.1));
+        // A positive or negative surface-free brick keeps its sign.
+        assert!(far.leaves_unchanged(&world, PublishedBounds::Known(10.0, 30.0)));
+        assert!(far.leaves_unchanged(&world, PublishedBounds::Known(-30.0, -10.0)));
+        // A brick that contains a surface still needs the value proof.
+        assert!(far.leaves_unchanged(&world, PublishedBounds::Known(-1.0, 1.0)));
+        let near_node = sphere(Vec3::new(0.3, 0.0, 0.0), 0.5);
+        let near = EditProof::new(EditOp::Union, &near_node);
+        assert!(!near.leaves_unchanged(&world, PublishedBounds::Known(-1.0, 1.0)));
+    }
+
+    #[test]
+    fn folded_bounds_stay_conservative_for_reused_bricks() {
+        let world = Aabb::from_center_half(Vec3::ZERO, Vec3::splat(0.1));
+        let union_node = sphere(Vec3::new(20.0, 0.0, 0.0), 0.5);
+        let union = EditProof::new(EditOp::Union, &union_node);
+        let (lo, hi) = union.fold_bounds((10.0, 30.0), &world);
+        assert!(lo <= 10.0 && hi <= 30.0, "union folded to [{lo}, {hi}]");
+        let (lo, hi) = union.fold_bounds((-30.0, -10.0), &world);
+        assert!(lo <= -30.0 && hi <= -10.0, "union folded to [{lo}, {hi}]");
+        let cutter_node = sphere(Vec3::new(20.0, 0.0, 0.0), 0.5);
+        let cutter = EditProof::new(EditOp::Subtract, &cutter_node);
+        let (lo, hi) = cutter.fold_bounds((10.0, 30.0), &world);
+        assert!(lo >= 10.0 && hi >= 30.0, "subtract folded to [{lo}, {hi}]");
     }
 
     #[test]
@@ -1068,6 +1166,20 @@ mod tests {
         session.replace(first, EditOp::Union, sphere(Vec3::new(2.5, 0.0, 0.0), 0.4));
         let revision = session.freeze();
         assert_eq!(revision.scope, RevisionScope::Conservative);
+    }
+
+    #[test]
+    fn appended_smooth_batch_is_local_batch_not_conservative() {
+        let mut session = EditSession::new(sphere(Vec3::ZERO, 1.0)).expect("session");
+        for step in 0..2 {
+            session.add(
+                EditOp::SmoothUnion { k: 0.5 },
+                sphere(Vec3::new(step as f64 + 2.0, 0.0, 0.0), 0.3),
+            );
+        }
+        let revision = session.freeze();
+        assert_eq!(revision.scope, RevisionScope::Batch);
+        assert_eq!(revision.changes.len(), 2);
     }
 
     #[test]
