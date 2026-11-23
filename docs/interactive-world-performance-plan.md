@@ -192,12 +192,12 @@ Keep a single owner for desired authored state, ordered commands, admissions, pu
 > better p95 and +0.7 m lag; turning and cutter routes were neutral. It is now
 > the default; `SDF_FOCUS_BIAS=0` restores eye-centred placement.
 
-> **Option 2 attempt 2026-11-23.** Skipping cells wholly inside the cutter cut
-> transaction p50 from 42.3 to 38.6 ms, but failed two GPU fresh-build tests
-> because L0/L1 fine patches were not invalidated with the level cells. The
-> detail-safe L2+ subset was neutral (42.3 ms), and pooling warm planners per
-> worker was slower (43.6 ms). A correct implementation must couple the skip to
-> fine-patch ownership/invalidation.
+> **Option 2 attempt 2026-11-23.** The apparent 42.3→38.6 ms gain from skipping
+> cutter-interior cells was an indexing bug (`EditChange.position` is the
+> authored-suffix index). The corrected skip, with pinned fine-patch bounds
+> protected, is green but neutral (42.3 ms). The L2+ subset and per-worker
+> planner pool are also neutral/slower. Occupancy replanning is not the 42 ms
+> bottleneck; option 2 needs a different incremental-planner design.
 
 > **Post-bias retune 2026-11-22.** With the 0.1 bias, a 3 ms region camera
 > lane gives the same publications with ~0.3 ms lower p95, but cutter age is

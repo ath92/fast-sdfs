@@ -869,26 +869,29 @@ frame cadence, not by worker throughput. Summaries:
 
 ### Incremental stable-handle occupancy — not landed (2026-11-23)
 
-Three bounded implementations of option 2 were measured on the region walking
+Four bounded implementations of option 2 were measured on the region walking
 cutter:
 
 | Attempt | Transaction p50 / p95 | Cutter advances | Correctness |
 |---|---:|---:|---|
 | baseline | 42.3 / 45.0 ms | 99–100 | green |
-| skip cells wholly inside the cutter, all levels | **38.6 / 41.3 ms** | 100 | **fails** two GPU fresh-build tests (3.1/3.9 m depth) |
+| skip “inside cutter”, wrong list index | **38.6 / 41.3 ms** | 100 | fails two GPU fresh-build tests (3.1/3.9 m depth) |
+| corrected full skip + fine-patch protection | 42.3 / 44.8 ms | 99 | green, no gain |
 | same skip, levels 2+ only | 42.3 / 45.1 ms | 99–100 | green, no gain |
 | one warm `CellPlanner` per worker | 43.6 / 47.6 ms | 100 | green, slower |
 
-The full skip is field-exact — a debug check verified every skipped cell has
-negative cutter distance at all eight corners — but marking L0/L1 cells empty
-without invalidating their fine patches breaks streamed-vs-fresh parity. The
-detail-safe subset removes the gain. Planner pooling confirms worker planner
-construction is not the bottleneck.
+The 38.6 ms result was an indexing artifact: `EditChange.position` is the
+authored-suffix index, so the skip was testing the base edit. Offsetting by
+`base_len` and protecting pinned fine-patch bounds restores correctness but
+removes the gain. Under the detail-on product, the cells that can be skipped
+are mostly covered by fine patches; the unprotected cells do not move the
+transaction.
 
-A correct version needs fine-patch ownership in the skip: either exempt
-protected detail cells, or invalidate the overlapping fine patches atomically
-with the skipped level cells. Without that, option 2 cannot be a local
-occupancy shortcut.
+Planner pooling confirms worker planner construction is not the bottleneck.
+The premise that occupancy replanning dominates the 42 ms transaction is false
+in this configuration. A different incremental-planner design — parameterized
+stable leaves or finer occupancy metadata — would be needed, not a local skip.
+
 
 ### Separate fine-detail frame budget — reverted
 
