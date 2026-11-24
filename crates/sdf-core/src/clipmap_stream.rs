@@ -3448,6 +3448,15 @@ impl ClipmapStream {
                 "classifier commit without a pending transaction",
             ));
         };
+        // Validate before claiming the run set: a level without a pending grid
+        // must fail the commit, not leak committed slots.
+        for level in &batch.levels {
+            if update.levels[level.level as usize].cells.is_none() {
+                return Err(ClipmapError::InvalidConfig(
+                    "classifier commit on a level without a pending grid",
+                ));
+            }
+        }
         let used = results.iter().filter(|result| result.occupied).count() as u32;
         allocator
             .commit_runs(&batch.runs, used)
