@@ -949,6 +949,9 @@ The classifier is only useful if its conservatism is measured, not assumed.
 | Classifier GPU time, 35k-cell camera step | ≤ 3 ms |
 | Atlas bytes written per transaction | ≤ 1.1× the CPU-planned bricks |
 
+§13.4 records the measured status of these rows: correctness rows pass; the
+timing rows are bounded, not yet measured as GPU time.
+
 ---
 
 ## 8. Performance model and the sprint question
@@ -1181,6 +1184,11 @@ Each phase has a gate; nothing is default-on until the gate passes.
 | Stream seam (P0 candidates, commit, abort, shadow) | [`ClassifyBatch`, `take_classify_batch`, `commit_classified`](../crates/sdf-core/src/clipmap_stream.rs) |
 | Selection: `off` / `on` / `shadow` | `SDF_GPU_CLASSIFY` or `ClipmapRenderer::set_classify_mode` |
 
+The implementation lands Phase A, B, and C together (the Phase B temporary
+job-list round trip was skipped), runs the camera path through the same
+classifier, and leaves GPU candidate generation, the GPU-side map swap, and the
+Phase E sprint acceptance for later.
+
 `on` encodes classify → compact → mode-4 bake → row-run copies into **one**
 command buffer. The only readback on the critical path is the compact result
 table after the fence (summary, per-candidate occupancy/slot/bounds/ref range);
@@ -1223,6 +1231,11 @@ publication, and retirement.
    (retry after an epoch, drop a level, evict, or enlarge) applies.
 8. **Diagnostic counters.** Per-drop atomics were removed from the hot fold; the
    summary carries the loud failure flags only.
+9. **Portability.** Every new pipeline stays within the eight-storage-buffer
+   core baseline (classify exactly 8, mode-4 bake 7), uses no f64, subgroups, or
+   indirect dispatch, and keeps the value bake's binding layout unchanged. The
+   classifier's private interval register file is at most 1 KiB per thread
+   (16-entry fast path for the ~all edits here).
 
 ### 13.3 Test coverage
 
