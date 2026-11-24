@@ -1602,6 +1602,10 @@ impl ClipmapStream {
 
     /// Admit an origin move, edit, or a fine region using the current view.
     pub fn update_camera(&mut self, view: StreamView, focus: Vec3) -> Option<RecenterStats> {
+        let profile = std::env::var_os("SDF_STREAM_PHASE_PROFILE").is_some();
+        let clock = self.clock();
+        let total_started = clock.map(Clock::now);
+        let mut mark = total_started;
         // A region borrows only a published origin and scene revision. Yield
         // if the eye has left its window or an edit is waiting for admission.
         if self
@@ -1647,6 +1651,11 @@ impl ClipmapStream {
         }
         let has_mutation = !self.queued.is_empty();
         let target = self.camera_target(focus, self.prefer_outer_recenter);
+        let target_ms = if profile {
+            lap_ms(clock, &mut mark)
+        } else {
+            0.0
+        };
         let mut recentered = target.is_some();
         if !has_mutation
             && (!recentered
@@ -1667,6 +1676,11 @@ impl ClipmapStream {
         // When an edit is waiting, prefer publishing it at the current focus and
         // catching up with a recenter afterwards.
         let estimate = self.edge_estimate(&next);
+        let edge_ms = if profile {
+            lap_ms(clock, &mut mark)
+        } else {
+            0.0
+        };
         let interleave = self.interleave_camera_edits && self.interleavable_edit();
         let separate = interleave || estimate > self.combine_edit_limit;
         let camera_turn = recentered
@@ -1677,6 +1691,11 @@ impl ClipmapStream {
             None
         } else {
             self.take_mutation()
+        };
+        let mutation_ms = if profile {
+            lap_ms(clock, &mut mark)
+        } else {
+            0.0
         };
         if recentered && mutation.is_some() && separate {
             self.camera_deferred = true;
@@ -1708,6 +1727,25 @@ impl ClipmapStream {
             }
         }
         let started = self.start_update(next, mutation, recentered);
+        let update_ms = if profile {
+            lap_ms(clock, &mut mark)
+        } else {
+            0.0
+        };
+        if profile {
+            eprintln!(
+                "camera-profile total={:.2} target={:.2} edge={:.2} mutation={:.2} \
+                 start_update={:.2} recentered={} estimate={} levels={}",
+                elapsed_ms(clock, total_started),
+                target_ms,
+                edge_ms,
+                mutation_ms,
+                update_ms,
+                recentered,
+                estimate,
+                self.levels.len()
+            );
+        }
         if recentered && started.is_some() {
             self.prefer_outer_recenter = prefer_outer;
             self.prefer_regions = true;
@@ -1985,6 +2023,10 @@ impl ClipmapStream {
         next: Clipmap,
         mutation: Option<Mutation>,
     ) -> Result<(PendingUpdate, RecenterStats), ClipmapError> {
+        let profile = std::env::var_os("SDF_STREAM_PHASE_PROFILE").is_some();
+        let clock = self.clock();
+        let total_started = clock.map(Clock::now);
+        let mut boxes_ms = 0.0;
         if next.world_fallback().is_some()
             && mutation.as_ref().is_some_and(|mutation| {
                 mutation.scope != RevisionScope::Unchanged
@@ -2106,7 +2148,11 @@ impl ClipmapStream {
                 }
             }
 
+            let boxes_started = clock.map(Clock::now);
             let boxes = self.camera_boxes(&next, index, delta, grid);
+            if profile {
+                boxes_ms += elapsed_ms(clock, boxes_started);
+            }
 
             let edge: u64 = boxes.iter().map(|b| b.volume() as u64).sum();
             stats.reused += reused;
@@ -2144,7 +2190,9 @@ impl ClipmapStream {
             bound_updates: Vec::new(),
         };
 
+        let mut apply_ms = 0.0;
         if let Some(mutation) = mutation {
+            let apply_started = clock.map(Clock::now);
             update.revision_number = mutation.revision.number;
             update.edited = mutation.scope != RevisionScope::Unchanged;
             update.scope = mutation.scope;
@@ -2193,9 +2241,25 @@ impl ClipmapStream {
                 }
             }
             update.revision = Some(mutation.revision);
+            if profile {
+                apply_ms = elapsed_ms(clock, apply_started);
+            }
         }
 
         let _ = moved_any;
+        if profile {
+            eprintln!(
+                "build-update total={:.2} camera_boxes={:.2} apply={:.2} level_moves={} \
+                 reused={} edge={} dirty_cells={}",
+                elapsed_ms(clock, total_started),
+                boxes_ms,
+                apply_ms,
+                stats.level_moves,
+                stats.reused,
+                stats.edge,
+                stats.dirty_edit_cells
+            );
+        }
         Ok((update, stats))
     }
 
@@ -2214,6 +2278,12 @@ impl ClipmapStream {
         proof_edits: &[(EditOp, Node)],
         scope: RevisionScope,
     ) -> Result<u64, ClipmapError> {
+        let profile = std::env::var_os("SDF_STREAM_PHASE_PROFILE").is_some();
+        let clock = self.clock();
+        let total_started = clock.map(Clock::now);
+        let mut proof_ms = 0.0;
+        let mut mark_ms = 0.0;
+        let mut bounds_ms = 0.0;
         let cells_per_level = grid.pow(3);
         let blocks = grid / PROOF_BLOCK_BRICKS;
         if blocks == 0 || grid % PROOF_BLOCK_BRICKS != 0 {
@@ -2243,12 +2313,17 @@ impl ClipmapStream {
             let moved = levels[index].origin != self.levels[index].published_origin;
             let bounds_known = moved || self.levels[index].bounds_seeded;
             let block_bounds: Vec<Option<(f64, f64)>> = if moved {
-                compute_block_bounds(
+                let bounds_started = clock.map(Clock::now);
+                let bounds = compute_block_bounds(
                     levels[index].cells.as_deref().unwrap_or(&[]),
                     &self.slot_bounds,
                     grid,
                     blocks,
-                )
+                );
+                if profile {
+                    bounds_ms += elapsed_ms(clock, bounds_started);
+                }
+                bounds
             } else {
                 self.levels[index].block_bounds.clone()
             };
@@ -2277,7 +2352,8 @@ impl ClipmapStream {
                     // Conservative revision no longer reserves a replacement
                     // slot for the whole published stack.
                     let cells = levels[index].cells.as_deref().unwrap_or(&[]);
-                    direct_cells.extend(proof_blocks(
+                    let proof_started = clock.map(Clock::now);
+                    let proven = proof_blocks(
                         level,
                         &domain,
                         grid,
@@ -2289,7 +2365,11 @@ impl ClipmapStream {
                         cells,
                         &self.slot_bounds,
                         bound_updates,
-                    ));
+                    );
+                    if profile {
+                        proof_ms += elapsed_ms(clock, proof_started);
+                    }
+                    direct_cells.extend(proven);
                 }
             } else {
                 // Local or batch: project every changed edit's old/new box into
@@ -2329,7 +2409,8 @@ impl ClipmapStream {
                     // restrict which blocks are worth testing.
                     let bounds_for_op = {
                         let cells = levels[index].cells.as_deref().unwrap_or(&[]);
-                        proof_blocks(
+                        let proof_started = clock.map(Clock::now);
+                        let proven = proof_blocks(
                             level,
                             &domain,
                             grid,
@@ -2341,7 +2422,11 @@ impl ClipmapStream {
                             cells,
                             &self.slot_bounds,
                             bound_updates,
-                        )
+                        );
+                        if profile {
+                            proof_ms += elapsed_ms(clock, proof_started);
+                        }
+                        proven
                     };
                     direct_cells.extend(bounds_for_op);
                 }
@@ -2354,6 +2439,7 @@ impl ClipmapStream {
             // Missing cells continue to use the updated ancestor until their
             // region can be resolved against this same authored revision.
             direct_cells.retain(|&cell| cells[cell as usize] != UNRESOLVED_SLOT);
+            let mark_started = clock.map(Clock::now);
             let mut marked = vec![false; cells_per_level];
             let mut patch_blocks = (!had_pending_grid).then(|| vec![false; blocks.pow(3)]);
             let mut dirty_here = 0u64;
@@ -2405,6 +2491,9 @@ impl ClipmapStream {
                     }
                 }
             }
+            if profile {
+                mark_ms += elapsed_ms(clock, mark_started);
+            }
             if dirty_here == 0 {
                 // No retained brick can change; leave the published grid alone
                 // unless a recenter already built one for this level.
@@ -2425,6 +2514,18 @@ impl ClipmapStream {
             levels[index].edit_patch_blocks = patch_blocks;
             levels[index].edit_boxes.extend(boxes);
             levels[index].direct_cells.extend(direct_cells);
+        }
+        if profile {
+            eprintln!(
+                "apply-revision total={:.2} proof={:.2} mark={:.2} bounds={:.2} levels={} \
+                 dirty={}",
+                elapsed_ms(clock, total_started),
+                proof_ms,
+                mark_ms,
+                bounds_ms,
+                levels.len(),
+                dirty_total
+            );
         }
         Ok(dirty_total)
     }
@@ -3717,6 +3818,14 @@ fn elapsed_ms(clock: Option<&dyn Clock>, started: Option<Instant>) -> f64 {
     clock.zip(started).map_or(0.0, |(clock, started)| {
         clock.elapsed_since(started).as_secs_f64() * 1000.0
     })
+}
+
+/// Advance `mark` and return milliseconds since the previous mark.
+fn lap_ms(clock: Option<&dyn Clock>, mark: &mut Option<Instant>) -> f64 {
+    let now = clock.map(Clock::now);
+    let ms = elapsed_ms(clock, *mark);
+    *mark = now;
+    ms
 }
 
 /// Plan one task on the thread's planner, returning bricks by primary position.
