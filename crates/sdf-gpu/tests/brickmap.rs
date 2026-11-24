@@ -538,9 +538,10 @@ fn gpu_brickmap_atlas_values_match_teacher() {
 /// every file under `tests/`, so a new file has to be added here too.
 #[test]
 fn test_names_follow_the_linux_skip_convention() {
-    const GPU_FREE: [&str; 2] = [
+    const GPU_FREE: [&str; 3] = [
         "trace_shader_uses_the_shared_scan_window",
         "test_names_follow_the_linux_skip_convention",
+        "atlas_side_tracks_the_3d_texture_limit",
     ];
 
     fn test_names(source: &str) -> Vec<String> {

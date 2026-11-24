@@ -1,0 +1,14 @@
+large_world_2km seed=0 density=1.00 edits=1503 (ground 1 hills 31 caves 33 structures 402 thin 136 rocks 900) fingerprint=0x230757f91b9fab7d
+Apple M4 Pro Metal · world scene · 1280x720 · 300 frames · budget 4096 · every 6 frames · detail on · control false · held brush true
+plan 1119 ms · build 8157 ms
+drained in 0 frames
+frame  p50 12.51 p95 64.17 p99 65.28 ms · render p50 11.51 p95 12.78 p99 13.00
+update cpu p50 0.005 p95 49.402 p99 50.804 ms · update gpu p50 0.001 p95 2.605 p99 2.724 ms
+edit-to-visible p50 64.9 p95 68.9 p99 84.0 ms over 50 commands at 13.3/s
+50 publications (50 edits) · max queued 0 · max pending 85 · 0 failures · 0 rejected · 0 conservative
+queue high-water 1 · 0 full retries · 0 author backpressure frames
+atlas 68.4% · in use 179450 · high water 179514 · retired 0 · peak 813.7 MiB · detail slots 79025
+stages (80 edit frames) recenter p50 42.95 p95 44.32 · corpus p50 1.28 p95 1.69 · detail p50 1.68 p95 4.63 · plan p50 0.02 p95 0.05 · bake p50 0.19 p95 0.25 · publish p50 0.55 p95 0.91 ms
+plan breakdown (80 samples) occupancy p50 0.00 p95 0.00 · active p50 0.00 p95 0.00 · bounds p50 0.00 p95 0.00 ms · worker p50 14.13 p95 15.53 ms (40 samples) · frames-to-publish p50 1.00 p95 1.00 p99 1.00
+worker breakdown planner p50 12.83 p95 13.84 · occupancy p50 1.63 p95 2.27 · active p50 0.06 p95 0.29 · bounds p50 0.19 p95 0.26 ms (40 samples, 3 threads)
+wrote harness/perf/experiments/phase8_gate_2026-11-24_ac3/brush_10hz_run3.json

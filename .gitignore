@@ -11,8 +11,15 @@
 .idea/
 .vscode/
 
+# Python bytecode from scripts/
+__pycache__/
+*.pyc
+
 # Generated images (keep the curated screenshots in artifacts/)
 *.ppm
 
 # Generated review bundle
 /review/
+
+# Phase 8 gate per-frame traces are large and reproducible; keep summaries/JSON.
+harness/perf/experiments/phase8_gate_*/*.jsonl

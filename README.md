@@ -44,6 +44,9 @@ bash ci/gate.sh
 # Metal verification (full tests plus a headless Metal render)
 bash ci/metal_verify.sh
 
+# Phase 8 edit gate at 720p on the 2 km world (Metal, AC power; --quick for a short pass)
+python3 scripts/phase8_gate.py --quick
+
 # CPU reference render
 cargo run -p sdf-cli --release -- \
   --scene csg --backend cpu --width 640 --height 480 --out artifacts/cpu_csg.ppm
@@ -481,7 +484,7 @@ The plan reset is in [`PLAN.md`](PLAN.md) v2. Phases 0–4 are the existing base
 | 5 — world-scale foundation: explicit domains, shared atlas, edit BVH, active lists | ✅ domains, edit list, world, crop view, atlas, edit BVH, CPU/WGSL active-list bake, and incremental streaming updates landed |
 | 6 — multi-level clipmap LOD core | ✅ nine-level ring clipmap with shared atlas and no-holes gates |
 | 7 — camera-following streaming/recenter | ✅ near-first publications, coverage-dependent camera lane, production region coverage; absolute 60 Hz remains Phase 9 |
-| 8 — dynamic edits at 60 fps | 🚧 ordered edits and local/batch tiers landed; cutter revision cadence still misses 60 Hz |
+| 8 — dynamic edits at 60 fps | 🚧 ordered edits and local/batch tiers landed; `scripts/phase8_gate.py` measures 9.1% of nominal 60 Hz cutter advances and 2 km brush p95s above budget on the three-run AC gate — see the gate baseline in [docs/phase8-implementation-plan.md](docs/phase8-implementation-plan.md) |
 | 9 — 1080p60 / 2 km acceptance and tuning | 🚧 static 1080p trace and animation cadence still miss the target |
 | 10 — game presentation: simple sun shadows (AO/GI later) | implemented opt-in; review: [sun shadows](docs/sun-shadows-plan.md) |
 

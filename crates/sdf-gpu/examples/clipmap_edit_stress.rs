@@ -22,6 +22,11 @@
 //! - `SDF_EDIT_CONTROL` — `1` runs the camera only (the Phase 7 baseline)
 //! - `SDF_EDIT_HELD_BRUSH` — `1` issues a deterministic additive sphere stroke
 //!   every `SDF_EDIT_EVERY` frames instead of the mixed commands
+//! - `SDF_EDIT_WARMUP` — unmeasured frames at the start (default 0)
+//! - `SDF_EDIT_STAGE_ALL` — `1` records every stream step, including
+//!   camera-only frames (use this for the no-edit control)
+//! - `SDF_EDIT_PLAN_TIMINGS` — `1` splits planning into occupancy, active-edit
+//!   selection, and field bounds (adds timing instrumentation)
 //!
 //! The workload is deterministic: command `i` is chosen by `i % 6` and its
 //! position/size comes from a fixed hash of `i`, so two runs with the same
@@ -68,6 +73,91 @@ fn stats(values: &mut [f64]) -> (f64, f64, f64) {
     )
 }
 
+/// When an authored command was admitted, and the frame it was issued on.
+struct IssuedCommand {
+    at: Instant,
+    frame: usize,
+}
+
+/// Per-stage samples for edit-active stream steps.
+///
+/// The stream step runs every frame, including camera-only work. Recording only
+/// frames where a revision was queued, in flight, starting an edit, or
+/// publishing one keeps this table about the edit transaction rather than the
+/// ambient camera drift.
+#[derive(Default)]
+struct StageSamples {
+    frames: usize,
+    recenter: Vec<f64>,
+    corpus: Vec<f64>,
+    detail: Vec<f64>,
+    plan: Vec<f64>,
+    bake: Vec<f64>,
+    publish: Vec<f64>,
+    occupancy: Vec<f64>,
+    active_edits: Vec<f64>,
+    field_bounds: Vec<f64>,
+    worker: Vec<f64>,
+    worker_planner: Vec<f64>,
+    worker_occupancy: Vec<f64>,
+    worker_active: Vec<f64>,
+    worker_bounds: Vec<f64>,
+    worker_bricks: usize,
+    worker_levels: usize,
+    worker_threads: usize,
+    bake_bricks: usize,
+    bake_refs: usize,
+    bake_copies: usize,
+}
+
+impl StageSamples {
+    fn record(&mut self, step: &sdf_gpu::StreamStep) {
+        self.frames += 1;
+        self.recenter.push(step.recenter_ms);
+        self.corpus.push(step.corpus_ms);
+        self.detail.push(step.detail_ms);
+        self.plan.push(step.plan_ms);
+        self.bake.push(step.bake_ms);
+        self.publish.push(step.publish_ms);
+        if let Some(timings) = step.plan_timings {
+            self.occupancy
+                .push(timings.occupancy.as_secs_f64() * 1000.0);
+            self.active_edits
+                .push(timings.active_edits.as_secs_f64() * 1000.0);
+            self.field_bounds
+                .push(timings.field_bounds.as_secs_f64() * 1000.0);
+        }
+        if let Some(worker) = &step.edit_worker {
+            self.worker.push(worker.ms);
+            self.worker_planner.push(worker.timings.planner_ms);
+            self.worker_occupancy.push(worker.timings.occupancy_ms);
+            self.worker_active.push(worker.timings.active_ms);
+            self.worker_bounds.push(worker.timings.bounds_ms);
+            self.worker_bricks = self.worker_bricks.max(worker.bricks);
+            self.worker_levels = self.worker_levels.max(worker.levels);
+            self.worker_threads = self.worker_threads.max(worker.timings.threads);
+        }
+        for level in &step.bake_levels {
+            self.bake_bricks += level.bricks;
+            self.bake_refs += level.active_refs;
+            self.bake_copies += level.copied;
+        }
+    }
+}
+
+/// True when this stream step did work for an authored revision.
+fn edit_active(step: &sdf_gpu::StreamStep) -> bool {
+    step.started
+        .as_ref()
+        .is_some_and(|started| started.edit_changes > 0)
+        || step.queued_revisions > 0
+        || step.pending_work
+        || step
+            .published
+            .as_ref()
+            .is_some_and(|published| published.edited)
+}
+
 /// Deterministic command position offset in a small box around the focus.
 fn offset(command: usize, index: usize) -> Vec3 {
     let mut state = (command as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -84,7 +174,7 @@ fn offset(command: usize, index: usize) -> Vec3 {
 struct Workload {
     session: EditSession,
     handles: Vec<u64>,
-    issued: BTreeMap<u64, Instant>,
+    issued: BTreeMap<u64, IssuedCommand>,
     command: usize,
     held_brush: bool,
 }
@@ -221,6 +311,8 @@ fn main() -> Result<(), String> {
     let max_edge = env_usize("SDF_EDIT_MAX_EDGE", 32768);
     let combine = env_usize("SDF_EDIT_COMBINE", 2048);
     let focus_step = env_f64("SDF_EDIT_FOCUS_STEP", 0.5);
+    let warmup = env_usize("SDF_EDIT_WARMUP", 0);
+    let stage_all = std::env::var("SDF_EDIT_STAGE_ALL").as_deref() == Ok("1");
 
     let ctx = GpuContext::new_metal().map_err(|error| format!("Metal context: {error}"))?;
     let info = ctx.adapter_info();
@@ -349,6 +441,7 @@ fn main() -> Result<(), String> {
     renderer.set_stream_max_edge(max_edge);
     renderer.set_combine_edit_limit(combine);
     renderer.set_stream_focus_step(focus_step);
+    renderer.set_plan_timing(std::env::var("SDF_EDIT_PLAN_TIMINGS").as_deref() == Ok("1"));
     println!("plan {plan_ms:.0} ms · build {build_ms:.0} ms");
 
     if std::env::var_os("SDF_EDIT_DEBUG_BOUNDS").is_some() {
@@ -387,6 +480,8 @@ fn main() -> Result<(), String> {
     let mut update_gpu_times = Vec::with_capacity(frames);
     let mut render_times = Vec::with_capacity(frames);
     let mut latencies = Vec::new();
+    let mut publish_frames = Vec::new();
+    let mut stages = StageSamples::default();
     let mut max_queued = 0usize;
     let mut max_pending = 0usize;
     let mut publications = 0usize;
@@ -416,7 +511,13 @@ fn main() -> Result<(), String> {
         if frame % every == 0 && !retried_pending && pending_queue.is_none() {
             if let Some(workload) = workload.as_mut() {
                 let revision = workload.next(focus)?;
-                workload.issued.insert(revision.number, Instant::now());
+                workload.issued.insert(
+                    revision.number,
+                    IssuedCommand {
+                        at: Instant::now(),
+                        frame,
+                    },
+                );
                 commands += 1;
                 if !renderer.queue_revision(revision.clone()) {
                     backpressure += 1;
@@ -434,6 +535,9 @@ fn main() -> Result<(), String> {
         ctx.wait()
             .map_err(|error| format!("frame {frame}: update wait: {error}"))?;
         let update_gpu_ms = update_started.elapsed().as_secs_f64() * 1000.0 - update_ms;
+        if frame >= warmup && (stage_all || edit_active(&step)) {
+            stages.record(&step);
+        }
 
         if let Some(reason) = &step.failed {
             failures += 1;
@@ -455,7 +559,8 @@ fn main() -> Result<(), String> {
                         break;
                     }
                     let issued = workload.issued.remove(&number).expect("first entry");
-                    latencies.push(now.saturating_duration_since(issued).as_secs_f64() * 1000.0);
+                    latencies.push(now.saturating_duration_since(issued.at).as_secs_f64() * 1000.0);
+                    publish_frames.push(frame.saturating_sub(issued.frame) as f64);
                 }
             }
         }
@@ -491,10 +596,14 @@ fn main() -> Result<(), String> {
         }
         let camera = Camera::new(eye, target, Vec3::Y, 45.0_f64.to_radians());
         let forward = (target - eye).normalize_or_zero();
+        let absolute_frame = frames + drain_frames;
         let step = renderer
             .stream_step(&scene, eye, forward, camera.fov_y, budget)
             .map_err(|error| format!("drain {drain_frames}: stream: {error}"))?;
         drain_frames += 1;
+        if stage_all || edit_active(&step) {
+            stages.record(&step);
+        }
         if let Some(reason) = &step.failed {
             failures += 1;
             if failures <= 4 {
@@ -515,7 +624,8 @@ fn main() -> Result<(), String> {
                         break;
                     }
                     let issued = workload.issued.remove(&number).expect("first entry");
-                    latencies.push(now.saturating_duration_since(issued).as_secs_f64() * 1000.0);
+                    latencies.push(now.saturating_duration_since(issued.at).as_secs_f64() * 1000.0);
+                    publish_frames.push(absolute_frame.saturating_sub(issued.frame) as f64);
                 }
             }
         }
@@ -570,38 +680,128 @@ fn main() -> Result<(), String> {
         renderer.stats().detail_slots,
     );
 
-    let json = format!(
-        "{{\n  \"version\": 1,\n  \"phase\": 8,\n  \"scene\": \"{name}\",\n  \
-         \"control\": {control},\n  \"detail\": {detail},\n  \"adapter\": \"{}\",\n  \
-         \"backend\": \"{:?}\",\n  \"width\": {width},\n  \"height\": {height},\n  \
-         \"frames\": {frames},\n  \"budget\": {budget},\n  \"edit_every\": {every},\n  \
-         \"held_brush\": {held_brush},\n  \
-         \"plan_ms\": {plan_ms:.3},\n  \"build_ms\": {build_ms:.3},\n  \
-         \"frame_p50_ms\": {f50:.3},\n  \"frame_p95_ms\": {f95:.3},\n  \"frame_p99_ms\": {f99:.3},\n  \
-         \"render_p50_ms\": {r50:.3},\n  \"render_p95_ms\": {r95:.3},\n  \"render_p99_ms\": {r99:.3},\n  \
-         \"update_cpu_p50_ms\": {u50:.3},\n  \"update_cpu_p95_ms\": {u95:.3},\n  \
+    let (rc50, rc95, rc99) = stats(&mut stages.recenter);
+    let (co50, co95, co99) = stats(&mut stages.corpus);
+    let (dt50, dt95, dt99) = stats(&mut stages.detail);
+    let (pl50, pl95, pl99) = stats(&mut stages.plan);
+    let (bk50, bk95, bk99) = stats(&mut stages.bake);
+    let (pb50, pb95, pb99) = stats(&mut stages.publish);
+    let (oc50, oc95, _) = stats(&mut stages.occupancy);
+    let (ac50, ac95, _) = stats(&mut stages.active_edits);
+    let (fb50, fb95, _) = stats(&mut stages.field_bounds);
+    let (wk50, wk95, _) = stats(&mut stages.worker);
+    let (wp50, wp95, _) = stats(&mut stages.worker_planner);
+    let (wo50, wo95, _) = stats(&mut stages.worker_occupancy);
+    let (wa50, wa95, _) = stats(&mut stages.worker_active);
+    let (wf50, wf95, _) = stats(&mut stages.worker_bounds);
+    let (fp50, fp95, fp99) = stats(&mut publish_frames);
+    let stage_frames = stages.frames;
+    let occupancy_samples = stages.occupancy.len();
+    let worker_samples = stages.worker.len();
+    let frames_to_publish_samples = publish_frames.len();
+
+    println!(
+        "stages ({stage_frames} edit frames) recenter p50 {rc50:.2} p95 {rc95:.2} · corpus p50 \
+         {co50:.2} p95 {co95:.2} · detail p50 {dt50:.2} p95 {dt95:.2} · plan p50 {pl50:.2} p95 \
+         {pl95:.2} · bake p50 {bk50:.2} p95 {bk95:.2} · publish p50 {pb50:.2} p95 {pb95:.2} ms"
+    );
+    println!(
+        "plan breakdown ({occupancy_samples} samples) occupancy p50 {oc50:.2} p95 {oc95:.2} · \
+         active p50 {ac50:.2} p95 {ac95:.2} · bounds p50 {fb50:.2} p95 {fb95:.2} ms · worker p50 \
+         {wk50:.2} p95 {wk95:.2} ms ({worker_samples} samples) · frames-to-publish p50 {fp50:.2} \
+         p95 {fp95:.2} p99 {fp99:.2}"
+    );
+    println!(
+        "worker breakdown planner p50 {wp50:.2} p95 {wp95:.2} · occupancy p50 {wo50:.2} p95 \
+         {wo95:.2} · active p50 {wa50:.2} p95 {wa95:.2} · bounds p50 {wf50:.2} p95 {wf95:.2} ms \
+         ({worker_samples} samples, {} threads)",
+        stages.worker_threads
+    );
+
+    let occupancy_peak = if atlas.capacity == 0 {
+        0.0
+    } else {
+        peak_atlas_in_use as f64 / atlas.capacity as f64
+    };
+
+    let mut json = String::new();
+    json.push_str("{\n");
+    json.push_str("  \"version\": 1,\n");
+    json.push_str(&format!(
+        "  \"phase\": 8,\n  \"scene\": \"{name}\",\n  \"control\": {control},\n  \
+         \"detail\": {detail},\n  \"adapter\": \"{}\",\n  \"backend\": \"{:?}\",\n",
+        info.name, info.backend
+    ));
+    json.push_str(&format!(
+        "  \"width\": {width},\n  \"height\": {height},\n  \"frames\": {frames},\n  \
+         \"warmup_frames\": {warmup},\n  \"budget\": {budget},\n  \"edit_every\": {every},\n  \
+         \"held_brush\": {held_brush},\n  \"plan_ms\": {plan_ms:.3},\n  \"build_ms\": {build_ms:.3},\n"
+    ));
+    json.push_str(&format!(
+        "  \"frame_p50_ms\": {f50:.3},\n  \"frame_p95_ms\": {f95:.3},\n  \"frame_p99_ms\": {f99:.3},\n  \
+         \"render_p50_ms\": {r50:.3},\n  \"render_p95_ms\": {r95:.3},\n  \"render_p99_ms\": {r99:.3},\n"
+    ));
+    json.push_str(&format!(
+        "  \"update_cpu_p50_ms\": {u50:.3},\n  \"update_cpu_p95_ms\": {u95:.3},\n  \
          \"update_cpu_p99_ms\": {u99:.3},\n  \"update_gpu_p50_ms\": {g50:.3},\n  \
-         \"update_gpu_p95_ms\": {g95:.3},\n  \"update_gpu_p99_ms\": {g99:.3},\n  \
-         \"edit_latency_p50_ms\": {l50:.3},\n  \"edit_latency_p95_ms\": {l95:.3},\n  \
-         \"edit_latency_p99_ms\": {l99:.3},\n  \"edit_latency_samples\": {},\n  \
+         \"update_gpu_p95_ms\": {g95:.3},\n  \"update_gpu_p99_ms\": {g99:.3},\n"
+    ));
+    json.push_str(&format!(
+        "  \"edit_latency_p50_ms\": {l50:.3},\n  \"edit_latency_p95_ms\": {l95:.3},\n  \
+         \"edit_latency_p99_ms\": {l99:.3},\n  \"edit_latency_samples\": {latency_samples},\n  \
          \"commands\": {commands},\n  \"commands_per_second\": {edits_per_second:.2},\n  \
          \"publications\": {publications},\n  \"edit_publications\": {edit_publications},\n  \
          \"max_queued\": {max_queued},\n  \"max_pending\": {max_pending},\n  \
-         \"failures\": {failures},\n  \"rejected\": {},\n  \"conservative\": {},\n  \
-         \"queue_full\": {},\n  \"max_queued_revisions\": {},\n  \
-         \"author_backpressure\": {backpressure},\n  \
-         \"stream\": {{\"updates\": {}, \"edits\": {}, \"level_moves\": {}, \"reused\": {}, \
-         \"edge\": {}, \"empty\": {}, \"baked\": {}, \"rebaked\": {}, \"retired\": {}}},\n  \
-         \"atlas\": {{\"capacity\": {}, \"in_use_peak\": {}, \"high_water\": {}, \
-         \"retired\": {}, \"occupancy_peak\": {:.4}}},\n  \
-         \"persistent_bytes_peak\": {}\n}}\n",
-        info.name,
-        info.backend,
-        latencies.len(),
-        stream.rejected,
-        stream.conservative,
-        stream.queue_full,
-        stream.max_queued_revisions,
+         \"failures\": {failures},\n  \"rejected\": {rejected},\n  \
+         \"conservative\": {conservative},\n  \"queue_full\": {queue_full},\n  \
+         \"max_queued_revisions\": {max_queued_revisions},\n  \
+         \"author_backpressure\": {backpressure},\n",
+        latency_samples = latencies.len(),
+        rejected = stream.rejected,
+        conservative = stream.conservative,
+        queue_full = stream.queue_full,
+        max_queued_revisions = stream.max_queued_revisions,
+    ));
+    json.push_str(&format!(
+        "  \"stages_ms\": {{\"frames\": {stage_frames}, \
+         \"recenter_p50\": {rc50:.3}, \"recenter_p95\": {rc95:.3}, \"recenter_p99\": {rc99:.3}, \
+         \"corpus_p50\": {co50:.3}, \"corpus_p95\": {co95:.3}, \"corpus_p99\": {co99:.3}, \
+         \"detail_p50\": {dt50:.3}, \"detail_p95\": {dt95:.3}, \"detail_p99\": {dt99:.3}, \
+         \"plan_p50\": {pl50:.3}, \"plan_p95\": {pl95:.3}, \"plan_p99\": {pl99:.3}, \
+         \"bake_p50\": {bk50:.3}, \"bake_p95\": {bk95:.3}, \"bake_p99\": {bk99:.3}, \
+         \"publish_p50\": {pb50:.3}, \"publish_p95\": {pb95:.3}, \"publish_p99\": {pb99:.3}}},\n"
+    ));
+    json.push_str(&format!(
+        "  \"plan_breakdown_ms\": {{\"samples\": {occupancy_samples}, \
+         \"occupancy_p50\": {oc50:.3}, \"occupancy_p95\": {oc95:.3}, \
+         \"active_edits_p50\": {ac50:.3}, \"active_edits_p95\": {ac95:.3}, \
+         \"field_bounds_p50\": {fb50:.3}, \"field_bounds_p95\": {fb95:.3}}},\n"
+    ));
+    json.push_str(&format!(
+        "  \"edit_worker\": {{\"samples\": {worker_samples}, \"ms_p50\": {wk50:.3}, \
+         \"ms_p95\": {wk95:.3}, \"bricks\": {worker_bricks}, \"levels\": {worker_levels}, \
+         \"threads\": {worker_threads}, \"planner_p50\": {wp50:.3}, \"planner_p95\": {wp95:.3}, \
+         \"occupancy_p50\": {wo50:.3}, \"occupancy_p95\": {wo95:.3}, \
+         \"active_edits_p50\": {wa50:.3}, \"active_edits_p95\": {wa95:.3}, \
+         \"field_bounds_p50\": {wf50:.3}, \"field_bounds_p95\": {wf95:.3}}},\n",
+        worker_bricks = stages.worker_bricks,
+        worker_levels = stages.worker_levels,
+        worker_threads = stages.worker_threads,
+    ));
+    json.push_str(&format!(
+        "  \"edit_bake\": {{\"bricks\": {bake_bricks}, \"active_refs\": {bake_refs}, \
+         \"copied\": {bake_copies}}},\n",
+        bake_bricks = stages.bake_bricks,
+        bake_refs = stages.bake_refs,
+        bake_copies = stages.bake_copies,
+    ));
+    json.push_str(&format!(
+        "  \"frames_to_publish\": {{\"samples\": {frames_to_publish_samples}, \
+         \"p50\": {fp50:.3}, \"p95\": {fp95:.3}, \"p99\": {fp99:.3}}},\n"
+    ));
+    json.push_str(&format!(
+        "  \"stream\": {{\"updates\": {}, \"edits\": {}, \"level_moves\": {}, \"reused\": {}, \
+         \"edge\": {}, \"empty\": {}, \"baked\": {}, \"rebaked\": {}, \"retired\": {}}},\n",
         stream.updates,
         stream.edits,
         stream.level_moves,
@@ -611,17 +811,13 @@ fn main() -> Result<(), String> {
         stream.baked,
         stream.rebaked,
         stream.retired,
-        atlas.capacity,
-        peak_atlas_in_use,
-        atlas.high_water,
-        atlas.retired,
-        if atlas.capacity == 0 {
-            0.0
-        } else {
-            peak_atlas_in_use as f64 / atlas.capacity as f64
-        },
-        peak_bytes,
-    );
+    ));
+    json.push_str(&format!(
+        "  \"atlas\": {{\"capacity\": {}, \"in_use_peak\": {}, \"high_water\": {}, \
+         \"retired\": {}, \"occupancy_peak\": {occupancy_peak:.4}}},\n",
+        atlas.capacity, peak_atlas_in_use, atlas.high_water, atlas.retired,
+    ));
+    json.push_str(&format!("  \"persistent_bytes_peak\": {peak_bytes}\n}}\n"));
 
     let out_path = std::env::args().nth(1).unwrap_or_else(|| {
         format!(

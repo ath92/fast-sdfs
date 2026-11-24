@@ -841,6 +841,36 @@ the held-brush route now keeps up with its 10 Hz stamp cadence instead of
 queueing. `SDF_EDIT_WORKER_THREADS` selects the count, `0` picks from the
 machine (at most eight).
 
+## Phase 8 gate baseline (2026-11-24, AC)
+
+`scripts/phase8_gate.py` now runs the declared Phase 8 gate: walking cutter,
+held brush at 10 Hz, held brush at one stamp per frame (stress), and the mixed
+command sequence, at 1280×720 on the 2 km world. The first three-run pass on
+the gated cases (10 s cutter warm-up, 60 s measured) is in
+`harness/perf/experiments/phase8_gate_2026-11-24_ac3/`; the one-run full-suite
+pass used for `brush_control` and the 1/frame stress case is in
+`..._ac1b/`. The gate definition is in
+[`docs/phase8-implementation-plan.md`](docs/phase8-implementation-plan.md).
+
+| Case | Runs | Frame p50 / p95 (ms) | Cutter advances | Cutter age p95 (ms) | Edit p95 (ms) | Publications |
+|---|---:|---:|---:|---:|---:|---:|
+| cutter control | 3 | 6.78 / 10.92 | — | — | — | 0 |
+| walking cutter | 3 | 18.99 / 152.08 | 9.1% of nominal 60 Hz | 227.2 | — | 327 |
+| brush control | 1 | 12.19 / 13.64 | — | — | — | 0 |
+| held brush 10 Hz | 3 | 12.43 / 62.95 | — | — | 67.8 | 50 / 50 |
+| held brush 1/frame | 1 | 57.93 / 66.85 | — | — | 1,340.5 | 150 / 150 |
+| mixed commands | 3 | 11.50 / 99.94 | — | — | 107.7 | 50 / 50 |
+
+The cutter's `advance_share` (~38% of produced frames) is not the gate metric;
+the nominal 60 Hz proxy is 9.1%. Its publication frames spend about 149 ms in
+the render wait with about 700 bricks baked, and the trace does not yet split
+GPU bake from trace execution. The brush's edit-active frames spend about 43 ms
+in `update_camera` while the camera-only control is 0.0 ms, and its worker is
+14 ms total with planner 12.4 ms, occupancy 1.5 ms, active lists 0.06 ms, and
+bounds 0.19 ms. On this workload the GPU classifier's occupancy premise is not
+the dominant edit cost. These are three-run baselines for the gated cases, but
+still only one machine and one power state.
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |

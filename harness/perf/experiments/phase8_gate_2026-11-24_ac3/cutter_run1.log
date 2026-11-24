@@ -1,0 +1,16 @@
+large_world_2km seed=0 density=1.00 edits=1503 (ground 1 hills 31 caves 33 structures 402 thin 136 rocks 900) fingerprint=0x230757f91b9fab7d
+Apple M4 Pro Metal · capsule_walk · 1280x720 · 4200 frames · budget 4096 · detail on · mode realtime
+plan 1060 ms · build 8219 ms · per-frame edit deadline 2.00 ms · camera lane 4.00 ms
+drained in 4000 frames · converged false · final desired-pose lag 12.56 ms
+frame p50 18.55 p95 152.08 p99 154.73 max 190.77 ms · render p50 10.29 p95 149.12 p99 152.41
+update cpu p50 2.944 p95 8.829 p99 10.904 ms · update wait p50 0.000 p95 0.000 p99 0.000 ms · prepare p50 0.002 p95 0.009 p99 0.021
+geometry age p50 204.22 p95 227.90 p99 238.55 max 264.78 ms · visible p50 204.22 p95 227.90 p99 238.55
+cutter 327 advances (37.2% of frames, 327 publications, 0 missing) · age p50 204.22 p95 227.90 p99 238.55 max 264.78 ms · longest repeat 226.9 ms · first render after publish p50 0.003 p95 0.005 ms
+stages admit p50 0.000 p95 0.492 · recenter p50 0.000 p95 0.001 · corpus p50 0.001 p95 1.603 · detail p50 0.000 p95 7.160 · plan p50 0.002 p95 0.182 · bake p50 0.000 p95 1.591 · publish p50 0.000 p95 1.464 ms
+admission scopes: 327 local · 0 batch · 0 conservative · gate {"bake": 552, "published": 327}
+327 publications (327 edits, 5.4/s, 37.2% of frames) · 481 deadline misses (54.7%) · 653 over the 2 ms update budget · 2725 skipped samples
+driver: 381 admissions, 380 publications, 0 cancellations, 378 superseded, 1029 coalesced, 0 backpressure
+stream: 382 updates, 381 edits, 0 batch, 0 conservative, 0 rejected · dirty 885818 cells · refits 380 rebuilds 1 · planners built 2661 reused 28004 rebound 379 tapes 159 · base-active 183031 hit / 71630 miss
+atlas 68.8% · peak in use 175953 · high water 181055 · peak 813.8 MiB · max queued 1 · max pending 2764
+wrote harness/perf/experiments/phase8_gate_2026-11-24_ac3/cutter_run1.json · trace harness/perf/experiments/phase8_gate_2026-11-24_ac3/cutter_run1.jsonl
+Error: "camera failed to catch up during drain; see recorded focus lag"

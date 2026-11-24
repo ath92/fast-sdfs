@@ -243,6 +243,84 @@ add/cut/undo on the unrefined streaming clipmap. The default refined viewer
 switches to incremental edits after patch participation passes its atomicity
 tests.
 
+## Declared Phase 8 gate (2026-11-24)
+
+Phase 8 is graded at **1280×720** on the 2 km world with default selective
+detail and atlas normals. Native 1080p remains Phase 9; do not use it to fail
+this gate.
+
+The gate has two complementary workloads. The walking cutter (`capsule_walk`)
+is a **replace**: one trailing hard-subtract capsule follows the camera, so the
+edit list is constant and the test isolates camera streaming plus one local
+edit. The held brush is an **append**: a union sphere every six frames (10 Hz)
+grows the list, corpus, and queue. A cutter-only gate would miss append and
+backpressure regressions; a brush-only gate would miss camera+edit streaming.
+
+| Case | Workload | Pass condition |
+|---|---|---|
+| Cutter control | `capsule_walk_control`, realtime | reference only |
+| Walking cutter | `capsule_walk`, realtime | ≥98% of 60 Hz refreshes advance; age p95 ≤33.3 ms; frame p50 ≤16.67 ms and p95 ≤20 ms; geometry and camera converge; no drain failures |
+| Held brush 10 Hz | `SDF_EDIT_HELD_BRUSH=1 SDF_EDIT_EVERY=6` | edit-to-visible p95 ≤100 ms; frame p95 ≤20 ms; every authored stamp publishes; zero failures, rejections, and conservative fallbacks |
+| Held brush 1/frame | `SDF_EDIT_HELD_BRUSH=1 SDF_EDIT_EVERY=1` | stress tier: every stamp publishes in order with a bounded queue; latency is reported, not gated |
+| Mixed commands | default `clipmap_edit_stress` sequence | zero failures/rejections/conservative fallbacks; edit p95 ≤100 ms |
+
+Run the gate with `python3 scripts/phase8_gate.py` (10 s cutter warm-up, 60 s
+measured, three runs; `--quick` for iteration). It writes raw JSON, logs, power
+state, and `gate_summary.json` under
+`harness/perf/experiments/phase8_gate_<date>/`. The brush JSON now carries
+`stages_ms`, `frames_to_publish`, `plan_breakdown_ms`, `edit_worker`, and
+`edit_bake`; the cutter JSON already carried the equivalent fields. The gate
+enables `SDF_EDIT_PLAN_TIMINGS=1` for inline planning; the brush's edit
+planning runs on the off-thread worker, so `edit_worker` carries the
+occupancy/active/bounds split.
+
+This gate is deliberately allowed to fail today: it records the baseline the
+first optimization must beat. Do not start the GPU classifier, a new planner,
+or a scheduling change before this table exists.
+
+### Baseline (2026-11-24, AC, three runs)
+
+Three-run gate on the four gated cases (`--runs 3`, 10 s cutter warm-up, 60 s
+measured; `harness/perf/experiments/phase8_gate_2026-11-24_ac3/`), plus a
+one-run full-suite pass for the two non-gated reference cases
+(`..._ac1b/`). This is the declared protocol for the gated cases; the reference
+cases are not gated, so one run is enough for them.
+
+| Case | Runs | Frame p50 / p95 (ms) | Cutter advances | Cutter age p95 (ms) | Edit p95 (ms) | Publications |
+|---|---:|---:|---:|---:|---:|---:|
+| cutter control | 3 | 6.78 / 10.92 | — | — | — | 0 |
+| walking cutter | 3 | 18.99 / 152.08 | 327 / 3,608 nominal 60 Hz refreshes (9.1%) | 227.2 | — | 327 |
+| brush control | 1 | 12.19 / 13.64 | — | — | — | 0 |
+| held brush 10 Hz | 3 | 12.43 / 62.95 | — | — | 67.8 | 50 / 50 |
+| held brush 1/frame | 1 | 57.93 / 66.85 | — | — | 1,340.5 | 150 / 150 |
+| mixed commands | 3 | 11.50 / 99.94 | — | — | 107.7 | 50 / 50 |
+
+What the first table says:
+
+- The cutter's `advance_share` field is advances over frames the renderer
+  actually produced (~38%); the gate uses the nominal 60 Hz proxy (9.1% in this
+  run), because falling behind must not flatter the cadence.
+- The cutter's publication frames spend about **149 ms in the render wait**
+  (`render_ms`) while about **700 bricks** are baked. The host bake encode is
+  1.5 ms. The trace does not yet split GPU bake execution from trace
+  execution; that split is the next measurement, not a conclusion about which
+  one dominates.
+- The brush's edit-active frames spend about **43 ms in `recenter`** (the
+  `update_camera` path), while the camera-only `brush_control` records 0.0 ms.
+  The cost is triggered by the edit transaction, not ambient camera motion.
+- The brush's CPU worker is **14 ms** total: planner **12.4 ms**, occupancy
+  **1.5 ms**, active lists **0.06 ms**, bounds **0.19 ms**. On this workload the
+  classifier's 117 ms occupancy premise does not hold: planner
+  construction/rebind is the worker cost, and `update_camera` is the bigger
+  term.
+- `plan_breakdown_ms` is zero on the brush because edit planning runs on the
+  off-thread worker; use `edit_worker` for that split.
+
+The first experiments, in order: split the cutter's render wait into GPU bake
+and trace execution with timestamps, then profile the edit-triggered
+`update_camera` path the brush exposes. Neither experiment is a classifier
+prerequisite, and both are cheaper than Phase A of the GPU classification plan.
+
 ## Verification and exit criteria
 
 - **Core.** Extend clipmap-stream and detail tests with old-region clearing
