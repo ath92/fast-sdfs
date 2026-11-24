@@ -941,6 +941,13 @@ the simple shadow can ship on its own.
    are follow-ups. See [`docs/sun-shadows-plan.md`](docs/sun-shadows-plan.md);
    the later AO/GI track is in
    [`docs/shadows-gi-plan.md`](docs/shadows-gi-plan.md) §13.
+10. **GPU-side brick classification** for the edit and sprint paths: delete the
+    CPU occupancy/active-list term and encode classify → compact → slot → bake
+    → atlas copy in one submission. Proposed design, measured cost model, and
+    phased gates are in
+    [`docs/gpu-brick-classification.md`](docs/gpu-brick-classification.md).
+    The sprint gate decides whether it replaces the CPU planner or only the
+    edit lane.
 
 No open question blocks Phase 5; the baseline assumes the recommended defaults.
 
@@ -948,7 +955,7 @@ No open question blocks Phase 5; the baseline assumes the recommended defaults.
 
 ## 13. References
 
-**Project documents:** [PLAN.md](PLAN.md) · [clipmap design and Phase 6 results](docs/clipmap.md) · [simple sun shadows plan](docs/sun-shadows-plan.md) · [shadows/GI plan](docs/shadows-gi-plan.md) · [research notes](research/notes.md) · [Turitzin transcript](research/turitzin-dynamic-sdf-engine-video.md) · [brickmap design](docs/brickmap-design.md) · [portability contract](WEB_PORTABILITY.md) · [performance log](PERF.md)
+**Project documents:** [PLAN.md](PLAN.md) · [clipmap design and Phase 6 results](docs/clipmap.md) · [simple sun shadows plan](docs/sun-shadows-plan.md) · [shadows/GI plan](docs/shadows-gi-plan.md) · [GPU brick classification](docs/gpu-brick-classification.md) · [research notes](research/notes.md) · [Turitzin transcript](research/turitzin-dynamic-sdf-engine-video.md) · [brickmap design](docs/brickmap-design.md) · [portability contract](WEB_PORTABILITY.md) · [performance log](PERF.md)
 
 **Video and production systems**
 
