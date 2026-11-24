@@ -116,6 +116,13 @@ impl Edit {
         }
     }
 
+    /// Whether the world-space AABB distance bounds the field from below
+    /// outside the box. The GPU classifier uses this for its distance fast
+    /// path; when false it must evaluate the tape interval every time.
+    pub fn has_distance_bound(&self) -> bool {
+        self.node.has_aabb_distance_bound()
+    }
+
     /// Domain over which pruned geometry for this edit must remain value-exact.
     ///
     /// The bounds are already blend-expanded, so this is just the edit box; the

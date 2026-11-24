@@ -11,8 +11,9 @@ use sdf_core::{Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile
 pub const MAX_REGS: u32 = 128;
 
 mod brickmap;
+mod classify;
 mod clipmap;
-mod clipmap_bake;
+pub(crate) mod clipmap_bake;
 mod dense;
 pub(crate) mod edit_bake;
 mod gpu_timers;
