@@ -43,7 +43,7 @@ struct Header {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> levels: array<LevelDesc>;
 @group(0) @binding(2) var<storage, read> prefix_a: array<u32>;
-@group(0) @binding(3) var<storage, read_write> level_jobs: array<LevelJobs>;
+@group(0) @binding(3) var<storage, read_write> job_arena: array<u32>;
 @group(0) @binding(4) var<storage, read_write> header: Header;
 
 @compute @workgroup_size(64)
@@ -55,7 +55,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let start = levels[level].cell_start;
     let count = levels[level].cell_count;
     let job_start = prefix_a[start];
-    level_jobs[level] = LevelJobs(job_start, prefix_a[start + count] - job_start);
+    job_arena[level * 2u] = job_start;
+    job_arena[level * 2u + 1u] = prefix_a[start + count] - job_start;
     if (level == 0u) {
         header.used_slots = header.job_count;
     }

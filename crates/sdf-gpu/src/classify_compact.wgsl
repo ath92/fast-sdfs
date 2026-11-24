@@ -51,6 +51,8 @@ struct Header {
 
 const EMPTY_SLOT: u32 = 0xFFFFFFFFu;
 const CELL_RECORD_BASE: u32 = 1996800u;
+// Level headers occupy the first words of the job arena.
+const JOB_BASE: u32 = 32u;
 const INVALID_SLOT: u32 = 0xFFFFFFFEu;
 
 fn lookup_run(ordinal: u32, run_count: u32) -> u32 {
@@ -83,7 +85,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         map_patch[i] = EMPTY_SLOT;
         return;
     }
-    let base = ordinal * 4u;
+    let base = JOB_BASE + ordinal * 4u;
     jobs[base] = slot;
     jobs[base + 1u] = cell;
     jobs[base + 2u] = records[CELL_RECORD_BASE + i * 6u + 2u];

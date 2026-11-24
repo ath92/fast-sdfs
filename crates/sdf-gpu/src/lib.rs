@@ -22,8 +22,9 @@ pub use brickmap::{
     TraceCounters,
 };
 pub use clipmap::{
-    ClipmapCounters, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, ClipmapStats,
-    ClipmapTraceWork, LevelBakeStats, ShadowSettings, StreamStep, atlas_side_for_limits,
+    ClassifyMode, ClipmapCounters, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer,
+    ClipmapStats, ClipmapTraceWork, LevelBakeStats, ShadowSettings, StreamStep,
+    atlas_side_for_limits,
 };
 pub use dense::DenseRenderer;
 pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};

@@ -33,7 +33,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use crate::atlas::SlotAllocator;
+use crate::atlas::{RunSet, SlotAllocator};
 use crate::bake::{
     ActivePolicy, active_edits_with, dominance_active_edits_prefix, extend_dominance, field_bounds,
     prune_domain,
@@ -170,6 +170,51 @@ impl StreamJob {
     pub fn active_count(&self) -> usize {
         self.active.len()
     }
+}
+
+/// One level's inputs to the GPU classifier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClassifyLevelBatch {
+    pub level: u32,
+    /// World origin of brick `(0, 0, 0)`.
+    pub origin: Vec3,
+    /// World side of one brick (`7h`).
+    pub brick_size: f64,
+    pub grid: u32,
+    /// First candidate index in [`ClassifyBatch::cells`] for this level.
+    pub cell_start: u32,
+    pub cell_count: u32,
+}
+
+/// A CPU-planned candidate set handed to the GPU classifier (P0).
+///
+/// The CPU has already projected the dirty boxes, clipped them to ownership,
+/// and marked the cells scheduled; it has made no per-brick decision. The GPU
+/// answers occupancy, active lists, slots, and map writes. The reserved run set
+/// is the transaction's slot supply, known before classification.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClassifyBatch {
+    pub levels: Vec<ClassifyLevelBatch>,
+    /// `(level, cell)` pairs, level-major.
+    pub cells: Vec<(u32, u32)>,
+    /// True for a candidate that came from a camera entering box. Baked camera
+    /// cells are attributed to the camera work for rebase bookkeeping.
+    pub camera: Vec<bool>,
+    /// Slots reserved for this batch; ordinal `i` maps to `runs.lookup(i)`.
+    pub runs: RunSet,
+    /// Camera boxes fully consumed by this batch: `(level, [min, max])`.
+    pub completed_regions: Vec<(u32, ([u32; 3], [u32; 3]))>,
+}
+
+/// The GPU's per-candidate answer, in [`ClassifyBatch::cells`] order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClassifyOutcome {
+    pub occupied: bool,
+    /// Atlas slot assigned by the compact ordinal, or `EMPTY_SLOT`.
+    pub slot: u32,
+    /// Exact-box enclosure from the classifier; the published reuse bound.
+    pub occ_lo: f64,
+    pub occ_hi: f64,
 }
 
 /// Counters for the HUD and perf JSON.
@@ -807,6 +852,9 @@ pub struct ClipmapStream {
     stats: StreamStats,
     /// The last worker report, taken by the renderer once.
     edit_worker_report: Option<EditWorkerReport>,
+    /// The renderer classifies dirty bricks on the GPU; the CPU edit worker is
+    /// disabled so a transaction uses one path or the other, never both.
+    gpu_classify: bool,
 }
 
 impl ClipmapStream {
@@ -912,6 +960,7 @@ impl ClipmapStream {
             failed: None,
             stats: StreamStats::default(),
             edit_worker_report: None,
+            gpu_classify: false,
         })
     }
 
@@ -1074,6 +1123,11 @@ impl ClipmapStream {
     /// planning cells, baking, or publishing. Used to overlap the next
     /// revision's preparation with the current frame's render.
     pub fn start_queued_edit_worker(&mut self) -> bool {
+        if self.gpu_classify {
+            // The GPU classifier is the planner for this stream; running the
+            // CPU worker as well would plan the same cells twice.
+            return false;
+        }
         let Some(executor) = self.platform.executor() else {
             return false;
         };
@@ -3163,6 +3217,282 @@ impl ClipmapStream {
     /// `jobs` have been submitted on the stream's queue. An unacknowledged job
     /// keeps [`Self::ready_to_publish`] false, so the pointer grids cannot go
     /// live before their samples do.
+    /// Select the GPU classifier as this stream's planner.
+    ///
+    /// The CPU keeps dirty-box projection, revision policy, publication, and
+    /// retirement; the per-brick decisions move to the classifier. This also
+    /// stops the CPU edit worker from planning the same transaction.
+    pub fn set_gpu_classify(&mut self, enabled: bool) {
+        self.gpu_classify = enabled;
+    }
+
+    pub fn gpu_classify(&self) -> bool {
+        self.gpu_classify
+    }
+
+    /// Drain pending dirty cells into a level-major classifier candidate set.
+    ///
+    /// This is P0: the CPU projects dirty boxes, enumerates their cells, and
+    /// reserves the transaction's slot runs. No occupancy, active list, or slot
+    /// decision is made here. Returns `None` when the transaction has no
+    /// unplanned work left.
+    pub fn take_classify_batch(
+        &mut self,
+        max_cells: usize,
+        max_runs: usize,
+    ) -> Result<Option<ClassifyBatch>, ClipmapError> {
+        if max_cells == 0 {
+            return Ok(None);
+        }
+        let Self {
+            pending,
+            allocator,
+            ..
+        } = self;
+        let Some(update) = pending.as_mut() else {
+            return Ok(None);
+        };
+        let mut levels: Vec<ClassifyLevelBatch> = Vec::new();
+        let mut cells: Vec<(u32, u32)> = Vec::new();
+        let mut camera_flags: Vec<bool> = Vec::new();
+        let mut completed_regions: Vec<(u32, ([u32; 3], [u32; 3]))> = Vec::new();
+        let mut consumed = false;
+
+        for index in 0..update.levels.len() {
+            if cells.len() >= max_cells {
+                break;
+            }
+            let level = update
+                .clipmap
+                .level(index as u32)
+                .ok_or(ClipmapError::InvalidConfig("bad level index"))?;
+            let domain = level.domain()?;
+            let grid = level.grid() as usize;
+            let capacity = domain.capacity();
+            let level_start = cells.len() as u32;
+            let pending = &mut update.levels[index];
+            if pending.cells.is_none() {
+                if pending.has_camera_work() || pending.has_edit_work() {
+                    return Err(ClipmapError::InvalidConfig(
+                        "classifier batch on a level without a pending grid",
+                    ));
+                }
+                continue;
+            }
+            let planned = pending
+                .planned
+                .get_or_insert_with(|| vec![false; capacity]);
+
+            // Edit-proof cells first: they are the edits that must publish this
+            // frame. `direct_cells` is already ownership-clipped and deduped.
+            let take = pending
+                .direct_cells
+                .len()
+                .min(max_cells.saturating_sub(cells.len()));
+            for _ in 0..take {
+                let cell = pending.direct_cells.pop().expect("counted above");
+                if planned[cell as usize] {
+                    continue;
+                }
+                planned[cell as usize] = true;
+                consumed = true;
+                if pending.cells.as_ref().expect("checked").get(cell as usize)
+                    == Some(&EMPTY_SLOT)
+                {
+                    cells.push((index as u32, cell));
+                    camera_flags.push(false);
+                }
+            }
+            // Popping reverses the order; keep the candidate order stable by
+            // sorting this level's slice back to ascending cell order.
+            if cells.len() > level_start as usize {
+                let slice = &mut cells[level_start as usize..];
+                slice.sort_unstable_by_key(|(_, cell)| *cell);
+                let flags = &mut camera_flags[level_start as usize..];
+                flags.fill(false);
+            }
+
+            // Dirty edit boxes, then camera entering boxes.
+            while cells.len() < max_cells {
+                let from_camera = pending.edit_boxes.is_empty();
+                let Some(box_) = (if from_camera {
+                    pending.boxes.pop()
+                } else {
+                    pending.edit_boxes.pop()
+                }) else {
+                    break;
+                };
+                let remaining = max_cells - cells.len();
+                let Some((piece, rest)) = take_prefix(box_, remaining) else {
+                    break;
+                };
+                consumed = true;
+                let completed = rest.is_empty();
+                if from_camera {
+                    pending.boxes.extend(rest);
+                } else {
+                    pending.edit_boxes.extend(rest);
+                }
+                let before = cells.len();
+                for z in piece.min[2]..=piece.max[2] {
+                    for y in piece.min[1]..=piece.max[1] {
+                        for x in piece.min[0]..=piece.max[0] {
+                            let cell = grid_index(x as usize, y as usize, z as usize, grid);
+                            let was_planned = planned[cell];
+                            if !was_planned {
+                                planned[cell] = true;
+                            }
+                            if was_planned {
+                                continue;
+                            }
+                            if pending.cells.as_ref().expect("checked")[cell] == EMPTY_SLOT {
+                                cells.push((index as u32, cell as u32));
+                                camera_flags.push(from_camera);
+                            }
+                        }
+                    }
+                }
+                if cells.len() > before {
+                    let slice = &mut cells[before..];
+                    slice.sort_unstable_by_key(|(_, cell)| *cell);
+                }
+                if from_camera && completed {
+                    completed_regions.push((index as u32, (piece.min, piece.max)));
+                }
+            }
+
+            let count = cells.len() as u32 - level_start;
+            if count > 0 {
+                levels.push(ClassifyLevelBatch {
+                    level: index as u32,
+                    origin: level.origin(),
+                    brick_size: level.brick_size(),
+                    grid: level.grid(),
+                    cell_start: level_start,
+                    cell_count: count,
+                });
+            }
+        }
+
+        if !consumed {
+            return Ok(None);
+        }
+        let runs = allocator.reserve_runs(cells.len(), max_runs).ok_or(
+            ClipmapError::AtlasCapacity {
+                needed: cells.len(),
+                capacity: allocator.capacity(),
+            },
+        )?;
+        Ok(Some(ClassifyBatch {
+            levels,
+            cells,
+            camera: camera_flags,
+            runs,
+            completed_regions,
+        }))
+    }
+
+    /// Apply the GPU's answer to the transaction and return the jobs the
+    /// renderer must bake.
+    ///
+    /// Committing the run set turns the occupied prefix live and returns the
+    /// unused tail to the pool. Maps, bounds, the allocator ledger, camera
+    /// attribution, and statistics are updated here, on the CPU, from the
+    /// deferred result table; no per-brick decision is made.
+    pub fn commit_classified(
+        &mut self,
+        batch: &ClassifyBatch,
+        results: &[ClassifyOutcome],
+    ) -> Result<Vec<StreamJob>, ClipmapError> {
+        if results.len() != batch.cells.len() {
+            return Err(ClipmapError::InvalidConfig(
+                "classifier result count disagrees with the candidate set",
+            ));
+        }
+        let Self {
+            pending,
+            allocator,
+            slot_bounds,
+            stats,
+            ..
+        } = self;
+        let Some(update) = pending.as_mut() else {
+            return Err(ClipmapError::InvalidConfig(
+                "classifier commit without a pending transaction",
+            ));
+        };
+        let used = results.iter().filter(|result| result.occupied).count() as u32;
+        allocator
+            .commit_runs(&batch.runs, used)
+            .map_err(|error| ClipmapError::EditRejected {
+                reason: format!("classifier run commit: {error}"),
+            })?;
+
+        let mut jobs = Vec::with_capacity(used as usize);
+        for (i, (level, cell)) in batch.cells.iter().enumerate() {
+            let result = results[i];
+            let level = *level as usize;
+            let cell = *cell;
+            if !result.occupied {
+                stats.empty += 1;
+                continue;
+            }
+            let Some(next_cells) = update.levels[level].cells.as_mut() else {
+                return Err(ClipmapError::InvalidConfig(
+                    "classifier commit on a level without a pending grid",
+                ));
+            };
+            next_cells[cell as usize] = result.slot;
+            if let Some(bound) = slot_bounds.get_mut(result.slot as usize) {
+                *bound = Some((result.occ_lo, result.occ_hi));
+            }
+            update.allocations.push(result.slot);
+            update.outstanding.insert(result.slot);
+            stats.baked += 1;
+            if update.edited {
+                stats.rebaked += 1;
+            }
+            if batch.camera[i] {
+                if let Some(camera) = &mut update.camera {
+                    camera.baked.push((level, cell, result.slot));
+                }
+            }
+            jobs.push(StreamJob {
+                level: level as u32,
+                cell,
+                slot: result.slot,
+                // Mode-4 baking reads the GPU-written references, so the
+                // per-job list is not part of the stream record.
+                active: Vec::new(),
+                revision: update.revision_number,
+                copy_from: None,
+            });
+        }
+        for (level, (min, max)) in &batch.completed_regions {
+            if let Some(camera) = &mut update.camera {
+                if let Some(planned) = camera.planned_regions.get_mut(*level as usize) {
+                    if let Some(region) = CellBox::new(*min, *max) {
+                        planned.push(region);
+                    }
+                }
+            }
+        }
+        Ok(jobs)
+    }
+
+    /// Release a batch's reserved runs after a failed classification.
+    pub fn abort_classify(&mut self, batch: &ClassifyBatch) {
+        let _ = self.allocator.abort_runs(&batch.runs);
+    }
+
+    /// Acknowledge classifier jobs without an actual bake submission.
+    ///
+    /// Shadow mode classifies for comparison only; it must still retire the
+    /// run set and leave the transaction publishable.
+    pub fn acknowledge_shadow(&mut self, batch: &ClassifyBatch) {
+        let _ = self.allocator.abort_runs(&batch.runs);
+    }
+
     pub fn acknowledge(&mut self, jobs: &[StreamJob]) -> Result<(), ClipmapError> {
         let Some(update) = self.pending.as_mut() else {
             return Ok(());

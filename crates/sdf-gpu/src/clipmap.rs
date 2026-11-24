@@ -81,6 +81,8 @@ struct StreamBake {
     info_slots: usize,
     /// Per-edit fold words, indexed by edit id.
     opk: Vec<u32>,
+    /// CPU-side corpus retained for the GPU classifier's edit table.
+    corpus: EditCorpus,
     revision: u64,
     revision_identity: RevisionRef,
 }
@@ -489,10 +491,46 @@ pub struct ClipmapTraceWork {
 }
 
 /// A multi-level clipmap renderer.
+/// Whether the streaming path classifies on the GPU, shadows it, or stays on
+/// the CPU planner (`docs/gpu-brick-classification.md` §6.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClassifyMode {
+    /// CPU planner, unchanged. The default until the sprint gate passes.
+    Off,
+    /// GPU classifier plans, bakes, and publishes.
+    On,
+    /// Both run: the CPU publishes, the GPU result is compared and counted.
+    Shadow,
+}
+
+impl ClassifyMode {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "off" | "0" | "false" => Some(Self::Off),
+            "on" | "1" | "true" => Some(Self::On),
+            "shadow" => Some(Self::Shadow),
+            _ => None,
+        }
+    }
+
+    /// Reads `SDF_GPU_CLASSIFY`, defaulting to `off`.
+    pub fn from_env() -> Self {
+        std::env::var("SDF_GPU_CLASSIFY")
+            .ok()
+            .as_deref()
+            .and_then(Self::from_name)
+            .unwrap_or(Self::Off)
+    }
+}
+
 pub struct ClipmapRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     bake_pipeline: wgpu::ComputePipeline,
+    /// Mode-4 bake: reads the classifier's GPU-written jobs and references.
+    bake_gpu_pipeline: wgpu::ComputePipeline,
+    bake_gpu_layout: wgpu::BindGroupLayout,
+    bake_gpu_bind_groups: Option<Vec<wgpu::BindGroup>>,
     trace_pipeline: wgpu::ComputePipeline,
     bake_layout: wgpu::BindGroupLayout,
     bake_bind_groups: Vec<wgpu::BindGroup>,
@@ -553,6 +591,11 @@ pub struct ClipmapRenderer {
     stream_bake: Option<StreamBake>,
     /// Compiled edit tapes reused across revisions.
     corpus_cache: CorpusCache,
+    /// GPU brick classifier, present when [`ClassifyMode`] is not `Off`.
+    classifier: Option<crate::classify::Classifier>,
+    classify_mode: ClassifyMode,
+    /// Candidate cap per classifier submission (`SDF_GPU_CLASSIFY_CAP`).
+    classify_cap: usize,
     /// The revision the published stack bakes against.
     revision: Option<RevisionRef>,
     /// Retained fine-patch layout and map state (streaming refined mode).
@@ -726,6 +769,34 @@ impl ClipmapRenderer {
             ),
             module: &bake_module,
             entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let bake_gpu_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sdf-clipmap-bake-gpu-layout"),
+            entries: &[
+                uniform_entry(0),
+                storage_entry(4, false),
+                storage_entry(5, false),
+                storage_entry(10, true),
+                storage_entry(11, true),
+                storage_entry(12, true),
+                storage_texture_entry_3d(13, wgpu::TextureFormat::Rgba8Unorm),
+                storage_entry(14, true),
+                storage_entry(15, true),
+            ],
+        });
+        let bake_gpu_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("sdf-clipmap-bake-gpu-pipeline"),
+            layout: Some(
+                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("sdf-clipmap-bake-gpu-pipeline-layout"),
+                    bind_group_layouts: &[&bake_gpu_layout],
+                    push_constant_ranges: &[],
+                }),
+            ),
+            module: &bake_module,
+            entry_point: Some("gpu_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
@@ -1185,6 +1256,22 @@ impl ClipmapRenderer {
             ],
         });
 
+        let classify_mode = ClassifyMode::from_env();
+        let classify_cap = std::env::var("SDF_GPU_CLASSIFY_CAP")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(crate::classify::MAX_CANDIDATES)
+            .min(crate::classify::MAX_CANDIDATES);
+        let classifier = if classify_mode == ClassifyMode::Off {
+            None
+        } else {
+            Some(crate::classify::Classifier::new(
+                device,
+                queue,
+                crate::classify::MAX_CANDIDATES,
+            )?)
+        };
         let level_slots = plan.level_slots();
         let staging_bytes = atlas_bytes;
         let persistent_bytes = detail_bytes as u64
@@ -1225,6 +1312,9 @@ impl ClipmapRenderer {
             device: device.clone(),
             queue: queue.clone(),
             bake_pipeline,
+            bake_gpu_pipeline,
+            bake_gpu_layout,
+            bake_gpu_bind_groups: None,
             trace_pipeline,
             bake_layout: bake_layout.clone(),
             bake_bind_groups,
@@ -1260,6 +1350,9 @@ impl ClipmapRenderer {
             stream: None,
             stream_bake: None,
             corpus_cache: CorpusCache::default(),
+            classifier,
+            classify_mode,
+            classify_cap,
             revision: None,
             detail: None,
             detail_map_buffer,
@@ -1361,6 +1454,7 @@ impl ClipmapRenderer {
             .map_err(|error| format!("clipmap seed bounds: {error}"))?;
         stream.set_edit_alias_coincident(self.edit_alias_coincident);
         stream.set_edit_worker_threads(self.edit_worker_threads);
+        stream.set_gpu_classify(self.classify_mode != ClassifyMode::Off);
         self.stream = Some(stream);
         self.revision = Some(revision.clone());
         self.detail_revision = revision.number;
@@ -1673,6 +1767,30 @@ impl ClipmapRenderer {
     }
 
     /// Largest focus move one streaming recenter may chase, in metres.
+    /// Select the CPU or GPU brick classifier at runtime.
+    ///
+    /// `On` also stops the CPU edit worker, so a transaction has exactly one
+    /// planner. `Shadow` keeps the CPU planner and adds a comparison pass.
+    pub fn set_classify_mode(&mut self, mode: ClassifyMode) -> Result<(), String> {
+        if mode != ClassifyMode::Off && self.classifier.is_none() {
+            self.classifier = Some(crate::classify::Classifier::new(
+                &self.device,
+                &self.queue,
+                crate::classify::MAX_CANDIDATES,
+            )?);
+            self.bake_gpu_bind_groups = None;
+        }
+        self.classify_mode = mode;
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_gpu_classify(mode != ClassifyMode::Off);
+        }
+        Ok(())
+    }
+
+    pub fn classify_mode(&self) -> ClassifyMode {
+        self.classify_mode
+    }
+
     pub fn set_stream_focus_step(&mut self, step: f64) {
         if let Some(stream) = self.stream.as_mut() {
             stream.set_max_focus_step(step);
@@ -1890,6 +2008,7 @@ impl ClipmapRenderer {
                 revision.number, corpus.edits, self.corpus_cache.compiles
             );
         }
+        self.bake_gpu_bind_groups = None;
         self.stream_bake = Some(StreamBake {
             instrs,
             _consts: consts,
@@ -1899,10 +2018,118 @@ impl ClipmapRenderer {
             ref_base_words: corpus.instrs.len(),
             info_slots: 0,
             opk: corpus.opk.clone(),
+            corpus,
             revision: revision.number,
             revision_identity: revision.clone(),
         });
+        self.refresh_gpu_bake_bind_groups()?;
         Ok(())
+    }
+
+    /// Build the mode-4 bake bind groups for the current revision corpus and
+    /// classifier buffers. Rebuilt whenever either changes.
+    fn refresh_gpu_bake_bind_groups(&mut self) -> Result<(), String> {
+        let (Some(bake), Some(classifier)) = (self.stream_bake.as_ref(), self.classifier.as_ref())
+        else {
+            self.bake_gpu_bind_groups = None;
+            return Ok(());
+        };
+        let mut groups = Vec::with_capacity(self.bake_params.len());
+        for params in &self.bake_params {
+            groups.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sdf-clipmap-bake-gpu-bg"),
+                layout: &self.bake_gpu_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: self.meta.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: self.atlas_staging.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: bake.instrs.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: bake._consts.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: classifier.info_buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: wgpu::BindingResource::TextureView(&self.normal_atlas_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: classifier.refs_buffer().as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: classifier.job_arena_buffer().as_entire_binding(),
+                    },
+                ],
+            }));
+        }
+        self.bake_gpu_bind_groups = Some(groups);
+        Ok(())
+    }
+
+    /// Row-run atlas copies for a reserved slot run set (§5.2).
+    ///
+    /// Each run maps to contiguous 8-texel-wide strips in the staging mirror;
+    /// crossing a tile row starts a new copy. The CPU knows the runs before
+    /// classification, so no per-brick slot list is needed.
+    fn copy_slot_runs(&self, encoder: &mut wgpu::CommandEncoder, runs: &[sdf_core::SlotRun]) {
+        let per_axis = self.atlas_side / 8;
+        let side = self.atlas_side;
+        let tiles = per_axis * per_axis * per_axis;
+        for run in runs {
+            let mut slot = run.base;
+            let mut left = run.len;
+            while left > 0 {
+                let tile = slot % tiles;
+                let tx = tile % per_axis;
+                let ty = (tile / per_axis) % per_axis;
+                let tz = tile / (per_axis * per_axis);
+                let segment = left.min(per_axis - tx);
+                let x = tx * 8;
+                let y = ty * 8;
+                let z = tz * 8;
+                encoder.copy_buffer_to_texture(
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &self.atlas_staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: u64::from(x)
+                                + u64::from(side) * (u64::from(y) + u64::from(side) * u64::from(z)),
+                            bytes_per_row: Some(side),
+                            rows_per_image: Some(side),
+                        },
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.atlas,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x, y, z },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: segment * 8,
+                        height: 8,
+                        depth_or_array_layers: 8,
+                    },
+                );
+                slot += segment;
+                left -= segment;
+            }
+        }
     }
 
     fn create_bake_bind_group(
@@ -2345,6 +2572,7 @@ impl ClipmapRenderer {
         let mut jobs: Vec<StreamJob> = Vec::new();
         let mut bake_levels: Vec<LevelBakeStats> = Vec::new();
         let mut plan_ms = 0.0;
+        let mut classify_baked = 0usize;
         let mut plan_timings =
             (self.measure_plan_timings || self.profile_box_occupancy).then(|| PlanTimings {
                 box_occupancy: self
@@ -2352,7 +2580,30 @@ impl ClipmapRenderer {
                     .then(BoxOccupancyProfile::default),
                 ..Default::default()
             });
-        if failed.is_none() && self.stream.as_ref().expect("stream").has_pending_update() {
+        let classify_on =
+            self.classify_mode == ClassifyMode::On && self.classifier.is_some();
+        if failed.is_none()
+            && classify_on
+            && self.stream.as_ref().expect("stream").has_pending_update()
+        {
+            let classify_started = Instant::now();
+            // Candidate count, not baked bricks, is the classifier's unit of
+            // work: the GPU rejects empty cells in parallel, so a whole
+            // entering band fits one or two submissions.
+            let classify_cap = self.classify_cap;
+            match self.classify_and_bake(classify_cap) {
+                Ok((levels, baked_now)) => {
+                    bake_levels.extend(levels);
+                    classify_baked = baked_now;
+                }
+                Err(error) => failed = Some(error),
+            }
+            plan_ms = classify_started.elapsed().as_secs_f64() * 1000.0;
+        }
+        if !classify_on
+            && failed.is_none()
+            && self.stream.as_ref().expect("stream").has_pending_update()
+        {
             let revision = self
                 .stream
                 .as_ref()
@@ -2538,8 +2789,8 @@ impl ClipmapRenderer {
         let stream = self.stream.as_ref().expect("stream");
         Ok(StreamStep {
             started,
-            planned: jobs.len(),
-            baked: jobs.len() + detail_baked,
+            planned: jobs.len() + classify_baked,
+            baked: jobs.len() + detail_baked + classify_baked,
             published,
             pending: pending + stream.parked_camera_bricks(),
             atlas_in_use: stream.atlas_in_use(),
@@ -2564,6 +2815,218 @@ impl ClipmapRenderer {
             bake_levels,
             edit_worker,
         })
+    }
+
+    /// Classify pending dirty cells on the GPU, bake them in the same
+    /// submission, copy the reserved slot runs, then commit the deferred result
+    /// table. Returns the per-level bake stats and the number of bricks baked.
+    ///
+    /// The encode path makes no per-brick decision: candidates go up, jobs and
+    /// slots stay on the GPU, and only the compact result table is read back
+    /// after the fence for the CPU's residency and published bounds.
+    fn classify_and_bake(&mut self, max_cells: usize) -> Result<(Vec<LevelBakeStats>, usize), String> {
+        let mut bake_stats = Vec::new();
+        let mut baked = 0usize;
+        let mut budget = max_cells.max(1);
+        while budget > 0 {
+            let batch = {
+                let stream = self
+                    .stream
+                    .as_mut()
+                    .ok_or_else(|| "clipmap renderer is not streaming".to_string())?;
+                stream
+                    .take_classify_batch(budget, crate::classify::MAX_RUNS)
+                    .map_err(|error| format!("classify batch: {error}"))?
+            };
+            let Some(batch) = batch else { break };
+            let candidate_count = batch.cells.len();
+            budget = budget.saturating_sub(candidate_count.max(1));
+            if candidate_count == 0 {
+                // Only camera regions completed; commit them so publication can
+                // make progress.
+                let stream = self.stream.as_mut().expect("streaming");
+                stream
+                    .commit_classified(&batch, &[])
+                    .map_err(|error| format!("classify commit: {error}"))?;
+                continue;
+            }
+            if self.bake_gpu_bind_groups.is_none() {
+                self.refresh_gpu_bake_bind_groups()?;
+            }
+
+            let levels: Vec<crate::classify::ClassifyLevel> = batch
+                .levels
+                .iter()
+                .map(|level| crate::classify::ClassifyLevel {
+                    origin: [
+                        level.origin.x as f32,
+                        level.origin.y as f32,
+                        level.origin.z as f32,
+                    ],
+                    brick_size: level.brick_size as f32,
+                    cell_start: level.cell_start,
+                    cell_count: level.cell_count,
+                    grid: level.grid,
+                })
+                .collect();
+            let candidates: Vec<(u32, u32)> = batch
+                .cells
+                .iter()
+                .map(|(level, cell)| (*cell, *level))
+                .collect();
+
+            let started = Instant::now();
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("sdf-clipmap-classify"),
+                });
+            {
+                let bake = self
+                    .stream_bake
+                    .as_ref()
+                    .ok_or_else(|| "classifier transaction has no revision corpus".to_string())?;
+                let classifier = self
+                    .classifier
+                    .as_mut()
+                    .ok_or_else(|| "GPU classifier is not enabled".to_string())?;
+                let input = crate::classify::ClassifyInput {
+                    list: &bake.revision_identity.list,
+                    corpus: &bake.corpus,
+                    levels: &levels,
+                    candidates: &candidates,
+                    runs: &batch.runs,
+                };
+                classifier.encode(&mut encoder, &self.queue, &input)?;
+            }
+
+            // One mode-4 dispatch per level; the workgroup count is the level's
+            // candidate count (an upper bound on its jobs).
+            let groups = self
+                .bake_gpu_bind_groups
+                .as_ref()
+                .ok_or_else(|| "mode-4 bake bind groups were not built".to_string())?;
+            for level_batch in &batch.levels {
+                let index = level_batch.level as usize;
+                let level = self
+                    .plan
+                    .clipmap
+                    .level(level_batch.level)
+                    .ok_or_else(|| format!("clipmap has no level {}", level_batch.level))?;
+                let params = BakeParams {
+                    grid_min: [
+                        level_batch.origin.x as f32,
+                        level_batch.origin.y as f32,
+                        level_batch.origin.z as f32,
+                        1.0,
+                    ],
+                    grid_extent: [
+                        level.extent() as f32,
+                        level.extent() as f32,
+                        level.extent() as f32,
+                        0.0,
+                    ],
+                    grid_info: [level_batch.grid, 0, 0, self.atlas_side],
+                    // Mode 4: [4, 0, 0, level index].
+                    bake_info: [4, 0, 0, level_batch.level],
+                    normal_info: self.normal_bake_info(),
+                };
+                self.queue.write_buffer(
+                    &self.bake_params[index],
+                    0,
+                    bytemuck::bytes_of(&params),
+                );
+                let upper = level_batch.cell_count;
+                if upper == 0 {
+                    continue;
+                }
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("sdf-clipmap-classify-bake"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.bake_gpu_pipeline);
+                pass.set_bind_group(0, &groups[index], &[]);
+                pass.dispatch_workgroups(upper.min(65535), upper.div_ceil(65535), 1);
+            }
+            self.copy_slot_runs(&mut encoder, batch.runs.runs());
+            self.queue.submit(Some(encoder.finish()));
+
+            // The fence: every classify/compact/bake/copy command is complete,
+            // so the compact results can be consumed and publication can follow.
+            let summary = {
+                let classifier = self.classifier.as_ref().expect("checked above");
+                classifier.read_summary()?
+            };
+            if !summary.is_ok() {
+                if let Some(stream) = self.stream.as_mut() {
+                    stream.abort_classify(&batch);
+                }
+                return Err(format!(
+                    "GPU classifier failed: overflow {}, bad edit {}",
+                    summary.overflow, summary.bad_edit
+                ));
+            }
+            let (results, jobs) = {
+                let classifier = self.classifier.as_ref().expect("checked above");
+                let results = classifier.read_candidates(candidate_count as u32, summary.job_count)?;
+                let jobs = classifier.read_jobs(summary.job_count)?;
+                if std::env::var_os("SDF_GPU_CLASSIFY_TRACE").is_some() {
+                    eprintln!(
+                        "classify trace: {} cells, {} levels, summary {:?}, occupied {}",
+                        candidate_count,
+                        batch.levels.len(),
+                        summary,
+                        results.iter().filter(|result| result.occupied).count()
+                    );
+                    for (level, cell) in batch.cells.iter().take(3) {
+                        eprintln!(
+                            "classify trace: level {level} cell {cell} coords ({}, {}, {})",
+                            cell % 64,
+                            (cell / 64) % 64,
+                            cell / (64 * 64)
+                        );
+                    }
+                }
+                (results, jobs)
+            };
+            let outcomes: Vec<sdf_core::ClassifyOutcome> = results
+                .iter()
+                .map(|result| sdf_core::ClassifyOutcome {
+                    occupied: result.occupied,
+                    slot: result.slot,
+                    occ_lo: f64::from(result.occ_lo),
+                    occ_hi: f64::from(result.occ_hi),
+                })
+                .collect();
+            let (jobs, acknowledged) = {
+                let stream = self.stream.as_mut().expect("streaming");
+                let jobs = stream
+                    .commit_classified(&batch, &outcomes)
+                    .map_err(|error| format!("classify commit: {error}"))?;
+                stream
+                    .acknowledge(&jobs)
+                    .map_err(|error| format!("classify acknowledge: {error}"))?;
+                let acknowledged = jobs.len();
+                (jobs, acknowledged)
+            };
+            baked += acknowledged;
+            self.stats.bake_ms += started.elapsed().as_secs_f64() * 1000.0;
+            let mut per_level = std::collections::BTreeMap::<u32, usize>::new();
+            for job in &jobs {
+                *per_level.entry(job.level).or_default() += 1;
+            }
+            for (level, bricks) in per_level {
+                bake_stats.push(LevelBakeStats {
+                    level,
+                    bricks,
+                    active_refs: 0,
+                    chunks: 1,
+                    copied: 0,
+                    host_submit_us: started.elapsed().as_micros() as u64,
+                });
+            }
+        }
+        Ok((bake_stats, baked))
     }
 
     /// Bake dirty edge bricks into their existing atlas slots.

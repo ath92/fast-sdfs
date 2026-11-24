@@ -935,3 +935,57 @@ fn atlas_side_tracks_the_3d_texture_limit() {
     limits.max_texture_dimension_3d = 7;
     assert_eq!(sdf_gpu::atlas_side_for_limits(&limits, 512), None);
 }
+
+#[test]
+fn gpu_classifier_recenter_matches_a_fresh_stack() {
+    let ctx = context();
+    let scene = scene();
+    let step_scale = 1.0 / scene.lipschitz().max(1.0) as f32;
+    let eye0 = Vec3::new(0.0, 5.0, 12.0);
+    let plan = ClipmapPlan::plan(
+        &scene,
+        Clipmap::around(config(), eye0).expect("clipmap"),
+        atlas_capacity(512),
+    )
+    .expect("plan");
+    let mut renderer = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &scene,
+        plan,
+        render_config(step_scale),
+    )
+    .expect("streaming renderer");
+    renderer
+        .set_classify_mode(sdf_gpu::ClassifyMode::On)
+        .expect("enable GPU classifier");
+
+    let eye1 = eye0 + Vec3::new(1.2, 0.0, 0.0);
+    let cam1 = camera(eye1);
+    let forward = (cam1.target - cam1.eye).normalize_or_zero();
+    let mut total_baked = 0usize;
+    let mut published = None;
+    for _ in 0..500 {
+        let update = renderer
+            .stream_step(&scene, eye1, forward, cam1.fov_y, 512)
+            .expect("stream step");
+        total_baked += update.baked;
+        if update.published.is_some() {
+            published = Some(update);
+            break;
+        }
+    }
+    let update = published.expect("classifier recenter never published");
+    assert!(update.failed.is_none(), "stream failed: {:?}", update.failed);
+    assert!(total_baked > 0, "a recenter with no edge bricks");
+    renderer
+        .validate_stream()
+        .expect("classifier recenter produced a valid stream");
+    assert_render_matches_fresh(
+        &ctx,
+        &renderer,
+        &scene,
+        &cam1,
+        Clipmap::around(config(), eye1).expect("fresh clipmap"),
+    );
+}

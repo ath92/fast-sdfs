@@ -1229,3 +1229,64 @@ fn gpu_held_brush_backlog_publishes_every_revision_in_order() {
     );
     renderer.validate_stream().expect("valid held-brush stream");
 }
+
+#[test]
+fn gpu_classifier_publishes_dirty_bricks_that_match_the_field() {
+    let ctx = context();
+    let base = scene();
+    let eye = Vec3::new(0.0, 5.0, 12.0);
+    let target = Vec3::ZERO;
+    let (width, height) = (96, 64);
+    let mut renderer = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &base,
+        plan_for(&base, eye, 1, 16.0),
+        render_config(width, height, step_scale(&base)),
+    )
+    .expect("streaming renderer");
+    renderer
+        .set_classify_mode(sdf_gpu::ClassifyMode::On)
+        .expect("enable GPU classifier");
+
+    let mut session = EditSession::new(base.clone()).expect("session");
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(2.0, 1.0, 2.0), Node::sphere(0.8)),
+    );
+    let revision = session.freeze();
+    let step = publish(&mut renderer, &revision, eye, target, 4096);
+    assert!(step.published.is_some(), "GPU classification did not publish");
+    assert!(step.failed.is_none(), "stream failed: {:?}", step.failed);
+
+    let clip = renderer.stream().expect("stream").clipmap().clone();
+    let level0 = *clip.level(0).expect("level 0");
+    let domain = level0.domain().expect("domain");
+    let edit_box = revision.list.edits()[1]
+        .aabb
+        .expand(domain.brick_size() * 2.0);
+    let mut checked = 0usize;
+    for z in 0..64u32 {
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let cell = domain.index(x, y, z);
+                let brick = domain.brick_aabb(cell);
+                if !brick.intersects(&edit_box) {
+                    continue;
+                }
+                let Some(slot) = renderer.slot_of(0, (x, y, z)) else {
+                    continue;
+                };
+                let (bytes, scale) = renderer.read_brick(slot).expect("read brick");
+                compare_brick_to_field(&bytes, scale, &revision.list, |sx, sy, sz| {
+                    renderer
+                        .sample_position(0, (x, y, z), (sx, sy, sz))
+                        .expect("sample position")
+                });
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 4, "only {checked} dirty bricks checked");
+    renderer.validate_stream().expect("valid classified stream");
+}

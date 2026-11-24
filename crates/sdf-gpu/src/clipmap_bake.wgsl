@@ -60,6 +60,41 @@ fn eval_job_fold(p: vec3<f32>, first: u32, count: u32, info_base: u32) -> f32 {
     return acc;
 }
 
+// Classifier-written active list (mode 4). The GPU classifier owns its own
+// reference arena and a compact job table, so no per-brick list is uploaded.
+@group(0) @binding(14) var<storage, read> gpu_refs: array<u32>;
+@group(0) @binding(15) var<storage, read> gpu_jobs: array<u32>;
+
+// First word of the job region inside `gpu_jobs`; the level headers occupy the
+// words before it.
+const GPU_JOB_BASE: u32 = 32u;
+
+fn eval_job_fold_gpu(p: vec3<f32>, first: u32, count: u32) -> f32 {
+    var acc = 1e30;
+    for (var i: u32 = 0u; i < count; i = i + 1u) {
+        let base = (first + i) * 2u;
+        let id = gpu_refs[base];
+        let opk = gpu_refs[base + 1u];
+        let op = opk & 0xFFu;
+        let k = pruned_consts[opk >> 8u];
+        let d = eval_edit_tape(p, id, 0u);
+        if (op == 0u) {
+            acc = min(acc, d);
+        } else if (op == 1u) {
+            acc = max(acc, -d);
+        } else if (op == 2u) {
+            acc = max(acc, d);
+        } else if (op == 3u) {
+            acc = smooth_min(acc, d, k);
+        } else if (op == 4u) {
+            acc = smooth_max(acc, -d, k);
+        } else {
+            acc = smooth_max(acc, d, k);
+        }
+    }
+    return acc;
+}
+
 fn eval_brick_tape(p: vec3<f32>, slot: u32) -> f32 {
     if (params.bake_info.x == 2u) {
         return eval_tape(p, params.grid_info.z);
@@ -162,22 +197,14 @@ fn main(
         cell = brick_cells[slot - params.bake_info.y];
     }
 
-    let grid = params.grid_info.x;
-    let atlas_width = params.grid_info.w;
-    let cc = cell_coords(cell, grid);
-    let cell_size = params.grid_extent.x / f32(grid);
-    let h = cell_size / 7.0;
-    let grid_min = params.grid_min.xyz;
-    let brick_min = grid_min + vec3<f32>(cc) * cell_size;
-
+    let frame = brick_frame(cell);
     let tx = lid.x;
     let ty = lid.y;
     let tz = lid.z;
     let x0 = tx * 4u;
-
     for (var j: u32 = 0u; j < 4u; j = j + 1u) {
         let lx = x0 + j;
-        let p = brick_min + vec3<f32>(f32(lx), f32(ty), f32(tz)) * h;
+        let p = frame.min + vec3<f32>(f32(lx), f32(ty), f32(tz)) * frame.h;
         if (params.bake_info.x == 3u) {
             samples[lx + 8u * (ty + 8u * tz)] =
                 eval_job_fold(p, ref_first, ref_count, params.bake_info.w);
@@ -185,6 +212,40 @@ fn main(
             samples[lx + 8u * (ty + 8u * tz)] = eval_brick_tape(p, slot);
         }
     }
+    bake_finish(slot, cell, frame, lid);
+}
+
+/// Cell frame shared by both entry points.
+struct BrickFrame {
+    min: vec3<f32>,
+    h: f32,
+    grid: u32,
+    cell_size: f32,
+}
+
+fn brick_frame(cell: u32) -> BrickFrame {
+    let grid = params.grid_info.x;
+    let cell_size = params.grid_extent.x / f32(grid);
+    let cc = cell_coords(cell, grid);
+    return BrickFrame(
+        params.grid_min.xyz + vec3<f32>(cc) * cell_size,
+        cell_size / 7.0,
+        grid,
+        cell_size,
+    );
+}
+
+/// Quantise the workgroup's samples and write the atlas word, metadata, and
+/// optional per-corner normals. Shared by the pruned-tape and classifier bakes.
+fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>) {
+    let tx = lid.x;
+    let ty = lid.y;
+    let tz = lid.z;
+    let x0 = tx * 4u;
+    let grid = frame.grid;
+    let atlas_width = params.grid_info.w;
+    let brick_min = frame.min;
+    let cell_size = frame.cell_size;
     workgroupBarrier();
 
     if (all(lid == vec3<u32>(0u))) {
@@ -235,4 +296,34 @@ fn main(
             );
         }
     }
+}
+
+@compute @workgroup_size(2, 8, 8)
+fn gpu_main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    // One workgroup per classifier job on this level. The upper-bound dispatch
+    // is the level's candidate count; jobs beyond `job_count` exit immediately.
+    let level = params.bake_info.w;
+    let job_index = wid.x + wid.y * 65535u;
+    if (job_index >= gpu_jobs[level * 2u + 1u]) {
+        return;
+    }
+    let base = GPU_JOB_BASE + (gpu_jobs[level * 2u] + job_index) * 4u;
+    let slot = gpu_jobs[base];
+    let cell = gpu_jobs[base + 1u];
+    let ref_first = gpu_jobs[base + 2u];
+    let ref_count = gpu_jobs[base + 3u];
+    let frame = brick_frame(cell);
+    let tx = lid.x;
+    let ty = lid.y;
+    let tz = lid.z;
+    let x0 = tx * 4u;
+    for (var j: u32 = 0u; j < 4u; j = j + 1u) {
+        let lx = x0 + j;
+        let p = frame.min + vec3<f32>(f32(lx), f32(ty), f32(tz)) * frame.h;
+        samples[lx + 8u * (ty + 8u * tz)] = eval_job_fold_gpu(p, ref_first, ref_count);
+    }
+    bake_finish(slot, cell, frame, lid);
 }

@@ -61,7 +61,9 @@ const MAX_ENTRIES: usize = MAX_CANDIDATES + COARSE_TABLE as usize;
 /// Word offset of the cell-record region inside the shared record buffer.
 const CELL_RECORD_BASE: usize = BLOCK_RECORDS * 5;
 const RECORD_WORDS: usize = CELL_RECORD_BASE + MAX_CANDIDATES * 6;
-const MAX_RUNS: usize = 8;
+pub(crate) const MAX_RUNS: usize = 8;
+/// Level headers occupy the first words of the job arena; jobs follow.
+const JOB_BASE: usize = 32;
 
 const FLAG_HAS_DISTANCE: u32 = 0x100;
 const FLAG_INTERVAL_SUPPORTED: u32 = 0x200;
@@ -306,7 +308,9 @@ pub struct Classifier {
     #[allow(dead_code)]
     prefix: wgpu::Buffer,
     jobs: wgpu::Buffer,
-    level_jobs: wgpu::Buffer,
+    /// Per-edit tape ranges, indexed by edit id, for the mode-4 bake.
+    #[allow(dead_code)]
+    info: wgpu::Buffer,
     map_patch: wgpu::Buffer,
     runs: wgpu::Buffer,
     header: wgpu::Buffer,
@@ -480,13 +484,9 @@ impl Classifier {
         let jobs = storage_buffer(
             device,
             "sdf-classify-jobs",
-            (max_candidates * 4 * size_of::<u32>()) as u64,
+            ((JOB_BASE + max_candidates * 4) * size_of::<u32>()) as u64,
         );
-        let level_jobs = storage_buffer(
-            device,
-            "sdf-classify-level-jobs",
-            (MAX_LEVELS * 2 * size_of::<u32>()) as u64,
-        );
+        let info = storage_buffer(device, "sdf-classify-info", (MAX_EDITS * 20) as u64);
         let map_patch = storage_buffer(
             device,
             "sdf-classify-map",
@@ -609,7 +609,7 @@ impl Classifier {
                 bind_entry(0, &u_levels, 16),
                 bind_entry(1, &levels, (MAX_LEVELS * size_of::<LevelDesc>()) as u64),
                 bind_entry(2, &prefix, prefix_bytes),
-                bind_entry(3, &level_jobs, (MAX_LEVELS * 2 * 4) as u64),
+                bind_entry(3, &jobs, ((JOB_BASE + max_candidates * 4) * 4) as u64),
                 bind_entry(4, &header, size_of::<Header>() as u64),
             ],
         });
@@ -634,7 +634,7 @@ impl Classifier {
             refs,
             prefix,
             jobs,
-            level_jobs,
+            info,
             map_patch,
             runs,
             header,
@@ -702,9 +702,14 @@ impl Classifier {
         &self.jobs
     }
 
-    /// The per-level job ranges, for the mode-4 bake bind group.
-    pub fn level_jobs_buffer(&self) -> &wgpu::Buffer {
-        &self.level_jobs
+    /// The job arena (level headers then compact jobs), for the mode-4 bake.
+    pub fn job_arena_buffer(&self) -> &wgpu::Buffer {
+        &self.jobs
+    }
+
+    /// Per-edit tape ranges, for the mode-4 bake's `eval_edit_tape`.
+    pub fn info_buffer(&self) -> &wgpu::Buffer {
+        &self.info
     }
 
     /// The edit table, for diagnostics and reuse by a future GPU proof.
@@ -965,6 +970,11 @@ impl Classifier {
         queue.write_buffer(&self.edits, 0, bytemuck::cast_slice(&edits));
         queue.write_buffer(&self.instrs, 0, bytemuck::cast_slice(&input.corpus.instrs));
         queue.write_buffer(&self.consts, 0, bytemuck::cast_slice(&input.corpus.consts));
+        queue.write_buffer(
+            &self.info,
+            0,
+            bytemuck::cast_slice(&input.corpus.info[..input.list.len()]),
+        );
 
         // Candidate array, padded to the four-word record.
         let mut candidates = vec![0u32; input.candidates.len() * 4];
@@ -1140,7 +1150,7 @@ impl Classifier {
             return Err(format!("job count {count} exceeds {MAX_CANDIDATES}"));
         }
         let bytes = count * 4 * size_of::<u32>();
-        let data = self.read_buffer(&self.jobs, bytes)?;
+        let data = self.read_buffer_at(&self.jobs, (JOB_BASE * 4) as u64, bytes)?;
         let words: &[u32] = bytemuck::cast_slice(&data[..bytes]);
         Ok(words
             .chunks_exact(4)

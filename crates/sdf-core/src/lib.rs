@@ -68,8 +68,9 @@ pub use clipmap::{
     Coverage, LevelSegment, MAX_LEVELS, atlas_capacity, fitted, focus_point,
 };
 pub use clipmap_stream::{
-    BrickLattice, ClipmapStream, EditWorkerReport, PublishStats, RecenterStats, StreamJob,
-    StreamStats, StreamView, UNRESOLVED_SLOT,
+    BrickLattice, ClassifyBatch, ClassifyLevelBatch, ClassifyOutcome, ClipmapStream,
+    EditWorkerReport, PublishStats, RecenterStats, StreamJob, StreamStats, StreamView,
+    UNRESOLVED_SLOT,
 };
 pub use detail::{
     DetailBakeJob, DetailDelta, DetailPatch, DetailPatchState, DetailPlan, DetailRuntime,
