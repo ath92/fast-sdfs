@@ -42,7 +42,9 @@ pub mod revision;
 pub mod scene;
 pub mod tape;
 
-pub use atlas::{AtlasError, AtlasStats, SLOT_BYTES, SlotAllocator, slots_for_atlas_side};
+pub use atlas::{
+    AtlasError, AtlasStats, RunSet, SLOT_BYTES, SlotAllocator, SlotRun, slots_for_atlas_side,
+};
 pub use bake::{
     ActivePolicy, BRICK_EMPTY, BRICK_SURFACE, BRICK_UNCERTAIN, BrickBake, active_edits,
     active_edits_with, active_interval, all_edits, bake_brick, bake_level, bake_level_with,

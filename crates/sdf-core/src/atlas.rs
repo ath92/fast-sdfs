@@ -41,6 +41,58 @@ enum SlotState {
     Free,
     InUse,
     Retired,
+    /// Claimed by a transaction's run set, before the summary says how many
+    /// slots the classifier actually used. Neither allocatable nor renderable.
+    Reserved,
+}
+
+/// One contiguous free range of atlas slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotRun {
+    pub base: u32,
+    pub len: u32,
+}
+
+/// A transaction's reserved atlas slots: at most a handful of contiguous runs.
+///
+/// The GPU classifier assigns slots by walking these runs in table order with
+/// its global compact ordinal, so a transaction needs no per-brick slot
+/// allocation and no readback. Only the occupied prefix of the set is ever
+/// baked; [`SlotAllocator::commit_runs`] releases the unused tail once the
+/// deferred summary reports the used count.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunSet {
+    runs: Vec<SlotRun>,
+}
+
+impl RunSet {
+    pub fn runs(&self) -> &[SlotRun] {
+        &self.runs
+    }
+
+    /// Total slots reserved, including the tail the transaction may not use.
+    pub fn slots(&self) -> u32 {
+        self.runs.iter().map(|run| run.len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    /// Slot for a global compact ordinal, walking runs in table order.
+    ///
+    /// This is the CPU mirror of the shader's `lookup_run`; it is deterministic
+    /// and needs no atomic.
+    pub fn lookup(&self, ordinal: u32) -> Option<u32> {
+        let mut o = ordinal;
+        for run in &self.runs {
+            if o < run.len {
+                return Some(run.base + o);
+            }
+            o -= run.len;
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,6 +109,8 @@ pub enum AtlasError {
     NotInUse { slot: u32 },
     /// A slot index outside `0..capacity`.
     OutOfRange { slot: u32, capacity: usize },
+    /// A run-set commit claimed more slots than the set reserved.
+    ReserveOverrun { used: u32, reserved: u32 },
 }
 
 impl fmt::Display for AtlasError {
@@ -74,6 +128,10 @@ impl fmt::Display for AtlasError {
             Self::OutOfRange { slot, capacity } => {
                 write!(f, "atlas slot {slot} is outside 0..{capacity}")
             }
+            Self::ReserveOverrun { used, reserved } => write!(
+                f,
+                "run set committed {used} slots but only reserved {reserved}"
+            ),
         }
     }
 }
@@ -87,6 +145,8 @@ pub struct AtlasStats {
     pub in_use: usize,
     pub free: usize,
     pub retired: usize,
+    /// Slots claimed by an in-flight run set and not yet committed.
+    pub reserved: usize,
     pub high_water: usize,
     pub allocations: u64,
     pub reuses: u64,
@@ -126,6 +186,7 @@ pub struct SlotAllocator {
     epoch: u64,
     retire_delay: u64,
     in_use: usize,
+    reserved: usize,
     high_water: usize,
     allocations: u64,
     reuses: u64,
@@ -150,6 +211,7 @@ impl SlotAllocator {
             epoch: 0,
             retire_delay: Self::DEFAULT_RETIRE_DELAY,
             in_use: 0,
+            reserved: 0,
             high_water: 0,
             allocations: 0,
             reuses: 0,
@@ -179,7 +241,7 @@ impl SlotAllocator {
     /// checks the slots it actually got rather than this flag. Shared, sparse
     /// placement across levels is what lifts the constraint (Phase 6).
     pub fn is_pristine(&self) -> bool {
-        self.next == 0 && self.in_use == 0 && self.retired.is_empty()
+        self.next == 0 && self.in_use == 0 && self.retired.is_empty() && self.reserved == 0
     }
 
     pub fn in_use(&self) -> usize {
@@ -195,6 +257,11 @@ impl SlotAllocator {
         self.retired.len()
     }
 
+    /// Slots claimed by an in-flight run set but not yet committed.
+    pub fn reserved(&self) -> usize {
+        self.reserved
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -205,6 +272,7 @@ impl SlotAllocator {
             in_use: self.in_use,
             free: self.available(),
             retired: self.retired.len(),
+            reserved: self.reserved,
             high_water: self.high_water,
             allocations: self.allocations,
             reuses: self.reuses,
@@ -264,6 +332,126 @@ impl SlotAllocator {
             slots.push(self.allocate().expect("availability checked above"));
         }
         Ok(slots)
+    }
+
+    /// Reserve `count` contiguous slots in at most `max_runs` free runs.
+    ///
+    /// Scans the slot table, takes maximal free runs in ascending order until
+    /// their sum covers `count`, and marks them [`SlotState::Reserved`]. This is
+    /// the classifier's slot supply: it is known before classification, so the
+    /// GPU can map a compact ordinal to a slot without a per-brick decision.
+    ///
+    /// All-or-nothing: a fragmented or full pool returns `None` and leaves the
+    /// allocator unchanged. Retired slots are not available (their epoch has not
+    /// elapsed), so a run never includes a tile the tracer may still sample.
+    ///
+    /// The whole selected run is reserved even when only `count` slots are
+    /// needed; `commit_runs` returns the unused tail in one step.
+    pub fn reserve_runs(&mut self, count: usize, max_runs: usize) -> Option<RunSet> {
+        if count == 0 {
+            return Some(RunSet::default());
+        }
+        let mut selected: Vec<SlotRun> = Vec::new();
+        let mut covered = 0usize;
+        let mut run_start: Option<u32> = None;
+        for slot in 0..=self.capacity {
+            let free = slot < self.capacity && self.state[slot] == SlotState::Free;
+            match (free, run_start) {
+                (true, None) => run_start = Some(slot as u32),
+                (false, Some(start)) => {
+                    let len = slot as u32 - start;
+                    if covered < count {
+                        if selected.len() == max_runs {
+                            return None;
+                        }
+                        selected.push(SlotRun { base: start, len });
+                        covered += len as usize;
+                    }
+                    run_start = None;
+                }
+                _ => {}
+            }
+            if covered >= count {
+                break;
+            }
+        }
+        if covered < count {
+            return None;
+        }
+        // Take only the prefix the transaction can occupy: a fresh 512³ atlas
+        // must not reserve all 262,144 slots for an 847-brick edit, or the run
+        // copy would mirror the whole atlas instead of ~20 strips.
+        let excess = (covered - count) as u32;
+        if let Some(last) = selected.last_mut() {
+            last.len -= excess;
+        }
+        // Mark the chosen prefix reserved and rebuild the free heap: a run may
+        // contain slots the heap still offered, and the bump pointer may now
+        // point into a reserved range.
+        for run in &selected {
+            for slot in run.base..run.base + run.len {
+                debug_assert_eq!(self.state[slot as usize], SlotState::Free);
+                self.state[slot as usize] = SlotState::Reserved;
+            }
+            self.reserved += run.len as usize;
+        }
+        while (self.next as usize) < self.capacity
+            && self.state[self.next as usize] != SlotState::Free
+        {
+            self.next += 1;
+        }
+        // The heap holds only *freed* slots below the bump pointer; slots above
+        // it are never-used and `available` counts them separately.
+        self.free = (0..self.next as usize)
+            .filter(|slot| self.state[*slot] == SlotState::Free)
+            .map(|slot| Reverse(slot as u32))
+            .collect();
+        Some(RunSet { runs: selected })
+    }
+
+    /// Commit a reserved set: keep its `used`-slot prefix, release the tail.
+    ///
+    /// `used` counts slots in run-table order (the classifier's global compact
+    /// ordinals), so the CPU never needs the per-brick slot list to work out
+    /// which reserved slots became live. Committing a failed transaction with
+    /// `used = 0` returns the whole set to the pool.
+    pub fn commit_runs(&mut self, set: &RunSet, used: u32) -> Result<(), AtlasError> {
+        let total = set.slots();
+        if used > total {
+            return Err(AtlasError::ReserveOverrun {
+                used,
+                reserved: total,
+            });
+        }
+        let mut remaining = used;
+        for run in &set.runs {
+            let used_here = remaining.min(run.len);
+            remaining -= used_here;
+            for offset in 0..run.len {
+                let slot = run.base + offset;
+                debug_assert_eq!(
+                    self.state[slot as usize],
+                    SlotState::Reserved,
+                    "commit_runs on a set this allocator did not reserve"
+                );
+                if offset < used_here {
+                    self.state[slot as usize] = SlotState::InUse;
+                    self.in_use += 1;
+                    self.allocations += 1;
+                    self.high_water = self.high_water.max(self.in_use);
+                } else {
+                    self.state[slot as usize] = SlotState::Free;
+                    self.free.push(Reverse(slot));
+                }
+            }
+            self.reserved = self.reserved.saturating_sub(run.len as usize);
+        }
+        Ok(())
+    }
+
+    /// Release a whole reserved set (a transaction that failed before commit).
+    pub fn abort_runs(&mut self, set: &RunSet) -> Result<(), AtlasError> {
+        self.commit_runs(set, 0)
     }
 
     /// Release a slot immediately. Only for slots no frame can reference — use
@@ -461,6 +649,116 @@ mod tests {
         assert_eq!(stats.used_bytes(), SLOT_BYTES);
     }
 
+    #[test]
+    fn a_fresh_pool_reserves_one_run() {
+        let mut atlas = SlotAllocator::new(1024);
+        let set = atlas.reserve_runs(847, 8).expect("fresh pool has room");
+        assert_eq!(set.runs(), &[SlotRun { base: 0, len: 847 }]);
+        assert_eq!(set.slots(), 847);
+        assert_eq!(set.lookup(0), Some(0));
+        assert_eq!(set.lookup(846), Some(846));
+        assert_eq!(set.lookup(847), None);
+        assert_eq!(atlas.reserved(), 847);
+        assert_eq!(atlas.available(), 1024 - 847);
+    }
+
+    #[test]
+    fn committing_a_run_set_keeps_the_used_prefix_and_frees_the_tail() {
+        let mut atlas = SlotAllocator::new(1024);
+        let set = atlas.reserve_runs(847, 8).expect("reserve");
+        atlas.commit_runs(&set, 600).expect("commit");
+        assert_eq!(atlas.reserved(), 0);
+        assert_eq!(atlas.in_use(), 600);
+        assert_eq!(atlas.available(), 1024 - 600);
+        // The released tail is the lowest free slot, so it is handed out next.
+        assert_eq!(atlas.allocate(), Some(600));
+        assert_eq!(atlas.allocate(), Some(601));
+    }
+
+    #[test]
+    fn aborting_a_run_set_returns_every_slot() {
+        let mut atlas = SlotAllocator::new(64);
+        let set = atlas.reserve_runs(32, 2).expect("reserve");
+        atlas.abort_runs(&set).expect("abort");
+        assert_eq!(atlas.reserved(), 0);
+        assert_eq!(atlas.in_use(), 0);
+        assert_eq!(atlas.available(), 64);
+        assert_eq!(atlas.allocate(), Some(0));
+    }
+
+    #[test]
+    fn a_fragmented_pool_supplies_multiple_runs_in_ascending_order() {
+        let mut atlas = SlotAllocator::new(16);
+        let keep = atlas.allocate_many(16).unwrap();
+        // Free 2..5 and 10..13: two runs with room for six slots total.
+        for slot in keep.iter().filter(|slot| (2..5).contains(*slot) || (10..13).contains(*slot)) {
+            atlas.free(*slot).unwrap();
+        }
+        let set = atlas.reserve_runs(5, 2).expect("two runs cover five");
+        assert_eq!(
+            set.runs(),
+            &[SlotRun { base: 2, len: 3 }, SlotRun { base: 10, len: 2 }],
+            "the last run is trimmed to the requested count"
+        );
+        // Ordinals walk the run table, so the second run supplies the fifth.
+        assert_eq!(set.lookup(1), Some(3));
+        assert_eq!(set.lookup(2), Some(4));
+        assert_eq!(set.lookup(3), Some(10));
+        assert_eq!(set.lookup(4), Some(11));
+        assert_eq!(set.lookup(5), None);
+        atlas.commit_runs(&set, 4).expect("commit");
+        assert_eq!(atlas.in_use(), 10 + 4);
+    }
+
+    #[test]
+    fn a_run_set_honours_the_run_cap_and_is_all_or_nothing() {
+        let mut atlas = SlotAllocator::new(16);
+        let keep = atlas.allocate_many(16).unwrap();
+        for slot in keep.iter().filter(|slot| **slot % 2 == 0) {
+            atlas.free(*slot).unwrap();
+        }
+        // Eight one-slot runs are needed for five slots; a cap of four fails.
+        assert!(atlas.reserve_runs(5, 4).is_none());
+        assert_eq!(atlas.reserved(), 0, "a failed reservation must change nothing");
+        assert_eq!(atlas.in_use(), 8);
+        let set = atlas.reserve_runs(5, 8).expect("eight runs are enough");
+        assert_eq!(set.runs().len(), 5);
+    }
+
+    #[test]
+    fn retired_slots_are_not_reserved() {
+        let mut atlas = SlotAllocator::new(6).with_retire_delay(2);
+        atlas.allocate_many(4).unwrap();
+        atlas.retire(1).unwrap();
+        atlas.free(2).unwrap();
+        // Slots 2, 4 and 5 are free; slot 1 is retired and must not appear.
+        let set = atlas.reserve_runs(2, 4).expect("slots 2 and 4 are free");
+        assert_eq!(
+            set.runs(),
+            &[SlotRun { base: 2, len: 1 }, SlotRun { base: 4, len: 1 }]
+        );
+        assert!(!set.runs().iter().any(|run| run.base == 1));
+    }
+
+    #[test]
+    fn reserving_more_than_the_pool_holds_fails() {
+        let mut atlas = SlotAllocator::new(8);
+        assert!(atlas.reserve_runs(9, 8).is_none());
+        assert!(atlas.reserve_runs(0, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_commit_cannot_exceed_its_reservation() {
+        let mut atlas = SlotAllocator::new(8);
+        let set = atlas.reserve_runs(4, 1).expect("reserve");
+        assert_eq!(
+            atlas.commit_runs(&set, 5),
+            Err(AtlasError::ReserveOverrun { used: 5, reserved: 4 })
+        );
+        assert_eq!(atlas.reserved(), 4, "a rejected commit changes nothing");
+    }
+
+    #[test]
     #[test]
     fn churn_stays_inside_capacity() {
         // Allocate, retire and reclaim in a loop: the pool must never leak or
