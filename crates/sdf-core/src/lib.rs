@@ -18,6 +18,7 @@ pub mod bake;
 pub mod bench;
 pub mod bounds;
 pub mod brickmap;
+pub mod classify;
 pub mod clipmap;
 pub mod clipmap_stream;
 pub mod detail;
@@ -48,6 +49,10 @@ pub use bake::{
     dominance_active_edits,
 };
 pub use bench::{bench_scenes, ten_thousand_spheres, thousand_spheres};
+pub use classify::{
+    BLOCK_BRICKS, BoxFold, CellOut, ClassifiedCells, ClassifyWork, MID_BRICKS,
+    classify_box, classify_cell, classify_cells, touches_zero,
+};
 pub use brickmap::{
     BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickProgram, BrickTree, BrickTreeNode,
     BrickmapBuild, BrickmapDomain, BrickmapError, CellPlanner, DeduplicatedPrunedTapes, EMPTY_SLOT,

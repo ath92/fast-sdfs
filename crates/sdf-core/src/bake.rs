@@ -280,8 +280,12 @@ pub fn dominance_active_edits_prefix(
     let edits = list.edits();
     let mut out = Vec::with_capacity(8);
     // The empty accumulator is `+inf`, the identity of the fold for a leading
-    // union; the list guarantees its first edit is one.
-    let mut acc = Interval::infinite();
+    // union; the list guarantees its first edit is one. Seeding with the whole
+    // line would leave `-inf` in the lower bound after every union, which keeps
+    // every later `subtract` active (its threshold is `blend - acc.lo`). That is
+    // sound but needlessly wide, and it would make the GPU classifier's
+    // `+inf` seed disagree with the CPU policy.
+    let mut acc = Interval::new(f64::INFINITY, f64::INFINITY);
     for (index, edit) in edits.iter().take(end).enumerate() {
         let Some(interval) = undominated_interval(edit, acc, &brick) else {
             continue;
@@ -315,7 +319,7 @@ pub fn extend_dominance(
 }
 
 /// The operand's interval, or `None` if it cannot change the ordered fold.
-fn undominated_interval(edit: &Edit, acc: Interval, brick: &Aabb) -> Option<Interval> {
+pub(crate) fn undominated_interval(edit: &Edit, acc: Interval, brick: &Aabb) -> Option<Interval> {
     let blend = edit.op.blend();
     let lower_limit = match edit.op {
         EditOp::Union | EditOp::SmoothUnion { .. } => acc.hi + blend,
@@ -334,7 +338,7 @@ fn undominated_interval(edit: &Edit, acc: Interval, brick: &Aabb) -> Option<Inte
     (interval.lo < lower_limit).then_some(interval)
 }
 
-fn fold_interval(acc: Interval, op: EditOp, b: Interval) -> Interval {
+pub(crate) fn fold_interval(acc: Interval, op: EditOp, b: Interval) -> Interval {
     match op {
         EditOp::Union => Interval::new(acc.lo.min(b.lo), acc.hi.min(b.hi)),
         EditOp::Intersect => Interval::new(acc.lo.max(b.lo), acc.hi.max(b.hi)),
