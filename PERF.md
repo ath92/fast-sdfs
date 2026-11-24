@@ -1203,8 +1203,8 @@ encode + submit + fence:
 
 | Case | Candidates | Median |
 |---|---:|---:|
-| Edit-shaped | 847 | 9.9 ms |
-| Camera-shaped | 35,000 | 17.3 ms |
+| Edit-shaped | 847 | 9.9–11.4 ms |
+| Camera-shaped | 35,000 | 15.7–17.3 ms |
 
 The 847-cell case evaluates 1,698 tape intervals and takes 54k distance
 fast-path drops, so the hierarchy is pruning: it is not folding 1,503 edits per

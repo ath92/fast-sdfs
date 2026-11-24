@@ -1258,8 +1258,8 @@ Measured on an M4 Pro with wgpu 25 and the 1,503-edit large world:
 
 | Case | Candidates | Median wall time |
 |---|---:|---:|
-| Edit-shaped transaction | 847 | 9.9 ms |
-| Camera-shaped transaction | 35,000 | 17.3 ms |
+| Edit-shaped transaction | 847 | 9.9–11.4 ms |
+| Camera-shaped transaction | 35,000 | 15.7–17.3 ms |
 
 These are **wall-clock upper bounds** around encode + submit + fence; they
 include command-buffer submission and the fence, not just kernel time. An empty

@@ -1608,6 +1608,38 @@ mod tests {
     }
 
     #[test]
+    fn gpu_classification_is_sound_at_far_world_coordinates() {
+        // Level 0 brick sizes at a 2 km world offset are the worst case for f32
+        // box arithmetic: the world ulp is comparable to the zero-test slack.
+        let ctx = context();
+        let scene = Node::translate(Vec3::splat(2000.0), scene());
+        let list = EditList::from_node(&scene).expect("flatten");
+        let domain = BrickmapDomain::from_bounds(&scene.aabb(), BRICK_GRID).expect("domain");
+        let candidates = candidates(&list, &domain);
+        let outcome = classify(&ctx, &list, &domain, &candidates);
+        let cells: Vec<u32> = candidates.iter().map(|c| c.0).collect();
+        let planned = reference_occupied(&scene, &domain, &cells);
+        for (i, result) in outcome.results.iter().enumerate() {
+            assert!(
+                !planned[i] || result.occupied,
+                "cell {} at world +2 km was dropped: {:?}",
+                result.cell,
+                domain.brick_aabb(result.cell)
+            );
+            let values = samples(&list, &domain, result.cell);
+            let lo = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if lo <= 0.0 && hi >= 0.0 {
+                assert!(
+                    result.occupied,
+                    "cell {} at world +2 km: true surface [{lo}, {hi}] dropped",
+                    result.cell
+                );
+            }
+        }
+    }
+
+    #[test]
     fn gpu_two_boxes_keep_an_edit_the_exact_box_drops() {
         let ctx = context();
         // A brick at the origin, a large sphere whose surface crosses it, and a
