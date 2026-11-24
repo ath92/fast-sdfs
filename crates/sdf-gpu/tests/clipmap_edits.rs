@@ -489,6 +489,11 @@ fn gpu_capsule_move_and_removal_match_fresh_on_published_lattice() {
 #[test]
 fn gpu_rebased_camera_keeps_a_cut_published_during_its_bakes() {
     let ctx = context();
+    if std::env::var("SDF_GPU_CLASSIFY").as_deref() == Ok("on") {
+        // The GPU classifier publishes a transaction in one submission; this
+        // CPU-path test asserts CPU-chunk pacing while a cut is rebased against a camera move.
+        return;
+    }
     let base = Node::cuboid(Vec3::new(20.0, 1.1, 20.0));
     let mut session = EditSession::new(base.clone()).unwrap();
     let mut renderer = ClipmapRenderer::new_refined(
@@ -799,6 +804,11 @@ fn gpu_dirty_bricks_match_the_cpu_quantisation_oracle() {
 #[test]
 fn gpu_pending_edit_keeps_the_previous_publication_visible() {
     let ctx = context();
+    if std::env::var("SDF_GPU_CLASSIFY").as_deref() == Ok("on") {
+        // The GPU classifier publishes a transaction in one submission; this
+        // CPU-path test observes an intermediate pending frame that one classifier submission can skip.
+        return;
+    }
     let base = scene();
     let eye = Vec3::new(0.0, 5.0, 12.0);
     let target = Vec3::ZERO;
@@ -905,6 +915,12 @@ fn gpu_smooth_batch_updates_fine_patches_and_levels_together() {
 }
 
 fn assert_fine_patch_edit_publishes_maps_and_levels_together(cut_op: EditOp) {
+    if std::env::var("SDF_GPU_CLASSIFY").as_deref() == Ok("on") {
+        // The GPU classifier publishes the whole transaction in one
+        // submission; this CPU-path test asserts the chunked pacing that
+        // exposes the intermediate fine-patch state.
+        return;
+    }
     let ctx = context();
     let rail = Node::translate(
         Vec3::new(-4.0, 0.5, -0.1),
@@ -1252,17 +1268,25 @@ fn gpu_classifier_publishes_dirty_bricks_that_match_the_field() {
     let mut session = EditSession::new(base.clone()).expect("session");
     session.add(
         EditOp::Union,
-        Node::translate(Vec3::new(2.0, 1.0, 2.0), Node::sphere(0.8)),
+        Node::translate(Vec3::new(2.0, 1.0, 6.0), Node::sphere(0.8)),
     );
     let revision = session.freeze();
     let step = publish(&mut renderer, &revision, eye, target, 4096);
-    assert!(step.published.is_some(), "GPU classification did not publish");
+    assert!(
+        step.published.is_some(),
+        "GPU classification did not publish"
+    );
     assert!(step.failed.is_none(), "stream failed: {:?}", step.failed);
+    assert!(step.baked > 0, "GPU classification baked no bricks");
 
     let clip = renderer.stream().expect("stream").clipmap().clone();
     let level0 = *clip.level(0).expect("level 0");
     let domain = level0.domain().expect("domain");
-    let edit_box = revision.list.edits()[1]
+    let edit_box = revision
+        .list
+        .edits()
+        .last()
+        .expect("added edit")
         .aabb
         .expand(domain.brick_size() * 2.0);
     let mut checked = 0usize;
@@ -1289,4 +1313,49 @@ fn gpu_classifier_publishes_dirty_bricks_that_match_the_field() {
     }
     assert!(checked >= 4, "only {checked} dirty bricks checked");
     renderer.validate_stream().expect("valid classified stream");
+}
+
+#[test]
+fn gpu_classifier_shadow_agrees_with_the_cpu_plan() {
+    let ctx = context();
+    let base = scene();
+    let eye = Vec3::new(0.0, 5.0, 12.0);
+    let target = Vec3::ZERO;
+    let (width, height) = (96, 64);
+    let mut renderer = ClipmapRenderer::new_streaming(
+        ctx.device(),
+        ctx.queue(),
+        &base,
+        plan_for(&base, eye, 1, 16.0),
+        render_config(width, height, step_scale(&base)),
+    )
+    .expect("streaming renderer");
+    renderer
+        .set_classify_mode(sdf_gpu::ClassifyMode::Shadow)
+        .expect("enable shadow classifier");
+
+    let mut session = EditSession::new(base.clone()).expect("session");
+    session.add(
+        EditOp::Union,
+        Node::translate(Vec3::new(2.0, 1.0, 6.0), Node::sphere(0.8)),
+    );
+    let revision = session.freeze();
+    let step = publish(&mut renderer, &revision, eye, target, 4096);
+    assert!(
+        step.published.is_some(),
+        "shadow transaction did not publish"
+    );
+    assert!(step.baked > 0, "shadow transaction baked no bricks");
+    assert!(step.failed.is_none(), "stream failed: {:?}", step.failed);
+    let stats = renderer.stats();
+    assert!(
+        stats.classify_jobs > 0,
+        "shadow mode classified no bricks, so it compared nothing"
+    );
+    assert_eq!(
+        stats.classify_false_negatives, 0,
+        "shadow classifier dropped {} CPU-planned bricks",
+        stats.classify_false_negatives
+    );
+    renderer.validate_stream().expect("valid shadowed stream");
 }

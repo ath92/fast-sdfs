@@ -1190,6 +1190,48 @@ SDF_SHADOWS=1 SDF_CLIPMAP_DEBUG=shadow SDF_CLIPMAP_POSE=hero_eye   SDF_CLIPMAP_W
 SDF_SHADOWS=1 cargo run --release -p sdf-gpu --example clipmap_static_profile -- --native hero_eye
 ```
 
+## GPU brick classification (opt-in, 2026-11-24)
+
+`SDF_GPU_CLASSIFY=on` moves per-brick occupancy, active lists, slot choice, map
+patches, and bake jobs onto the GPU. The CPU still projects dirty boxes,
+reserves a run set of atlas slots, publishes, and retires. The transaction is
+one command buffer: classify → compact → mode-4 bake → row-run atlas copies.
+`shadow` runs the CPU plan unchanged and compares the GPU's answer.
+
+Measured on the 1,503-edit large world (M4 Pro, wgpu 25), wall clock around
+encode + submit + fence:
+
+| Case | Candidates | Median |
+|---|---:|---:|
+| Edit-shaped | 847 | 9.9 ms |
+| Camera-shaped | 35,000 | 17.3 ms |
+
+The 847-cell case evaluates 1,698 tape intervals and takes 54k distance
+fast-path drops, so the hierarchy is pruning: it is not folding 1,503 edits per
+brick. The gap between the two cases is small because a fixed ~13-dispatch
+submission dominates; an empty submission costs about 2 ms on this machine.
+These are upper bounds that include submission and the fence, not kernel time.
+The design's 0.5 ms / 3 ms GPU-time gates are therefore **not yet
+demonstrated**; on-device timestamps are the next measurement. Correctness is:
+an edit publishes and matches the field oracle, and a 31k-candidate recenter
+publishes in one `stream_step` and matches a fresh stack.
+
+The CPU planner's occupancy descent is meanwhile 117 ms and the whole worker
+55 ms for the 847-brick edit, so the accelerator removes the term it targets
+even before the kernel is tuned.
+
+```bash
+# full streaming suites through the GPU classifier
+SDF_GPU_CLASSIFY=on cargo test -p sdf-gpu --test clipmap_stream --test clipmap_edits
+
+# timing gate (ignored by default)
+cargo test -p sdf-gpu --lib classify::tests::classifier_gate_timings -- --ignored --nocapture
+```
+
+See [`docs/gpu-brick-classification.md`](docs/gpu-brick-classification.md) §13
+for the deviations (world-space arithmetic, deferred map publication, largest-
+first run selection) and remaining work.
+
 ## Next steps, in order
 
 1. **Tighten the smooth interval rule** so a tight lower bound cannot invent a
@@ -1203,6 +1245,10 @@ SDF_SHADOWS=1 cargo run --release -p sdf-gpu --example clipmap_static_profile --
 4. **WGSL codegen** for the tape interpreter (~0.24 ms per tape instruction per
    720p frame is the ceiling for every scene above; Phase 8).
 5. **Incremental updates** (Phase 5) on top of a cheaper plan/descent.
+6. **GPU classification kernel time and dispatch count** (2026-11-24): add
+   on-device timestamps to the classifier passes, then merge or eliminate
+   dispatch boundaries until the §7.3 GPU-time gates are measured rather than
+   bounded by submission latency.
 
 ## Reproduce
 

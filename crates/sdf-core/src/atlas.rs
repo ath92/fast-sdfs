@@ -351,30 +351,38 @@ impl SlotAllocator {
         if count == 0 {
             return Some(RunSet::default());
         }
-        let mut selected: Vec<SlotRun> = Vec::new();
-        let mut covered = 0usize;
+        // Collect every maximal free run, then take the largest first. Taking
+        // runs in address order would burn the run cap on tiny holes while a
+        // huge never-used tail sits above them; largest-first covers the request
+        // with the fewest runs and therefore the fewest atlas copy segments.
+        let mut free_runs: Vec<SlotRun> = Vec::new();
         let mut run_start: Option<u32> = None;
         for slot in 0..=self.capacity {
             let free = slot < self.capacity && self.state[slot] == SlotState::Free;
             match (free, run_start) {
                 (true, None) => run_start = Some(slot as u32),
                 (false, Some(start)) => {
-                    let len = slot as u32 - start;
-                    if covered < count {
-                        if selected.len() == max_runs {
-                            return None;
-                        }
-                        selected.push(SlotRun { base: start, len });
-                        covered += len as usize;
-                    }
+                    free_runs.push(SlotRun {
+                        base: start,
+                        len: slot as u32 - start,
+                    });
                     run_start = None;
                 }
                 _ => {}
             }
-            if covered >= count {
+        }
+        free_runs.sort_unstable_by(|a, b| b.len.cmp(&a.len).then(a.base.cmp(&b.base)));
+        let mut selected: Vec<SlotRun> = Vec::new();
+        let mut covered = 0usize;
+        for run in free_runs {
+            if covered >= count || selected.len() == max_runs {
                 break;
             }
+            selected.push(run);
+            covered += run.len as usize;
         }
+        // Fast lookup and atlas copies both prefer the table in address order.
+        selected.sort_unstable_by_key(|run| run.base);
         if covered < count {
             return None;
         }
@@ -691,7 +699,10 @@ mod tests {
         let mut atlas = SlotAllocator::new(16);
         let keep = atlas.allocate_many(16).unwrap();
         // Free 2..5 and 10..13: two runs with room for six slots total.
-        for slot in keep.iter().filter(|slot| (2..5).contains(*slot) || (10..13).contains(*slot)) {
+        for slot in keep
+            .iter()
+            .filter(|slot| (2..5).contains(*slot) || (10..13).contains(*slot))
+        {
             atlas.free(*slot).unwrap();
         }
         let set = atlas.reserve_runs(5, 2).expect("two runs cover five");
@@ -719,7 +730,11 @@ mod tests {
         }
         // Eight one-slot runs are needed for five slots; a cap of four fails.
         assert!(atlas.reserve_runs(5, 4).is_none());
-        assert_eq!(atlas.reserved(), 0, "a failed reservation must change nothing");
+        assert_eq!(
+            atlas.reserved(),
+            0,
+            "a failed reservation must change nothing"
+        );
         assert_eq!(atlas.in_use(), 8);
         let set = atlas.reserve_runs(5, 8).expect("eight runs are enough");
         assert_eq!(set.runs().len(), 5);
@@ -732,11 +747,10 @@ mod tests {
         atlas.retire(1).unwrap();
         atlas.free(2).unwrap();
         // Slots 2, 4 and 5 are free; slot 1 is retired and must not appear.
-        let set = atlas.reserve_runs(2, 4).expect("slots 2 and 4 are free");
-        assert_eq!(
-            set.runs(),
-            &[SlotRun { base: 2, len: 1 }, SlotRun { base: 4, len: 1 }]
-        );
+        // The largest-first policy takes the two-slot run at 4 for a two-slot
+        // request, which is both fewer runs and fewer copy segments.
+        let set = atlas.reserve_runs(2, 4).expect("slots 4 and 5 are free");
+        assert_eq!(set.runs(), &[SlotRun { base: 4, len: 2 }]);
         assert!(!set.runs().iter().any(|run| run.base == 1));
     }
 
@@ -753,12 +767,14 @@ mod tests {
         let set = atlas.reserve_runs(4, 1).expect("reserve");
         assert_eq!(
             atlas.commit_runs(&set, 5),
-            Err(AtlasError::ReserveOverrun { used: 5, reserved: 4 })
+            Err(AtlasError::ReserveOverrun {
+                used: 5,
+                reserved: 4
+            })
         );
         assert_eq!(atlas.reserved(), 4, "a rejected commit changes nothing");
     }
 
-    #[test]
     #[test]
     fn churn_stays_inside_capacity() {
         // Allocate, retire and reclaim in a loop: the pool must never leak or

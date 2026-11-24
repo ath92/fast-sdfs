@@ -946,8 +946,10 @@ the simple shadow can ship on its own.
     → atlas copy in one submission. Proposed design, measured cost model, and
     phased gates are in
     [`docs/gpu-brick-classification.md`](docs/gpu-brick-classification.md).
-    The sprint gate decides whether it replaces the CPU planner or only the
-    edit lane.
+    Implemented on `feat/gpu-brick-classification` behind `SDF_GPU_CLASSIFY`
+    (`off` by default); §13 of that document records the deviations and the
+    measured cost. The sprint gate decides whether it replaces the CPU planner
+    or only the edit lane.
 
 No open question blocks Phase 5; the baseline assumes the recommended defaults.
 

@@ -172,6 +172,15 @@ impl StreamJob {
     }
 }
 
+/// A camera entering box fully consumed by a classifier batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClassifyRegion {
+    pub level: u32,
+    /// Inclusive window-local cell bounds.
+    pub min: [u32; 3],
+    pub max: [u32; 3],
+}
+
 /// One level's inputs to the GPU classifier.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ClassifyLevelBatch {
@@ -202,8 +211,8 @@ pub struct ClassifyBatch {
     pub camera: Vec<bool>,
     /// Slots reserved for this batch; ordinal `i` maps to `runs.lookup(i)`.
     pub runs: RunSet,
-    /// Camera boxes fully consumed by this batch: `(level, [min, max])`.
-    pub completed_regions: Vec<(u32, ([u32; 3], [u32; 3]))>,
+    /// Camera boxes fully consumed by this batch.
+    pub completed_regions: Vec<ClassifyRegion>,
 }
 
 /// The GPU's per-candidate answer, in [`ClassifyBatch::cells`] order.
@@ -3245,9 +3254,7 @@ impl ClipmapStream {
             return Ok(None);
         }
         let Self {
-            pending,
-            allocator,
-            ..
+            pending, allocator, ..
         } = self;
         let Some(update) = pending.as_mut() else {
             return Ok(None);
@@ -3255,7 +3262,7 @@ impl ClipmapStream {
         let mut levels: Vec<ClassifyLevelBatch> = Vec::new();
         let mut cells: Vec<(u32, u32)> = Vec::new();
         let mut camera_flags: Vec<bool> = Vec::new();
-        let mut completed_regions: Vec<(u32, ([u32; 3], [u32; 3]))> = Vec::new();
+        let mut completed_regions: Vec<ClassifyRegion> = Vec::new();
         let mut consumed = false;
 
         for index in 0..update.levels.len() {
@@ -3277,11 +3284,19 @@ impl ClipmapStream {
                         "classifier batch on a level without a pending grid",
                     ));
                 }
+                // Keep the level table indexed by level number: the shader
+                // looks a candidate's level up directly in this array.
+                levels.push(ClassifyLevelBatch {
+                    level: index as u32,
+                    origin: level.origin(),
+                    brick_size: level.brick_size(),
+                    grid: level.grid(),
+                    cell_start: level_start,
+                    cell_count: 0,
+                });
                 continue;
             }
-            let planned = pending
-                .planned
-                .get_or_insert_with(|| vec![false; capacity]);
+            let planned = pending.planned.get_or_insert_with(|| vec![false; capacity]);
 
             // Edit-proof cells first: they are the edits that must publish this
             // frame. `direct_cells` is already ownership-clipped and deduped.
@@ -3296,8 +3311,7 @@ impl ClipmapStream {
                 }
                 planned[cell as usize] = true;
                 consumed = true;
-                if pending.cells.as_ref().expect("checked").get(cell as usize)
-                    == Some(&EMPTY_SLOT)
+                if pending.cells.as_ref().expect("checked").get(cell as usize) == Some(&EMPTY_SLOT)
                 {
                     cells.push((index as u32, cell));
                     camera_flags.push(false);
@@ -3357,32 +3371,45 @@ impl ClipmapStream {
                     slice.sort_unstable_by_key(|(_, cell)| *cell);
                 }
                 if from_camera && completed {
-                    completed_regions.push((index as u32, (piece.min, piece.max)));
+                    completed_regions.push(ClassifyRegion {
+                        level: index as u32,
+                        min: piece.min,
+                        max: piece.max,
+                    });
                 }
             }
 
-            let count = cells.len() as u32 - level_start;
-            if count > 0 {
-                levels.push(ClassifyLevelBatch {
-                    level: index as u32,
-                    origin: level.origin(),
-                    brick_size: level.brick_size(),
-                    grid: level.grid(),
-                    cell_start: level_start,
-                    cell_count: count,
-                });
-            }
+            // Always push a descriptor, even for an empty level: candidate
+            // levels index this array directly in the shader.
+            levels.push(ClassifyLevelBatch {
+                level: index as u32,
+                origin: level.origin(),
+                brick_size: level.brick_size(),
+                grid: level.grid(),
+                cell_start: level_start,
+                cell_count: cells.len() as u32 - level_start,
+            });
         }
 
         if !consumed {
             return Ok(None);
         }
-        let runs = allocator.reserve_runs(cells.len(), max_runs).ok_or(
+        let runs = allocator.reserve_runs(cells.len(), max_runs).ok_or_else(|| {
+            if std::env::var_os("SDF_GPU_CLASSIFY_TRACE").is_some() {
+                eprintln!(
+                    "classify: run reserve failed for {} candidates · {} available · {} retired · {} in use · {} capacity",
+                    cells.len(),
+                    allocator.available(),
+                    allocator.retired(),
+                    allocator.in_use(),
+                    allocator.capacity()
+                );
+            }
             ClipmapError::AtlasCapacity {
-                needed: cells.len(),
+                needed: allocator.in_use() + cells.len(),
                 capacity: allocator.capacity(),
-            },
-        )?;
+            }
+        })?;
         Ok(Some(ClassifyBatch {
             levels,
             cells,
@@ -3468,10 +3495,10 @@ impl ClipmapStream {
                 copy_from: None,
             });
         }
-        for (level, (min, max)) in &batch.completed_regions {
+        for region in &batch.completed_regions {
             if let Some(camera) = &mut update.camera {
-                if let Some(planned) = camera.planned_regions.get_mut(*level as usize) {
-                    if let Some(region) = CellBox::new(*min, *max) {
+                if let Some(planned) = camera.planned_regions.get_mut(region.level as usize) {
+                    if let Some(region) = CellBox::new(region.min, region.max) {
                         planned.push(region);
                     }
                 }

@@ -383,6 +383,12 @@ pub struct ClipmapStats {
     pub edits: usize,
     /// Edits referenced by at least one brick.
     pub referenced_edits: usize,
+    /// Bricks the shadow classifier compared against the CPU plan.
+    pub classify_jobs: u64,
+    /// CPU-planned bricks the shadow classifier called empty (must stay zero).
+    pub classify_false_negatives: u64,
+    /// Active edits the CPU kept that the shadow classifier dropped.
+    pub classify_lost_edits: u64,
 }
 
 impl ClipmapStats {
@@ -1306,6 +1312,9 @@ impl ClipmapRenderer {
             corpus_cache_entries: 0,
             edits: bake.edits,
             referenced_edits: bake.referenced,
+            classify_jobs: 0,
+            classify_false_negatives: 0,
+            classify_lost_edits: 0,
         };
 
         Ok(Self {
@@ -2580,8 +2589,7 @@ impl ClipmapRenderer {
                     .then(BoxOccupancyProfile::default),
                 ..Default::default()
             });
-        let classify_on =
-            self.classify_mode == ClassifyMode::On && self.classifier.is_some();
+        let classify_on = self.classify_mode == ClassifyMode::On && self.classifier.is_some();
         if failed.is_none()
             && classify_on
             && self.stream.as_ref().expect("stream").has_pending_update()
@@ -2711,6 +2719,13 @@ impl ClipmapRenderer {
                 );
             }
         }
+        if self.classify_mode == ClassifyMode::Shadow && failed.is_none() && !jobs.is_empty() {
+            if let Err(error) = self.shadow_classify(&jobs) {
+                if std::env::var_os("SDF_GPU_CLASSIFY_DEBUG").is_some() {
+                    eprintln!("classify shadow failed: {error}");
+                }
+            }
+        }
         let before_publish_ms = profile_start.elapsed().as_secs_f64() * 1000.0;
 
         if let Some(reason) = &failed {
@@ -2824,7 +2839,10 @@ impl ClipmapRenderer {
     /// The encode path makes no per-brick decision: candidates go up, jobs and
     /// slots stay on the GPU, and only the compact result table is read back
     /// after the fence for the CPU's residency and published bounds.
-    fn classify_and_bake(&mut self, max_cells: usize) -> Result<(Vec<LevelBakeStats>, usize), String> {
+    fn classify_and_bake(
+        &mut self,
+        max_cells: usize,
+    ) -> Result<(Vec<LevelBakeStats>, usize), String> {
         let mut bake_stats = Vec::new();
         let mut baked = 0usize;
         let mut budget = max_cells.max(1);
@@ -2931,11 +2949,8 @@ impl ClipmapRenderer {
                     bake_info: [4, 0, 0, level_batch.level],
                     normal_info: self.normal_bake_info(),
                 };
-                self.queue.write_buffer(
-                    &self.bake_params[index],
-                    0,
-                    bytemuck::bytes_of(&params),
-                );
+                self.queue
+                    .write_buffer(&self.bake_params[index], 0, bytemuck::bytes_of(&params));
                 let upper = level_batch.cell_count;
                 if upper == 0 {
                     continue;
@@ -2966,10 +2981,10 @@ impl ClipmapRenderer {
                     summary.overflow, summary.bad_edit
                 ));
             }
-            let (results, jobs) = {
+            let results = {
                 let classifier = self.classifier.as_ref().expect("checked above");
-                let results = classifier.read_candidates(candidate_count as u32, summary.job_count)?;
-                let jobs = classifier.read_jobs(summary.job_count)?;
+                let results =
+                    classifier.read_candidates(candidate_count as u32, summary.job_count)?;
                 if std::env::var_os("SDF_GPU_CLASSIFY_TRACE").is_some() {
                     eprintln!(
                         "classify trace: {} cells, {} levels, summary {:?}, occupied {}",
@@ -2987,7 +3002,7 @@ impl ClipmapRenderer {
                         );
                     }
                 }
-                (results, jobs)
+                results
             };
             let outcomes: Vec<sdf_core::ClassifyOutcome> = results
                 .iter()
@@ -3027,6 +3042,134 @@ impl ClipmapRenderer {
             }
         }
         Ok((bake_stats, baked))
+    }
+
+    /// Shadow pass: classify the CPU plan's bricks on the GPU and compare.
+    ///
+    /// The CPU result is published; this only measures the classifier against
+    /// a real dirty set. It counts false negatives (a CPU-planned brick the GPU
+    /// called empty) and lost active edits, and never changes the frame.
+    fn shadow_classify(&mut self, jobs: &[StreamJob]) -> Result<(), String> {
+        if jobs.is_empty() || self.classifier.is_none() {
+            return Ok(());
+        }
+        let Some(clipmap) = self
+            .stream
+            .as_ref()
+            .and_then(|stream| stream.pending_clipmap())
+            .cloned()
+        else {
+            return Ok(());
+        };
+        // Level-major, ascending cells: the classifier's candidate contract.
+        let mut by_level = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+        for job in jobs {
+            let cells = by_level.entry(job.level).or_default();
+            if !cells.contains(&job.cell) {
+                cells.push(job.cell);
+            }
+        }
+        let mut cells = Vec::new();
+        let mut levels = Vec::new();
+        for (level, mut level_cells) in by_level {
+            level_cells.sort_unstable();
+            let start = cells.len() as u32;
+            for cell in &level_cells {
+                cells.push((*cell, level));
+            }
+            let Some(descriptor) = clipmap.level(level) else {
+                continue;
+            };
+            levels.push(crate::classify::ClassifyLevel {
+                origin: [
+                    descriptor.origin().x as f32,
+                    descriptor.origin().y as f32,
+                    descriptor.origin().z as f32,
+                ],
+                brick_size: descriptor.brick_size() as f32,
+                cell_start: start,
+                cell_count: level_cells.len() as u32,
+                grid: descriptor.grid(),
+            });
+        }
+        if cells.is_empty() {
+            return Ok(());
+        }
+        let mut pool = sdf_core::SlotAllocator::new(cells.len().max(1));
+        let runs = pool
+            .reserve_runs(cells.len(), crate::classify::MAX_RUNS)
+            .ok_or_else(|| "shadow classifier could not reserve slots".to_string())?;
+        let started = Instant::now();
+        let summary = {
+            let bake = self
+                .stream_bake
+                .as_ref()
+                .ok_or_else(|| "shadow classifier has no corpus".to_string())?;
+            let classifier = self.classifier.as_mut().expect("checked above");
+            let input = crate::classify::ClassifyInput {
+                list: &bake.revision_identity.list,
+                corpus: &bake.corpus,
+                levels: &levels,
+                candidates: &cells,
+                runs: &runs,
+            };
+            classifier.run(&self.queue, &input)?
+        };
+        if !summary.is_ok() {
+            if std::env::var_os("SDF_GPU_CLASSIFY_DEBUG").is_some() {
+                eprintln!(
+                    "classify shadow: failed (overflow {}, bad edit {})",
+                    summary.overflow, summary.bad_edit
+                );
+            }
+            return Ok(());
+        }
+        let classifier = self.classifier.as_ref().expect("checked above");
+        let results = classifier.read_candidates(cells.len() as u32, summary.job_count)?;
+        let gpu_jobs = classifier.read_jobs(summary.job_count)?;
+        let refs = classifier.read_refs(summary.ref_words)?;
+        let mut by_cell = std::collections::HashMap::<u32, &crate::classify::ClassifyJob>::new();
+        for job in &gpu_jobs {
+            by_cell.insert(job.cell, job);
+        }
+        let mut false_negatives = 0u64;
+        let mut lost_edits = 0u64;
+        for job in jobs {
+            let Some(result) = results.iter().find(|result| result.cell == job.cell) else {
+                continue;
+            };
+            if !result.occupied {
+                false_negatives += 1;
+                continue;
+            }
+            let Some(gpu_job) = by_cell.get(&job.cell) else {
+                false_negatives += 1;
+                continue;
+            };
+            let first = gpu_job.ref_first as usize * 2;
+            let ids: Vec<u32> = refs[first..first + gpu_job.ref_count as usize * 2]
+                .chunks_exact(2)
+                .map(|pair| pair[0])
+                .collect();
+            for id in &job.active {
+                if !ids.contains(id) {
+                    lost_edits += 1;
+                }
+            }
+        }
+        self.stats.classify_jobs += jobs.len() as u64;
+        self.stats.classify_false_negatives += false_negatives;
+        self.stats.classify_lost_edits += lost_edits;
+        if std::env::var_os("SDF_GPU_CLASSIFY_DEBUG").is_some() {
+            eprintln!(
+                "classify shadow: {} bricks, {} false negatives, {} lost edits, {:.2} ms",
+                jobs.len(),
+                false_negatives,
+                lost_edits,
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(())
     }
 
     /// Bake dirty edge bricks into their existing atlas slots.

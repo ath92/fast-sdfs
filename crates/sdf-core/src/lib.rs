@@ -51,10 +51,6 @@ pub use bake::{
     dominance_active_edits,
 };
 pub use bench::{bench_scenes, ten_thousand_spheres, thousand_spheres};
-pub use classify::{
-    BLOCK_BRICKS, BoxFold, CellOut, ClassifiedCells, ClassifyWork, MID_BRICKS,
-    classify_box, classify_cell, classify_cells, touches_zero,
-};
 pub use brickmap::{
     BRICK_CELLS, BRICK_GRID, BRICK_SAMPLES, BrickPlan, BrickProgram, BrickTree, BrickTreeNode,
     BrickmapBuild, BrickmapDomain, BrickmapError, CellPlanner, DeduplicatedPrunedTapes, EMPTY_SLOT,
@@ -62,6 +58,10 @@ pub use brickmap::{
     build_brickmap_in_atlas, build_brickmap_in_domain, build_tree, plan_brickmap,
     plan_bricks_in_atlas, plan_bricks_in_domain, plan_bricks_only, plan_cells_in_domain,
     prune_value_exact,
+};
+pub use classify::{
+    BLOCK_BRICKS, BoxFold, CellOut, ClassifiedCells, ClassifyWork, MID_BRICKS, classify_box,
+    classify_cell, classify_cells, touches_zero,
 };
 pub use clipmap::{
     COMPACT_SCENE_EXTENT, Clipmap, ClipmapConfig, ClipmapError, ClipmapLevel, ClipmapPlan,

@@ -37,10 +37,10 @@
 use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
+use sdf_core::EditList;
 use sdf_core::atlas::RunSet;
-use sdf_core::classify::{BLOCK_BRICKS, MID_BRICKS};
 use sdf_core::brickmap::{BRICK_GRID, EMPTY_SLOT};
-use sdf_core::{EditList, Node};
+use sdf_core::classify::{BLOCK_BRICKS, MID_BRICKS};
 
 use crate::clipmap_bake::EditCorpus;
 
@@ -61,7 +61,7 @@ const MAX_ENTRIES: usize = MAX_CANDIDATES + COARSE_TABLE as usize;
 /// Word offset of the cell-record region inside the shared record buffer.
 const CELL_RECORD_BASE: usize = BLOCK_RECORDS * 5;
 const RECORD_WORDS: usize = CELL_RECORD_BASE + MAX_CANDIDATES * 6;
-pub(crate) const MAX_RUNS: usize = 8;
+pub(crate) const MAX_RUNS: usize = 32;
 /// Level headers occupy the first words of the job arena; jobs follow.
 const JOB_BASE: usize = 32;
 
@@ -106,6 +106,10 @@ pub struct ClassifySummary {
     pub overflow: u32,
     /// Edit id with no interval rule, or [`u32::MAX`].
     pub bad_edit: u32,
+    /// Tape intervals evaluated (diagnostic for the hierarchy's pruning).
+    pub tape_evals: u32,
+    /// Edits dropped by the AABB distance fast path.
+    pub distance_drops: u32,
 }
 
 impl ClassifySummary {
@@ -188,6 +192,8 @@ struct Header {
     total_cell_act: u32,
     ref_capacity: u32,
     _pad: u32,
+    tape_evals: u32,
+    distance_drops: u32,
 }
 
 #[repr(C)]
@@ -264,9 +270,7 @@ fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Buffer {
-            ty: wgpu::BufferBindingType::Storage {
-                read_only,
-            },
+            ty: wgpu::BufferBindingType::Storage { read_only },
             has_dynamic_offset: false,
             min_binding_size: None,
         },
@@ -292,6 +296,7 @@ pub struct Classifier {
     // Pipelines.
     block_pipeline: wgpu::ComputePipeline,
     cell_pipeline: wgpu::ComputePipeline,
+    #[allow(dead_code)]
     debug_pipeline: wgpu::ComputePipeline,
     scan_pipeline: wgpu::ComputePipeline,
     compact_pipeline: wgpu::ComputePipeline,
@@ -439,21 +444,46 @@ impl Classifier {
                 cache: None,
             })
         };
-        let block_pipeline = pipeline(&block_module, &classify_layout, "main", "sdf-classify-blocks");
-        let cell_pipeline =
-            pipeline(&block_module, &classify_layout, "cell_main", "sdf-classify-cells");
-        let debug_pipeline =
-            pipeline(&block_module, &classify_layout, "debug_interval", "sdf-classify-debug");
+        let block_pipeline = pipeline(
+            &block_module,
+            &classify_layout,
+            "main",
+            "sdf-classify-blocks",
+        );
+        let cell_pipeline = pipeline(
+            &block_module,
+            &classify_layout,
+            "cell_main",
+            "sdf-classify-cells",
+        );
+        let debug_pipeline = pipeline(
+            &block_module,
+            &classify_layout,
+            "debug_interval",
+            "sdf-classify-debug",
+        );
         let scan_pipeline = pipeline(&scan_module, &scan_layout, "main", "sdf-classify-scan");
-        let compact_pipeline =
-            pipeline(&compact_module, &compact_layout, "main", "sdf-classify-compact");
-        let levels_pipeline =
-            pipeline(&levels_module, &levels_layout, "main", "sdf-classify-levels");
+        let compact_pipeline = pipeline(
+            &compact_module,
+            &compact_layout,
+            "main",
+            "sdf-classify-compact",
+        );
+        let levels_pipeline = pipeline(
+            &levels_module,
+            &levels_layout,
+            "main",
+            "sdf-classify-levels",
+        );
 
         let record_bytes = (RECORD_WORDS * size_of::<u32>()) as u64;
         let prefix_bytes = ((max_candidates + 1) * size_of::<u32>()) as u64;
 
-        let edits = storage_buffer(device, "sdf-classify-edits", (MAX_EDITS * size_of::<GpuEdit>()) as u64);
+        let edits = storage_buffer(
+            device,
+            "sdf-classify-edits",
+            (MAX_EDITS * size_of::<GpuEdit>()) as u64,
+        );
         let instrs = storage_buffer(
             device,
             "sdf-classify-instrs",
@@ -497,11 +527,7 @@ impl Classifier {
             "sdf-classify-runs",
             (MAX_RUNS * size_of::<Run>()) as u64,
         );
-        let header = storage_buffer(
-            device,
-            "sdf-classify-header",
-            size_of::<Header>() as u64,
-        );
+        let header = storage_buffer(device, "sdf-classify-header", size_of::<Header>() as u64);
         let candidates = storage_buffer(
             device,
             "sdf-classify-candidates",
@@ -613,8 +639,6 @@ impl Classifier {
                 bind_entry(4, &header, size_of::<Header>() as u64),
             ],
         });
-        // The closures only borrow the buffers; their scope ends here.
-        let _ = (&classify_bg, &cell_bg, &scan_bg);
 
         Ok(Self {
             device: device.clone(),
@@ -657,6 +681,7 @@ impl Classifier {
     }
 
     /// Evaluate one edit's interval over one cell on the GPU. Diagnostic only.
+    #[allow(dead_code)]
     pub fn debug_interval(
         &mut self,
         queue: &wgpu::Queue,
@@ -698,6 +723,7 @@ impl Classifier {
     }
 
     /// The job table, for the mode-4 bake bind group.
+    #[allow(dead_code)]
     pub fn jobs_buffer(&self) -> &wgpu::Buffer {
         &self.jobs
     }
@@ -713,6 +739,7 @@ impl Classifier {
     }
 
     /// The edit table, for diagnostics and reuse by a future GPU proof.
+    #[allow(dead_code)]
     pub fn edits_buffer(&self) -> &wgpu::Buffer {
         &self.edits
     }
@@ -735,11 +762,11 @@ impl Classifier {
         let mid_count = (self.last_entries as u32) - coarse_count;
 
         let pass = |encoder: &mut wgpu::CommandEncoder,
-                        label: &str,
-                        pipeline: &wgpu::ComputePipeline,
-                        bg: &wgpu::BindGroup,
-                        count: u32,
-                        workgroup: u32| {
+                    label: &str,
+                    pipeline: &wgpu::ComputePipeline,
+                    bg: &wgpu::BindGroup,
+                    count: u32,
+                    workgroup: u32| {
             if count == 0 {
                 return;
             }
@@ -941,7 +968,8 @@ impl Classifier {
         let mut edits = vec![GpuEdit::default(); input.list.len()];
         for (id, edit) in input.list.edits().iter().enumerate() {
             let info = input.corpus.info[id];
-            let supported = tape_supported(&input.corpus.instrs, info.instr_offset, info.instr_count);
+            let supported =
+                tape_supported(&input.corpus.instrs, info.instr_offset, info.instr_count);
             let mut flags = u32::from(edit.op.kind());
             if edit.has_distance_bound() {
                 flags |= FLAG_HAS_DISTANCE;
@@ -1006,7 +1034,9 @@ impl Classifier {
                 return Err(format!("candidate cell {cell} is outside the level grid"));
             }
             if level as usize >= input.levels.len() {
-                return Err(format!("candidate level {level} is outside the level table"));
+                return Err(format!(
+                    "candidate level {level} is outside the level table"
+                ));
             }
             let (x, y, z) = cell_coords(cell);
             let coarse_index =
@@ -1140,6 +1170,8 @@ impl Classifier {
             ref_words: header.total_cell_act * 2,
             overflow: header.overflow,
             bad_edit: header.bad_edit,
+            tape_evals: header.tape_evals,
+            distance_drops: header.distance_drops,
         })
     }
 
@@ -1211,6 +1243,7 @@ impl Classifier {
     }
 
     /// Read the active edit ids of one job's reference range.
+    #[allow(dead_code)]
     pub fn read_job_refs(&self, job: &ClassifyJob) -> Result<Vec<u32>, String> {
         let bytes = job.ref_count as usize * 2 * size_of::<u32>();
         let first = job.ref_first as usize * 2 * size_of::<u32>();
@@ -1296,19 +1329,11 @@ fn tape_supported(instrs: &[u32], first: u32, count: u32) -> bool {
 /// Round an f64 down to f32 and then one f32 step further down, so the cast can
 /// never make a box smaller than the f64 original.
 fn outward_min(value: sdf_core::Vec3) -> sdf_core::Vec3 {
-    sdf_core::Vec3::new(
-        lower_f32(value.x),
-        lower_f32(value.y),
-        lower_f32(value.z),
-    )
+    sdf_core::Vec3::new(lower_f32(value.x), lower_f32(value.y), lower_f32(value.z))
 }
 
 fn outward_max(value: sdf_core::Vec3) -> sdf_core::Vec3 {
-    sdf_core::Vec3::new(
-        upper_f32(value.x),
-        upper_f32(value.y),
-        upper_f32(value.z),
-    )
+    sdf_core::Vec3::new(upper_f32(value.x), upper_f32(value.y), upper_f32(value.z))
 }
 
 fn outward_max_scalar(value: f64) -> f64 {
@@ -1353,15 +1378,11 @@ fn next_down_f32(value: f32) -> f32 {
     -next_up_f32(-value)
 }
 
-// Keep the unused-import lint honest: `Node` documents the edit table's source.
-#[allow(dead_code)]
-fn _node_marker(_node: &Node) {}
-
 // The exact-box bound is a pair of f32s; the public result widens it when the
 // reuse proof consumes it.
 const _: () = assert!(size_of::<GpuEdit>() == 64);
 const _: () = assert!(size_of::<LevelDesc>() == 32);
-const _: () = assert!(size_of::<Header>() == 48);
+const _: () = assert!(size_of::<Header>() == 56);
 const _: () = assert!(size_of::<Run>() == 8);
 const _: () = assert!(EMPTY_SLOT == u32::MAX);
 
@@ -1442,7 +1463,6 @@ mod tests {
     }
 
     struct Outcome {
-        classifier: Classifier,
         summary: ClassifySummary,
         results: Vec<CandidateResult>,
         jobs: Vec<ClassifyJob>,
@@ -1478,7 +1498,6 @@ mod tests {
         let jobs = classifier.read_jobs(summary.job_count).expect("jobs");
         let refs = classifier.read_refs(summary.ref_words).expect("refs");
         Outcome {
-            classifier,
             summary,
             results,
             jobs,
@@ -1589,6 +1608,40 @@ mod tests {
     }
 
     #[test]
+    fn gpu_two_boxes_keep_an_edit_the_exact_box_drops() {
+        let ctx = context();
+        // A brick at the origin, a large sphere whose surface crosses it, and a
+        // second sphere just outside the brick but inside the 5h prune box.
+        let b = 1.0;
+        let domain = BrickmapDomain::new(Vec3::ZERO, BRICK_GRID, b).expect("domain");
+        let base = Node::translate(
+            Vec3::new(0.5 * b, -9.5 * b, 0.5 * b),
+            Node::sphere(10.0 * b),
+        );
+        let near = Node::translate(Vec3::new(1.7 * b, 0.5 * b, 0.5 * b), Node::sphere(0.1 * b));
+        let mut list = EditList::new(base);
+        let near_id = list.push(sdf_core::EditOp::Union, near);
+        let candidates = [(0u32, 0u32)];
+        let outcome = classify(&ctx, &list, &domain, &candidates);
+        let result = outcome.results[0];
+        assert!(result.occupied, "the base sphere must cross the brick");
+        let job = outcome.jobs[0];
+        let first = job.ref_first as usize * 2;
+        let ids: Vec<u32> = outcome.refs[first..first + job.ref_count as usize * 2]
+            .chunks_exact(2)
+            .map(|pair| pair[0])
+            .collect();
+        assert!(
+            ids.contains(&near_id),
+            "the expanded active fold dropped an off-box edit: {ids:?}"
+        );
+        // The CPU reference agrees on the two-box split.
+        let reference = classify_cell(&list, &domain, 0);
+        assert!(reference.occupied);
+        assert!(reference.active.contains(&near_id));
+    }
+
+    #[test]
     fn gpu_interval_interpreter_matches_the_cpu_tape() {
         let ctx = context();
         let mut scenes = sdf_core::golden_scenes();
@@ -1670,6 +1723,105 @@ mod tests {
         };
         let summary = classifier.run(ctx.queue(), &input).expect("classify");
         assert_ne!(summary.overflow, 0, "a short run set must set overflow");
+    }
+
+    /// §7.3 timing gate. Ignored by default because GPU timings are
+    /// machine-specific; run with `--ignored --nocapture` to record numbers.
+    #[test]
+    #[ignore = "GPU timing gate: run explicitly with --ignored"]
+    fn classifier_gate_timings() {
+        let ctx = context();
+        let world = sdf_core::LargeWorld::generate(sdf_core::LargeWorldParams::default());
+        let list = world.edits;
+        let domain = BrickmapDomain::new(Vec3::splat(-32.0), BRICK_GRID, 1.0).expect("domain");
+        let candidate = |x: u32, y: u32, z: u32| domain.index(x, y, z);
+
+        let mut edit_cells = Vec::new();
+        'outer: for z in 28..36u32 {
+            for y in 28..36u32 {
+                for x in 16..40u32 {
+                    edit_cells.push((candidate(x, y, z), 0u32));
+                    if edit_cells.len() == 847 {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let mut camera_cells = Vec::new();
+        'camera: for z in 32..41u32 {
+            for y in 0..64u32 {
+                for x in 0..64u32 {
+                    camera_cells.push((candidate(x, y, z), 0u32));
+                    if camera_cells.len() == 35_000 {
+                        break 'camera;
+                    }
+                }
+            }
+        }
+        let levels = [level(&domain, 35_000)];
+        for (name, candidates, gate_ms) in [
+            ("847-cell edit", &edit_cells, 0.5f64),
+            ("35k-cell camera step", &camera_cells, 3.0f64),
+        ] {
+            let corpus = EditCorpus::pack(&list).expect("pack");
+            let mut allocator = SlotAllocator::new(MAX_CANDIDATES);
+            let runs = allocator
+                .reserve_runs(candidates.len(), MAX_RUNS)
+                .expect("run set");
+            let levels = [ClassifyLevel {
+                cell_count: candidates.len() as u32,
+                ..levels[0]
+            }];
+            let mut classifier =
+                Classifier::new(ctx.device(), ctx.queue(), MAX_CANDIDATES).expect("classifier");
+            let input = ClassifyInput {
+                list: &list,
+                corpus: &corpus,
+                levels: &levels,
+                candidates,
+                runs: &runs,
+            };
+            // Warm the pipelines and buffers.
+            classifier.run(ctx.queue(), &input).expect("warmup");
+            let mut samples = Vec::new();
+            for _ in 0..7 {
+                let started = std::time::Instant::now();
+                let mut encoder =
+                    ctx.device()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("timed-classify"),
+                        });
+                classifier
+                    .encode(&mut encoder, ctx.queue(), &input)
+                    .expect("encode");
+                let encoded = started.elapsed().as_secs_f64() * 1000.0;
+                ctx.queue().submit(Some(encoder.finish()));
+                let submitted = started.elapsed().as_secs_f64() * 1000.0;
+                ctx.device().poll(wgpu::PollType::Wait).expect("poll");
+                let waited = started.elapsed().as_secs_f64() * 1000.0;
+                let summary = classifier.read_summary().expect("summary");
+                assert!(summary.is_ok());
+                let total = started.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(
+                    "  timing: encode {encoded:.3} · submit {submitted:.3} · fence {waited:.3} · summary {total:.3}"
+                );
+                samples.push(total);
+            }
+            samples.sort_by(f64::total_cmp);
+            let median = samples[samples.len() / 2];
+            eprintln!(
+                "classify gate: {name} · {} candidates · {:.3} ms median (wall, includes submit/fence; gate {gate_ms} ms)",
+                candidates.len(),
+                median
+            );
+            // Wall-clock measurement includes command-buffer submission and the
+            // fence, so it is an upper bound on the kernel's GPU time. The
+            // documented gate is GPU time; compare against these numbers with
+            // that caveat.
+            eprintln!(
+                "  gate: {gate_ms} ms GPU-time target; wall median {median:.3} ms (upper bound)"
+            );
+        }
     }
 
     #[test]

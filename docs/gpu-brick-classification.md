@@ -1,6 +1,9 @@
 # GPU brick classification
 
-**Status:** proposed, 2026-11-24.
+**Status:** implemented on `feat/gpu-brick-classification`, 2026-11-24.
+`SDF_GPU_CLASSIFY` defaults to `off` until the Phase E sprint gate; §13 records
+what landed, the deliberate deviations from this proposal, and the measurements
+taken on the implementation.
 
 **Scope:** move the per-update brick plan — occupancy, active edit lists, field
 bounds, atlas slot choice, and pointer-grid writes — into GPU compute passes
@@ -1161,6 +1164,115 @@ Each phase has a gate; nothing is default-on until the gate passes.
    tighter and already product code; document the assumption either way.
 
 ---
+
+## 13. Implementation notes
+
+### 13.1 What landed
+
+| Plan item | Where |
+|---|---|
+| CPU reference classifier, two boxes, `8³ → 2³ → 1³`, work counts | [`crates/sdf-core/src/classify.rs`](../crates/sdf-core/src/classify.rs) |
+| Run-set reservation and commit | [`SlotAllocator::reserve_runs` / `commit_runs`](../crates/sdf-core/src/atlas.rs) |
+| Interval interpreter over the existing instruction stream | [`tape_interval.wgsl`](../crates/sdf-gpu/src/tape_interval.wgsl) |
+| Coarse / refinement / brick passes (P1–P3) | [`classify.wgsl`](../crates/sdf-gpu/src/classify.wgsl) |
+| Deterministic scans, compact pass, level headers | [`classify_scan.wgsl`](../crates/sdf-gpu/src/classify_scan.wgsl), [`classify_compact.wgsl`](../crates/sdf-gpu/src/classify_compact.wgsl), [`classify_levels.wgsl`](../crates/sdf-gpu/src/classify_levels.wgsl) |
+| Host pipelines, uploads, pass encoding, deferred readback | [`crates/sdf-gpu/src/classify.rs`](../crates/sdf-gpu/src/classify.rs) |
+| Bake mode 4 (GPU jobs + GPU refs) | [`clipmap_bake.wgsl`](../crates/sdf-gpu/src/clipmap_bake.wgsl) `gpu_main`, plus the mode-4 pipeline and bind groups in [`clipmap.rs`](../crates/sdf-gpu/src/clipmap.rs) |
+| Stream seam (P0 candidates, commit, abort, shadow) | [`ClassifyBatch`, `take_classify_batch`, `commit_classified`](../crates/sdf-core/src/clipmap_stream.rs) |
+| Selection: `off` / `on` / `shadow` | `SDF_GPU_CLASSIFY` or `ClipmapRenderer::set_classify_mode` |
+
+`on` encodes classify → compact → mode-4 bake → row-run copies into **one**
+command buffer. The only readback on the critical path is the compact result
+table after the fence (summary, per-candidate occupancy/slot/bounds/ref range);
+the CPU still owns dirty-box projection, revision admission, map upload,
+publication, and retirement.
+
+### 13.2 Deliberate deviations from this proposal
+
+1. **World-space arithmetic, not level-local.** The bake evaluates each edit's
+   tape at world positions; translating only the classifier's AABBs to a level
+   frame would be unsound for transforms and terrain. The classifier therefore
+   builds world boxes and rounds them outward by one f32 ulp. At level 0 the
+   world-coordinate ulp is well below the 5-voxel query margin; the cost is a
+   slightly wider enclosure, never a hole.
+2. **Scan strategy.** The three scans (coarse, refinement, candidates) each use
+   one workgroup with a chunked two-phase exclusive scan, not a decoupled
+   look-back. That is deterministic and adequate at the current 65,536-candidate
+   cap; the look-back is only needed if the camera case grows.
+3. **Map publication.** The compact pass writes a candidate-indexed map patch
+   and the job arena on the GPU, but the stream's published grid is still the
+   CPU's residency table. The renderer therefore reads the compact table after
+   the fence, applies it to `next_cells`, and uploads the pointer maps as
+   before. The GPU-side map swap in §8.3 is still the next step; this
+   implementation does not claim it.
+4. **Occupancy summary.** The 4³ summary is derived CPU-side from the deferred
+   patch. The information is the same; a dedicated GPU write is not yet worth a
+   pass.
+5. **Reuse and coincident-lattice aliasing.** Unchanged from v1: `REUSE` stays on
+   the CPU, `COPY` is disabled in the GPU path, and fallback cells bake
+   redundantly.
+6. **Commit timing.** The reserved run prefix is committed at the fence rather
+   than after publication, because the CPU's published grid needs the slots.
+   Unused tails are released in the same call.
+7. **Run selection.** The cap is 32 runs (the shader walk is a handful of
+   compares), and the allocator selects the **largest** free runs first. A
+   fragmented atlas otherwise spends the cap on one-slot holes while a large
+   never-used tail covers the request. Reservation is still sized to the
+   candidate count (open question 3), so a nearly full atlas can refuse a
+   transaction whose occupied set would have fit; the existing atlas-full policy
+   (retry after an epoch, drop a level, evict, or enlarge) applies.
+8. **Diagnostic counters.** Per-drop atomics were removed from the hot fold; the
+   summary carries the loud failure flags only.
+
+### 13.3 Test coverage
+
+| §7.1 invariant | Test |
+|---|---|
+| No false negatives vs the planner / true field | `gpu_classification_is_sound_and_deterministic`, `golden_scenes_have_no_false_negatives` |
+| GPU interval encloses the f64 tape interval | `gpu_interval_interpreter_matches_the_cpu_tape` (golden scenes + terrain) |
+| Two-box separation | `the_two_boxes_select_different_edit_sets` (CPU), `gpu_two_boxes_keep_an_edit_the_exact_box_drops` (GPU) |
+| Order / determinism | `gpu_classification_is_sound_and_deterministic` (ascending refs, repeat runs) |
+| Loud failure | `gpu_classifier_fails_loudly_when_the_run_set_is_short` |
+| End-to-end bake-value oracle | `gpu_classifier_publishes_dirty_bricks_that_match_the_field` |
+| Streaming equivalence | `gpu_classifier_recenter_matches_a_fresh_stack` |
+| Shadow agreement | `gpu_classifier_shadow_agrees_with_the_cpu_plan` |
+
+The timing gate is `classifier_gate_timings` (ignored by default).
+
+### 13.4 Measurements
+
+Measured on an M4 Pro with wgpu 25 and the 1,503-edit large world:
+
+| Case | Candidates | Median wall time |
+|---|---:|---:|
+| Edit-shaped transaction | 847 | 9.9 ms |
+| Camera-shaped transaction | 35,000 | 17.3 ms |
+
+These are **wall-clock upper bounds** around encode + submit + fence; they
+include command-buffer submission and the fence, not just kernel time. An empty
+submission costs about 2 ms here, and the transaction's ~13 dispatches dominate
+the remaining fixed cost (1 candidate and 847 candidates measure within 2 ms of
+each other). The hierarchical pruning itself works: the 847-cell case evaluated
+1,698 tape intervals and took 54k distance fast-path drops, i.e. it is not
+folding the full list per brick.
+
+So the §7.3 GPU-time targets (0.5 ms / 3 ms) are **not yet demonstrated** on
+this backend: they need on-device timestamps to separate kernel time from
+submission overhead, and probably fewer dispatch boundaries. What is
+demonstrated end-to-end is the latency claim's precondition: a 31k-candidate
+camera recenter encodes, classifies, bakes, copies, and publishes in a single
+`stream_step`, and the published stack matches a fresh build.
+
+### 13.5 Remaining work
+
+- Phase E: the sprint routes (32 m/s straight, strafe, stop/start, 180° turn,
+  brush-while-sprinting) against `SDF_GPU_CLASSIFY=off`, on real hardware.
+- Classifier GPU timestamps (`SDF_GPU_TIMESTAMPS`-style) to turn §13.4 into
+  kernel measurements.
+- GPU-side pointer-map swap, the 4³ occupancy write, the cross-level alias
+  copy, GPU camera candidate generation, and chunking beyond 65,536 candidates.
+- The shadow soak over minutes of motion plus brush edits (the compiled tests
+  cover a single edit transaction).
 
 ## Appendix A — Classify shader skeleton
 

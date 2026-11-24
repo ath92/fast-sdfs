@@ -231,7 +231,11 @@ pub fn classify_cells(
     let margin = h * PRUNE_MARGIN_H;
     let all: Vec<EditId> = (0..list.len() as EditId).collect();
     for (key, members) in blocks {
-        let min = [key[0] * BLOCK_BRICKS, key[1] * BLOCK_BRICKS, key[2] * BLOCK_BRICKS];
+        let min = [
+            key[0] * BLOCK_BRICKS,
+            key[1] * BLOCK_BRICKS,
+            key[2] * BLOCK_BRICKS,
+        ];
         let occ_box = aligned_box(domain, min, BLOCK_BRICKS);
         let act_box = occ_box.expand(margin);
         let block = classify_box(list, &occ_box, &act_box, &all, &all, h);
@@ -439,14 +443,23 @@ mod tests {
                     // writes EMPTY_SLOT and skips the fold by construction.
                     continue;
                 }
-                let cpu = active_edits_with(&list, &index, &domain, *cell, crate::bake::ActivePolicy::Interval);
+                let cpu = active_edits_with(
+                    &list,
+                    &index,
+                    &domain,
+                    *cell,
+                    crate::bake::ActivePolicy::Interval,
+                );
                 for id in cpu {
                     assert!(
                         result.active.contains(&id),
                         "'{name}' cell {cell}: classifier lost edit {id}"
                     );
                 }
-                assert!(!result.active.is_empty(), "'{name}' cell {cell}: occupied with no edits");
+                assert!(
+                    !result.active.is_empty(),
+                    "'{name}' cell {cell}: occupied with no edits"
+                );
                 assert!(
                     result.active.windows(2).all(|pair| pair[0] < pair[1]),
                     "'{name}' cell {cell}: active list is not ascending"
@@ -468,10 +481,7 @@ mod tests {
             Vec3::new(0.5 * b, -9.5 * b, 0.5 * b),
             Node::sphere(10.0 * b),
         );
-        let near = Node::translate(
-            Vec3::new(1.7 * b, 0.5 * b, 0.5 * b),
-            Node::sphere(0.1 * b),
-        );
+        let near = Node::translate(Vec3::new(1.7 * b, 0.5 * b, 0.5 * b), Node::sphere(0.1 * b));
         let mut list = EditList::new(base);
         let near_id = list.push(EditOp::Union, near);
 
@@ -510,7 +520,10 @@ mod tests {
     fn a_coarse_level_folds_the_full_list_once_per_block() {
         // §8.1 model check: a full 64³ level is 8³ = 512 coarse blocks, and each
         // one examines the whole list once for occupancy.
-        let mut list = EditList::new(Node::translate(Vec3::new(1.0e4, 0.0, 0.0), Node::sphere(1.0)));
+        let mut list = EditList::new(Node::translate(
+            Vec3::new(1.0e4, 0.0, 0.0),
+            Node::sphere(1.0),
+        ));
         for i in 0..1502 {
             let x = 2.0e4 + i as f64 * 4.0;
             list.push(

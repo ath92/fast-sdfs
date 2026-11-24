@@ -194,19 +194,22 @@ fn fold_step(e: GpuEdit, acc: vec2<f32>, q: Box, edit_id: u32) -> FoldStep {
         return FoldStep(IV_WHOLE, true);
     }
 
-    let interval = eval_edit_interval(e, q);
     if (op == 2u || op == 5u) {
         // intersect / smooth_intersect: the CPU applies no distance fast path.
+        let interval = eval_edit_interval(e, q);
         return FoldStep(interval, interval.y > acc.x - e.blend);
     }
 
+    // The distance fast path comes first: the interval is the expensive part,
+    // and a box that cannot reach the accumulator's threshold can never win.
     let has_bound = (e.flags & FLAG_HAS_DISTANCE) != 0u;
     if (has_bound) {
         let dist = aabb_distance(e.aabb_min, e.aabb_max, q);
         if (dist > 0.0 && dist >= distance_limit(op, e, acc)) {
-            return FoldStep(interval, false);
+            return FoldStep(IV_EMPTY, false);
         }
     }
+    let interval = eval_edit_interval(e, q);
     return FoldStep(interval, interval.x < distance_limit(op, e, acc));
 }
 
