@@ -338,27 +338,57 @@ device wait. An 8 s `capsule_walk` run (1280×720, 2 s warm-up, one run) shows:
 | — worker-start half | 0.03 ms |
 | device wait p95 | 15.2 ms |
 
-The publication-frame stall is the synchronous `update_camera` call inside
-`ClipmapRenderer::prefetch_queued_edit`, not GPU bake, copies, or trace. The
-GPU classifier does not address this term. The gate itself still runs without
-timestamps; use `python3 scripts/phase8_gate.py --gpu-spans --only cutter` to
-reproduce this profile.
+The publication-frame stall is inside that prefetch, but it is not camera
+planning: `update_camera` calls `start_update` with the edit mutation, and
+`SDF_STREAM_PHASE_PROFILE=1` shows `apply_revision` at 144.78 ms p50, of which
+`proof_blocks` is 143.65 ms. Camera target, edge estimate, mutation, dirty
+marking, and block bounds are each below 0.2 ms. The GPU classifier does not
+address this term. The gate itself still runs without timestamps; use
+`python3 scripts/phase8_gate.py --gpu-spans --only cutter` to reproduce the GPU
+profile.
 
 #### Prefetch camera A/B (2026-11-24)
 
-The camera half is necessary work, not a redundant early call. Running the
-cutter gate with `SDF_PREFETCH_CAMERA=0` skips it:
+The "camera half" is not redundant: it also runs the edit mutation's
+`apply_revision`. Running the cutter gate with `SDF_PREFETCH_CAMERA=0` skips
+it:
 
 | Case | Frame p50 | Frame p95 | Cutter advances | Cutter age p95 |
 |---|---:|---:|---:|---:|
 | prefetch camera on | 20.72 ms | 151.21 ms | 9.3% | 223.9 ms |
 | prefetch camera off | 13.18 ms | 170.53 ms | 8.3% | 389.9 ms |
 
-Skipping lowers p50 but shifts the camera plan into the next critical path:
-p95, cadence, and age all regress. Keep the prefetch. The next lever is making
-`update_camera` cheaper or moving that work off the render-submit path, not
-removing it. Raw summaries:
+Skipping lowers p50 but pushes the edit application into the next critical
+path: p95, cadence, and age all regress. Keep the prefetch. Raw summaries:
 `harness/perf/experiments/phase8_prefetch_camera_2026-11-24/`.
+
+#### Proof-block optimization (2026-11-24)
+
+`proof_blocks` was testing all 64 bricks in every 4³ block of all nine levels.
+On a seeded level a block with no recorded published bounds has no resident
+brick, so it is surface-free: test that block once with
+`PublishedBounds::SurfaceFree` instead of running 64 per-cell proofs.
+`compute_block_bounds` now marks a block containing an unresolved cell as
+unknown, so the surface-free shortcut cannot skip inherited work. This cuts
+`proof_blocks` from **143.65 ms** to **9.70 ms** p50 on the same cutter run.
+
+Three-run cutter gate after the change:
+
+| Metric | Before | After |
+|---|---:|---:|
+| `proof_blocks` p50 | 143.65 ms | 9.70 ms |
+| Frame p50 / p95 | 18.99 / 152.08 ms | 12.96 / 14.55 ms |
+| Cutter advances (nominal 60 Hz) | 9.1% | 44.1% |
+| Cutter age p95 | 227.2 ms | 75.8 ms |
+| Publications in 60 s | 327 | 1,590 |
+
+The frame budget and convergence now pass; cadence and age still miss the
+98% / 33.3 ms gate. The next limiter is the revision publication rate
+(~27/s, about one revision every two frames), not the frame budget. The brush's
+edit-active `update_camera` remains ~43 ms and is a separate lever. Correctness
+after the change: the CPU stream/detail tests and all 12 GPU edit tests pass,
+including the fresh-build and quantisation oracles. Raw summaries:
+`harness/perf/experiments/phase8_proof_blocks_2026-11-24/`.
 
 ## Verification and exit criteria
 

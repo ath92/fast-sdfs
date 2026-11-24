@@ -1,0 +1,201 @@
+apply-revision total=76.89 proof=75.92 mark=0.10 bounds=0.00 levels=9 dirty=1428
+build-update total=76.99 camera_boxes=0.00 apply=76.98 level_moves=0 reused=101201 edge=0 dirty_cells=1428
+camera-profile total=77.03 target=0.00 edge=0.01 mutation=0.00 start_update=77.02 recentered=false estimate=0 levels=9
+apply-revision total=146.74 proof=146.15 mark=0.07 bounds=0.00 levels=9 dirty=2075
+build-update total=146.81 camera_boxes=0.00 apply=146.81 level_moves=0 reused=101373 edge=0 dirty_cells=2075
+camera-profile total=146.85 target=0.00 edge=0.00 mutation=0.00 start_update=146.85 recentered=false estimate=0 levels=9
+apply-revision total=146.17 proof=145.36 mark=0.04 bounds=0.00 levels=9 dirty=2430
+build-update total=146.25 camera_boxes=0.00 apply=146.25 level_moves=0 reused=101371 edge=0 dirty_cells=2430
+camera-profile total=146.29 target=0.00 edge=0.00 mutation=0.00 start_update=146.28 recentered=false estimate=70984 levels=9
+build-update total=0.29 camera_boxes=0.00 apply=0.00 level_moves=1 reused=98761 edge=0 dirty_cells=0
+camera-profile total=0.35 target=0.00 edge=0.00 mutation=0.00 start_update=0.35 recentered=true estimate=92224 levels=9
+apply-revision total=145.17 proof=144.44 mark=0.06 bounds=0.00 levels=9 dirty=2634
+build-update total=145.24 camera_boxes=0.00 apply=145.24 level_moves=0 reused=98761 edge=0 dirty_cells=2634
+camera-profile total=145.28 target=0.00 edge=0.00 mutation=0.00 start_update=145.28 recentered=false estimate=0 levels=9
+apply-revision total=143.79 proof=143.34 mark=0.04 bounds=0.00 levels=9 dirty=1765
+build-update total=143.87 camera_boxes=0.00 apply=143.87 level_moves=0 reused=98770 edge=0 dirty_cells=1765
+camera-profile total=143.91 target=0.00 edge=0.00 mutation=0.00 start_update=143.91 recentered=false estimate=0 levels=9
+apply-revision total=141.76 proof=141.02 mark=0.07 bounds=0.13 levels=9 dirty=2792
+build-update total=142.15 camera_boxes=0.00 apply=141.86 level_moves=1 reused=97227 edge=0 dirty_cells=2792
+camera-profile total=142.19 target=0.00 edge=0.00 mutation=0.00 start_update=142.19 recentered=true estimate=53248 levels=9
+apply-revision total=142.30 proof=141.59 mark=0.04 bounds=0.00 levels=9 dirty=1701
+build-update total=142.37 camera_boxes=0.00 apply=142.37 level_moves=0 reused=97242 edge=0 dirty_cells=1701
+camera-profile total=142.41 target=0.00 edge=0.00 mutation=0.00 start_update=142.41 recentered=false estimate=0 levels=9
+apply-revision total=144.17 proof=143.20 mark=0.05 bounds=0.00 levels=9 dirty=2245
+build-update total=144.25 camera_boxes=0.00 apply=144.25 level_moves=0 reused=97204 edge=0 dirty_cells=2245
+camera-profile total=144.28 target=0.00 edge=0.00 mutation=0.00 start_update=144.28 recentered=false estimate=0 levels=9
+apply-revision total=142.00 proof=141.29 mark=0.05 bounds=0.12 levels=9 dirty=2538
+build-update total=142.37 camera_boxes=0.00 apply=142.08 level_moves=1 reused=97227 edge=0 dirty_cells=2538
+camera-profile total=142.40 target=0.00 edge=0.00 mutation=0.00 start_update=142.40 recentered=true estimate=49152 levels=9
+apply-revision total=147.52 proof=146.38 mark=0.11 bounds=0.00 levels=9 dirty=2536
+build-update total=147.60 camera_boxes=0.00 apply=147.60 level_moves=0 reused=97240 edge=0 dirty_cells=2536
+camera-profile total=147.64 target=0.00 edge=0.00 mutation=0.00 start_update=147.63 recentered=false estimate=0 levels=9
+apply-revision total=143.30 proof=142.40 mark=0.04 bounds=0.09 levels=9 dirty=2557
+build-update total=143.72 camera_boxes=0.00 apply=143.38 level_moves=1 reused=97240 edge=0 dirty_cells=2557
+camera-profile total=143.75 target=0.00 edge=0.00 mutation=0.00 start_update=143.75 recentered=true estimate=45056 levels=9
+apply-revision total=146.52 proof=145.61 mark=0.05 bounds=0.00 levels=9 dirty=2484
+build-update total=146.60 camera_boxes=0.00 apply=146.59 level_moves=0 reused=97235 edge=0 dirty_cells=2484
+camera-profile total=146.63 target=0.00 edge=0.00 mutation=0.00 start_update=146.63 recentered=false estimate=0 levels=9
+apply-revision total=145.51 proof=144.63 mark=0.03 bounds=0.00 levels=9 dirty=2149
+build-update total=145.59 camera_boxes=0.00 apply=145.59 level_moves=0 reused=97236 edge=0 dirty_cells=2149
+camera-profile total=145.63 target=0.00 edge=0.00 mutation=0.00 start_update=145.63 recentered=false estimate=0 levels=9
+apply-revision total=144.54 proof=143.64 mark=0.08 bounds=0.00 levels=9 dirty=2537
+build-update total=144.60 camera_boxes=0.00 apply=144.59 level_moves=0 reused=97241 edge=0 dirty_cells=2537
+camera-profile total=144.62 target=0.00 edge=0.00 mutation=0.00 start_update=144.62 recentered=false estimate=0 levels=9
+apply-revision total=145.87 proof=144.94 mark=0.04 bounds=0.12 levels=9 dirty=2647
+build-update total=146.20 camera_boxes=0.00 apply=145.92 level_moves=1 reused=97240 edge=0 dirty_cells=2647
+camera-profile total=146.22 target=0.00 edge=0.00 mutation=0.00 start_update=146.22 recentered=true estimate=49152 levels=9
+apply-revision total=145.52 proof=144.68 mark=0.04 bounds=0.00 levels=9 dirty=2589
+build-update total=145.58 camera_boxes=0.00 apply=145.58 level_moves=0 reused=97237 edge=0 dirty_cells=2589
+camera-profile total=145.61 target=0.00 edge=0.00 mutation=0.00 start_update=145.60 recentered=false estimate=0 levels=9
+apply-revision total=144.95 proof=143.62 mark=0.06 bounds=0.12 levels=9 dirty=2519
+build-update total=145.30 camera_boxes=0.00 apply=145.00 level_moves=1 reused=97111 edge=0 dirty_cells=2519
+camera-profile total=145.32 target=0.00 edge=0.00 mutation=0.00 start_update=145.32 recentered=true estimate=49152 levels=9
+apply-revision total=146.84 proof=145.31 mark=0.09 bounds=0.00 levels=9 dirty=1415
+build-update total=146.89 camera_boxes=0.00 apply=146.89 level_moves=0 reused=97115 edge=0 dirty_cells=1415
+camera-profile total=146.91 target=0.00 edge=0.00 mutation=0.00 start_update=146.91 recentered=false estimate=0 levels=9
+apply-revision total=146.38 proof=145.06 mark=0.10 bounds=0.00 levels=9 dirty=2411
+build-update total=146.44 camera_boxes=0.00 apply=146.44 level_moves=0 reused=97115 edge=0 dirty_cells=2411
+camera-profile total=146.46 target=0.00 edge=0.00 mutation=0.00 start_update=146.46 recentered=false estimate=0 levels=9
+apply-revision total=145.89 proof=144.69 mark=0.06 bounds=0.12 levels=9 dirty=2628
+build-update total=146.23 camera_boxes=0.00 apply=145.95 level_moves=1 reused=97102 edge=0 dirty_cells=2628
+camera-profile total=146.25 target=0.00 edge=0.00 mutation=0.00 start_update=146.25 recentered=true estimate=57344 levels=9
+apply-revision total=146.18 proof=145.07 mark=0.05 bounds=0.00 levels=9 dirty=2532
+build-update total=146.23 camera_boxes=0.00 apply=146.23 level_moves=0 reused=97111 edge=0 dirty_cells=2532
+camera-profile total=146.25 target=0.00 edge=0.00 mutation=0.00 start_update=146.25 recentered=false estimate=0 levels=9
+apply-revision total=144.63 proof=143.39 mark=0.06 bounds=0.11 levels=9 dirty=2537
+build-update total=145.01 camera_boxes=0.00 apply=144.68 level_moves=1 reused=97114 edge=0 dirty_cells=2537
+camera-profile total=145.03 target=0.00 edge=0.00 mutation=0.00 start_update=145.03 recentered=true estimate=49152 levels=9
+apply-revision total=143.99 proof=142.86 mark=0.04 bounds=0.00 levels=9 dirty=2218
+build-update total=144.05 camera_boxes=0.00 apply=144.05 level_moves=0 reused=97115 edge=0 dirty_cells=2218
+camera-profile total=144.07 target=0.00 edge=0.00 mutation=0.00 start_update=144.07 recentered=false estimate=0 levels=9
+apply-revision total=145.78 proof=144.80 mark=0.07 bounds=0.00 levels=9 dirty=2499
+build-update total=145.83 camera_boxes=0.00 apply=145.83 level_moves=0 reused=97101 edge=0 dirty_cells=2499
+camera-profile total=145.85 target=0.00 edge=0.00 mutation=0.00 start_update=145.85 recentered=false estimate=0 levels=9
+apply-revision total=146.19 proof=145.32 mark=0.06 bounds=0.09 levels=9 dirty=2532
+build-update total=146.61 camera_boxes=0.00 apply=146.25 level_moves=1 reused=97111 edge=0 dirty_cells=2532
+camera-profile total=146.64 target=0.00 edge=0.00 mutation=0.00 start_update=146.64 recentered=true estimate=40960 levels=9
+apply-revision total=145.36 proof=144.41 mark=0.06 bounds=0.00 levels=9 dirty=2536
+build-update total=145.41 camera_boxes=0.00 apply=145.41 level_moves=0 reused=97114 edge=0 dirty_cells=2536
+camera-profile total=145.44 target=0.00 edge=0.00 mutation=0.00 start_update=145.44 recentered=false estimate=0 levels=9
+apply-revision total=149.82 proof=148.47 mark=0.06 bounds=0.12 levels=9 dirty=2535
+build-update total=150.17 camera_boxes=0.00 apply=149.87 level_moves=1 reused=97114 edge=0 dirty_cells=2535
+camera-profile total=150.19 target=0.00 edge=0.00 mutation=0.00 start_update=150.19 recentered=true estimate=49152 levels=9
+apply-revision total=146.44 proof=145.35 mark=0.05 bounds=0.00 levels=9 dirty=2236
+build-update total=146.49 camera_boxes=0.00 apply=146.49 level_moves=0 reused=97102 edge=0 dirty_cells=2236
+camera-profile total=146.51 target=0.00 edge=0.00 mutation=0.00 start_update=146.51 recentered=false estimate=0 levels=9
+apply-revision total=145.42 proof=144.19 mark=0.08 bounds=0.00 levels=9 dirty=1706
+build-update total=145.48 camera_boxes=0.00 apply=145.48 level_moves=0 reused=97061 edge=0 dirty_cells=1706
+camera-profile total=145.50 target=0.00 edge=0.00 mutation=0.00 start_update=145.50 recentered=false estimate=0 levels=9
+apply-revision total=143.47 proof=142.60 mark=0.06 bounds=0.00 levels=9 dirty=2477
+build-update total=143.52 camera_boxes=0.00 apply=143.52 level_moves=0 reused=97116 edge=0 dirty_cells=2477
+camera-profile total=143.54 target=0.00 edge=0.00 mutation=0.00 start_update=143.54 recentered=false estimate=0 levels=9
+apply-revision total=149.22 proof=147.60 mark=0.07 bounds=0.12 levels=9 dirty=2371
+build-update total=149.59 camera_boxes=0.00 apply=149.27 level_moves=1 reused=97115 edge=0 dirty_cells=2371
+camera-profile total=149.61 target=0.00 edge=0.00 mutation=0.00 start_update=149.61 recentered=true estimate=45056 levels=9
+apply-revision total=146.88 proof=145.71 mark=0.08 bounds=0.00 levels=9 dirty=2555
+build-update total=146.94 camera_boxes=0.00 apply=146.94 level_moves=0 reused=97101 edge=0 dirty_cells=2555
+camera-profile total=146.96 target=0.00 edge=0.00 mutation=0.00 start_update=146.96 recentered=false estimate=0 levels=9
+apply-revision total=145.82 proof=144.85 mark=0.07 bounds=0.10 levels=9 dirty=2481
+build-update total=146.22 camera_boxes=0.00 apply=145.88 level_moves=1 reused=97115 edge=0 dirty_cells=2481
+camera-profile total=146.24 target=0.00 edge=0.00 mutation=0.00 start_update=146.24 recentered=true estimate=49152 levels=9
+apply-revision total=145.08 proof=143.69 mark=0.07 bounds=0.00 levels=9 dirty=1975
+build-update total=145.13 camera_boxes=0.00 apply=145.13 level_moves=0 reused=97116 edge=0 dirty_cells=1975
+camera-profile total=145.15 target=0.00 edge=0.00 mutation=0.00 start_update=145.15 recentered=false estimate=0 levels=9
+apply-revision total=144.04 proof=142.96 mark=0.09 bounds=0.00 levels=9 dirty=2621
+build-update total=144.08 camera_boxes=0.00 apply=144.08 level_moves=0 reused=97110 edge=0 dirty_cells=2621
+camera-profile total=144.10 target=0.00 edge=0.00 mutation=0.00 start_update=144.10 recentered=false estimate=0 levels=9
+apply-revision total=142.11 proof=141.33 mark=0.07 bounds=0.12 levels=9 dirty=2449
+build-update total=142.50 camera_boxes=0.00 apply=142.16 level_moves=1 reused=97117 edge=0 dirty_cells=2449
+camera-profile total=142.52 target=0.00 edge=0.00 mutation=0.00 start_update=142.52 recentered=true estimate=49152 levels=9
+apply-revision total=144.31 proof=143.35 mark=0.07 bounds=0.00 levels=9 dirty=2549
+build-update total=144.36 camera_boxes=0.00 apply=144.36 level_moves=0 reused=97114 edge=0 dirty_cells=2549
+camera-profile total=144.39 target=0.00 edge=0.00 mutation=0.00 start_update=144.39 recentered=false estimate=0 levels=9
+apply-revision total=143.17 proof=142.10 mark=0.04 bounds=0.08 levels=9 dirty=2488
+build-update total=143.54 camera_boxes=0.00 apply=143.22 level_moves=1 reused=97116 edge=0 dirty_cells=2488
+camera-profile total=143.56 target=0.00 edge=0.00 mutation=0.00 start_update=143.55 recentered=true estimate=49152 levels=9
+apply-revision total=144.08 proof=143.17 mark=0.06 bounds=0.00 levels=9 dirty=2194
+build-update total=144.13 camera_boxes=0.00 apply=144.13 level_moves=0 reused=97112 edge=0 dirty_cells=2194
+camera-profile total=144.17 target=0.00 edge=0.00 mutation=0.00 start_update=144.17 recentered=false estimate=0 levels=9
+apply-revision total=143.10 proof=141.95 mark=0.05 bounds=0.00 levels=9 dirty=1757
+build-update total=143.15 camera_boxes=0.00 apply=143.15 level_moves=0 reused=97061 edge=0 dirty_cells=1757
+camera-profile total=143.17 target=0.00 edge=0.00 mutation=0.00 start_update=143.17 recentered=false estimate=0 levels=9
+apply-revision total=144.90 proof=143.61 mark=0.04 bounds=0.00 levels=9 dirty=2532
+build-update total=144.96 camera_boxes=0.00 apply=144.96 level_moves=0 reused=97114 edge=0 dirty_cells=2532
+camera-profile total=144.98 target=0.00 edge=0.00 mutation=0.00 start_update=144.98 recentered=false estimate=0 levels=9
+apply-revision total=144.45 proof=143.67 mark=0.05 bounds=0.13 levels=9 dirty=2536
+build-update total=144.90 camera_boxes=0.00 apply=144.50 level_moves=1 reused=97114 edge=0 dirty_cells=2536
+camera-profile total=144.92 target=0.00 edge=0.00 mutation=0.00 start_update=144.92 recentered=true estimate=53248 levels=9
+apply-revision total=143.51 proof=143.02 mark=0.08 bounds=0.00 levels=9 dirty=2625
+build-update total=143.58 camera_boxes=0.00 apply=143.57 level_moves=0 reused=97102 edge=0 dirty_cells=2625
+camera-profile total=143.61 target=0.00 edge=0.00 mutation=0.00 start_update=143.60 recentered=false estimate=0 levels=9
+apply-revision total=143.86 proof=142.51 mark=0.04 bounds=0.10 levels=9 dirty=2531
+build-update total=144.26 camera_boxes=0.00 apply=143.92 level_moves=1 reused=97111 edge=0 dirty_cells=2531
+camera-profile total=144.28 target=0.00 edge=0.00 mutation=0.00 start_update=144.27 recentered=true estimate=45056 levels=9
+apply-revision total=143.68 proof=142.73 mark=0.06 bounds=0.00 levels=9 dirty=1583
+build-update total=143.74 camera_boxes=0.00 apply=143.73 level_moves=0 reused=97115 edge=0 dirty_cells=1583
+camera-profile total=143.76 target=0.00 edge=0.00 mutation=0.00 start_update=143.76 recentered=false estimate=0 levels=9
+apply-revision total=143.25 proof=142.44 mark=0.04 bounds=0.00 levels=9 dirty=2477
+build-update total=143.30 camera_boxes=0.00 apply=143.30 level_moves=0 reused=97116 edge=0 dirty_cells=2477
+camera-profile total=143.32 target=0.00 edge=0.00 mutation=0.00 start_update=143.32 recentered=false estimate=0 levels=9
+apply-revision total=144.53 proof=143.18 mark=0.03 bounds=0.10 levels=9 dirty=2474
+build-update total=144.86 camera_boxes=0.00 apply=144.58 level_moves=1 reused=97117 edge=0 dirty_cells=2474
+camera-profile total=144.88 target=0.00 edge=0.00 mutation=0.00 start_update=144.88 recentered=true estimate=45056 levels=9
+apply-revision total=142.75 proof=142.23 mark=0.06 bounds=0.00 levels=9 dirty=2444
+build-update total=142.80 camera_boxes=0.00 apply=142.80 level_moves=0 reused=97115 edge=0 dirty_cells=2444
+camera-profile total=142.83 target=0.00 edge=0.00 mutation=0.00 start_update=142.82 recentered=false estimate=0 levels=9
+apply-revision total=143.79 proof=142.44 mark=0.05 bounds=0.09 levels=9 dirty=2528
+build-update total=144.17 camera_boxes=0.00 apply=143.84 level_moves=1 reused=97114 edge=0 dirty_cells=2528
+camera-profile total=144.19 target=0.00 edge=0.00 mutation=0.00 start_update=144.19 recentered=true estimate=49152 levels=9
+apply-revision total=144.76 proof=143.49 mark=0.06 bounds=0.00 levels=9 dirty=2194
+build-update total=144.82 camera_boxes=0.00 apply=144.82 level_moves=0 reused=97112 edge=0 dirty_cells=2194
+camera-profile total=144.84 target=0.00 edge=0.00 mutation=0.00 start_update=144.84 recentered=false estimate=0 levels=9
+apply-revision total=144.80 proof=143.87 mark=0.04 bounds=0.00 levels=9 dirty=1757
+build-update total=144.86 camera_boxes=0.00 apply=144.86 level_moves=0 reused=97061 edge=0 dirty_cells=1757
+camera-profile total=144.88 target=0.00 edge=0.00 mutation=0.00 start_update=144.88 recentered=false estimate=0 levels=9
+apply-revision total=146.82 proof=145.83 mark=0.04 bounds=0.00 levels=9 dirty=2443
+build-update total=146.87 camera_boxes=0.00 apply=146.87 level_moves=0 reused=97114 edge=0 dirty_cells=2443
+camera-profile total=146.89 target=0.00 edge=0.00 mutation=0.00 start_update=146.89 recentered=false estimate=0 levels=9
+apply-revision total=146.04 proof=144.97 mark=0.04 bounds=0.10 levels=9 dirty=2473
+build-update total=146.40 camera_boxes=0.00 apply=146.10 level_moves=1 reused=97115 edge=0 dirty_cells=2473
+camera-profile total=146.42 target=0.00 edge=0.00 mutation=0.00 start_update=146.42 recentered=true estimate=45056 levels=9
+apply-revision total=145.56 proof=144.77 mark=0.05 bounds=0.00 levels=9 dirty=2447
+build-update total=145.61 camera_boxes=0.00 apply=145.61 level_moves=0 reused=97118 edge=0 dirty_cells=2447
+camera-profile total=145.63 target=0.00 edge=0.00 mutation=0.00 start_update=145.63 recentered=false estimate=0 levels=9
+apply-revision total=144.30 proof=143.49 mark=0.04 bounds=0.12 levels=9 dirty=2547
+build-update total=144.69 camera_boxes=0.00 apply=144.39 level_moves=1 reused=97114 edge=0 dirty_cells=2547
+camera-profile total=144.73 target=0.00 edge=0.00 mutation=0.00 start_update=144.73 recentered=true estimate=49152 levels=9
+apply-revision total=144.45 proof=143.85 mark=0.03 bounds=0.00 levels=9 dirty=1623
+build-update total=144.52 camera_boxes=0.00 apply=144.52 level_moves=0 reused=97116 edge=0 dirty_cells=1623
+camera-profile total=144.56 target=0.00 edge=0.00 mutation=0.00 start_update=144.56 recentered=false estimate=0 levels=9
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=97115 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=97650 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=98034 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=98218 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=98298 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=98323 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=98323 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=98596 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=98948 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=99273 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=99547 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=99757 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=99936 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=100145 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=100425 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=100426 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=100618 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=100698 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=100860 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=100860 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=101028 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=101068 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=101092 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=101107 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=101220 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=101260 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=101324 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=101324 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=101364 edge=0 dirty_cells=0
+build-update total=0.00 camera_boxes=0.00 apply=0.00 level_moves=0 reused=101379 edge=0 dirty_cells=0
+Error: "camera failed to catch up during drain; see recorded focus lag"

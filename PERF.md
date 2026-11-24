@@ -888,18 +888,44 @@ and device wait. An 8 s `capsule_walk` run at 1280×720:
 | — worker-start half | 0.03 ms |
 | device wait p95 | 15.2 ms |
 
-The publication-frame stall is the synchronous `update_camera` call inside
-`ClipmapRenderer::prefetch_queued_edit`, not GPU bake, copies, or trace. The
-gate's cutter baseline should be read with that term in mind; the GPU classifier
-does not remove it. Reproduce with
+The publication-frame stall is inside `prefetch_queued_edit`, but it is not
+camera planning: the prefetch calls `update_camera`, which applies the edit
+mutation through `apply_revision`. `SDF_STREAM_PHASE_PROFILE=1` measured
+`apply_revision` at 144.78 ms p50, of which `proof_blocks` was 143.65 ms; camera
+target, edge estimate, mutation, marking, and bounds were below 0.2 ms each.
+The GPU classifier does not remove this term. Reproduce with
 `python3 scripts/phase8_gate.py --gpu-spans --only cutter`.
 
-The camera half is necessary, not redundant. `SDF_PREFETCH_CAMERA=0` skips it;
-the cutter gate then measures frame p50 13.18 / p95 170.53 ms, 8.3% advances,
-and age p95 389.9 ms, versus 20.72 / 151.21 ms, 9.3%, and 223.9 ms with it. The
-plan moves into the next critical path and regresses p95, cadence, and age.
-Keep the prefetch and target `update_camera` cost instead. Summaries:
+The "camera half" is necessary, not redundant. `SDF_PREFETCH_CAMERA=0` skips
+it; the cutter gate then measures frame p50 13.18 / p95 170.53 ms, 8.3%
+advances, and age p95 389.9 ms, versus 20.72 / 151.21 ms, 9.3%, and 223.9 ms
+with it. Skipping pushes the edit application into the next critical path and
+regresses p95, cadence, and age. Summaries:
 `harness/perf/experiments/phase8_prefetch_camera_2026-11-24/`.
+
+### Proof-block skip: 143.65 → 9.7 ms
+
+`proof_blocks` tested all 64 bricks in every 4³ block of all nine levels. On a
+seeded level a block with no recorded published bounds has no resident brick
+and is surface-free, so the block can be tested once with
+`PublishedBounds::SurfaceFree` instead of running 64 per-cell proofs.
+`compute_block_bounds` now marks an unresolved cell's block unknown so the
+shortcut cannot skip inherited work.
+
+| Metric | Before | After |
+|---|---:|---:|
+| `proof_blocks` p50 | 143.65 ms | 9.70 ms |
+| Cutter frame p50 / p95 | 18.99 / 152.08 ms | 12.96 / 14.55 ms |
+| Cutter advances (nominal 60 Hz) | 9.1% | 44.1% |
+| Cutter age p95 | 227.2 ms | 75.8 ms |
+| Publications in 60 s | 327 | 1,590 |
+
+The cutter frame budget and convergence now pass; cadence and age still miss
+98% / 33.3 ms. The next limiter is the revision publication rate (~27/s, about
+one revision every two frames), not the frame budget. Correctness: CPU
+stream/detail tests and all 12 GPU edit tests pass, including the fresh-build
+and quantisation oracles. Summaries and phase logs:
+`harness/perf/experiments/phase8_proof_blocks_2026-11-24/`.
 
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 

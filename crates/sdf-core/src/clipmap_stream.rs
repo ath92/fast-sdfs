@@ -3644,12 +3644,18 @@ fn proof_blocks(
                 let block_index = bx + blocks * (by + blocks * bz);
                 let block_published = block_bounds.get(block_index).copied().flatten();
                 let block_test = block_world.expand(margin);
+                // A block with no recorded bounds has no resident brick on a
+                // seeded level: it is surface-free. Test it once instead of
+                // running the per-cell proof over its 64 bricks. Unresolved
+                // cells are marked unknown by `compute_block_bounds` and do
+                // not take this path.
                 let block_clean = block_bounds_usable
-                    && block_published.is_some_and(|(lo, hi)| {
-                        let published = PublishedBounds::Known(lo.min(0.0), hi.max(0.0));
-                        proof_edits
-                            .iter()
-                            .all(|proof| proof.leaves_unchanged(&block_test, published))
+                    && proof_edits.iter().all(|proof| {
+                        let published = match block_published {
+                            Some((lo, hi)) => PublishedBounds::Known(lo.min(0.0), hi.max(0.0)),
+                            None => PublishedBounds::SurfaceFree,
+                        };
+                        proof.leaves_unchanged(&block_test, published)
                     });
                 if block_clean {
                     continue;
@@ -4147,15 +4153,22 @@ fn compute_block_bounds(
         for y in 0..grid {
             for x in 0..grid {
                 let slot = cells[grid_index(x, y, z, grid)];
-                if slot >= UNRESOLVED_SLOT {
-                    continue;
-                }
                 let block = grid_index(
                     (x / PROOF_BLOCK_BRICKS).min(blocks - 1),
                     (y / PROOF_BLOCK_BRICKS).min(blocks - 1),
                     (z / PROOF_BLOCK_BRICKS).min(blocks - 1),
                     blocks,
                 );
+                if slot == UNRESOLVED_SLOT {
+                    // The cell inherits its parent this revision. Mark the
+                    // block unknown so a missing bound is never mistaken for
+                    // surface-free (see `proof_blocks`).
+                    out[block] = Some((f64::NEG_INFINITY, f64::INFINITY));
+                    continue;
+                }
+                if slot > UNRESOLVED_SLOT {
+                    continue;
+                }
                 extend_block_bounds(&mut out[block], slot_bounds, slot);
             }
         }
