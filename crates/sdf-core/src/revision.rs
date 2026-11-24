@@ -960,6 +960,21 @@ impl<'a> EditProof<'a> {
     ///   inert at the brick's published extreme.
     pub(crate) fn leaves_unchanged(&self, world: &Aabb, published: PublishedBounds) -> bool {
         let margin = self.op.blend();
+        let limit = match published {
+            PublishedBounds::SurfaceFree => 0.0,
+            PublishedBounds::Unknown => return false,
+            PublishedBounds::Known(lo, _) if self.op.is_subtract() => -lo,
+            PublishedBounds::Known(_, hi) => hi,
+        } + margin;
+        // A certified box distance provides a lower field bound strictly
+        // outside the box. Check it before evaluating the node interval: far
+        // blocks are the common case, and the interval is the expensive part.
+        if let Some(bounds) = self.distance_bound {
+            let distance = world.distance_to(&bounds);
+            if distance > 0.0 && distance > limit {
+                return true;
+            }
+        }
         let edit_lo = self.node.interval(world).lo;
         if let PublishedBounds::Known(lo, hi) = published {
             let all_positive = lo > margin;
@@ -991,19 +1006,7 @@ impl<'a> EditProof<'a> {
             }
         }
 
-        let limit = match published {
-            PublishedBounds::SurfaceFree => 0.0,
-            PublishedBounds::Unknown => return false,
-            PublishedBounds::Known(lo, _) if self.op.is_subtract() => -lo,
-            PublishedBounds::Known(_, hi) => hi,
-        } + margin;
-        // A certified box distance provides a lower field bound strictly
-        // outside the box. Apply the same dominance threshold as the full
-        // interval test, including for a resident brick.
-        self.distance_bound.is_some_and(|bounds| {
-            let distance = world.distance_to(&bounds);
-            distance > 0.0 && distance > limit
-        }) || edit_lo > limit
+        edit_lo > limit
     }
 }
 

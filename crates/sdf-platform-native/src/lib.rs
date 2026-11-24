@@ -38,6 +38,13 @@ impl Executor for NativePlatform {
     }
 
     fn run_workers(&self, count: usize, task: &(dyn Fn(usize) + Sync)) -> Result<(), Panicked> {
+        // A single worker needs no scoped thread: callers already handed this
+        // work to a background task, and the extra spawn/join shows up on the
+        // edit path's latency.
+        if count <= 1 {
+            task(0);
+            return Ok(());
+        }
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(count);
             for index in 0..count {

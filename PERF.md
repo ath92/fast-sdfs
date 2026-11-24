@@ -920,12 +920,41 @@ shortcut cannot skip inherited work.
 | Cutter age p95 | 227.2 ms | 75.8 ms |
 | Publications in 60 s | 327 | 1,590 |
 
-The cutter frame budget and convergence now pass; cadence and age still miss
-98% / 33.3 ms. The next limiter is the revision publication rate (~27/s, about
-one revision every two frames), not the frame budget. Correctness: CPU
-stream/detail tests and all 12 GPU edit tests pass, including the fresh-build
-and quantisation oracles. Summaries and phase logs:
-`harness/perf/experiments/phase8_proof_blocks_2026-11-24/`.
+The cutter frame budget and convergence now pass here; cadence and age still
+miss 98% / 33.3 ms. The next limiter is the revision publication rate, not the
+frame budget. Correctness: CPU stream/detail tests and all 12 GPU edit tests
+pass, including the fresh-build and quantisation oracles. Summaries and phase
+logs: `harness/perf/experiments/phase8_proof_blocks_2026-11-24/`.
+
+### Phase 8 gate passes (2026-11-24)
+
+Three further changes close the gate:
+
+- **Distance-first proof:** `EditProof::leaves_unchanged` checks the certified
+  box-distance bound before evaluating the node interval. Far blocks are the
+  common case. `proof_blocks` p50 9.70 → **0.93 ms**; `apply_revision` 1.53 ms.
+- **One edit worker below 64 tasks:** each extra worker builds a `CellPlanner`
+  and lowers the scene (~5 ms/thread). The 550-brick cutter edit is 23 ms with
+  eight workers and 11 ms with one. `NativePlatform::run_workers(1)` now calls
+  the task inline instead of spawning a scoped thread.
+- **Accurate realtime pacing:** the benchmark slept the whole frame gap; macOS
+  overshoot left it at ~56 Hz and deflated the nominal 60 Hz advance share. The
+  last 1 ms is now a spin wait.
+
+Three-run gate at 1280×720, AC (`harness/perf/experiments/phase8_gate_2026-11-24_final/`):
+
+| Case | Frame p50 / p95 | Cadence | Age p95 | Edit p95 |
+|---|---:|---:|---:|---:|
+| Cutter control | 10.10 / 15.21 ms | — | — | — |
+| Walking cutter | 13.77 / 16.05 ms | **98.5%** of nominal 60 Hz | **29.2 ms** | — |
+| Brush control | 10.66 / 10.80 ms | — | — | — |
+| Held brush 10 Hz | 10.69 / 18.55 ms | 50/50 published | — | **24.8 ms** |
+| Held brush 1/frame | 13.59 / 21.17 ms | 150/150, stress | — | 557 ms |
+| Mixed commands | 10.69 / 18.72 ms | 50/50 published | — | **23.8 ms** |
+
+Phase 8 passes without GPU brick classification. The 1/frame brush remains a
+stress tier: every stamp publishes in order, but it is far beyond the supported
+cadence.
 
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 

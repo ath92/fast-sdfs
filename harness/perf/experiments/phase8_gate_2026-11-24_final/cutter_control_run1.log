@@ -1,0 +1,17 @@
+large_world_2km seed=0 density=1.00 edits=1503 (ground 1 hills 31 caves 33 structures 402 thin 136 rocks 900) fingerprint=0x230757f91b9fab7d
+Apple M4 Pro Metal · capsule_walk_control · 1280x720 · 4200 frames · budget 4096 · detail on · mode realtime
+plan 971 ms · build 7381 ms · per-frame edit deadline 2.00 ms · camera lane 4.00 ms
+drained in 24 frames · converged true · final desired-pose lag 0.00 ms
+gpu spans: disabled (set SDF_GPU_TIMESTAMPS=1 to record bake/trace spans)
+frame p50 10.10 p95 15.20 p99 17.85 max 22.78 ms · render p50 7.92 p95 11.25 p99 13.10
+render split cpu p50 0.14 p95 0.47 · prefetch p50 0.00 p95 0.00 · wait p50 7.73 p95 10.93 ms
+prefetch split camera p50 0.00 p95 0.00 · worker start p50 0.00 p95 0.00 ms
+update cpu p50 2.105 p95 5.239 p99 7.867 ms · update wait p50 0.000 p95 0.000 p99 0.000 ms · prepare p50 0.001 p95 0.002 p99 0.003
+geometry age p50 0.00 p95 0.00 p99 0.00 max 0.00 ms · visible p50 0.00 p95 0.00 p99 0.00
+stages admit p50 0.001 p95 0.002 · recenter p50 0.101 p95 1.570 · corpus p50 0.001 p95 0.001 · detail p50 0.000 p95 0.001 · plan p50 0.460 p95 2.537 · bake p50 0.659 p95 1.947 · publish p50 0.418 p95 2.019 ms
+admission scopes: 0 local · 0 batch · 0 conservative · gate {"idle": 696, "published": 2663}
+2663 publications (0 edits, 44.4/s, 79.3% of frames) · 83 deadline misses (2.5%) · 1757 over the 2 ms update budget · 242 skipped samples
+driver: 0 admissions, 0 publications, 0 cancellations, 0 superseded, 0 coalesced, 0 backpressure
+stream: 2026 updates, 0 edits, 0 batch, 0 conservative, 0 rejected · dirty 0 cells · refits 0 rebuilds 0 · planners built 1 reused 2910 rebound 0 tapes 0 · base-active 212010 hit / 8703 miss
+atlas 68.7% · peak in use 180133 · high water 180133 · peak 813.8 MiB · max queued 0 · max pending 4096
+wrote harness/perf/experiments/phase8_gate_2026-11-24_final/cutter_control_run1.json · trace harness/perf/experiments/phase8_gate_2026-11-24_final/cutter_control_run1.jsonl

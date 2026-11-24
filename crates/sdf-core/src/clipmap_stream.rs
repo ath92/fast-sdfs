@@ -3983,7 +3983,16 @@ fn prepare_local_edit(
         index = end;
     }
     let available = if threads == 0 {
-        executor.available_parallelism().clamp(1, 8)
+        // Each additional worker builds its own CellPlanner, which lowers the
+        // scene (about 5 ms per thread). Below roughly 64 32-cell tasks that
+        // setup costs more than the parallel work saves: one worker was
+        // measured faster on the 550-brick cutter edit (11 ms vs 23 ms with
+        // eight). Large edits still use the machine.
+        if tasks.len() < 64 {
+            1
+        } else {
+            executor.available_parallelism().clamp(1, 8)
+        }
     } else {
         threads
     };

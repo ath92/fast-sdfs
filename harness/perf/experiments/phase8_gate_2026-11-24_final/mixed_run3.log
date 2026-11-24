@@ -1,0 +1,14 @@
+large_world_2km seed=0 density=1.00 edits=1503 (ground 1 hills 31 caves 33 structures 402 thin 136 rocks 900) fingerprint=0x230757f91b9fab7d
+Apple M4 Pro Metal · world scene · 1280x720 · 300 frames · budget 4096 · every 6 frames · detail on · control false · held brush false
+plan 1016 ms · build 7505 ms
+drained in 0 frames
+frame  p50 10.69 p95 18.21 p99 20.54 ms · render p50 10.68 p95 10.71 p99 10.73
+update cpu p50 0.003 p95 5.963 p99 7.154 ms · update gpu p50 0.000 p95 1.562 p99 3.088 ms
+edit-to-visible p50 19.4 p95 23.1 p99 31.1 ms over 50 commands at 15.6/s
+50 publications (50 edits) · max queued 0 · max pending 152 · 0 failures · 0 rejected · 0 conservative
+queue high-water 1 · 0 full retries · 0 author backpressure frames
+atlas 68.4% · in use 179411 · high water 179519 · retired 0 · peak 813.7 MiB · detail slots 79025
+stages (80 edit frames) recenter p50 0.36 p95 0.83 · corpus p50 1.11 p95 1.52 · detail p50 1.37 p95 4.53 · plan p50 0.02 p95 0.04 · bake p50 0.11 p95 0.21 · publish p50 0.51 p95 0.93 ms
+plan breakdown (80 samples) occupancy p50 0.00 p95 0.00 · active p50 0.00 p95 0.00 · bounds p50 0.00 p95 0.00 ms · worker p50 12.27 p95 13.79 ms (40 samples) · frames-to-publish p50 1.00 p95 1.00 p99 1.00
+worker breakdown planner p50 1.17 p95 1.42 · occupancy p50 1.59 p95 2.04 · active p50 0.04 p95 0.09 · bounds p50 0.13 p95 0.19 ms (40 samples, 1 threads)
+wrote harness/perf/experiments/phase8_gate_2026-11-24_final/mixed_run3.json

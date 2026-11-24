@@ -29,6 +29,7 @@
 //! - `SDF_PREFETCH_CAMERA=0` — diagnostic: skip the prefetch's camera-plan half
 //! - `SDF_STREAM_PHASE_PROFILE=1` — stderr phase timing for `update_camera`,
 //!   `build_update`, and `apply_revision`
+//! - `SDF_ANIM_WORKER_LOG=1` — stderr per-worker timing and brick count
 //! - `SDF_ANIM_SYNC_EDIT=1` — step a queued edit in-frame for up to
 //!   `SDF_ANIM_SYNC_EDIT_MS` (default 20) to probe the latency/frame tradeoff
 //! - `SDF_ANIM_SPLIT_RECENTER` — publish near camera levels first (default 1;
@@ -198,6 +199,8 @@ struct FrameTrace {
     plan_timings: Option<PlanTimings>,
     bake_ms: f64,
     publish_ms: f64,
+    edit_worker_ms: Option<f64>,
+    edit_worker_bricks: usize,
     recenter_levels: u32,
     recenter_edge: u64,
     recenter_edit_changes: u32,
@@ -337,7 +340,8 @@ fn json_line(trace: &FrameTrace) -> String {
          \"update_gpu_ms\":{:.3},\"recenter_ms\":{:.3},\"corpus_ms\":{:.3},\
          \"detail_ms\":{:.3},\"plan_ms\":{:.3},\
          \"plan_occupancy_ms\":{},\"plan_active_edits_ms\":{},\"plan_field_bounds_ms\":{},\
-         \"bake_ms\":{:.3},\"publish_ms\":{:.3},\"recenter_levels\":{},\
+         \"bake_ms\":{:.3},\"publish_ms\":{:.3},\"edit_worker_ms\":{},\
+         \"edit_worker_bricks\":{},\"recenter_levels\":{},\
          \"recenter_edge\":{},\"recenter_edit_changes\":{},\"recenter_dirty_cells\":{},\
          \"conservative_admission\":{},\"render_ms\":{:.3},\"render_cpu_ms\":{:.3},\
          \"prefetch_ms\":{:.3},\"prefetch_camera_ms\":{:.3},\"prefetch_worker_ms\":{:.3},\
@@ -400,6 +404,8 @@ fn json_line(trace: &FrameTrace) -> String {
         ),
         trace.bake_ms,
         trace.publish_ms,
+        optional_number(trace.edit_worker_ms),
+        trace.edit_worker_bricks,
         trace.recenter_levels,
         trace.recenter_edge,
         trace.recenter_edit_changes,
@@ -911,7 +917,16 @@ fn main() -> Result<(), String> {
     let mut frame = 0;
     loop {
         if config.realtime {
-            std::thread::sleep(next_frame_at.saturating_duration_since(Instant::now()));
+            // Sleep most of the gap, then spin the last millisecond. A plain
+            // sleep overshoots by ~1 ms on macOS, which leaves the run at
+            // ~56 Hz and understates the nominal 60 Hz advance share.
+            let wait = next_frame_at.saturating_duration_since(Instant::now());
+            if wait > Duration::from_millis(1) {
+                std::thread::sleep(wait - Duration::from_millis(1));
+            }
+            while Instant::now() < next_frame_at {
+                std::hint::spin_loop();
+            }
         }
         let frame_started = Instant::now();
         let warming_up = frame_started.duration_since(playback_started) < config.warmup;
@@ -1299,6 +1314,23 @@ fn main() -> Result<(), String> {
             }
         }
 
+        if std::env::var_os("SDF_ANIM_WORKER_LOG").is_some() {
+            if let Some(worker) = &step.edit_worker {
+                eprintln!(
+                    "edit-worker frame={frame} ms={:.2} bricks={} levels={} threads={} \
+                     planner={:.2} occupancy={:.2} active={:.2} bounds={:.2}",
+                    worker.ms,
+                    worker.bricks,
+                    worker.levels,
+                    worker.timings.threads,
+                    worker.timings.planner_ms,
+                    worker.timings.occupancy_ms,
+                    worker.timings.active_ms,
+                    worker.timings.bounds_ms,
+                );
+            }
+        }
+
         let stream = renderer.stream().expect("stream").stats();
         let delta = |now: u64, then: u64| now.saturating_sub(then);
         frame_traces.push(FrameTrace {
@@ -1358,6 +1390,8 @@ fn main() -> Result<(), String> {
             plan_timings: step.plan_timings,
             bake_ms: step.bake_ms,
             publish_ms: step.publish_ms,
+            edit_worker_ms: step.edit_worker.as_ref().map(|worker| worker.ms),
+            edit_worker_bricks: step.edit_worker.as_ref().map_or(0, |worker| worker.bricks),
             recenter_levels: step.started.map(|started| started.level_moves).unwrap_or(0),
             recenter_edge: step.started.map(|started| started.edge).unwrap_or(0),
             recenter_edit_changes: step

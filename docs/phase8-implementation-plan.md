@@ -245,6 +245,9 @@ tests.
 
 ## Declared Phase 8 gate (2026-11-24)
 
+**Status: passes** on the reference M4 Pro / Metal, 1280×720, AC, three runs
+per case. The final medians are in [Completion](#completion-2026-11-24).
+
 Phase 8 is graded at **1280×720** on the 2 km world with default selective
 detail and atlas normals. Native 1080p remains Phase 9; do not use it to fail
 this gate.
@@ -383,12 +386,43 @@ Three-run cutter gate after the change:
 | Publications in 60 s | 327 | 1,590 |
 
 The frame budget and convergence now pass; cadence and age still miss the
-98% / 33.3 ms gate. The next limiter is the revision publication rate
-(~27/s, about one revision every two frames), not the frame budget. The brush's
-edit-active `update_camera` remains ~43 ms and is a separate lever. Correctness
-after the change: the CPU stream/detail tests and all 12 GPU edit tests pass,
-including the fresh-build and quantisation oracles. Raw summaries:
+98% / 33.3 ms gate at this point. The next limiter is the revision publication
+rate, not the frame budget. Correctness after the change: the CPU stream/detail
+tests and all 12 GPU edit tests pass, including the fresh-build and quantisation
+oracles. Raw summaries:
 `harness/perf/experiments/phase8_proof_blocks_2026-11-24/`.
+
+#### Completion (2026-11-24)
+
+Three further changes closed the gate:
+
+- **Distance-first proof.** `EditProof::leaves_unchanged` now tests the
+  certified box-distance bound before evaluating the node interval. Far blocks
+  are the common case, and the interval was the expensive part. `proof_blocks`
+  p50 drops from 9.70 ms to **0.93 ms**; `apply_revision` to 1.53 ms.
+- **One edit worker by default below 64 tasks.** Eight workers each construct a
+  `CellPlanner` and lower the scene (~5 ms per thread). The 550-brick cutter
+  edit measured 23 ms with eight workers and 11 ms with one. The native
+  `run_workers(1)` path now calls its task inline instead of spawning a scoped
+  thread.
+- **Accurate realtime pacing.** The benchmark slept the whole frame gap; macOS
+  overshoot left it at ~56 Hz and deflated the nominal 60 Hz advance share. The
+  last 1 ms is now a spin wait.
+
+Final three-run gate (`harness/perf/experiments/phase8_gate_2026-11-24_final/`):
+
+| Case | Frame p50 / p95 | Cadence | Age p95 | Edit p95 |
+|---|---:|---:|---:|---:|
+| Cutter control | 10.10 / 15.21 ms | — | — | — |
+| Walking cutter | 13.77 / 16.05 ms | **98.5%** of nominal 60 Hz | **29.2 ms** | — |
+| Brush control | 10.66 / 10.80 ms | — | — | — |
+| Held brush 10 Hz | 10.69 / 18.55 ms | 50/50 published | — | **24.8 ms** |
+| Held brush 1/frame | 13.59 / 21.17 ms | 150/150, stress | — | 557 ms |
+| Mixed commands | 10.69 / 18.72 ms | 50/50 published | — | **23.8 ms** |
+
+The cutter converges and all three gated cases pass. The 1/frame brush remains
+a documented stress tier: every stamp publishes in order, but one stamp per
+frame is far beyond the supported cadence.
 
 ## Verification and exit criteria
 

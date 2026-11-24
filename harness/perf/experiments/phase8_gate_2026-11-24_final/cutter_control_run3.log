@@ -1,0 +1,18 @@
+large_world_2km seed=0 density=1.00 edits=1503 (ground 1 hills 31 caves 33 structures 402 thin 136 rocks 900) fingerprint=0x230757f91b9fab7d
+Apple M4 Pro Metal · capsule_walk_control · 1280x720 · 4200 frames · budget 4096 · detail on · mode realtime
+plan 944 ms · build 7305 ms · per-frame edit deadline 2.00 ms · camera lane 4.00 ms
+drained in 4000 frames · converged false · final desired-pose lag 0.00 ms
+gpu spans: disabled (set SDF_GPU_TIMESTAMPS=1 to record bake/trace spans)
+frame p50 10.21 p95 14.88 p99 17.45 max 23.34 ms · render p50 7.87 p95 11.07 p99 12.70
+render split cpu p50 0.15 p95 0.40 · prefetch p50 0.00 p95 0.00 · wait p50 7.72 p95 10.86 ms
+prefetch split camera p50 0.00 p95 0.00 · worker start p50 0.00 p95 0.00 ms
+update cpu p50 2.380 p95 5.115 p99 7.232 ms · update wait p50 0.000 p95 0.000 p99 0.000 ms · prepare p50 0.002 p95 0.002 p99 0.004
+geometry age p50 0.00 p95 0.00 p99 0.00 max 0.00 ms · visible p50 0.00 p95 0.00 p99 0.00
+stages admit p50 0.001 p95 0.002 · recenter p50 0.162 p95 1.177 · corpus p50 0.001 p95 0.002 · detail p50 0.000 p95 0.001 · plan p50 0.563 p95 2.247 · bake p50 0.825 p95 1.825 · publish p50 0.455 p95 1.952 ms
+admission scopes: 0 local · 0 batch · 0 conservative · gate {"idle": 326, "published": 3038}
+3038 publications (0 edits, 50.6/s, 90.3% of frames) · 49 deadline misses (1.5%) · 2002 over the 2 ms update budget · 237 skipped samples
+driver: 0 admissions, 0 publications, 0 cancellations, 0 superseded, 0 coalesced, 0 backpressure
+stream: 2094 updates, 0 edits, 0 batch, 0 conservative, 0 rejected · dirty 0 cells · refits 0 rebuilds 0 · planners built 1 reused 3321 rebound 0 tapes 0 · base-active 213849 hit / 7542 miss
+atlas 68.7% · peak in use 180133 · high water 180133 · peak 813.8 MiB · max queued 0 · max pending 3328
+wrote harness/perf/experiments/phase8_gate_2026-11-24_final/cutter_control_run3.json · trace harness/perf/experiments/phase8_gate_2026-11-24_final/cutter_control_run3.jsonl
+Error: "camera failed to catch up during drain; see recorded focus lag"
