@@ -321,6 +321,31 @@ and trace execution with timestamps, then profile the edit-triggered
 `update_camera` path the brush exposes. Neither experiment is a classifier
 prerequisite, and both are cheaper than Phase A of the GPU classification plan.
 
+### Bake vs trace vs prefetch (2026-11-24, instrumented)
+
+`SDF_GPU_TIMESTAMPS=1` now records bake, copy, detail, and trace spans, and the
+animation benchmark splits render time into CPU submit, one-ahead prefetch, and
+device wait. An 8 s `capsule_walk` run (1280×720, 2 s warm-up, one run) shows:
+
+| Component | Measured |
+|---|---:|
+| GPU bake total / per-frame p50 | 106 ms / 1.05 ms |
+| GPU copies total / per-frame p50 | 162 ms / 2.15 ms |
+| GPU trace total / per-frame p50 / publication p95 | 54 ms / 0.44 ms / 5.7 ms |
+| render CPU p95 | 0.16 ms |
+| one-ahead prefetch p95 | 145.1 ms |
+| — camera half of prefetch | 145.1 ms |
+| — worker-start half | 0.03 ms |
+| device wait p95 | 15.2 ms |
+
+The publication-frame stall is the synchronous `update_camera` call inside
+`ClipmapRenderer::prefetch_queued_edit`, not GPU bake, copies, or trace. That is
+the next lever: make the camera half non-blocking or cheap, or stop calling it
+inside the render-submit path. The GPU classifier does not address this term.
+The gate itself still runs without timestamps; use
+`python3 scripts/phase8_gate.py --gpu-spans --only cutter` to reproduce this
+profile.
+
 ## Verification and exit criteria
 
 - **Core.** Extend clipmap-stream and detail tests with old-region clearing

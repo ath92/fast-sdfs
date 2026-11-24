@@ -2186,8 +2186,23 @@ impl ClipmapRenderer {
     /// renders the current published frame. Returns false when there is no
     /// queued edit to start.
     pub fn prefetch_queued_edit(&mut self, eye: Vec3, forward: Vec3, fov_y: f64) -> bool {
+        self.prefetch_queued_edit_timed(eye, forward, fov_y).0
+    }
+
+    /// The one-ahead prefetch hook, split into its camera and worker halves.
+    ///
+    /// The animation path calls this immediately after submitting the frame's
+    /// trace. It is synchronous: `update_camera` may plan a recenter, then
+    /// `start_queued_edit_worker` prepares and spawns the edit worker. Returning
+    /// both times keeps that cost visible instead of hiding it in the frame.
+    pub fn prefetch_queued_edit_timed(
+        &mut self,
+        eye: Vec3,
+        forward: Vec3,
+        fov_y: f64,
+    ) -> (bool, f64, f64) {
         let Some(stream) = self.stream.as_mut() else {
-            return false;
+            return (false, 0.0, 0.0);
         };
         let base_extent = self
             .plan
@@ -2198,8 +2213,13 @@ impl ClipmapRenderer {
             });
         let focus = eye + forward.normalize_or_zero() * (self.focus_bias * base_extent);
         let view = StreamView::new(eye, forward, fov_y, self.width as f64 / self.height as f64);
+        let camera_started = Instant::now();
         stream.update_camera(view, focus);
-        stream.start_queued_edit_worker()
+        let camera_ms = camera_started.elapsed().as_secs_f64() * 1000.0;
+        let worker_started = Instant::now();
+        let started = stream.start_queued_edit_worker();
+        let worker_ms = worker_started.elapsed().as_secs_f64() * 1000.0;
+        (started, camera_ms, worker_ms)
     }
 
     pub fn stream_step(

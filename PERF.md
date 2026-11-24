@@ -871,6 +871,29 @@ bounds 0.19 ms. On this workload the GPU classifier's occupancy premise is not
 the dominant edit cost. These are three-run baselines for the gated cases, but
 still only one machine and one power state.
 
+### GPU spans: the publication stall is prefetch camera work
+
+`SDF_GPU_TIMESTAMPS=1` records bake, copy, detail, and trace spans, and the
+animation benchmark now splits render time into CPU submit, one-ahead prefetch,
+and device wait. An 8 s `capsule_walk` run at 1280×720:
+
+| Component | Measured |
+|---|---:|
+| GPU bake total / per-frame p50 | 106 ms / 1.05 ms |
+| GPU copies total / per-frame p50 | 162 ms / 2.15 ms |
+| GPU trace total / per-frame p50 / publication p95 | 54 ms / 0.44 ms / 5.7 ms |
+| render CPU p95 | 0.16 ms |
+| one-ahead prefetch p95 | 145.1 ms |
+| — camera half of prefetch | 145.1 ms |
+| — worker-start half | 0.03 ms |
+| device wait p95 | 15.2 ms |
+
+The publication-frame stall is the synchronous `update_camera` call inside
+`ClipmapRenderer::prefetch_queued_edit`, not GPU bake, copies, or trace. The
+gate's cutter baseline should be read with that term in mind; the GPU classifier
+does not remove it. Reproduce with
+`python3 scripts/phase8_gate.py --gpu-spans --only cutter`.
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |

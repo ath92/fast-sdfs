@@ -112,6 +112,8 @@ def anim_env(args, scenario):
             "SDF_ANIM_HEIGHT": str(args.height),
         }
     )
+    if args.gpu_spans:
+        env["SDF_GPU_TIMESTAMPS"] = "1"
     return env
 
 
@@ -128,6 +130,8 @@ def brush_env(args, every, held, control=False):
             "SDF_EDIT_PLAN_TIMINGS": "1",
         }
     )
+    if args.gpu_spans:
+        env["SDF_GPU_TIMESTAMPS"] = "1"
     if control:
         env["SDF_EDIT_CONTROL"] = "1"
         env["SDF_EDIT_STAGE_ALL"] = "1"
@@ -261,6 +265,10 @@ def parse_animation(data):
         "drain_failures": data.get("drain_failures"),
         "stages": data.get("stages_ms"),
         "plan_breakdown": data.get("plan_breakdown_ms"),
+        "gpu_spans": data.get("gpu_spans"),
+        "render_cpu_p95_ms": data.get("render_cpu_p95_ms"),
+        "prefetch_p95_ms": data.get("prefetch_p95_ms"),
+        "render_wait_p95_ms": data.get("render_wait_p95_ms"),
         "scope_admissions": data.get("scope_admissions"),
         "drain_frames": data.get("drain_frames"),
     }
@@ -382,6 +390,11 @@ def main():
         "--only", default=None, help="comma-separated case names"
     )
     parser.add_argument("--no-build", action="store_true")
+    parser.add_argument(
+        "--gpu-spans",
+        action="store_true",
+        help="enable SDF_GPU_TIMESTAMPS for bake/copy/trace spans (profiling overhead)",
+    )
     args = parser.parse_args()
 
     if args.quick:

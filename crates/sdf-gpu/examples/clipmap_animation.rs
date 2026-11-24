@@ -40,6 +40,8 @@
 //! - `SDF_ANIM_OCCUPANCY_PROFILE=1` — time block rejection and pruning inside box occupancy
 //! - `SDF_ANIM_CAMERA_WORK_BUDGET=1` — budget camera work by octree checks instead of cell volume
 //! - `SDF_ANIM_CAPTURE` — write a PPM every `SDF_ANIM_CAPTURE_EVERY` frames
+//! - `SDF_GPU_TIMESTAMPS=1` — record GPU spans for bake, copies, detail, and
+//!   trace; the summary reports their totals and publication-frame trace time
 //!
 //! Replay samples a fixed `frame / 60` simulation clock and reports throughput;
 //! it is not a display-performance claim. Realtime samples elapsed monotonic
@@ -52,7 +54,7 @@
 //! not as an on-device measurement.
 //! L0 reach is the geometric distance to the published grid's edge along the gaze.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -67,7 +69,7 @@ use sdf_core::clipmap_stream::PlanTimings;
 use sdf_core::large_world::{LargeWorld, LargeWorldParams};
 use sdf_core::revision::{EditHandle, RevisionScope};
 use sdf_core::{Camera, Node, RenderSettings, Vec3};
-use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext};
+use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext, GpuSpan, GpuSpanKind};
 
 const LEVEL0_BRICK: f64 = 0.25;
 
@@ -199,6 +201,11 @@ struct FrameTrace {
     recenter_dirty_cells: u64,
     conservative_admission: bool,
     render_ms: f64,
+    render_cpu_ms: f64,
+    prefetch_ms: f64,
+    prefetch_camera_ms: f64,
+    prefetch_worker_ms: f64,
+    render_wait_ms: f64,
     frame_ms: f64,
     publication: bool,
     revision: u64,
@@ -329,7 +336,9 @@ fn json_line(trace: &FrameTrace) -> String {
          \"plan_occupancy_ms\":{},\"plan_active_edits_ms\":{},\"plan_field_bounds_ms\":{},\
          \"bake_ms\":{:.3},\"publish_ms\":{:.3},\"recenter_levels\":{},\
          \"recenter_edge\":{},\"recenter_edit_changes\":{},\"recenter_dirty_cells\":{},\
-         \"conservative_admission\":{},\"render_ms\":{:.3},\"frame_ms\":{:.3},\
+         \"conservative_admission\":{},\"render_ms\":{:.3},\"render_cpu_ms\":{:.3},\
+         \"prefetch_ms\":{:.3},\"prefetch_camera_ms\":{:.3},\"prefetch_worker_ms\":{:.3},\
+         \"render_wait_ms\":{:.3},\"frame_ms\":{:.3},\
          \"gate\":\"{}\",\"publication\":{},\"revision\":{},\"render_revision\":{},\
          \"dirty_levels\":{},\"dirty_cells\":{},\"upload_bytes\":{},\"reused\":{},\
          \"baked\":{},\"rebaked\":{},\"planned\":{},\"detail_baked\":{},\
@@ -394,6 +403,11 @@ fn json_line(trace: &FrameTrace) -> String {
         trace.recenter_dirty_cells,
         trace.conservative_admission,
         trace.render_ms,
+        trace.render_cpu_ms,
+        trace.prefetch_ms,
+        trace.prefetch_camera_ms,
+        trace.prefetch_worker_ms,
+        trace.render_wait_ms,
         trace.frame_ms,
         trace.gate,
         trace.publication,
@@ -798,6 +812,11 @@ fn main() -> Result<(), String> {
     let mut update_times = Vec::with_capacity(config.frames);
     let mut update_gpu_times = Vec::with_capacity(config.frames);
     let mut render_times = Vec::with_capacity(config.frames);
+    let mut render_cpu_times = Vec::with_capacity(config.frames);
+    let mut prefetch_times = Vec::with_capacity(config.frames);
+    let mut prefetch_camera_times = Vec::with_capacity(config.frames);
+    let mut prefetch_worker_times = Vec::with_capacity(config.frames);
+    let mut render_wait_times = Vec::with_capacity(config.frames);
     let mut prepare_times = Vec::new();
     let mut ages = Vec::with_capacity(config.frames);
     let mut visible_ages = Vec::with_capacity(config.frames);
@@ -867,6 +886,8 @@ fn main() -> Result<(), String> {
     let mut publish_to_render_times = Vec::with_capacity(config.frames);
     let mut gate_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut admit_times = Vec::with_capacity(config.frames);
+    let mut gpu_spans: Vec<GpuSpan> = Vec::new();
+    let mut publication_frames: BTreeSet<u64> = BTreeSet::new();
 
     let playback_started = Instant::now();
     let camera_at = |time_s: f64| match flythrough_axis {
@@ -999,6 +1020,9 @@ fn main() -> Result<(), String> {
         }
 
         let update_started = Instant::now();
+        if !warming_up {
+            renderer.begin_gpu_frame(frame as u64, renderer.revision_number());
+        }
         let step = renderer.stream_step(
             &world.scene,
             camera_sample.eye,
@@ -1062,6 +1086,9 @@ fn main() -> Result<(), String> {
             0.0
         };
         let publication = step.published.is_some();
+        if !warming_up && publication {
+            publication_frames.insert(frame as u64);
+        }
         let published_revision = step.published.as_ref().map_or(0, |p| p.revision);
         let edited = step.published.as_ref().is_some_and(|p| p.edited);
         let dirty_levels = step.published.as_ref().map_or(0, |p| p.dirty_count());
@@ -1095,19 +1122,32 @@ fn main() -> Result<(), String> {
             .render(&camera, &settings, DebugView::Shaded)
             .map_err(|error| format!("frame {frame}: render: {error}"))?;
         let render_submitted = Instant::now();
+        let render_cpu_ms = render_submitted
+            .duration_since(render_started)
+            .as_secs_f64()
+            * 1000.0;
         // The driver promoted the next revision. Start its edit worker after
         // the render is submitted so planning overlaps the GPU wait without
         // competing with render encoding.
-        if pipeline && edit_acknowledged {
-            renderer.prefetch_queued_edit(
+        let prefetch_started = Instant::now();
+        let (_, prefetch_camera_ms, prefetch_worker_ms) = if pipeline && edit_acknowledged {
+            renderer.prefetch_queued_edit_timed(
                 camera_sample.eye,
                 camera_sample.forward(),
                 camera_sample.fov_y,
-            );
-        }
+            )
+        } else {
+            (false, 0.0, 0.0)
+        };
+        let prefetch_ms = prefetch_started.elapsed().as_secs_f64() * 1000.0;
+        let wait_started = Instant::now();
         ctx.wait()
             .map_err(|error| format!("frame {frame}: render wait: {error}"))?;
         let completed = Instant::now();
+        let render_wait_ms = completed.duration_since(wait_started).as_secs_f64() * 1000.0;
+        if !warming_up {
+            gpu_spans.extend(renderer.poll_gpu_spans());
+        }
         let render_ms = completed.duration_since(render_started).as_secs_f64() * 1000.0;
         let frame_ms = completed.duration_since(frame_started).as_secs_f64() * 1000.0;
         let completed_wall_s = completed.duration_since(playback_started).as_secs_f64();
@@ -1329,6 +1369,11 @@ fn main() -> Result<(), String> {
                 .as_ref()
                 .is_some_and(|r| r.scope == RevisionScope::Conservative),
             render_ms,
+            render_cpu_ms,
+            prefetch_ms,
+            prefetch_camera_ms,
+            prefetch_worker_ms,
+            render_wait_ms,
             frame_ms,
             publication,
             revision: published_revision,
@@ -1353,6 +1398,11 @@ fn main() -> Result<(), String> {
         update_times.push(update_ms);
         update_gpu_times.push(update_gpu_ms);
         render_times.push(render_ms);
+        render_cpu_times.push(render_cpu_ms);
+        prefetch_times.push(prefetch_ms);
+        prefetch_camera_times.push(prefetch_camera_ms);
+        prefetch_worker_times.push(prefetch_worker_ms);
+        render_wait_times.push(render_wait_ms);
         let memory = renderer.stats();
         peak_bytes = peak_bytes.max(memory.persistent_bytes);
         peak_corpus_cache_bytes = peak_corpus_cache_bytes.max(memory.corpus_cache_cpu_bytes);
@@ -1411,6 +1461,7 @@ fn main() -> Result<(), String> {
             }
         }
         let camera_sample = last_camera;
+        renderer.begin_gpu_frame((frames + drain_frames) as u64, renderer.revision_number());
         let step = renderer.stream_step(
             &world.scene,
             camera_sample.eye,
@@ -1454,6 +1505,7 @@ fn main() -> Result<(), String> {
             .map_err(|error| format!("drain {drain_frames}: render: {error}"))?;
         ctx.wait()
             .map_err(|error| format!("drain {drain_frames}: wait: {error}"))?;
+        gpu_spans.extend(renderer.poll_gpu_spans());
         drain_frames += 1;
     }
     let final_age = age_ms(last_sim_time, &published_times);
@@ -1472,6 +1524,96 @@ fn main() -> Result<(), String> {
         "drained in {drain_frames} frames · converged {converged} · final desired-pose lag \
          {final_age:.2} ms"
     );
+
+    // GPU spans resolve asynchronously a few frames late. Drive the device a
+    // little so the final publication's bake and trace spans are included.
+    for _ in 0..8 {
+        ctx.wait()
+            .map_err(|error| format!("timer drain wait: {error}"))?;
+        let batch = renderer.poll_gpu_spans();
+        let empty = batch.is_empty();
+        gpu_spans.extend(batch);
+        if empty {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    let mut span_frames: BTreeMap<u64, [u64; 4]> = BTreeMap::new();
+    let (mut bake_total, mut copies_total, mut detail_total, mut trace_total) =
+        (0u64, 0u64, 0u64, 0u64);
+    for span in &gpu_spans {
+        let entry = span_frames.entry(span.frame).or_insert([0u64; 4]);
+        let slot = match span.kind {
+            GpuSpanKind::Bake { .. } => 0,
+            GpuSpanKind::BakeCopies { .. } => 1,
+            GpuSpanKind::DetailBake => 2,
+            GpuSpanKind::Trace => 3,
+        };
+        entry[slot] += span.duration_ns;
+        match span.kind {
+            GpuSpanKind::Bake { .. } => bake_total += span.duration_ns,
+            GpuSpanKind::BakeCopies { .. } => copies_total += span.duration_ns,
+            GpuSpanKind::DetailBake => detail_total += span.duration_ns,
+            GpuSpanKind::Trace => trace_total += span.duration_ns,
+        }
+    }
+    let mut bake_frame_ms = Vec::new();
+    let mut copies_frame_ms = Vec::new();
+    let mut detail_frame_ms = Vec::new();
+    let mut trace_frame_ms = Vec::new();
+    for entry in span_frames.values() {
+        if entry[0] > 0 {
+            bake_frame_ms.push(entry[0] as f64 / 1e6);
+        }
+        if entry[1] > 0 {
+            copies_frame_ms.push(entry[1] as f64 / 1e6);
+        }
+        if entry[2] > 0 {
+            detail_frame_ms.push(entry[2] as f64 / 1e6);
+        }
+        if entry[3] > 0 {
+            trace_frame_ms.push(entry[3] as f64 / 1e6);
+        }
+    }
+    let mut publication_trace_ms = Vec::new();
+    for frame in &publication_frames {
+        if let Some(entry) = span_frames.get(frame) {
+            if entry[3] > 0 {
+                publication_trace_ms.push(entry[3] as f64 / 1e6);
+            }
+        }
+    }
+    let (bake50, bake95, _, _) = stats(&mut bake_frame_ms);
+    let (copies50, copies95, _, _) = stats(&mut copies_frame_ms);
+    let (detail50, detail95, _, _) = stats(&mut detail_frame_ms);
+    let (trace50, trace95, _, _) = stats(&mut trace_frame_ms);
+    let (pub_trace50, pub_trace95, _, _) = stats(&mut publication_trace_ms);
+    let gpu_spans_enabled = renderer.gpu_timers_enabled();
+    if gpu_spans_enabled {
+        println!(
+            "gpu spans: {} spans over {} frames · bake {:.1} ms · copies {:.1} · detail {:.1} · \
+             trace {:.1} ms",
+            gpu_spans.len(),
+            span_frames.len(),
+            bake_total as f64 / 1e6,
+            copies_total as f64 / 1e6,
+            detail_total as f64 / 1e6,
+            trace_total as f64 / 1e6,
+        );
+        println!(
+            "gpu per frame: bake p50 {bake50:.2} p95 {bake95:.2} · copies p50 {copies50:.2} p95 \
+             {copies95:.2} · detail p50 {detail50:.2} p95 {detail95:.2} · trace p50 {trace50:.2} \
+             p95 {trace95:.2} ms"
+        );
+        println!(
+            "gpu publication trace: p50 {pub_trace50:.2} p95 {pub_trace95:.2} ms over {} of {} \
+             publication frames",
+            publication_trace_ms.len(),
+            publication_frames.len(),
+        );
+    } else {
+        println!("gpu spans: disabled (set SDF_GPU_TIMESTAMPS=1 to record bake/trace spans)");
+    }
 
     renderer
         .validate_stream()
@@ -1565,6 +1707,11 @@ fn main() -> Result<(), String> {
     let (u50, u95, u99, _) = stats(&mut update_times);
     let (g50, g95, g99, _) = stats(&mut update_gpu_times);
     let (r50, r95, r99, _) = stats(&mut render_times);
+    let (rcpu50, rcpu95, _, _) = stats(&mut render_cpu_times);
+    let (pf50, pf95, _, _) = stats(&mut prefetch_times);
+    let (pfc50, pfc95, _, _) = stats(&mut prefetch_camera_times);
+    let (pfw50, pfw95, _, _) = stats(&mut prefetch_worker_times);
+    let (rw50, rw95, _, _) = stats(&mut render_wait_times);
     let (p50, p95, p99, _) = stats(&mut prepare_times);
     let (a50, a95, a99, amax) = stats(&mut ages);
     let (v50, v95, v99, _) = stats(&mut visible_ages);
@@ -1631,6 +1778,14 @@ fn main() -> Result<(), String> {
     println!(
         "frame p50 {f50:.2} p95 {f95:.2} p99 {f99:.2} max {fmax:.2} ms · render p50 {r50:.2} \
          p95 {r95:.2} p99 {r99:.2}"
+    );
+    println!(
+        "render split cpu p50 {rcpu50:.2} p95 {rcpu95:.2} · prefetch p50 {pf50:.2} p95 {pf95:.2} \
+         · wait p50 {rw50:.2} p95 {rw95:.2} ms"
+    );
+    println!(
+        "prefetch split camera p50 {pfc50:.2} p95 {pfc95:.2} · worker start p50 {pfw50:.2} p95 \
+         {pfw95:.2} ms"
     );
     println!(
         "update cpu p50 {u50:.3} p95 {u95:.3} p99 {u99:.3} ms · update wait p50 {g50:.3} p95 \
@@ -1874,6 +2029,25 @@ fn main() -> Result<(), String> {
         scope_counts[1], scope_counts[2], scope_counts[3],
     ));
     json.push_str(&format!(
+        "  \"gpu_spans\": {{\"enabled\": {gpu_spans_enabled}, \"spans\": {}, \"frames\": {}, \
+         \"bake_total_ms\": {:.3}, \"copies_total_ms\": {:.3}, \"detail_total_ms\": {:.3}, \
+         \"trace_total_ms\": {:.3}, \"bake_frame_p50_ms\": {bake50:.3}, \
+         \"bake_frame_p95_ms\": {bake95:.3}, \"copies_frame_p50_ms\": {copies50:.3}, \
+         \"copies_frame_p95_ms\": {copies95:.3}, \"detail_frame_p50_ms\": {detail50:.3}, \
+         \"detail_frame_p95_ms\": {detail95:.3}, \"trace_frame_p50_ms\": {trace50:.3}, \
+         \"trace_frame_p95_ms\": {trace95:.3}, \"publication_frames\": {}, \
+         \"publication_trace_samples\": {}, \"publication_trace_p50_ms\": {pub_trace50:.3}, \
+         \"publication_trace_p95_ms\": {pub_trace95:.3}}},\n",
+        gpu_spans.len(),
+        span_frames.len(),
+        bake_total as f64 / 1e6,
+        copies_total as f64 / 1e6,
+        detail_total as f64 / 1e6,
+        trace_total as f64 / 1e6,
+        publication_frames.len(),
+        publication_trace_ms.len(),
+    ));
+    json.push_str(&format!(
         "  \"stages_ms\": {{\"admit_p50\": {ad50:.3}, \"admit_p95\": {ad95:.3}, \
          \"admit_p99\": {ad99:.3}, \"recenter_p50\": {rc50:.3}, \"recenter_p95\": {rc95:.3}, \
          \"recenter_p99\": {rc99:.3}, \"corpus_p50\": {co50:.3}, \"corpus_p95\": {co95:.3}, \
@@ -1941,7 +2115,12 @@ fn main() -> Result<(), String> {
     ));
     json.push_str(&format!(
         "  \"render_p50_ms\": {r50:.3},\n  \"render_p95_ms\": {r95:.3},\n  \
-         \"render_p99_ms\": {r99:.3},\n"
+         \"render_p99_ms\": {r99:.3},\n  \"render_cpu_p50_ms\": {rcpu50:.3},\n  \
+         \"render_cpu_p95_ms\": {rcpu95:.3},\n  \"prefetch_p50_ms\": {pf50:.3},\n  \
+         \"prefetch_p95_ms\": {pf95:.3},\n  \"prefetch_camera_p50_ms\": {pfc50:.3},\n  \
+         \"prefetch_camera_p95_ms\": {pfc95:.3},\n  \"prefetch_worker_p50_ms\": {pfw50:.3},\n  \
+         \"prefetch_worker_p95_ms\": {pfw95:.3},\n  \"render_wait_p50_ms\": {rw50:.3},\n  \
+         \"render_wait_p95_ms\": {rw95:.3},\n"
     ));
     json.push_str(&format!(
         "  \"update_cpu_p50_ms\": {u50:.3},\n  \"update_cpu_p95_ms\": {u95:.3},\n  \
