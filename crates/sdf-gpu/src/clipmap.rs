@@ -2213,8 +2213,14 @@ impl ClipmapRenderer {
             });
         let focus = eye + forward.normalize_or_zero() * (self.focus_bias * base_extent);
         let view = StreamView::new(eye, forward, fov_y, self.width as f64 / self.height as f64);
+        // Diagnostic switch for the experiment in docs/phase8-implementation-plan.md:
+        // the following stream_step calls update_camera anyway, so skipping it
+        // here shows whether the early camera plan is useful or just serial.
+        let skip_camera = std::env::var("SDF_PREFETCH_CAMERA").as_deref() == Ok("0");
         let camera_started = Instant::now();
-        stream.update_camera(view, focus);
+        if !skip_camera {
+            stream.update_camera(view, focus);
+        }
         let camera_ms = camera_started.elapsed().as_secs_f64() * 1000.0;
         let worker_started = Instant::now();
         let started = stream.start_queued_edit_worker();

@@ -26,6 +26,7 @@
 //!   (default 0.1, 1.6 m ahead; `0` centres on the eye)
 //! - `SDF_EDIT_WORKER_THREADS` — edit-planning worker threads (0 = auto)
 //! - `SDF_ANIM_PIPELINE=0` — disable one-ahead admission/pre-render worker start
+//! - `SDF_PREFETCH_CAMERA=0` — diagnostic: skip the prefetch's camera-plan half
 //! - `SDF_ANIM_SYNC_EDIT=1` — step a queued edit in-frame for up to
 //!   `SDF_ANIM_SYNC_EDIT_MS` (default 20) to probe the latency/frame tradeoff
 //! - `SDF_ANIM_SPLIT_RECENTER` — publish near camera levels first (default 1;

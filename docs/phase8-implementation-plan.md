@@ -339,12 +339,26 @@ device wait. An 8 s `capsule_walk` run (1280×720, 2 s warm-up, one run) shows:
 | device wait p95 | 15.2 ms |
 
 The publication-frame stall is the synchronous `update_camera` call inside
-`ClipmapRenderer::prefetch_queued_edit`, not GPU bake, copies, or trace. That is
-the next lever: make the camera half non-blocking or cheap, or stop calling it
-inside the render-submit path. The GPU classifier does not address this term.
-The gate itself still runs without timestamps; use
-`python3 scripts/phase8_gate.py --gpu-spans --only cutter` to reproduce this
-profile.
+`ClipmapRenderer::prefetch_queued_edit`, not GPU bake, copies, or trace. The
+GPU classifier does not address this term. The gate itself still runs without
+timestamps; use `python3 scripts/phase8_gate.py --gpu-spans --only cutter` to
+reproduce this profile.
+
+#### Prefetch camera A/B (2026-11-24)
+
+The camera half is necessary work, not a redundant early call. Running the
+cutter gate with `SDF_PREFETCH_CAMERA=0` skips it:
+
+| Case | Frame p50 | Frame p95 | Cutter advances | Cutter age p95 |
+|---|---:|---:|---:|---:|
+| prefetch camera on | 20.72 ms | 151.21 ms | 9.3% | 223.9 ms |
+| prefetch camera off | 13.18 ms | 170.53 ms | 8.3% | 389.9 ms |
+
+Skipping lowers p50 but shifts the camera plan into the next critical path:
+p95, cadence, and age all regress. Keep the prefetch. The next lever is making
+`update_camera` cheaper or moving that work off the render-submit path, not
+removing it. Raw summaries:
+`harness/perf/experiments/phase8_prefetch_camera_2026-11-24/`.
 
 ## Verification and exit criteria
 

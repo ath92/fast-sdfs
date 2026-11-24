@@ -894,6 +894,13 @@ gate's cutter baseline should be read with that term in mind; the GPU classifier
 does not remove it. Reproduce with
 `python3 scripts/phase8_gate.py --gpu-spans --only cutter`.
 
+The camera half is necessary, not redundant. `SDF_PREFETCH_CAMERA=0` skips it;
+the cutter gate then measures frame p50 13.18 / p95 170.53 ms, 8.3% advances,
+and age p95 389.9 ms, versus 20.72 / 151.21 ms, 9.3%, and 223.9 ms with it. The
+plan moves into the next critical path and regresses p95, cadence, and age.
+Keep the prefetch and target `update_camera` cost instead. Summaries:
+`harness/perf/experiments/phase8_prefetch_camera_2026-11-24/`.
+
 ## Combined result (`brickmap_v1.json` vs `brickmap_v0.json`)
 
 | scene | render v0 | render v1 | Δ | tape MB v0 → v1 |
