@@ -1575,25 +1575,27 @@ fn main() -> Result<(), String> {
         }
     }
 
-    let mut span_frames: BTreeMap<u64, [u64; 4]> = BTreeMap::new();
-    let (mut bake_total, mut copies_total, mut detail_total, mut trace_total) =
-        (0u64, 0u64, 0u64, 0u64);
+    let mut span_frames: BTreeMap<u64, [u64; 5]> = BTreeMap::new();
+    let mut span_totals = [0u64; 5];
     for span in &gpu_spans {
-        let entry = span_frames.entry(span.frame).or_insert([0u64; 4]);
+        let entry = span_frames.entry(span.frame).or_default();
         let slot = match span.kind {
-            GpuSpanKind::Bake { .. } => 0,
-            GpuSpanKind::BakeCopies { .. } => 1,
+            GpuSpanKind::Bake { .. } | GpuSpanKind::ClassifyBake { .. } => 0,
+            GpuSpanKind::BakeCopies { .. } | GpuSpanKind::ClassifyCopies => 1,
             GpuSpanKind::DetailBake => 2,
             GpuSpanKind::Trace => 3,
+            GpuSpanKind::Classify { .. } => 4,
         };
         entry[slot] += span.duration_ns;
-        match span.kind {
-            GpuSpanKind::Bake { .. } => bake_total += span.duration_ns,
-            GpuSpanKind::BakeCopies { .. } => copies_total += span.duration_ns,
-            GpuSpanKind::DetailBake => detail_total += span.duration_ns,
-            GpuSpanKind::Trace => trace_total += span.duration_ns,
-        }
+        span_totals[slot] += span.duration_ns;
     }
+    let [
+        bake_total,
+        copies_total,
+        detail_total,
+        trace_total,
+        classify_total,
+    ] = span_totals;
     let mut bake_frame_ms = Vec::new();
     let mut copies_frame_ms = Vec::new();
     let mut detail_frame_ms = Vec::new();
@@ -1628,10 +1630,11 @@ fn main() -> Result<(), String> {
     let gpu_spans_enabled = renderer.gpu_timers_enabled();
     if gpu_spans_enabled {
         println!(
-            "gpu spans: {} spans over {} frames · bake {:.1} ms · copies {:.1} · detail {:.1} · \
+            "gpu spans: {} spans over {} frames · classify {:.1} ms · bake {:.1} · copies {:.1} · detail {:.1} · \
              trace {:.1} ms",
             gpu_spans.len(),
             span_frames.len(),
+            classify_total as f64 / 1e6,
             bake_total as f64 / 1e6,
             copies_total as f64 / 1e6,
             detail_total as f64 / 1e6,
@@ -2067,7 +2070,7 @@ fn main() -> Result<(), String> {
     ));
     json.push_str(&format!(
         "  \"gpu_spans\": {{\"enabled\": {gpu_spans_enabled}, \"spans\": {}, \"frames\": {}, \
-         \"bake_total_ms\": {:.3}, \"copies_total_ms\": {:.3}, \"detail_total_ms\": {:.3}, \
+         \"classify_total_ms\": {:.3}, \"bake_total_ms\": {:.3}, \"copies_total_ms\": {:.3}, \"detail_total_ms\": {:.3}, \
          \"trace_total_ms\": {:.3}, \"bake_frame_p50_ms\": {bake50:.3}, \
          \"bake_frame_p95_ms\": {bake95:.3}, \"copies_frame_p50_ms\": {copies50:.3}, \
          \"copies_frame_p95_ms\": {copies95:.3}, \"detail_frame_p50_ms\": {detail50:.3}, \
@@ -2077,6 +2080,7 @@ fn main() -> Result<(), String> {
          \"publication_trace_p95_ms\": {pub_trace95:.3}}},\n",
         gpu_spans.len(),
         span_frames.len(),
+        classify_total as f64 / 1e6,
         bake_total as f64 / 1e6,
         copies_total as f64 / 1e6,
         detail_total as f64 / 1e6,

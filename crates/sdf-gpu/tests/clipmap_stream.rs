@@ -93,8 +93,13 @@ fn gpu_l0_regions_replace_l1_fallback_without_dropping_the_surface() {
         assert_eq!(renderer.read_depth_at(160, 60).unwrap(), None);
         (frame.image.pixel(80, 60), depth)
     };
+    let primary_level = |renderer: &ClipmapRenderer| {
+        let hits = renderer.trace_primary_hits(&cam, &settings()).unwrap();
+        hits[80 + 60 * settings().width].unwrap().level
+    };
     let (fallback, depth) = sample(&renderer, DebugView::Level);
     assert!(fallback[0] > fallback[1], "red L1 fallback: {fallback:?}");
+    assert_eq!(primary_level(&renderer), 1);
 
     for _ in 0..60 {
         let step = renderer
@@ -104,6 +109,7 @@ fn gpu_l0_regions_replace_l1_fallback_without_dropping_the_surface() {
             let (fine, fine_depth) = sample(&renderer, DebugView::Level);
             if fine[0] == fine[1] {
                 assert!((fine_depth - depth).abs() < 0.02);
+                assert_eq!(primary_level(&renderer), 0);
                 let (update, _) = sample(&renderer, DebugView::BrickUpdates);
                 assert!(update[0] != update[1] || update[1] != update[2]);
                 renderer.validate_stream().unwrap();
@@ -117,6 +123,87 @@ fn gpu_l0_regions_replace_l1_fallback_without_dropping_the_surface() {
 #[test]
 fn gpu_l0_resolves_while_l1_is_still_using_l2_fallback() {
     assert_regional_fallback(2, 11.0, 17.0, 25.0);
+}
+
+#[test]
+fn gpu_lod_handoff_eases_compatible_depths_without_changing_coverage() {
+    let ctx = context();
+    let scene = Node::sphere(12.0);
+    let cfg = ClipmapConfig {
+        coverage: Coverage::RingRegions(1),
+        ..config()
+    };
+    let plan = ClipmapPlan::plan(
+        &scene,
+        Clipmap::around(cfg, Vec3::ZERO).unwrap(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    let mut renderer =
+        ClipmapRenderer::new_streaming(ctx.device(), ctx.queue(), &scene, plan, render_config(1.0))
+            .unwrap();
+    renderer.enable_lod_fade();
+    renderer.set_shadows(false);
+    let focus = Vec3::X * 4.0;
+    let camera = Camera::new(
+        Vec3::new(9.8, 11.0, 2.0),
+        Vec3::new(9.8, 4.0, 2.0),
+        Vec3::Z,
+        0.3,
+    );
+    let settings = settings();
+    let capture = |renderer: &ClipmapRenderer| {
+        renderer
+            .render(&camera, &settings, DebugView::Shaded)
+            .unwrap();
+        renderer.read_frame().unwrap()
+    };
+
+    renderer
+        .stream_step(&scene, focus, Vec3::X, 0.8, 8192)
+        .unwrap();
+    let mut previous = renderer
+        .capture_without_lod_fade(&camera, &settings)
+        .unwrap();
+    for _ in 0..60 {
+        let step = renderer
+            .stream_step(&scene, focus, Vec3::X, 0.8, 4096)
+            .unwrap();
+        assert!(step.failed.is_none(), "{:?}", step.failed);
+        if !step
+            .published
+            .as_ref()
+            .is_some_and(|publication| publication.regions.is_some())
+        {
+            continue;
+        }
+        let blended = capture(&renderer);
+        let fine = renderer
+            .capture_without_lod_fade(&camera, &settings)
+            .unwrap();
+        assert_eq!(blended.gbuffer.hit, fine.gbuffer.hit);
+        let eased = (0..fine.gbuffer.depth.len()).any(|i| {
+            let parent_t = previous.gbuffer.depth[i];
+            let fine_t = fine.gbuffer.depth[i];
+            let blended_t = blended.gbuffer.depth[i];
+            previous.gbuffer.hit[i] != 0
+                && fine.gbuffer.hit[i] != 0
+                && (blended_t - fine_t).abs() > 1e-4
+                && (blended_t - parent_t).abs() < 0.5 * (fine_t - parent_t).abs()
+        });
+        if eased {
+            let mut settled = blended;
+            for _ in 0..8 {
+                settled = capture(&renderer);
+            }
+            assert_eq!(settled.gbuffer.depth, fine.gbuffer.depth);
+            assert_eq!(settled.gbuffer.normal, fine.gbuffer.normal);
+            assert_eq!(settled.image.pixels, fine.image.pixels);
+            return;
+        }
+        previous = fine;
+    }
+    panic!("no compatible handoff moved depth toward its previous surface");
 }
 
 #[test]
@@ -319,6 +406,10 @@ fn gpu_fixed_world_fallback_tracks_edits_and_yields_to_resolved_regions() {
         (color, renderer.read_depth_at(80, 60).unwrap().unwrap())
     };
     let (outside_color, original_depth) = sample(&renderer);
+    let hits = renderer.trace_primary_hits(&camera, &settings()).unwrap();
+    let centre_hit = hits[80 + settings().width * 60].expect("first teleported frame hits ground");
+    assert_eq!(centre_hit.level, fallback.level());
+    assert!(!renderer.stream().unwrap().has_pending_work());
     assert!(
         outside_color[1] > outside_color[0],
         "fixed map draws outside the moving stack"
@@ -1007,24 +1098,51 @@ fn gpu_classifier_recenter_matches_a_fresh_stack() {
     let eye1 = eye0 + Vec3::new(1.2, 0.0, 0.0);
     let cam1 = camera(eye1);
     let forward = (cam1.target - cam1.eye).normalize_or_zero();
+    let budget = 8192;
+    let initial_focus = renderer.focus();
+    let first = renderer
+        .stream_step_interactive(eye1, forward, cam1.fov_y, budget)
+        .expect("submit the first camera batch");
+    assert!(first.failed.is_none(), "{:?}", first.failed);
+    assert!(first.published.is_none());
+    assert_eq!(first.baked, 0);
+    assert_eq!(renderer.focus(), initial_focus);
+    let in_flight = first.pending - renderer.stream().unwrap().pending_bricks();
+    assert!((1..=budget).contains(&in_flight));
+    let mut last_submission = first.classifier_submitted;
+    assert_eq!(last_submission.unwrap().candidates, in_flight);
+    assert!(first.classifier_completed.is_none());
+    assert!(renderer.classifier_batch_in_flight());
+
     let mut total_baked = 0usize;
     let mut published = None;
-    for _ in 0..500 {
+    for _ in 0..32 {
+        // Model the GPU making progress between viewer frames.
+        ctx.wait().expect("complete the submitted camera batch");
         let update = renderer
-            .stream_step(&scene, eye1, forward, cam1.fov_y, 512)
+            .stream_step_interactive(eye1, forward, cam1.fov_y, budget)
             .expect("stream step");
+        assert!(update.failed.is_none(), "{:?}", update.failed);
+        assert!(update.baked <= budget);
+        if let Some(submission) = last_submission {
+            let completed = update
+                .classifier_completed
+                .expect("collect the submitted batch");
+            assert_eq!(completed.submission.submitted_at, submission.submitted_at);
+            assert!(completed.observed_at >= submission.submitted_at);
+        }
+        last_submission = update.classifier_submitted;
+        assert_eq!(
+            renderer.classifier_batch_in_flight(),
+            last_submission.is_some()
+        );
         total_baked += update.baked;
         if update.published.is_some() {
             published = Some(update);
             break;
         }
     }
-    let update = published.expect("classifier recenter never published");
-    assert!(
-        update.failed.is_none(),
-        "stream failed: {:?}",
-        update.failed
-    );
+    published.expect("classifier recenter never published");
     assert!(total_baked > 0, "a recenter with no edge bricks");
     renderer
         .validate_stream()
@@ -1036,4 +1154,102 @@ fn gpu_classifier_recenter_matches_a_fresh_stack() {
         &cam1,
         Clipmap::around(config(), eye1).expect("fresh clipmap"),
     );
+}
+
+#[test]
+fn gpu_classifier_refills_after_a_regional_publication() {
+    let ctx = context();
+    let scene = scene();
+    let config = ClipmapConfig {
+        coverage: Coverage::RingRegions(1),
+        ..config()
+    };
+    let plan = ClipmapPlan::plan(
+        &scene,
+        Clipmap::around(config, Vec3::ZERO).unwrap(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    let mut renderer =
+        ClipmapRenderer::new_streaming(ctx.device(), ctx.queue(), &scene, plan, render_config(1.0))
+            .unwrap();
+    renderer
+        .set_classify_mode(sdf_gpu::ClassifyMode::On)
+        .unwrap();
+    let focus = Vec3::X * 4.0;
+    let mut refilled = false;
+    for _ in 0..120 {
+        ctx.wait().unwrap();
+        let step = renderer
+            .stream_step_interactive(focus, Vec3::X, 0.8, 8192)
+            .unwrap();
+        assert!(step.failed.is_none(), "{:?}", step.failed);
+        if step.published.as_ref().is_some_and(|p| p.regions.is_some())
+            && step.classifier_submitted.is_some()
+        {
+            assert!(step.classifier_completed.is_some());
+            assert!(renderer.classifier_batch_in_flight());
+            refilled = true;
+        }
+        if !step.pending_work && !step.camera_pending {
+            assert!(
+                refilled,
+                "the stream never published and refilled in one step"
+            );
+            renderer.validate_stream().unwrap();
+            return;
+        }
+    }
+    panic!("regional work did not drain");
+}
+
+#[test]
+fn gpu_world_pages_submit_classification_after_the_trace() {
+    let ctx = context();
+    let scene = scene();
+    let config = ClipmapConfig {
+        coverage: Coverage::RingRegions(2),
+        ..config()
+    };
+    let plan = ClipmapPlan::plan(
+        &scene,
+        Clipmap::around(config, Vec3::ZERO).unwrap(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    let mut renderer =
+        ClipmapRenderer::new_streaming(ctx.device(), ctx.queue(), &scene, plan, render_config(1.0))
+            .unwrap();
+    assert!(renderer.enable_world_pages());
+    renderer
+        .set_classify_mode(sdf_gpu::ClassifyMode::On)
+        .unwrap();
+    let eye = Vec3::new(5.0, 2.0, 1.0);
+    let camera = camera(eye);
+    let forward = (camera.target - eye).normalize();
+    for _ in 0..32 {
+        let step = renderer
+            .stream_step_interactive(eye, forward, camera.fov_y, 8192)
+            .unwrap();
+        assert!(step.failed.is_none(), "{:?}", step.failed);
+        assert!(step.classifier_submitted.is_none());
+        assert!(!renderer.classifier_batch_in_flight());
+        renderer
+            .render(&camera, &settings(), DebugView::Shaded)
+            .unwrap();
+        if let Some(batch) = renderer.submit_background_streaming() {
+            assert!(batch.candidates <= 4096);
+            assert!(renderer.classifier_batch_in_flight());
+            assert!(renderer.submit_background_streaming().is_none());
+            ctx.wait().unwrap();
+            let step = renderer
+                .stream_step_interactive(eye, forward, camera.fov_y, 8192)
+                .unwrap();
+            assert!(step.classifier_completed.is_some());
+            renderer.validate_stream().unwrap();
+            return;
+        }
+        ctx.wait().unwrap();
+    }
+    panic!("regional classifier did not submit");
 }

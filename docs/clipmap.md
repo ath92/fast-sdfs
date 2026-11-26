@@ -212,14 +212,14 @@ position.
 
 ### Hit normals
 
-`ClipmapRenderConfig::normals` picks the hit normal. `Atlas` (the default) bakes
-a per-corner normal at every field sample — central differences of the
+`ClipmapRenderConfig::normals` picks the hit normal. `Field` (the default) is
+the analytic gradient of the R8 trilinear interpolant: the hit cell's four
+tangential corner pairs are differenced forward and blended, so the normal
+carries a forward-difference bias of roughly `h/(2R)` and an R8 quantisation
+floor near 1°. `Atlas` (selected with `SDF_CLIPMAP_NORMALS=atlas`) bakes a
+per-corner normal at every field sample — central differences of the
 *unquantised* bake samples, second-order one-sided on the six brick faces — and
-the trace blends 8 of them at the hit, exactly like the field value. `Field`
-(selected with `SDF_CLIPMAP_NORMALS=field`) is the analytic gradient of the R8
-trilinear interpolant: the hit cell's four tangential corner pairs are
-differenced forward and blended, so the normal carries a forward-difference bias
-of roughly `h/(2R)` and an R8 quantisation floor near 1°.
+the trace blends 8 of them at the hit, exactly like the field value.
 
 Measured on the 2 km world against the tape-exact teacher, restricted to smooth
 non-grazing patches where a normal is well posed
@@ -241,8 +241,8 @@ does not.*
 
 ![Hit normals, cave pose](../artifacts/clipmap_normal_atlas.png)
 
-In the viewer, the baked atlas is the default; `SDF_CLIPMAP_NORMALS=field` selects
-the analytic gradient instead, and `P` prints which source is live. At 8×
+In the viewer, the analytic gradient is the default; `SDF_CLIPMAP_NORMALS=atlas`
+selects the baked atlas instead, and `P` prints which source is live. At 8×
 contrast the dome from the default hero pose shows the difference the eye is not
 meant to see: the field path's shading is a per-voxel checkerboard, the atlas is
 smooth.
@@ -272,9 +272,10 @@ What the numbers say:
   six ways and encoded. Memory is the tradeoff: a 3D *storage* texture needs a
   4-byte format, so the atlas is `4 · 512³` = 512 MiB and the footprint goes from
   ~298 MB to ~810 MB. That 810 MB is inside the 1.5 GB acceleration budget on the
-  24 GB reference, so the atlas is the default; `SDF_CLIPMAP_NORMALS=field`
-  restores the cheaper ~298 MB path, and is the fallback to use on backends
-  where 3D storage textures are unavailable (some WebGPU targets).
+  24 GB reference, but the field gradient is the default; select the atlas with
+  `SDF_CLIPMAP_NORMALS=atlas` when smoother coarse shading matters more. The
+  field path is also the fallback on backends where 3D storage textures are
+  unavailable (some WebGPU targets).
 
 The lower-memory shape is still worth taking for constrained targets. Two
 options, both leaving the shader interface alone:

@@ -78,9 +78,9 @@ SDF_SCENE=large_world cargo run --release -p sdf-app
 #   level and SDF_DEBUG=normal shows the hit normal itself. The single-cascade
 #   crop is still available from the backend menu (Phase 5): Crop 384/512/1024/2048 m,
 #   auto-rebake at 32 %. SDF_WORLD_CROP sets that crop headlessly.
-#   Hit normals default to the baked per-corner atlas (see docs/clipmap.md "Hit
-#   normals"); SDF_CLIPMAP_NORMALS=field selects the cheaper analytic gradient
-#   (512 MiB less atlas), and `P` prints which source is live.
+#   Hit normals default to the analytic field gradient (see docs/clipmap.md "Hit
+#   normals"); SDF_CLIPMAP_NORMALS=atlas opts into the baked per-corner atlas
+#   (512 MiB more) for smoother coarse LODs, and `P` prints which source is live.
 
 # Headless clipmap measurement: per-pose plan/bake/render, 1080p by default
 cargo run --release -p sdf-gpu --example clipmap_measure -- \

@@ -765,8 +765,8 @@ fn median_normal_error(clip: &sdf_core::GBuffer, teacher: &sdf_core::GBuffer) ->
 fn gpu_normal_atlas_beats_the_field_gradient() {
     assert_eq!(
         sdf_gpu::ClipmapNormalSource::default(),
-        sdf_gpu::ClipmapNormalSource::Atlas,
-        "the baked per-corner normal atlas is the product default"
+        sdf_gpu::ClipmapNormalSource::Field,
+        "the analytic gradient is the product default; the atlas is opt-in"
     );
     let ctx = context();
     let scene = compact_scene();

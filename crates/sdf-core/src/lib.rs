@@ -41,6 +41,7 @@ pub mod render;
 pub mod revision;
 pub mod scene;
 pub mod tape;
+mod world_pages;
 
 pub use atlas::{
     AtlasError, AtlasStats, RunSet, SLOT_BYTES, SlotAllocator, SlotRun, slots_for_atlas_side,

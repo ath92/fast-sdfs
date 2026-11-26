@@ -40,6 +40,10 @@ pub const DEFAULT_BASE_EXTENT: f64 = 16.0;
 /// Settled level count for the 2 km target (16 m base doubled nine times).
 pub const DEFAULT_LEVEL_COUNT: u32 = 9;
 
+/// Moving levels in the world-page prototype. A pinned overview fills the
+/// distance beyond these near and intermediate windows.
+pub const WORLD_PAGE_MOVING_LEVELS: u32 = 5;
+
 /// Upper bound on the level count. The atlas, not this constant, is the real
 /// limit; it only keeps a typo from allocating an absurd descriptor table.
 pub const MAX_LEVELS: u32 = 12;
@@ -382,9 +386,21 @@ impl Clipmap {
         self.config.coverage.region_levels(self.levels.len())
     }
 
-    /// Coarse world grid, if this plan gives every moving level its own regions.
+    /// Coarse grid fixed to the scene.
     pub fn world_fallback(&self) -> Option<&ClipmapLevel> {
         self.level(self.config.levels)
+    }
+
+    /// Keep a complete coarse copy of a finite scene behind the moving stack.
+    pub fn with_world_fallback(mut self, bounds: Aabb) -> Result<Self, ClipmapError> {
+        self.fit_world_fallback(bounds)?;
+        Ok(self)
+    }
+
+    pub(crate) fn culls_inner(&self, index: usize) -> bool {
+        // The pinned grid must contain the whole scene. Cells hidden by a
+        // moving level at build time can be exposed after a recenter.
+        index < self.config.levels as usize && self.coverage().culls_inner(index)
     }
 
     /// Add a fixed grid on the same world lattice as the moving levels.
@@ -716,7 +732,8 @@ impl ClipmapPlan {
         mut clipmap: Clipmap,
         atlas_capacity: usize,
     ) -> Result<Self, ClipmapError> {
-        if matches!(clipmap.coverage(), Coverage::RingRegions(count) if count >= clipmap.config.levels)
+        if clipmap.world_fallback().is_some()
+            || matches!(clipmap.coverage(), Coverage::RingRegions(count) if count >= clipmap.config.levels)
         {
             clipmap.fit_world_fallback(scene.aabb())?;
         }
@@ -737,7 +754,7 @@ impl ClipmapPlan {
             let domain = level.domain()?;
             planner.reseat(domain)?;
             let plan = planner.plan_all()?;
-            let plan = if clipmap.config.coverage.culls_inner(index) {
+            let plan = if clipmap.culls_inner(index) {
                 let inner = clipmap.levels[index - 1].aabb();
                 restrict_to_shell(plan, &inner)
             } else {

@@ -1287,6 +1287,36 @@ camera recenter encodes, classifies, bakes, copies, and publishes in a single
 - The shadow soak over minutes of motion plus brush edits (the compiled tests
   cover a single edit transaction).
 
+### 13.6 FBM sprint comparison on the regular path
+
+Two native Metal runs per classifier mode used the seed-0 `fbm_world`, four
+regional levels, a 1280×720 trace, hard shadows, and GPU timestamps. The
+viewer advanced 0.533 m per moving redraw for 120 frames, then turned and
+held. World pages and LOD fade were disabled. These are p95 ranges across
+the two runs during motion, excluding the first six redraws.
+
+| Measurement | CPU planner | GPU classifier |
+| --- | ---: | ---: |
+| Redraw interval | 25.9–28.0 ms | 25.5 ms |
+| GPU trace pass | 24.6–26.0 ms | 23.9–24.6 ms |
+| Host streaming step | 7.3–7.5 ms | 2.6–2.8 ms |
+| Classifier submission to host readback observation | — | 48.5–48.6 ms |
+
+In the 320×180 `fbm_world_coverage -- sprint-return` diagnostic, both modes
+used coarse coverage for every reference L0/L1 pixel at the first sprint
+endpoint. The GPU path resolved those near pixels sooner during the first
+stop. The CPU path covered more near pixels immediately after reversing
+and during the final stop. Both settled to their fresh-build controls on
+their published lattices without missing hits. The coverage diagnostic is
+serial and its checkpoints measure frames, separate from native pacing.
+
+A single unshadowed CPU control gave 21.3 ms redraw p95 and 17.8 ms GPU
+trace p95. The CPU planner remains the default. Further changes should be
+judged on the shadowed native trace and visible recovery on matched routes.
+The trace pass already exceeds the 16.7 ms frame budget by itself, so its
+cost is the next performance target. The world-page and fade prototypes
+remain opt-in. [Prototype coverage and pacing results](clipmap-streaming.md#world-page-sprint-and-teleport-prototype)
+
 ## Appendix A — Classify shader skeleton
 
 Pseudocode; the loop below is the heart of every level of the hierarchy. Only

@@ -171,8 +171,11 @@ fn main() -> Result<(), String> {
         let camera = Camera::new(eye, target, Vec3::Y, 45.0_f64.to_radians());
         let before = Instant::now();
         let step = renderer
-            .stream_step(&scene, eye, forward, camera.fov_y, budget)
+            .stream_step_interactive(eye, forward, camera.fov_y, budget)
             .map_err(|error| format!("frame {frame}: stream: {error}"))?;
+        if let Some(error) = step.failed {
+            return Err(format!("frame {frame}: stream transaction: {error}"));
+        }
         let stream_ms = before.elapsed().as_secs_f64() * 1000.0;
         recenter_ms += step.recenter_ms;
         plan_ms += step.plan_ms;

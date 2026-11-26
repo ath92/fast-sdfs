@@ -129,4 +129,16 @@ fn gpu_sun_shadow_is_acne_free_and_blocks_below_a_sphere() {
         lit > dark,
         "expected more lit than shadowed top pixels, got {lit} lit / {dark} dark"
     );
+
+    shadowed
+        .render(&camera, &settings, DebugView::Shaded)
+        .unwrap();
+    let full = shadowed.read_frame().unwrap();
+    shadowed
+        .render_for_presentation(&camera, &settings, DebugView::Shaded)
+        .unwrap();
+    let presented = shadowed.read_frame().unwrap();
+    assert_eq!(full.gbuffer.hit, presented.gbuffer.hit);
+    assert_eq!(full.gbuffer.depth, presented.gbuffer.depth);
+    assert_eq!(full.image.pixels, presented.image.pixels);
 }

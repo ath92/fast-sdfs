@@ -22,9 +22,9 @@ pub use brickmap::{
     TraceCounters,
 };
 pub use clipmap::{
-    ClassifyMode, ClipmapCounters, ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer,
-    ClipmapStats, ClipmapTraceWork, LevelBakeStats, ShadowSettings, StreamStep,
-    atlas_side_for_limits,
+    ClassifierCompletion, ClassifierSubmission, ClassifyMode, ClipmapCounters, ClipmapNormalSource,
+    ClipmapRenderConfig, ClipmapRenderer, ClipmapStats, ClipmapTraceWork, LevelBakeStats,
+    PrimaryHit, ShadowSettings, StreamStep, atlas_side_for_limits,
 };
 pub use dense::DenseRenderer;
 pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
@@ -741,15 +741,20 @@ pub struct GpuContext {
 
 /// Device features that let the renderer record GPU timestamps.
 ///
-/// Empty unless `SDF_GPU_TIMESTAMPS` is set, and limited to what the adapter
+/// Enabled for profiling or the world-page streaming budget, limited to what the adapter
 /// actually offers, so a device request never fails because profiling was asked
 /// for on hardware without timestamp support.
 pub fn timestamp_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    if std::env::var_os("SDF_GPU_TIMESTAMPS").is_none() {
+    if !gpu_timing_requested() {
         return wgpu::Features::empty();
     }
     let needed = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
     adapter.features() & needed
+}
+
+pub(crate) fn gpu_timing_requested() -> bool {
+    std::env::var_os("SDF_GPU_TIMESTAMPS").is_some()
+        || std::env::var("SDF_STREAM_WORLD_PAGES").as_deref() == Ok("1")
 }
 
 impl GpuContext {

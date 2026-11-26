@@ -6,6 +6,7 @@
 //! SDF_STATIC_WARMUP and SDF_STATIC_FRAMES to set the frame counts.
 //! Pass --counter-ab first to compare counter texture writes at native 1080p.
 //! Pass --native first to time the 1080p control and print output fingerprints.
+//! With --native, set SDF_STATIC_CAPTURE_DIR to save RGB, hit masks and ray depths.
 //! Pass --trace-work first to collect untimed traversal and sampling counts at 1080p.
 //!
 //! Stdout is CSV. Render timings include CPU submission and a GPU completion
@@ -345,14 +346,27 @@ fn main() -> Result<(), String> {
             let stats = renderer.stats();
             let counters = renderer.counters()?;
             if native_only {
+                let frame = renderer.read_frame()?;
                 eprintln!(
                     "{}: image and G-buffer fingerprint {:016x}, exact counter totals {}/{}/{}",
                     pose.name,
-                    fingerprint(&renderer.read_frame()?),
+                    fingerprint(&frame),
                     counters.bricks,
                     counters.segments,
                     counters.coverage_scans,
                 );
+                if let Some(dir) = std::env::var_os("SDF_STATIC_CAPTURE_DIR") {
+                    let dir = std::path::PathBuf::from(dir);
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    for (extension, data) in [
+                        ("ppm", frame.image.to_ppm().as_slice()),
+                        ("hit", frame.gbuffer.hit.as_slice()),
+                        ("depth", bytemuck::cast_slice(&frame.gbuffer.depth)),
+                    ] {
+                        std::fs::write(dir.join(format!("{}.{extension}", pose.name)), data)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
             }
             println!(
                 "{},{},{},{},{},{plan_ms:.3},{build_ms:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{:.4},{:.4},{:.4}",

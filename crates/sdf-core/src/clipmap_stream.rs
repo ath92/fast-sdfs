@@ -50,10 +50,11 @@ use crate::interval::Interval;
 use crate::math::{Aabb, Vec3};
 use crate::platform::{Clock, Executor, Instant, Platform, SERIAL, Task};
 use crate::revision::{
-    ChangeKind, EditChange, EditProof, PublishedBounds, RevisionRef, RevisionScope,
+    ChangeKind, EditChange, EditProof, PublishedBounds, RevisionRef, RevisionScope, SceneRevision,
     proof_edits_for, scope_for_list,
 };
 use crate::scene::Node;
+use crate::world_pages::{LEVELS as WORLD_PAGE_LEVELS, WorldPageCache};
 
 /// A brick index on its level's world lattice. `i64` keeps the coordinate
 /// meaningful well outside the ±2 km world.
@@ -211,7 +212,7 @@ pub struct ClassifyBatch {
     pub camera: Vec<bool>,
     /// Slots reserved for this batch; ordinal `i` maps to `runs.lookup(i)`.
     pub runs: RunSet,
-    /// Camera boxes fully consumed by this batch.
+    /// Camera regions processed by this batch, including partial boxes.
     pub completed_regions: Vec<ClassifyRegion>,
 }
 
@@ -244,6 +245,8 @@ pub struct StreamStats {
     pub level_moves: u64,
     /// Bricks reused from the published window, summed.
     pub reused: u64,
+    /// Resident slots restored from world pages, summed across recenter admissions.
+    pub world_page_reuses: u64,
     /// New edge bricks planned, summed.
     pub edge: u64,
     /// Planned cells that turned out empty and therefore got no slot.
@@ -283,6 +286,11 @@ pub struct StreamStats {
     pub base_active_misses: u64,
     /// Cache clears forced by the entry bound.
     pub base_active_evictions: u64,
+    /// Resolved camera regions whose occupancy was restored from the static base.
+    pub static_plan_hits: u64,
+    pub static_plan_cells: u64,
+    /// Coarse atlas slots restored on camera-only origin publication.
+    pub static_bake_slots: u64,
     /// Times compatible camera work yielded to an edit.
     pub camera_pauses: u64,
     /// Camera publications remapped after one or more compatible edits.
@@ -302,6 +310,7 @@ pub struct StreamStats {
 pub struct RecenterStats {
     pub level_moves: u32,
     pub reused: u64,
+    pub world_page_reuses: u64,
     pub edge: u64,
     /// Ordered edit changes carried by the transaction.
     pub edit_changes: u32,
@@ -416,6 +425,13 @@ const PER_LEVEL_DIRTY_SAMPLE: usize = 1024;
 pub const UNRESOLVED_SLOT: u32 = EMPTY_SLOT - 1;
 const REGION_BRICKS: i64 = 8;
 const REGION_BATCH: usize = 16;
+const MAX_STATIC_CAMERA_REGIONS: usize = 4096;
+const MAX_CACHED_EDIT_PROOFS: usize = 8;
+const REGION_PLAN_WORDS: usize = (REGION_BRICKS as usize).pow(3).div_ceil(64);
+const CAMERA_PLAN_QUANTUM: usize = 64;
+const STATIC_BAKE_FIRST_LEVEL: usize = 2;
+const STATIC_BAKE_MAX_SLOTS: usize = 4096;
+const STATIC_BAKE_RESERVE: usize = 32768;
 
 /// An inclusive box of window-local cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -466,6 +482,213 @@ impl CellBox {
         (0..3).all(|axis| {
             (i64::from(self.min[axis])..=i64::from(self.max[axis])).contains(&cell[axis])
         })
+    }
+}
+
+/// An exact world-aligned region, including clipped edge dimensions.
+type StaticRegionKey = (u32, BrickLattice, [u32; 3]);
+
+struct StaticRegionPlan {
+    occupied: [u64; REGION_PLAN_WORDS],
+    bounds: PublishedBounds,
+    surfaces: usize,
+}
+
+impl StaticRegionPlan {
+    fn occupied_cells(&self, region: CellBox, grid: usize) -> Vec<u32> {
+        let mut cells = Vec::with_capacity(self.surfaces);
+        if self.surfaces == 0 {
+            return cells;
+        }
+        let min = region.min.map(|coordinate| coordinate as usize);
+        let width = (region.max[0] - region.min[0] + 1) as usize;
+        let height = (region.max[1] - region.min[1] + 1) as usize;
+        for (word, mut bits) in self.occupied.into_iter().enumerate() {
+            while bits != 0 {
+                let offset = word * 64 + bits.trailing_zeros() as usize;
+                let x = min[0] + offset % width;
+                let y = min[1] + offset / width % height;
+                let z = min[2] + offset / (width * height);
+                cells.push(grid_index(x, y, z, grid) as u32);
+                bits &= bits - 1;
+            }
+        }
+        cells
+    }
+}
+
+#[derive(Default)]
+struct StaticCameraPlans {
+    base: Option<RevisionRef>,
+    checked: Option<(RevisionRef, bool)>,
+    regions: HashMap<StaticRegionKey, StaticRegionPlan>,
+    oldest: VecDeque<StaticRegionKey>,
+    bakes: Option<StaticBakes>,
+}
+
+#[derive(Default)]
+struct StaticBakes {
+    base: Option<RevisionRef>,
+    pages: WorldPageCache,
+}
+
+impl StaticBakes {
+    fn set_base(&mut self, base: Option<RevisionRef>, leaving: &mut Vec<u32>) {
+        let unchanged = self
+            .base
+            .as_ref()
+            .zip(base.as_ref())
+            .is_some_and(|(previous, next)| std::sync::Arc::ptr_eq(previous, next));
+        if !unchanged {
+            self.pages.clear(leaving);
+            self.base = base;
+        }
+    }
+
+    fn trim(&mut self, capacity: usize, free: usize, leaving: &mut Vec<u32>) {
+        self.pages.trim_to(
+            STATIC_BAKE_MAX_SLOTS.min(capacity / 16),
+            STATIC_BAKE_RESERVE.min(capacity / 4),
+            free,
+            leaving,
+        );
+    }
+}
+
+fn cache_edit_proofs(revision: &SceneRevision) -> Option<Vec<EditProof<'_>>> {
+    let suffix = &revision.list.edits()[revision.base_len..];
+    if suffix.len() > MAX_CACHED_EDIT_PROOFS {
+        return None;
+    }
+    suffix
+        .iter()
+        .map(|edit| {
+            matches!(
+                edit.op,
+                EditOp::Union
+                    | EditOp::Subtract
+                    | EditOp::SmoothUnion { .. }
+                    | EditOp::SmoothSubtract { .. }
+            )
+            .then(|| EditProof::new(edit.op, &edit.node))
+        })
+        .collect()
+}
+
+impl StaticCameraPlans {
+    fn compatible_base(&mut self, revision: &RevisionRef) -> bool {
+        if let Some((checked, compatible)) = &self.checked {
+            if std::sync::Arc::ptr_eq(checked, revision) {
+                return *compatible;
+            }
+        }
+        let same_base = self
+            .base
+            .as_ref()
+            .is_some_and(|base| revision.matches_base(&base.list));
+        let is_base = revision.authored.is_empty() && revision.base_len == revision.list.len();
+        if !same_base && is_base {
+            self.regions.clear();
+            self.oldest.clear();
+            self.base = Some(revision.clone());
+        }
+        let compatible = same_base || is_base;
+        self.checked = Some((revision.clone(), compatible));
+        compatible
+    }
+
+    fn key(level: &ClipmapLevel, origin: BrickLattice, region: CellBox) -> StaticRegionKey {
+        (
+            level.level(),
+            std::array::from_fn(|axis| origin[axis] + i64::from(region.min[axis])),
+            std::array::from_fn(|axis| region.max[axis] - region.min[axis] + 1),
+        )
+    }
+
+    fn get(
+        &self,
+        level: &ClipmapLevel,
+        origin: BrickLattice,
+        region: CellBox,
+        proofs: &[EditProof<'_>],
+    ) -> Option<&StaticRegionPlan> {
+        let cached = self.regions.get(&Self::key(level, origin, region))?;
+        if proofs.is_empty() {
+            return Some(cached);
+        }
+        let margin = level.cell_size() * PRUNE_MARGIN_H;
+        let min = Vec3::from_array(region.min.map(f64::from));
+        let max = Vec3::from_array(region.max.map(|axis| f64::from(axis + 1)));
+        let world = Aabb::new(
+            level.origin() + min * level.brick_size(),
+            level.origin() + max * level.brick_size(),
+        )
+        .expand(margin);
+        proofs
+            .iter()
+            .all(|proof| proof.leaves_unchanged(&world, cached.bounds))
+            .then_some(cached)
+    }
+
+    fn remember(&mut self, key: StaticRegionKey, plan: StaticRegionPlan) {
+        if self.regions.contains_key(&key) {
+            return;
+        }
+        if self.regions.len() == MAX_STATIC_CAMERA_REGIONS {
+            let oldest = self.oldest.pop_front().expect("full region cache");
+            self.regions.remove(&oldest);
+        }
+        self.oldest.push_back(key);
+        self.regions.insert(key, plan);
+    }
+}
+
+#[cfg(test)]
+mod static_camera_plan_tests {
+    use super::*;
+    use crate::clipmap::ClipmapConfig;
+    use crate::revision::EditSession;
+
+    #[test]
+    fn authored_edits_only_block_cached_regions_they_can_change() {
+        let mut session = EditSession::new(Node::sphere(1.0)).unwrap();
+        let base = session.freeze();
+        let clipmap = Clipmap::around(ClipmapConfig::default(), Vec3::ZERO).unwrap();
+        let level = clipmap.level(0).unwrap();
+        let origin = origin_lattice(level);
+        let region = CellBox::new([31, 31, 31], [32, 32, 32]).unwrap();
+        let mut plans = StaticCameraPlans::default();
+        assert!(plans.compatible_base(&base));
+        plans.remember(
+            StaticCameraPlans::key(level, origin, region),
+            StaticRegionPlan {
+                occupied: [1; REGION_PLAN_WORDS],
+                bounds: PublishedBounds::Known(-1.0, 1.0),
+                surfaces: 1,
+            },
+        );
+        session.add(
+            EditOp::Union,
+            Node::translate(Vec3::X * 30.0, Node::sphere(0.5)),
+        );
+        let far = session.freeze();
+        assert!(plans.compatible_base(&far));
+        assert!(
+            plans
+                .get(level, origin, region, &cache_edit_proofs(&far).unwrap())
+                .is_some()
+        );
+
+        session.add(EditOp::Subtract, Node::sphere(2.0));
+        let near = session.freeze();
+        assert!(plans.compatible_base(&near));
+        assert!(
+            plans
+                .get(level, origin, region, &cache_edit_proofs(&near).unwrap())
+                .is_none()
+        );
+        assert!(plans.compatible_base(&base));
+        assert!(plans.get(level, origin, region, &[]).is_some());
     }
 }
 
@@ -822,6 +1045,7 @@ pub struct ClipmapStream {
     base_active: HashMap<BaseActiveKey, BaseActiveEntry>,
     /// Base prefix length the cache was built for.
     base_active_len: Option<usize>,
+    static_camera_plans: Option<StaticCameraPlans>,
     /// Largest entering band a transaction may plan.
     max_edge: usize,
     /// Consecutive skipped recenters after which one oversized catch-up update
@@ -864,6 +1088,8 @@ pub struct ClipmapStream {
     /// The renderer classifies dirty bricks on the GPU; the CPU edit worker is
     /// disabled so a transaction uses one path or the other, never both.
     gpu_classify: bool,
+    world_pages: Option<WorldPageCache>,
+    front_region_requests: BTreeSet<(usize, BrickLattice)>,
 }
 
 impl ClipmapStream {
@@ -949,6 +1175,7 @@ impl ClipmapStream {
             retire_marks: Vec::new(),
             base_active: HashMap::new(),
             base_active_len: None,
+            static_camera_plans: None,
             max_edge: 60_000,
             force_after_skips: 30,
             max_focus_step: 2.0,
@@ -970,6 +1197,8 @@ impl ClipmapStream {
             stats: StreamStats::default(),
             edit_worker_report: None,
             gpu_classify: false,
+            world_pages: None,
+            front_region_requests: BTreeSet::new(),
         })
     }
 
@@ -1030,6 +1259,35 @@ impl ClipmapStream {
         self.allocator.stats()
     }
 
+    /// Enable bounded fine-page residency when a fixed coarse fallback exists.
+    pub fn enable_world_pages(&mut self) -> bool {
+        if self.published.world_fallback().is_none() {
+            return false;
+        }
+        self.world_pages.get_or_insert_with(WorldPageCache::default);
+        true
+    }
+
+    /// Number of retained surface slots outside the active windows.
+    pub fn cached_world_slots(&self) -> usize {
+        self.world_pages.as_ref().map_or(0, WorldPageCache::len)
+    }
+
+    /// Primary rays report fine cells whose surface was supplied by an ancestor.
+    pub fn set_world_page_requests(
+        &mut self,
+        cells: impl IntoIterator<Item = (usize, BrickLattice)>,
+    ) {
+        self.front_region_requests.clear();
+        if self.world_pages.is_some() {
+            self.front_region_requests.extend(
+                cells
+                    .into_iter()
+                    .map(|(level, cell)| (level, cell.map(|axis| axis.div_euclid(REGION_BRICKS)))),
+            );
+        }
+    }
+
     /// True while a transaction is in flight. The published map stays visible.
     pub fn has_pending_update(&self) -> bool {
         self.pending.is_some()
@@ -1072,8 +1330,30 @@ impl ClipmapStream {
                 .is_some_and(|update| update.revision.is_none())
     }
 
+    /// A partially consumed CPU cursor must finish before switching planners.
+    pub fn has_pending_camera_scan(&self) -> bool {
+        self.pending.as_ref().is_some_and(|update| {
+            update
+                .levels
+                .iter()
+                .any(|level| level.camera_scan.is_some())
+        })
+    }
+
     pub fn set_camera_work_budget(&mut self, enabled: bool) {
         self.camera_work_budget = enabled;
+    }
+
+    pub fn enable_static_camera_plans(&mut self) {
+        self.static_camera_plans
+            .get_or_insert_with(StaticCameraPlans::default);
+    }
+
+    pub fn enable_static_camera_bakes(&mut self) {
+        self.static_camera_plans
+            .get_or_insert_with(StaticCameraPlans::default)
+            .bakes
+            .get_or_insert_with(StaticBakes::default);
     }
 
     /// Published scene revision number.
@@ -1249,6 +1529,14 @@ impl ClipmapStream {
     /// Conservative interval of the published field for one slot, if known.
     pub fn slot_interval(&self, slot: u32) -> Option<(f64, f64)> {
         self.slot_bounds.get(slot as usize).copied().flatten()
+    }
+
+    /// True when at least one region of a camera-only batch can publish.
+    pub fn regional_publication_ready(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|update| update.regions.is_some())
+            && self.ready_to_publish()
     }
 
     /// True when every required bake of the in-flight transaction has been
@@ -1491,9 +1779,10 @@ impl ClipmapStream {
             if !near.recenter(focus) {
                 return None;
             }
-            // A parent can stay put as long as it contains its child.
-            // Recentering unrelated outer rings would delay fine coverage.
-            let mixed = (1..near.config().levels as usize)
+            // Aim both fine regional levels at the view. A coarser parent
+            // can stay put as long as it contains its child.
+            let fine_levels = self.region_levels().min(2);
+            let mixed = (fine_levels..near.config().levels as usize)
                 .find_map(|split| near.with_outer_levels(&self.published, split));
             return Some((mixed.unwrap_or(near), false));
         }
@@ -1648,6 +1937,7 @@ impl ClipmapStream {
         self.stats.updates += 1;
         self.stats.level_moves += u64::from(stats.level_moves);
         self.stats.reused += stats.reused;
+        self.stats.world_page_reuses += stats.world_page_reuses;
         self.stats.edge += stats.edge;
         self.stats.dirty_edit_cells += stats.dirty_edit_cells;
         self.stats.planner_tape_compiles += stats.planner_tape_compiles;
@@ -1819,11 +2109,34 @@ impl ClipmapStream {
     fn start_regions(&mut self, view: StreamView) -> Option<RecenterStats> {
         // Start with the coarsest level affected by the move. Then descend
         // toward L0 and cycle back to fill the remaining fallback regions.
-        let index = (0..=self.next_region_level)
+        let mut candidates = (0..=self.next_region_level)
             .rev()
             .chain((self.next_region_level + 1..self.region_levels()).rev())
             .take(self.region_levels())
-            .find(|&index| !self.missing_regions[index].is_empty())?;
+            .filter(|&index| !self.missing_regions[index].is_empty());
+        let first = candidates.next()?;
+        let requested = |index: usize, region: &CellBox| {
+            if self.front_region_requests.is_empty() {
+                return false;
+            }
+            let origin = self.levels[index].published_origin;
+            let key = std::array::from_fn(|axis| {
+                (origin[axis] + i64::from(region.min[axis])).div_euclid(REGION_BRICKS)
+            });
+            self.front_region_requests.contains(&(index, key))
+        };
+        let needs_feedback = |index: usize| {
+            self.missing_regions[index]
+                .iter()
+                .any(|region| requested(index, region))
+        };
+        let index = if !self.front_region_requests.is_empty() && !needs_feedback(first) {
+            candidates
+                .find(|&index| needs_feedback(index))
+                .unwrap_or(first)
+        } else {
+            first
+        };
         let level = &self.published.levels()[index];
         let frustum = Frustum::new(view);
         let origin = level.origin();
@@ -1832,13 +2145,24 @@ impl ClipmapStream {
         let mut regions: Vec<_> = self.missing_regions[index]
             .iter()
             .copied()
-            .map(|region| (region, box_priority(&region, origin, size, frustum)))
+            .map(|region| {
+                (
+                    region,
+                    !requested(index, &region),
+                    box_priority(&region, origin, size, frustum),
+                )
+            })
             .collect();
-        regions.sort_unstable_by(|(_, a), (_, b)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        regions.sort_unstable_by(|(_, a_miss, a), (_, b_miss, b)| {
+            a_miss
+                .cmp(b_miss)
+                .then(a.0.cmp(&b.0))
+                .then(a.1.total_cmp(&b.1))
+        });
         let regions: Vec<_> = regions
             .into_iter()
             .take(REGION_BATCH)
-            .map(|(region, _)| region)
+            .map(|(region, _, _)| region)
             .collect();
         let (mut update, mut stats) = self.build_update(self.published.clone(), None).ok()?;
         let mut cells = self.levels[index].published_cells.clone();
@@ -1855,7 +2179,11 @@ impl ClipmapStream {
         }
         update.levels[index].cells = Some(cells);
         update.levels[index].planned = Some(planned);
-        update.levels[index].boxes = regions.clone();
+        update.levels[index].boxes = if self.world_pages.is_some() {
+            regions.iter().rev().copied().collect()
+        } else {
+            regions.clone()
+        };
         stats.edge = regions.iter().map(|region| region.volume() as u64).sum();
         update.regions = Some(RegionBatch {
             level: index,
@@ -2061,7 +2389,7 @@ impl ClipmapStream {
             return Vec::new();
         }
         let mut boxes = entering_boxes(delta, grid);
-        if !next.coverage().culls_inner(index) {
+        if !next.culls_inner(index) {
             return boxes;
         }
         let level = &next.levels()[index];
@@ -2106,7 +2434,6 @@ impl ClipmapStream {
             .level(0)
             .ok_or(ClipmapError::InvalidConfig("clipmap has no level 0"))?
             .grid() as usize;
-        let cells_per_level = grid.pow(3);
         let origins: Vec<BrickLattice> = (0..self.levels.len())
             .map(|index| {
                 next.level(index as u32)
@@ -2136,7 +2463,7 @@ impl ClipmapStream {
             let delta = deltas[index];
             let state = &self.levels[index];
             let moved = delta != [0, 0, 0];
-            let culls_inner = next.coverage().culls_inner(index);
+            let culls_inner = next.culls_inner(index);
             let finer_moved = culls_inner && deltas[index - 1] != [0, 0, 0];
 
             if !moved && !finer_moved {
@@ -2175,39 +2502,24 @@ impl ClipmapStream {
             } else {
                 EMPTY_SLOT
             };
-            let mut cells = vec![absent; cells_per_level];
-            let mut leaving = Vec::new();
-            let mut reused = 0u64;
-            let old_cells = &state.published_cells;
-            let mut cell = 0usize;
-            for z in 0..grid {
-                for y in 0..grid {
-                    for x in 0..grid {
-                        let slot = old_cells[cell];
-                        cell += 1;
-                        let resident = slot < UNRESOLVED_SLOT;
-                        if !resident && !partial_level {
-                            continue;
+            let (mut cells, mut leaving) = remap_cells(&state.published_cells, delta, grid, absent);
+            if let Some(unowned) = unowned.and_then(|bounds| clamp_box(bounds, grid)) {
+                for row in region_rows(unowned, grid) {
+                    for slot in &mut cells[row] {
+                        if *slot < UNRESOLVED_SLOT {
+                            leaving.push(*slot);
                         }
-                        let target = [
-                            x as i64 - delta[0],
-                            y as i64 - delta[1],
-                            z as i64 - delta[2],
-                        ];
-                        if target
-                            .iter()
-                            .any(|value| *value < 0 || *value >= grid as i64)
-                            || in_unowned_box(target, unowned)
-                        {
-                            if resident {
-                                leaving.push(slot);
-                            }
-                            continue;
-                        }
-                        let target = [target[0] as usize, target[1] as usize, target[2] as usize];
-                        cells[grid_index(target[0], target[1], target[2], grid)] = slot;
-                        reused += u64::from(resident);
+                        *slot = EMPTY_SLOT;
                     }
+                }
+            }
+            debug_assert!(leaving.len() <= state.published_count);
+            let mut reused = (state.published_count - leaving.len()) as u64;
+            if mutation.is_none() && partial_level && index < WORLD_PAGE_LEVELS {
+                if let Some(cache) = &self.world_pages {
+                    let restored = cache.overlay(index, origin, grid, &mut cells);
+                    stats.world_page_reuses += restored;
+                    reused += restored;
                 }
             }
 
@@ -2365,7 +2677,7 @@ impl ClipmapStream {
                 .level(index as u32)
                 .ok_or(ClipmapError::InvalidConfig("bad level index"))?;
             let domain = level.domain()?;
-            let unowned = if next.coverage().culls_inner(index) {
+            let unowned = if next.culls_inner(index) {
                 unowned_box(level, index, next).and_then(|b| clamp_box(b, grid))
             } else {
                 None
@@ -2849,6 +3161,7 @@ impl ClipmapStream {
             slot_bounds,
             base_active,
             base_active_len,
+            static_camera_plans,
             stats,
             ..
         } = self;
@@ -2871,6 +3184,17 @@ impl ClipmapStream {
             base_active.clear();
             *base_active_len = Some(base_len);
         }
+        let camera_plans = if camera_checks && update.regions.is_some() {
+            static_camera_plans
+                .as_mut()
+                .zip(revision.as_ref())
+                .and_then(|(cache, revision)| {
+                    let proofs = cache_edit_proofs(revision)?;
+                    cache.compatible_base(revision).then_some((&*cache, proofs))
+                })
+        } else {
+            None
+        };
 
         // Bound the edit work in one callable unit, including overlapping
         // pieces and multiple levels. Camera entering work keeps the caller's
@@ -3054,9 +3378,27 @@ impl ClipmapStream {
                 .sort_unstable_by(by_priority);
 
             while remaining > 0 && !deadline_reached() {
-                let (volume, occupied, completed_region) = if camera_checks
-                    || update.levels[level_index].camera_scan.is_some()
-                {
+                let pending = &mut update.levels[level_index];
+                let cached = camera_plans.as_ref().and_then(|(cache, proofs)| {
+                    if pending.camera_scan.is_some() {
+                        return None;
+                    }
+                    let region = *pending.boxes.last()?;
+                    cache
+                        .get(level, pending.origin, region, proofs)
+                        .filter(|plan| plan.surfaces <= remaining.min(CAMERA_PLAN_QUANTUM))
+                        .map(|plan| (region, plan))
+                });
+                let (volume, occupied, completed_region) = if let Some((region, cached)) = cached {
+                    pending.boxes.pop();
+                    let volume = region.volume();
+                    // The cache skips classification. Preparing the surviving
+                    // leaves still spends the normal per-call work quantum.
+                    remaining -= cached.surfaces.max(1);
+                    stats.static_plan_hits += 1;
+                    stats.static_plan_cells += volume as u64;
+                    (volume, cached.occupied_cells(region, grid), Some(region))
+                } else if camera_checks || update.levels[level_index].camera_scan.is_some() {
                     let level = &mut update.levels[level_index];
                     if level.camera_scan.is_none() {
                         let Some(box_) = level.boxes.pop() else {
@@ -3068,7 +3410,7 @@ impl ClipmapStream {
                     let (_, cursor) = level.camera_scan.as_mut().expect("camera scan");
                     let before = cursor.remaining();
                     // Bound the amount of leaf preparation before rechecking the clock.
-                    let quantum = remaining.min(64);
+                    let quantum = remaining.min(CAMERA_PLAN_QUANTUM);
                     let mut checks = quantum;
                     let (elapsed, profile) = timings.as_deref_mut().map_or((None, None), |time| {
                         (Some(&mut time.occupancy), time.box_occupancy.as_mut())
@@ -3341,7 +3683,6 @@ impl ClipmapStream {
                     break;
                 };
                 consumed = true;
-                let completed = rest.is_empty();
                 if from_camera {
                     pending.boxes.extend(rest);
                 } else {
@@ -3370,7 +3711,7 @@ impl ClipmapStream {
                     let slice = &mut cells[before..];
                     slice.sort_unstable_by_key(|(_, cell)| *cell);
                 }
-                if from_camera && completed {
+                if from_camera {
                     completed_regions.push(ClassifyRegion {
                         level: index as u32,
                         min: piece.min,
@@ -3450,7 +3791,7 @@ impl ClipmapStream {
         };
         // Validate before claiming the run set: a level without a pending grid
         // must fail the commit, not leak committed slots.
-        for level in &batch.levels {
+        for level in batch.levels.iter().filter(|level| level.cell_count != 0) {
             if update.levels[level.level as usize].cells.is_none() {
                 return Err(ClipmapError::InvalidConfig(
                     "classifier commit on a level without a pending grid",
@@ -3636,6 +3977,37 @@ impl ClipmapStream {
         };
         let mut dirty = Vec::new();
         let mut leaving = Vec::new();
+        let region_levels = self.region_levels();
+        if edited {
+            self.front_region_requests.clear();
+            if let Some(cache) = &mut self.world_pages {
+                // Old fine SDF data and known-empty results belong to the old
+                // scene. Even an edit outside the current windows can affect them.
+                cache.clear(&mut leaving);
+            }
+        }
+        let leaving_base = !edited
+            && self.revision.as_ref().is_some_and(|revision| {
+                revision.authored.is_empty() && revision.base_len == revision.list.len()
+            });
+        let static_revision = revision.as_ref().or(self.revision.as_ref());
+        let mut static_bakes = self
+            .static_camera_plans
+            .as_mut()
+            .filter(|cache| cache.bakes.is_some())
+            .map(|cache| {
+                let compatible =
+                    static_revision.is_some_and(|revision| cache.compatible_base(revision));
+                let base = cache.base.clone().filter(|_| compatible);
+                let bakes = cache.bakes.as_mut().expect("bake cache enabled");
+                bakes.set_base(base, &mut leaving);
+                let proofs = if compatible && !edited {
+                    static_revision.and_then(|revision| cache_edit_proofs(revision))
+                } else {
+                    None
+                };
+                (bakes, proofs)
+            });
         // Generation-stamped slot tables avoid rebuilding two BTreeSets on
         // every publication; a camera recenter publishes ~100k slots.
         let slot_capacity = self.allocator.capacity();
@@ -3655,7 +4027,6 @@ impl ClipmapStream {
         let mut dirty_cells_total = 0u64;
         let mut upload_bytes = 0u64;
 
-        let region_levels = self.region_levels();
         for (index, pending) in next_levels.into_iter().enumerate() {
             let state = &mut self.levels[index];
             let moved = state.published_origin != pending.origin;
@@ -3665,7 +4036,74 @@ impl ClipmapStream {
                     dirty_cells.push((index as u32, cell));
                 }
             }
-            if let Some(next_cells) = pending.cells {
+            if let Some(mut next_cells) = pending.cells {
+                if !edited && moved && index < region_levels.min(WORLD_PAGE_LEVELS) {
+                    if let Some(cache) = &mut self.world_pages {
+                        cache.retain_departing(
+                            index,
+                            state.published_origin,
+                            pending.origin,
+                            grid,
+                            &state.published_cells,
+                            &mut leaving,
+                        );
+                    }
+                }
+                if moved && (STATIC_BAKE_FIRST_LEVEL..region_levels).contains(&index) {
+                    if let Some((bakes, Some(proofs))) = &mut static_bakes {
+                        if leaving_base {
+                            let reverse = std::array::from_fn(|axis| {
+                                state.published_origin[axis] - pending.origin[axis]
+                            });
+                            let departing = entering_boxes(reverse, grid)
+                                .into_iter()
+                                .flat_map(|box_| region_rows(box_, grid))
+                                .flatten();
+                            bakes.pages.retain_departing_cells(
+                                index,
+                                state.published_origin,
+                                pending.origin,
+                                grid,
+                                &state.published_cells,
+                                departing,
+                                false,
+                                &mut leaving,
+                            );
+                        }
+                        let level = &next_clipmap.levels()[index];
+                        let h = level.cell_size();
+                        let size = level.brick_size();
+                        let margin = h * PRUNE_MARGIN_H;
+                        let slack =
+                            bakes.base.as_ref().expect("compatible base").lipschitz * margin;
+                        self.stats.static_bake_slots += bakes.pages.overlay_filtered(
+                            index,
+                            pending.origin,
+                            grid,
+                            &mut next_cells,
+                            |cell, slot| {
+                                if proofs.is_empty() {
+                                    return true;
+                                }
+                                let Some((lo, hi)) = self.slot_bounds[slot as usize] else {
+                                    return false;
+                                };
+                                let corner =
+                                    Vec3::new(cell[0] as f64, cell[1] as f64, cell[2] as f64)
+                                        * size;
+                                let world =
+                                    Aabb::new(corner, corner + Vec3::splat(size)).expand(margin);
+                                let bounds = PublishedBounds::Known(
+                                    lo.min(0.0) - slack,
+                                    hi.max(0.0) + slack,
+                                );
+                                proofs
+                                    .iter()
+                                    .all(|proof| proof.leaves_unchanged(&world, bounds))
+                            },
+                        );
+                    }
+                }
                 if let Some(patch_blocks) = pending.edit_patch_blocks.as_deref() {
                     // A broad edit is cheaper as one upload than hundreds of
                     // texture writes. This path never includes a moved map.
@@ -3734,6 +4172,25 @@ impl ClipmapStream {
             state.published_origin = pending.origin;
         }
 
+        if let Some(cache) = &mut self.world_pages {
+            cache.adopt(|slot| self.slot_marks[slot as usize] == publish_epoch);
+            cache.trim(
+                self.allocator.capacity(),
+                self.allocator.available(),
+                &mut leaving,
+            );
+        }
+        if let Some((cache, _)) = &mut static_bakes {
+            cache
+                .pages
+                .adopt(|slot| self.slot_marks[slot as usize] == publish_epoch);
+            cache.trim(
+                self.allocator.capacity(),
+                self.allocator.available(),
+                &mut leaving,
+            );
+        }
+
         // Retire each slot exactly once, and only when the new published grids
         // no longer reference it. A slot can appear in `leaving` once per cell,
         // but a defensive skip keeps a shared reference from being reclaimed.
@@ -3741,6 +4198,13 @@ impl ClipmapStream {
             let slot_index = slot as usize;
             if self.slot_marks[slot_index] == publish_epoch
                 || self.retire_marks[slot_index] == publish_epoch
+                || self
+                    .world_pages
+                    .as_ref()
+                    .is_some_and(|cache| cache.contains_slot(slot))
+                || static_bakes
+                    .as_ref()
+                    .is_some_and(|(cache, _)| cache.pages.contains_slot(slot))
             {
                 continue;
             }
@@ -3781,8 +4245,22 @@ impl ClipmapStream {
             .as_ref()
             .expect("region map is staged");
         let state = &mut self.levels[index];
-        let grid = self.published.levels()[index].grid() as usize;
+        let level = &self.published.levels()[index];
+        let grid = level.grid() as usize;
         let blocks = grid / PROOF_BLOCK_BRICKS;
+        let static_cache = self
+            .static_camera_plans
+            .as_mut()
+            .zip(self.revision.as_ref())
+            .filter(|(_, revision)| {
+                revision.authored.is_empty() && revision.base_len == revision.list.len()
+            })
+            .and_then(|(cache, revision)| {
+                cache
+                    .compatible_base(revision)
+                    .then_some((cache, revision.lipschitz))
+            });
+        let mut static_cache = static_cache;
         let mut baked_slots = BTreeSet::new();
         let mut upload_bytes = 0;
         for &region in &completed {
@@ -3802,6 +4280,47 @@ impl ClipmapStream {
                     baked_slots.insert(slot);
                 }
                 state.published_cells[row.clone()].copy_from_slice(&next_cells[row]);
+            }
+            if let Some((cache, lipschitz)) = &mut static_cache {
+                let key = StaticCameraPlans::key(level, state.published_origin, region);
+                if !cache.regions.contains_key(&key) {
+                    let mut occupied = [0; REGION_PLAN_WORDS];
+                    let mut bounds = Some((0.0_f64, 0.0_f64));
+                    let mut surfaces = 0;
+                    for (offset, cell) in region_rows(region, grid).flatten().enumerate() {
+                        let slot = state.published_cells[cell];
+                        if slot < UNRESOLVED_SLOT {
+                            surfaces += 1;
+                            if surfaces > CAMERA_PLAN_QUANTUM {
+                                break;
+                            }
+                            occupied[offset / 64] |= 1 << (offset % 64);
+                            bounds = bounds.zip(self.slot_bounds[slot as usize]).map(
+                                |((lo, hi), (brick_lo, brick_hi))| {
+                                    (lo.min(brick_lo), hi.max(brick_hi))
+                                },
+                            );
+                        }
+                    }
+                    let bounds = if surfaces == 0 {
+                        PublishedBounds::SurfaceFree
+                    } else if let Some((lo, hi)) = bounds {
+                        let margin = *lipschitz * level.cell_size() * PRUNE_MARGIN_H;
+                        PublishedBounds::Known(lo - margin, hi + margin)
+                    } else {
+                        PublishedBounds::Unknown
+                    };
+                    if surfaces <= CAMERA_PLAN_QUANTUM {
+                        cache.remember(
+                            key,
+                            StaticRegionPlan {
+                                occupied,
+                                bounds,
+                                surfaces,
+                            },
+                        );
+                    }
+                }
             }
             upload_bytes += (region.volume() * size_of::<u32>()) as u64;
         }
@@ -3824,6 +4343,26 @@ impl ClipmapStream {
             debug_assert!(update.allocations.is_empty());
             self.pending = None;
         }
+        let mut evicted = Vec::new();
+        if let Some(cache) = &mut self.world_pages {
+            cache.trim(
+                self.allocator.capacity(),
+                self.allocator.available(),
+                &mut evicted,
+            );
+        }
+        if let Some(cache) = self
+            .static_camera_plans
+            .as_mut()
+            .and_then(|cache| cache.bakes.as_mut())
+        {
+            cache.trim(
+                self.allocator.capacity(),
+                self.allocator.available(),
+                &mut evicted,
+            );
+        }
+        let retired = self.retire_slots(&evicted);
         self.allocator.advance_epoch();
         if !completed.is_empty() {
             self.stats.region_publications += 1;
@@ -3831,6 +4370,7 @@ impl ClipmapStream {
         PublishStats {
             dirty_levels: vec![index as u32],
             revision: self.revision_number(),
+            retired: retired as u64,
             upload_bytes,
             baked_slots: baked_slots.into_iter().collect(),
             regions: Some(RegionPublication {
@@ -4524,27 +5064,34 @@ fn compute_block_bounds(
     if cells.len() != grid * grid * grid {
         return out;
     }
-    for z in 0..grid {
-        for y in 0..grid {
-            for x in 0..grid {
-                let slot = cells[grid_index(x, y, z, grid)];
-                let block = grid_index(
-                    (x / PROOF_BLOCK_BRICKS).min(blocks - 1),
-                    (y / PROOF_BLOCK_BRICKS).min(blocks - 1),
-                    (z / PROOF_BLOCK_BRICKS).min(blocks - 1),
-                    blocks,
-                );
-                if slot == UNRESOLVED_SLOT {
-                    // The cell inherits its parent this revision. Mark the
-                    // block unknown so a missing bound is never mistaken for
-                    // surface-free (see `proof_blocks`).
-                    out[block] = Some((f64::NEG_INFINITY, f64::INFINITY));
-                    continue;
+    // An unresolved cell inherits its parent, so its block cannot prove an
+    // edit is inert. Stop scanning the block as soon as we find one.
+    let side = PROOF_BLOCK_BRICKS;
+    let range = |block| {
+        let min = block * side;
+        let max = if block + 1 == blocks {
+            grid
+        } else {
+            min + side
+        };
+        min..max
+    };
+    for (index, bounds) in out.iter_mut().enumerate() {
+        let xs = range(index % blocks);
+        let ys = range(index / blocks % blocks);
+        let zs = range(index / (blocks * blocks));
+        'block: for z in zs {
+            for y in ys.clone() {
+                let start = grid_index(xs.start, y, z, grid);
+                for &slot in &cells[start..start + xs.len()] {
+                    if slot == UNRESOLVED_SLOT {
+                        *bounds = Some((f64::NEG_INFINITY, f64::INFINITY));
+                        break 'block;
+                    }
+                    if slot < UNRESOLVED_SLOT {
+                        extend_block_bounds(bounds, slot_bounds, slot);
+                    }
                 }
-                if slot > UNRESOLVED_SLOT {
-                    continue;
-                }
-                extend_block_bounds(&mut out[block], slot_bounds, slot);
             }
         }
     }
@@ -4633,6 +5180,35 @@ fn region_rows(region: CellBox, grid: usize) -> impl Iterator<Item = std::ops::R
     })
 }
 
+fn remap_cells(old: &[u32], delta: BrickLattice, grid: usize, absent: u32) -> (Vec<u32>, Vec<u32>) {
+    let g = grid as i64;
+    let lo = delta.map(|d| d.clamp(0, g));
+    let hi = delta.map(|d| d.saturating_add(g).clamp(0, g));
+    let mut cells = vec![absent; old.len()];
+    if (0..3).all(|axis| lo[axis] < hi[axis]) {
+        let width = (hi[0] - lo[0]) as usize;
+        for z in lo[2]..hi[2] {
+            for y in lo[1]..hi[1] {
+                let src = grid_index(lo[0] as usize, y as usize, z as usize, grid);
+                let dst = grid_index(
+                    (lo[0] - delta[0]) as usize,
+                    (y - delta[1]) as usize,
+                    (z - delta[2]) as usize,
+                    grid,
+                );
+                cells[dst..dst + width].copy_from_slice(&old[src..src + width]);
+            }
+        }
+    }
+    let leaving = entering_boxes(delta.map(i64::saturating_neg), grid)
+        .into_iter()
+        .flat_map(|region| region_rows(region, grid))
+        .flat_map(|row| old[row].iter().copied())
+        .filter(|&slot| slot < UNRESOLVED_SLOT)
+        .collect();
+    (cells, leaving)
+}
+
 fn missing_regions(cells: &[u32], origin: BrickLattice, grid: usize) -> Vec<CellBox> {
     let spans = origin.map(|start| {
         let first = start.div_euclid(REGION_BRICKS);
@@ -4669,8 +5245,8 @@ fn missing_regions(cells: &[u32], origin: BrickLattice, grid: usize) -> Vec<Cell
 /// The raw slabs of the new window that were not in the published window.
 fn entering_boxes(delta: BrickLattice, grid: usize) -> Vec<CellBox> {
     let g = grid as i64;
-    let lo = |d: i64| (-d).clamp(0, g) as u32;
-    let hi = |d: i64| (g - d).clamp(0, g) as u32;
+    let lo = |d: i64| d.saturating_neg().clamp(0, g) as u32;
+    let hi = |d: i64| g.saturating_sub(d).clamp(0, g) as u32;
     let (xl, xh) = (lo(delta[0]), hi(delta[0]));
     let (yl, yh) = (lo(delta[1]), hi(delta[1]));
     let (zl, zh) = (lo(delta[2]), hi(delta[2]));
@@ -4867,16 +5443,6 @@ fn origin_lattice(level: &ClipmapLevel) -> BrickLattice {
 /// The inclusive cell box on `level` whose bricks are wholly inside the next
 /// finer level's cube. Those bricks are not owned by this level under ring
 /// coverage; every other cell is.
-fn in_unowned_box(cell: BrickLattice, unowned: Option<([i64; 3], [i64; 3])>) -> bool {
-    unowned.is_some_and(|([lx, ly, lz], [hx, hy, hz])| {
-        cell[0] >= lx
-            && cell[0] <= hx
-            && cell[1] >= ly
-            && cell[1] <= hy
-            && cell[2] >= lz
-            && cell[2] <= hz
-    })
-}
 
 fn unowned_box(
     level: &ClipmapLevel,

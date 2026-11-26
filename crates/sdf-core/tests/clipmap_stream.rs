@@ -30,6 +30,248 @@ fn scene() -> Node {
     ])
 }
 
+#[test]
+fn regional_recenter_aims_both_fine_levels_and_retains_their_fallback() {
+    let regional = ClipmapConfig {
+        coverage: Coverage::RingRegions(2),
+        ..config(3)
+    };
+    let initial = Clipmap::around(regional, Vec3::ZERO).unwrap();
+    let plan = ClipmapPlan::plan(&scene(), initial.clone(), atlas_capacity(512)).unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).unwrap();
+    let focus = Vec3::X * 2.5;
+    let expected = Clipmap::around(regional, focus).unwrap();
+
+    stream.maybe_recenter(focus).expect("regional recenter");
+    let pending = stream.pending_clipmap().expect("staged origins");
+    assert_eq!(pending.levels()[..2], expected.levels()[..2]);
+    assert_ne!(initial.levels()[1], expected.levels()[1]);
+    assert_eq!(pending.levels()[2], initial.levels()[2]);
+    assert_ne!(initial.levels()[2], expected.levels()[2]);
+}
+
+#[test]
+fn world_pages_restore_slots_after_a_round_trip() {
+    let scene = Node::sphere(3.0);
+    let config = ClipmapConfig {
+        coverage: Coverage::RingRegions(3),
+        ..config(3)
+    };
+    let initial = Clipmap::around(config, Vec3::X * -1.0).unwrap();
+    let plan = ClipmapPlan::plan(&scene, initial.clone(), atlas_capacity(512)).unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).unwrap();
+    assert!(stream.enable_world_pages());
+    let original = stream.published_cells(0).unwrap().to_vec();
+    let remote = Vec3::X * 100.0;
+    stream.maybe_recenter(remote).unwrap();
+    assert!(stream.ready_to_publish());
+    stream.publish().unwrap();
+    assert!(stream.cached_world_slots() > 0);
+
+    let returning = stream.maybe_recenter(initial.focus()).unwrap();
+    assert!(returning.world_page_reuses > 0);
+    assert!(stream.ready_to_publish());
+    let publication = stream.publish().unwrap();
+    assert!(publication.baked_slots.is_empty());
+    for (&old, &new) in original.iter().zip(stream.published_cells(0).unwrap()) {
+        if old < sdf_core::UNRESOLVED_SLOT {
+            assert_eq!(old, new);
+        }
+    }
+    stream.validate_published().unwrap();
+}
+
+#[test]
+fn static_camera_plans_restore_regional_occupancy_on_a_revisit() {
+    let scene = Node::sphere(11.0);
+    let mut session = EditSession::new(scene).unwrap();
+    let revision = session.freeze();
+    let cfg = ClipmapConfig {
+        coverage: Coverage::RingRegions(2),
+        ..config(3)
+    };
+    let plan = ClipmapPlan::plan(
+        &revision.scene,
+        Clipmap::around(cfg, Vec3::ZERO).unwrap(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).unwrap();
+    stream.set_revision(revision.clone());
+    stream.enable_static_camera_plans();
+    stream.set_camera_work_budget(true);
+
+    let mut visit = |focus| {
+        for _ in 0..200 {
+            if !stream.has_pending_update() && stream.maybe_recenter(focus).is_none() {
+                return;
+            }
+            let jobs = stream
+                .plan_pending_with_budget(
+                    &revision.scene,
+                    &revision.list,
+                    &revision.index,
+                    view(),
+                    PlanBudget::CameraWork {
+                        checks: 8192,
+                        deadline: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            stream.acknowledge(&jobs).unwrap();
+            if stream.ready_to_publish() || stream.regional_publication_ready() {
+                stream.publish().unwrap();
+            }
+        }
+        panic!("not settled at {focus:?}");
+    };
+    let far = Vec3::X * 10.0;
+    visit(far);
+    visit(Vec3::ZERO);
+    visit(far);
+    assert!(stream.stats().static_plan_hits > 0);
+    assert!(stream.stats().static_plan_cells > 0);
+    let reference = ClipmapPlan::plan(
+        &revision.scene,
+        stream.clipmap().clone(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    for level in 0..2 {
+        for (&actual, &expected) in stream
+            .published_cells(level)
+            .unwrap()
+            .iter()
+            .zip(&reference.levels[level].cells)
+        {
+            assert_ne!(actual, UNRESOLVED_SLOT);
+            assert_eq!(actual == EMPTY_SLOT, expected == EMPTY_SLOT);
+        }
+    }
+    stream.validate_published().unwrap();
+}
+
+#[test]
+fn static_camera_bakes_reuse_coarse_slots_on_the_regular_grid() {
+    let mut session = EditSession::new(Node::sphere(28.0)).unwrap();
+    let revision = session.freeze();
+    let shape = ClipmapConfig {
+        coverage: Coverage::RingRegions(3),
+        ..config(3)
+    };
+    let plan = ClipmapPlan::plan(
+        &revision.scene,
+        Clipmap::around(shape, Vec3::ZERO).unwrap(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).unwrap();
+    stream.set_revision(revision);
+    stream.seed_bounds().unwrap();
+    stream.enable_static_camera_bakes();
+    let original = stream.published_cells(2).unwrap().to_vec();
+    stream.maybe_recenter(Vec3::X * 100.0).unwrap();
+    assert!(stream.ready_to_publish());
+    stream.publish().unwrap();
+    stream.maybe_recenter(Vec3::ZERO).unwrap();
+    assert!(stream.ready_to_publish());
+    assert!(stream.publish().unwrap().baked_slots.is_empty());
+    let restored = original
+        .iter()
+        .zip(stream.published_cells(2).unwrap())
+        .filter(|&(&old, &new)| old < UNRESOLVED_SLOT && old == new)
+        .count();
+    assert!(restored > 0);
+    assert_eq!(restored as u64, stream.stats().static_bake_slots);
+    assert!(
+        !stream
+            .published_cells(0)
+            .unwrap()
+            .iter()
+            .any(|&slot| slot < UNRESOLVED_SLOT)
+    );
+    stream.validate_published().unwrap();
+
+    let coarse = stream.clipmap().level(2).unwrap();
+    let probe = original
+        .iter()
+        .zip(stream.published_cells(2).unwrap())
+        .position(|(&old, &new)| old < UNRESOLVED_SLOT && old == new)
+        .unwrap();
+    let grid = coarse.grid() as usize;
+    let coord = [probe % grid, probe / grid % grid, probe / (grid * grid)];
+    let size = coarse.brick_size();
+    let centre = coarse.origin() + Vec3::from_array(coord.map(|c| c as f64 + 0.5)) * size;
+    stream.maybe_recenter(Vec3::X * 100.0).unwrap();
+    stream.publish().unwrap();
+    session.add(
+        EditOp::Subtract,
+        Node::translate(centre, Node::sphere(size)),
+    );
+    let edited = session.freeze();
+    assert!(stream.queue_revision(edited.clone()));
+    stream.maybe_recenter(Vec3::X * 100.0).unwrap();
+    drain(
+        &mut stream,
+        &edited.scene,
+        &edited.list,
+        &edited.index,
+        4096,
+    );
+    assert!(stream.publish().unwrap().edited);
+    let before = stream.stats().static_bake_slots;
+    stream.maybe_recenter(Vec3::ZERO).unwrap();
+    stream.publish().unwrap();
+    assert_eq!(stream.published_cells(2).unwrap()[probe], UNRESOLVED_SLOT);
+    assert!(stream.stats().static_bake_slots > before);
+    stream.validate_published().unwrap();
+}
+
+#[test]
+fn world_pages_discard_cached_slots_when_an_edit_publishes() {
+    let scene = Node::sphere(3.0);
+    let config = ClipmapConfig {
+        coverage: Coverage::RingRegions(3),
+        ..config(3)
+    };
+    let plan = ClipmapPlan::plan(
+        &scene,
+        Clipmap::around(config, Vec3::ZERO).unwrap(),
+        atlas_capacity(512),
+    )
+    .unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, atlas_capacity(512)).unwrap();
+    assert!(stream.enable_world_pages());
+    let remote = Vec3::X * 100.0;
+    stream.maybe_recenter(remote).unwrap();
+    stream.publish().unwrap();
+    assert!(stream.cached_world_slots() > 0);
+
+    let mut session = EditSession::new(scene).unwrap();
+    session.add(
+        sdf_core::EditOp::Union,
+        Node::translate(Vec3::Y * 4.0, Node::sphere(0.5)),
+    );
+    let revision = session.freeze();
+    assert!(stream.queue_revision(revision.clone()));
+    stream.maybe_recenter(remote).unwrap();
+    drain(
+        &mut stream,
+        &revision.scene,
+        &revision.list,
+        &revision.index,
+        4096,
+    );
+    assert!(stream.publish().unwrap().edited);
+    assert_eq!(stream.cached_world_slots(), 0);
+    assert_eq!(
+        stream.maybe_recenter(Vec3::ZERO).unwrap().world_page_reuses,
+        0
+    );
+    stream.validate_published().unwrap();
+}
+
 fn stack(focus: Vec3, levels: u32) -> ClipmapPlan {
     ClipmapPlan::plan(
         &scene(),
@@ -121,6 +363,34 @@ fn regional_level_count_leaves_a_complete_fallback() {
         .region_levels(),
         0
     );
+}
+
+#[test]
+fn fixed_fallback_keeps_bricks_initially_hidden_by_a_moving_ring() {
+    let scene = Node::sphere(3.0);
+    let config = ClipmapConfig {
+        coverage: Coverage::RingRegions(1),
+        ..config(2)
+    };
+    let lattice = Clipmap::new(config)
+        .unwrap()
+        .with_world_fallback(scene.aabb())
+        .unwrap();
+    let capacity = atlas_capacity(512);
+    let plan = ClipmapPlan::plan(&scene, lattice, capacity).unwrap();
+    assert!(plan.levels[2].slots() > 0);
+    let fallback = *plan.clipmap.world_fallback().unwrap();
+    let mut stream = latest_camera_stream(&plan);
+    let original_grid = stream.published_cells(2).unwrap().to_vec();
+    let list = EditList::from_node(&scene).unwrap();
+    let index = EditIndex::build(&list);
+    stream.maybe_recenter(Vec3::X * 80.0).unwrap();
+    drain(&mut stream, &scene, &list, &index, 8192);
+    let publication = stream.publish().unwrap();
+    assert_eq!(publication.dirty_levels, vec![0, 1]);
+    assert_eq!(stream.clipmap().world_fallback(), Some(&fallback));
+    assert_eq!(stream.published_cells(2), Some(original_grid.as_slice()));
+    stream.validate_published().unwrap();
 }
 
 #[test]

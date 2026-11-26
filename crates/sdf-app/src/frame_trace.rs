@@ -48,7 +48,9 @@ impl ViewerTrace {
              stream_plan_occupancy_ms,stream_plan_active_edits_ms,stream_plan_field_bounds_ms,\
              stream_l0_regions,stream_visible_bakes,stream_upload_bytes,\
              stream_atlas_in_use,brush_pick_us,brush_authored_us,stream_l1_regions,\
-             stream_region_level,stream_region_count"
+             stream_region_level,stream_region_count,gpu_frame,\
+             classifier_submitted_us,classifier_submitted_candidates,\
+             classifier_completed_submit_us,classifier_readback_observed_us"
         )?;
         Ok(Self {
             start: Instant::now(),
@@ -119,6 +121,9 @@ pub struct FrameTrace {
     pub prior_gpu_frame: Option<u64>,
     pub prior_wait_us: Option<u128>,
     pub prior_gpu_completion_observed: Option<u128>,
+    pub gpu_frame: Option<u64>,
+    pub classifier_submitted: Option<sdf_gpu::ClassifierSubmission>,
+    pub classifier_completed: Option<sdf_gpu::ClassifierCompletion>,
 }
 
 impl Default for FrameTrace {
@@ -163,6 +168,9 @@ impl Default for FrameTrace {
             prior_gpu_frame: None,
             prior_wait_us: None,
             prior_gpu_completion_observed: None,
+            gpu_frame: None,
+            classifier_submitted: None,
+            classifier_completed: None,
         }
     }
 }
@@ -197,7 +205,7 @@ impl FrameTrace {
         let plan_timings = self.stream.as_ref().and_then(|stream| stream.plan_timings);
         let publication = self.stream.as_ref().and_then(|stream| stream.publication);
         let atlas_in_use = self.stream.as_ref().map(|stream| stream.atlas_in_use);
-        if let Some(stream) = self.stream {
+        if let Some(stream) = &self.stream {
             write!(
                 output,
                 "{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{:.3},{},",
@@ -218,7 +226,7 @@ impl FrameTrace {
             write!(output, ",,,,,,,,,{},,,", self.stream_error)?;
         }
         let image = self.present_image;
-        writeln!(
+        write!(
             output,
             "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{},{},{},{},{},{},{},{},{}",
             Cell(self.render_start),
@@ -258,6 +266,24 @@ impl FrameTrace {
             Cell(publication.map(|p| p.regions_at(1))),
             Cell(publication.and_then(|p| p.region_level)),
             Cell(publication.map(|p| p.region_count)),
+        )?;
+        writeln!(
+            output,
+            ",{},{},{},{},{}",
+            Cell(self.gpu_frame),
+            Cell(
+                self.classifier_submitted
+                    .map(|batch| self.at(batch.submitted_at))
+            ),
+            Cell(self.classifier_submitted.map(|batch| batch.candidates)),
+            Cell(
+                self.classifier_completed
+                    .map(|batch| self.at(batch.submission.submitted_at))
+            ),
+            Cell(
+                self.classifier_completed
+                    .map(|batch| self.at(batch.observed_at))
+            ),
         )
     }
 }

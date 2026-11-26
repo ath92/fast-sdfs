@@ -20,11 +20,11 @@ struct TraceParams {
     misc: vec4<f32>,
     // atlas side in texels, atlas bricks per axis, level count, 0
     atlas_info: vec4<u32>,
-    // 1 / Lipschitz scale factor, atlas normals, skip counter writes, 0
+    // 1 / Lipschitz scale factor, atlas normals, skip counter writes, record hit residency
     step_scale: vec4<f32>,
     focus: vec4<f32>,
     detail: vec4<f32>,
-    // Latest brick-bearing stream publication.
+    // Latest brick publication, fade table offset and duration, 0.
     debug_info: vec4<u32>,
     // x = shadows enabled, y = max distance, z = bias scale, w = coarse fade voxel.
     shadow: vec4<f32>,
@@ -83,12 +83,21 @@ struct DetailNode {
 // params.step_scale.y selects the atlas; the texture is 1^3 otherwise.
 @group(0) @binding(12) var normal_atlas: texture_3d<f32>;
 @group(0) @binding(13) var<storage, read> brick_updates: array<u32>;
+@group(0) @binding(14) var<storage, read_write> page_requests: array<atomic<u32>>;
 
 const EMPTY: u32 = 0xffffffffu;
 const UNRESOLVED: u32 = 0xfffffffeu;
 override COUNT_TRACE_WORK: bool = false;
+override ENABLE_LOD_FADE: bool = false;
+override PRESENTATION_ONLY: bool = false;
+override ATLAS_BRICK_SHIFT: u32 = 0u;
+override MACRO_OCCUPANCY: bool = false;
 // Per-ray counters used only by the diagnostic pipeline.
 var<private> trace_work: vec4<u32>;
+
+fn pointer_at(desc: LevelDesc, cell: vec3<i32>) -> u32 {
+    return textureLoad(brick_maps, vec3<i32>(cell.xy, i32(desc.info.x) + cell.z), 0).r;
+}
 
 fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>) -> vec2<f32> {
     let inv = vec3<f32>(1.0) / rd;
@@ -117,6 +126,12 @@ fn brick_min(desc: LevelDesc, cell: vec3<u32>) -> vec3<f32> {
 
 /// Atlas position of a global slot: slots are level-major and dense.
 fn slot_origin(slot: u32) -> vec3<i32> {
+    if (ATLAS_BRICK_SHIFT != 0u) {
+        let s = ATLAS_BRICK_SHIFT;
+        let mask = (1u << s) - 1u;
+        let cell = vec3<u32>(slot & mask, (slot >> s) & mask, slot >> (2u * s));
+        return vec3<i32>(cell * 8u);
+    }
     let per_axis = i32(params.atlas_info.y);
     let s = i32(slot);
     return vec3<i32>(s % per_axis, (s / per_axis) % per_axis, s / (per_axis * per_axis)) * 8;
@@ -409,9 +424,11 @@ fn trace_level(
             let block = cell / 4;
             let blocks = grid / 4;
             let occ_z = i32(desc.info.y) * blocks + block.z;
-            if (textureLoad(occupancy, vec3<i32>(block.x, block.y, occ_z), 0).r == 0u) {
-                let block_min = bmin + vec3<f32>(block) * (4.0 * cell_size);
-                let block_max = block_min + vec3<f32>(4.0 * cell_size);
+            let occupancy_flags = textureLoad(occupancy, vec3<i32>(block.x, block.y, occ_z), 0).r;
+            if ((occupancy_flags & 1u) == 0u) {
+                let size = select(4, 8, MACRO_OCCUPANCY && (occupancy_flags & 2u) != 0u);
+                let block_min = bmin + vec3<f32>(cell / size) * (f32(size) * cell_size);
+                let block_max = block_min + vec3<f32>(f32(size) * cell_size);
                 let bb = intersect_aabb(ro, rd, block_min, block_max);
                 let jump = min(bb.y, t_exit);
                 // If the block exit is behind the current parameter (floating
@@ -436,8 +453,7 @@ fn trace_level(
             }
         }
 
-        let map_z = i32(desc.info.x + u32(cell.z));
-        var slot = textureLoad(brick_maps, vec3<i32>(cell.x, cell.y, map_z), 0).r;
+        var slot = pointer_at(desc, cell);
         var sample_desc = desc;
         var sample_cell = cell;
         let cell_min = brick_min(desc, vec3<u32>(cell));
@@ -456,8 +472,7 @@ fn trace_level(
                     any(sample_cell >= vec3<i32>(i32(sample_desc.info.z)))) {
                     continue;
                 }
-                let parent_z = i32(sample_desc.info.x) + sample_cell.z;
-                slot = textureLoad(brick_maps, vec3<i32>(sample_cell.xy, parent_z), 0).r;
+                slot = pointer_at(sample_desc, sample_cell);
                 if (slot != UNRESOLVED) { break; }
             }
         }
@@ -656,6 +671,100 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hi
     return trace_bounded(ro, rd, params.misc.w, counters);
 }
 
+struct LodHandoff {
+    surface: Hit,
+    shadow_strength: f32,
+};
+
+// Match the ancestor that could have supplied this cell before publication.
+// Accept crossings in cells that shared this parent before publication.
+// Check normal agreement and separation along the surface normal as well
+// as along the ray so shallow views cannot match unrelated surfaces.
+fn lod_handoff(ro: vec3<f32>, rd: vec3<f32>, fine: Hit) -> LodHandoff {
+    let unchanged = LodHandoff(fine, 1.0);
+    let duration = params.debug_info.z;
+    if (duration == 0u || fine.level + 1u >= params.atlas_info.z) { return unchanged; }
+    let packed = brick_updates[params.debug_info.y + fine.slot / 8u];
+    let remaining = (packed >> ((fine.slot % 8u) * 4u)) & 15u;
+    let age = 2u * duration - 1u - remaining;
+    if (age >= duration - 1u || dot(fine.normal, rd) >= -0.035) { return unchanged; }
+
+    let desc = levels[fine.level];
+    let cell = vec3<i32>(floor((fine.p - desc.origin_extent.xyz) / desc.cell.x));
+    if (any(cell < vec3<i32>(0)) || any(cell >= vec3<i32>(i32(desc.info.z)))) { return unchanged; }
+    // A hit at a shared face may round into the next cell. It must belong
+    // to the tagged slot before evaluating the incoming surface's parent.
+    if (pointer_at(desc, cell) != fine.slot) { return unchanged; }
+    let centre = brick_min(desc, vec3<u32>(cell)) + vec3<f32>(0.5 * desc.cell.x);
+
+    for (var level = fine.level + 1u; level < params.atlas_info.z; level++) {
+        let parent = levels[level];
+        let parent_cell = vec3<i32>(floor((centre - parent.origin_extent.xyz) / parent.cell.x));
+        if (any(parent_cell < vec3<i32>(0)) || any(parent_cell >= vec3<i32>(i32(parent.info.z)))) { continue; }
+        let slot = pointer_at(parent, parent_cell);
+        if (slot == UNRESOLVED) { continue; }
+        if (slot == EMPTY) { return unchanged; }
+        // Keep using the ancestor already present when the fine page arrived.
+        // Skip a new parent or one that was itself fading at that point.
+        let parent_stamp = brick_updates[params.debug_info.y + slot / 8u];
+        let parent_remaining = (parent_stamp >> ((slot % 8u) * 4u)) & 15u;
+        if (parent_remaining + duration - 1u > remaining) { continue; }
+
+        let parent_min = brick_min(parent, vec3<u32>(parent_cell));
+        let cell_ray = intersect_aabb(ro, rd, parent_min, parent_min + vec3<f32>(parent.cell.x));
+        let radius = min(2.0 * parent.cell.y, 0.5);
+        let lo = max(max(cell_ray.x, fine.t - radius), 0.0);
+        let hi = min(min(cell_ray.y, fine.t + radius), params.misc.w);
+        if (lo >= hi) { return unchanged; }
+        let dims = vec3<u32>(parent_cell);
+        let scale = brick_meta[slot].scale;
+        let epsilon = params.misc.z;
+        var a = lo;
+        var b = hi;
+        var da = sample_brick(ro + rd * a, parent, dims, slot, scale) - epsilon;
+        var db = sample_brick(ro + rd * b, parent, dims, slot, scale) - epsilon;
+        if (da <= 0.0 || db > 0.0) { return unchanged; }
+        for (var i = 0u; i < 3u; i++) {
+            let t = (a + b) * 0.5;
+            let d = sample_brick(ro + rd * t, parent, dims, slot, scale) - epsilon;
+            if (d > 0.0) {
+                a = t;
+                da = d;
+            } else {
+                b = t;
+                db = d;
+            }
+        }
+        let parent_t = mix(a, b, da / max(da - db, 1e-12));
+        let parent_p = ro + rd * parent_t;
+        let owner_cell = vec3<i32>(floor((parent_p - desc.origin_extent.xyz) / desc.cell.x));
+        if (any(owner_cell < vec3<i32>(0)) || any(owner_cell >= vec3<i32>(i32(desc.info.z)))) { return unchanged; }
+        let owner = pointer_at(desc, owner_cell);
+        if (owner == EMPTY) { return unchanged; }
+        if (owner < UNRESOLVED && owner != fine.slot) {
+            let stamp = brick_updates[params.debug_info.y + owner / 8u];
+            if (((stamp >> ((owner % 8u) * 4u)) & 15u) != remaining) { return unchanged; }
+        }
+        let field = sample_normal_brick(parent_p, parent, dims, slot, scale);
+        let normal_separation = abs(dot(field.normal, rd) * (parent_t - fine.t));
+        if (abs(field.d - epsilon) > max(epsilon, fine.voxel * 0.25)
+            || dot(field.normal, fine.normal) < 0.90
+            || normal_separation > min(1.25 * fine.voxel, 0.10)) {
+            return unchanged;
+        }
+        let weight = smoothstep(0.0, f32(duration - 1u), f32(age));
+        let parent_unshadowed = parent.cell.y > params.shadow.w;
+        var surface = fine;
+        surface.t = mix(parent_t, fine.t, weight);
+        surface.p = ro + rd * surface.t;
+        surface.normal = normalize(mix(field.normal, fine.normal, weight));
+        surface.d = mix(field.d, fine.d, weight);
+        surface.voxel = select(mix(parent.cell.y, fine.voxel, weight), fine.voxel, parent_unshadowed);
+        return LodHandoff(surface, select(1.0, weight, parent_unshadowed));
+    }
+    return unchanged;
+}
+
 
 /// Sun visibility for a primary hit: one hard shadow ray.
 ///
@@ -679,10 +788,13 @@ fn sun_visibility(hit: Hit) -> f32 {
     return select(1.0, 0.0, blocker.hit && blocker.t < params.shadow.y);
 }
 
-fn shade(hit: Hit) -> vec3<f32> {
+fn shade(hit: Hit, shadow_strength: f32) -> vec3<f32> {
     let normal = hit.normal;
     let ndl = max(dot(normal, params.light.xyz), 0.0);
-    let visibility = sun_visibility(hit);
+    var visibility = 1.0;
+    if (shadow_strength > 0.0) {
+        visibility = mix(1.0, sun_visibility(hit), shadow_strength);
+    }
     let base = vec3<f32>(0.78, 0.73, 0.64);
     let ambient = vec3<f32>(0.10, 0.12, 0.16);
     let sky = vec3<f32>(0.16, 0.20, 0.28) * (0.5 + 0.5 * normal.y);
@@ -747,10 +859,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var counters = vec4<u32>(0u, 0u, 0u, 0u);
     let hit = trace(params.eye.xyz, dir, &counters);
     let debug = params.resolution.z;
+    var displayed = hit;
     var color = background(dir);
     if (hit.hit) {
         if (debug == 0u) {
-            color = shade(hit);
+            if (ENABLE_LOD_FADE) {
+                let handoff = lod_handoff(params.eye.xyz, dir, hit);
+                displayed = handoff.surface;
+                color = shade(displayed, handoff.shadow_strength);
+            } else {
+                color = shade(hit, 1.0);
+            }
         } else if (debug == 1u) {
             let x = clamp(hit.t / params.misc.w, 0.0, 1.0);
             color = vec3<f32>(x, x, x);
@@ -777,12 +896,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(
         depth_hit,
         vec2<i32>(gid.xy),
-        vec4<f32>(select(-1.0, hit.t, hit.hit), hit_flag, f32(hit.steps), hit.d),
+        vec4<f32>(select(-1.0, displayed.t, hit.hit), hit_flag, f32(hit.steps), displayed.d),
     );
-    textureStore(normal_out, vec2<i32>(gid.xy), vec4<f32>(hit.normal * hit_flag, 0.0));
+    // The normal texture's spare channel records primary-ray residency.
+    // Bias the packed bits into the finite normal range of rgba32float.
+    var residency = 0.0;
+    let diagnostic_flags = u32(params.step_scale.w);
+    if ((diagnostic_flags & 1u) != 0u && hit.hit) {
+        residency = bitcast<f32>(0x00800000u + (hit.slot << 5u) + hit.level);
+    }
+    // Sample primary hits only. An empty fine cell is authoritative and
+    // therefore never generates a request.
+    if ((diagnostic_flags & 2u) != 0u && hit.hit && gid.x % 8u == 4u && gid.y % 8u == 4u) {
+        for (var level = 0u; level < min(2u, hit.level); level++) {
+            let desc = levels[level];
+            let cell = vec3<i32>(floor((hit.p - desc.origin_extent.xyz) / desc.cell.x));
+            if (any(cell < vec3<i32>(0)) || any(cell >= vec3<i32>(64))) { continue; }
+            if (pointer_at(desc, cell) == UNRESOLVED) {
+                let id = level * 262144u + u32(cell.x + 64 * (cell.y + 64 * cell.z));
+                atomicOr(&page_requests[id / 32u], 1u << (id % 32u));
+            }
+        }
+    }
+    if (!PRESENTATION_ONLY) {
+        textureStore(normal_out, vec2<i32>(gid.xy), vec4<f32>(displayed.normal * hit_flag, residency));
+    }
     if (COUNT_TRACE_WORK) {
         textureStore(counters_out, vec2<i32>(gid.xy), trace_work);
-    } else if (params.step_scale.z == 0.0) {
+    } else if (!PRESENTATION_ONLY && params.step_scale.z == 0.0) {
         textureStore(counters_out, vec2<i32>(gid.xy), counters);
     }
     textureStore(output, vec2<i32>(gid.xy), vec4<f32>(gamma(color), 1.0));

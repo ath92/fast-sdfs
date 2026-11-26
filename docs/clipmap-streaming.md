@@ -144,6 +144,9 @@ publish regions independently. Use `0` for the original rings, `2` for
 L0–L1 backed by L2, or `3` for L0–L2 backed by L3. The streamer starts
 with the coarsest moved regional level, then gives finer levels a turn as
 batches publish. Unresolved cells can fall back through multiple levels.
+When both L0 and L1 are regional, the two origins follow the requested
+focus together. Coarser parents can keep their existing origins where
+they still enclose the moved windows.
 Regional publications refresh the touched 4³ occupancy blocks on L2 and
 coarser levels. The tracer can jump over a block only when every cell is
 resolved empty. A block with unresolved cells still needs ancestor traversal.
@@ -203,6 +206,65 @@ The CSV records which level published regions and how many, allocated atlas
 slots, brush pick and authoring times, and the stream planning, bake and
 publication times.
 
+For the FBM regional streaming baseline, run the same stop/turn route with
+both planners:
+
+```sh
+for mode in off on; do
+  SDF_SCENE=fbm_world SDF_STREAM_REGION_LEVELS=4 SDF_SHADOWS=1 \
+  SDF_GPU_CLASSIFY="$mode" SDF_AUTOPILOT=6 SDF_AUTOPILOT_FRAMES=120 \
+  SDF_AUTOPILOT_LOOK_BACK=1 SDF_EXIT_AFTER_FRAMES=680 \
+  SDF_VIEWER_TRACE="/tmp/fbm-$mode.csv" SDF_GPU_TIMESTAMPS=1 \
+  SDF_GPU_SPANS="/tmp/fbm-$mode.jsonl" cargo run --offline --release -p sdf-app
+done
+```
+
+Join the GPU span `frame` to the viewer CSV's `gpu_frame`. The classifier
+reports per-pass `sdf-classify-*` spans, level bake spans
+(`classify-bake-l*`), and an atlas copy span (`classify-copies`).
+In the CSV, `classifier_completed_submit_us` links a collected result to
+its `classifier_submitted_us` row. The readback timestamp is when the host
+observed and decoded the result. That delay includes queueing and redraw
+cadence. Use the region publication and render submission columns to locate
+the first trace that can sample newly published data. Measuring whether
+any ray actually sampled that region requires separate visibility feedback.
+
+The pipelined viewer normally streams before waiting for its previous frame.
+If a classifier result is outstanding, it uses that same frame fence before
+polling the result. The previous frame was queued after the classifier work.
+This lets the viewer collect and publish the result on the next redraw even
+when the GPU is still finishing that work at the start of the redraw.
+On that redraw, the stream first checks if the completed region is still
+usable at the current camera pose. It publishes a ready regional batch before
+planning more work, so it can submit the next classifier batch within the
+same candidate budget. Whole-origin and edit publications still use their
+transaction-wide readiness checks.
+
+To check which regions become visible, run the headless FBM primary-ray
+diagnostic against fresh builds at matching poses and scene content:
+
+```sh
+for mode in off on; do
+  SDF_GPU_CLASSIFY="$mode" SDF_SHADOWS=1 cargo run --offline --release \
+    -p sdf-gpu --example fbm_world_coverage > "/tmp/fbm-coverage-$mode.csv"
+done
+```
+
+The 320×180 diagnostic uses four regional levels, advances 0.1 m per step,
+and stops and looks back at frame 120. It records which level supplies each
+primary surface hit. The CSV compares fresh-build surface pixels with the
+streamed result and reports coarser hits and missing hits separately, including
+counts for pixels the fresh build serves from L0/L1. Both paths use the
+same forward focus bias. The CSV reports requested-focus error and L0/L1
+origin errors separately, since the published focus can match even when
+a retained level has a different origin. A second fresh
+build on the last published lattice separates that effect from a remaining
+streaming gap. The diagnostic reports how many surface-bearing regional
+publications contributed a primary hit and when they first did so.
+This measures surface hits rather than every traversal lookup. Synchronous
+readback makes the run a coverage diagnostic. Use the viewer route above for
+wall-clock frame pacing.
+
 For a deterministic headless held-brush target, issue an additive sphere stamp
 at a chosen cadence and record edit-to-visible latency, max queued,
 publications, and frame percentiles:
@@ -254,6 +316,216 @@ Newly visible bakes share a hue that changes with each publication. The latest
 batch stays bright until another one arrives, the previous three batches dim,
 and the rest of the scene stays gray. This includes fine-detail bakes from
 edits and uses the rendered surface of each brick.
+
+### World-page sprint and teleport prototype
+
+Enable the prototype for a streamed world with:
+
+```sh
+SDF_SCENE=fbm_world SDF_STREAM_WORLD_PAGES=1 SDF_GPU_CLASSIFY=on \
+SDF_SHADOWS=1 cargo run --offline --release -p sdf-app
+```
+
+It replaces the viewer's selected region count with five independently
+streamed moving levels and a pinned coarse world map for bounded scenes.
+A cold jump can trace the coarse map before destination streaming finishes.
+The L0/L1 cache retains 4³-brick pages by world coordinates when they leave
+the moving windows. It projects cached entries back into the existing GPU
+pointer grids during admission. This keeps the tracer's bounded grid lookup
+in the prototype. The cache retains at most 2,048 pages and 16,384 surface
+slots, with headroom for new atlas reservations. Publishing a geometry edit
+invalidates retained pages, including their known-empty cells.
+
+During fast travel the stream leads the focus in the direction of motion
+within the near window. Sampled primary rays report unresolved fine cells
+whose hits came from a coarser map. Those asynchronous requests rank
+regional work, and feedback from before a large movement or turn is discarded.
+The GPU classifier offers one background batch after presentation, with a
+candidate cap and a 2 ms scheduling target estimated from GPU timestamps when
+available. Atlas copies get an allowance if their timestamps are unavailable.
+
+Run the headless routes against the same fresh-build controls:
+
+```sh
+SDF_STREAM_WORLD_PAGES=1 SDF_GPU_CLASSIFY=on SDF_SHADOWS=1 \
+  cargo run --offline --release -p sdf-gpu --example fbm_world_coverage -- teleport
+for mode in 0 1; do
+  SDF_STREAM_WORLD_PAGES="$mode" SDF_GPU_CLASSIFY=on SDF_SHADOWS=1 \
+    cargo run --offline --release -p sdf-gpu --example fbm_world_coverage -- sprint-return
+done
+```
+
+The teleport route starts outside the moving maps and checks that the first
+destination frame hits the pinned map. The sprint route goes out at 32 m/s,
+pauses, then sprints back. Its CSV reports restored slots, pending work and
+visible coverage at matched poses.
+
+For frame pacing, run the native viewer with the same trace resolution and
+GPU timestamps enabled in both modes.
+
+```sh
+for mode in 0 1; do
+  SDF_SCENE=fbm_world SDF_STREAM_REGION_LEVELS=4 SDF_SHADOWS=1 \
+  SDF_STREAM_WORLD_PAGES="$mode" SDF_GPU_CLASSIFY=on \
+  SDF_AUTOPILOT=32 SDF_AUTOPILOT_LEVEL=1 SDF_AUTOPILOT_FRAMES=120 \
+  SDF_AUTOPILOT_LOOK_BACK=1 SDF_EXIT_AFTER_FRAMES=480 \
+  SDF_GPU_TIMESTAMPS=1 SDF_VIEWER_TRACE="/tmp/fbm-sprint-$mode.csv" \
+  SDF_GPU_SPANS="/tmp/fbm-sprint-$mode.jsonl" \
+    cargo run --offline --release -p sdf-app
+done
+```
+
+Compare redraw intervals during the moving portion. To test cheaper shadows
+with the prototype, repeat that run with `SDF_SHADOW_DISTANCE=32`.
+
+In the Metal check, the first destination frame traced 43,212 primary surface
+pixels on the pinned map before any destination bake. The headless sprint and
+return restored 2,053 fine atlas slots. On the native 720p trace, the moving
+redraw p95 was 26.6 ms for the four-region baseline, 44.7 ms for the prototype,
+and 38.1 ms for the prototype with 32 m shadows. The default-shadow prototype's
+GPU trace pass p95 rose from 24.9 ms to 44.3 ms, even though all its classifier
+batches were submitted after presentation. At the end of the outbound sprint,
+the coverage diagnostic also found 377 missing surface pixels out of 50,018
+reference hits with the prototype and 7 with the four-region baseline. The
+prototype remains opt-in.
+
+#### Optional coarse-to-fine fade
+
+Add `SDF_STREAM_LOD_FADE=1` to the world-page launch command to ease compatible
+regional promotions over eight traced frames. The tracer checks for a nearby
+parent crossing with a similar normal before easing depth and shading. Changes
+in silhouette coverage and geometry edits still appear at publication.
+
+The `sprint-hold` route stops the camera and reports frame-to-frame changes
+for the fade, the hard switch on the identical published snapshot, and a
+fully resolved build on the same lattice.
+
+```sh
+SDF_STREAM_WORLD_PAGES=1 SDF_STREAM_LOD_FADE=1 SDF_GPU_CLASSIFY=on SDF_SHADOWS=1 \
+  cargo run --offline --release -p sdf-gpu --example fbm_world_coverage -- sprint-hold
+```
+
+In one paired Metal run, the worst frame had 12,215 pixels move by more than
+2 cm in ray depth with the fade, down from 14,734 with the hard switch. The
+worst RGB change count and silhouette changes did not improve. The native
+sprint's moving-redraw p95 was 49.0 ms with the fade and 46.0 ms without it in
+a single run per mode. The fade is disabled by default.
+
+### Static-world cache on the regular clipmap
+
+`SDF_STREAM_STATIC_CACHE=1` keeps a bounded in-memory cache of 4,096 completed
+camera region plans. The key is the level, world-brick origin and region
+dimensions. A hit reuses the occupied and empty decisions. The normal bake
+still supplies the samples. `SDF_STREAM_STATIC_BAKES=1` also keeps up to 4,096
+departing surface slots from regional levels L2 and coarser. With four regional
+levels this covers L2 and L3. The cache shares the existing atlas and releases
+cached slots to preserve headroom.
+
+Both options use the CPU planner. They retain the regular moving grids and
+their normal ownership rules. Cached data belongs to the immutable base;
+existing edit-dominance proofs admit reuse only where the current authored
+suffix leaves it valid. Affected regions take the normal planning and bake
+path. Larger or unsupported edit suffixes skip cache reuse until the field can
+be validated again. Nothing is persisted to disk.
+
+```sh
+SDF_SCENE=large_world SDF_STREAM_REGION_LEVELS=4 SDF_GPU_CLASSIFY=off \
+SDF_STREAM_STATIC_BAKES=1 SDF_SHADOWS=1 cargo run --release -p sdf-app
+```
+
+The `fbm_world_coverage -- sprint-return` diagnostic accepts `SDF_SCENE=large_world`
+for the seed-0, 1,503-edit world. In the final replay, the planning cache
+alone reused 187,904 cell decisions and took 1.48 s of total planner time
+versus 1.28 s for the control. With both caches enabled, the planner took
+1.21 s, restored 4,067 atlas slots and matched the fresh build at settlement.
+On a native out-and-back run,
+the baked cache restored 2,555 slots. Return redraw p95 was 26.4 ms with the
+baked cache and 25.4 ms with caching disabled. The cache is opt-in because the
+reduced streaming work has yet to improve return frame pacing consistently.
+Set `SDF_AUTOPILOT_RETURN=1` to replay the outbound distance after a 30-redraw
+pause when `SDF_AUTOPILOT_FRAMES` is specified.
+
+### Shadowed sprint trace on the regular clipmap
+
+Recenters copy overlapping rows and retire slots from the departing slabs.
+The bounds update stops once it finds an unresolved cell in a block. The
+tracer specializes power-of-two atlas addressing and skips 8³ groups on L2
+and coarser only when every cell in the group is known empty. The viewer
+writes color and picking depth. The diagnostic render still produces the
+normal and traversal textures.
+
+On the Apple M4 Pro, the 720p FBM sprint with four regional levels and shadows
+enabled produced these p95 ranges over two runs per build. The comparison
+uses redraws 5–119 after startup.
+
+| Phase | Before | With trace and recenter changes |
+|---|---:|---:|
+| Redraw interval | 25.75–25.98 ms | 24.97–25.57 ms |
+| GPU trace | 24.82–25.13 ms | 23.28–23.87 ms |
+| CPU recenter | 1.37–2.36 ms | 0.39–0.46 ms |
+| CPU publication | 2.09–2.74 ms | 1.46–1.57 ms |
+
+```sh
+SDF_SCENE=fbm_world SDF_STREAM_REGION_LEVELS=4 SDF_SHADOWS=1 \
+SDF_GPU_CLASSIFY=off SDF_STREAM_WORLD_PAGES=0 \
+SDF_AUTOPILOT=32 SDF_AUTOPILOT_LEVEL=1 SDF_AUTOPILOT_FRAMES=120 \
+SDF_AUTOPILOT_LOOK_BACK=1 SDF_EXIT_AFTER_FRAMES=180 \
+SDF_GPU_TIMESTAMPS=1 SDF_VIEWER_TRACE=/tmp/fbm-sprint.csv \
+SDF_GPU_SPANS=/tmp/fbm-sprint.jsonl cargo run --offline --release -p sdf-app
+```
+
+Repeat with `SDF_GPU_CLASSIFY=on` to compare classifiers. In two runs per
+mode, GPU classification lowered CPU planning p95 from 4.22–4.29 ms to
+0.91–1.14 ms. Redraw p95 was 24.63–25.34 ms with GPU classification and
+24.89–25.80 ms with CPU classification. The trace accounts for most of
+the redraw interval in this configuration.
+
+With `SDF_SHADOWS=1`, the native `clipmap_static_profile --native` produced
+identical RGB, primary hit masks and depth at the Large World hero-eye,
+hero-air and cave poses with the atlas and occupancy optimizations on and
+off. Set `SDF_STATIC_CAPTURE_DIR` to export those buffers. For comparison,
+`SDF_TRACE_SPECIALIZE_ATLAS=0` and `SDF_TRACE_MACRO_OCCUPANCY=0` disable
+the corresponding trace optimizations. `SDF_VIEWER_PRESENT_ONLY=0`
+restores the diagnostic render in the viewer.
+
+### Fixed coarse fallback for teleports
+
+`SDF_STREAM_FIXED_FALLBACK=1` adds one scene-wide coarse grid behind the
+regular clipmap in the generated worlds. The grid covers the full scene
+through camera moves, so the viewer can draw a destination while the
+moving stack catches up. This option works with either classifier.
+
+```sh
+SDF_SCENE=fbm_world SDF_STREAM_REGION_LEVELS=4 SDF_SHADOWS=1 \
+SDF_GPU_CLASSIFY=on SDF_STREAM_FIXED_FALLBACK=1 cargo run --release -p sdf-app
+```
+
+On the 700 m teleport replay, the first destination frame got 43,212 surface
+hits from the fixed grid with either classifier. The fresh destination had
+43,248 surface hits. The regular clipmap without the fixed grid had zero
+destination hits in the sampled frames through frame 32. Both fixed-grid
+runs matched a fresh build on the settled lattice. The extra grid used
+about 10,100 atlas slots on the native FBM scene and added about 0.2 s to
+the first render. Sprint redraw p95 stayed around 25 ms.
+
+Outside the moving stack, the renderer uses an 8 ms CPU planning lane for
+camera work while the fixed map draws. The CPU can reject large empty
+boxes in one check. GPU classification resumes once the moving stack
+covers the camera and any CPU cursor has finished. Edits keep their
+usual classifier. `SDF_STREAM_TELEPORT_PLAN_MS=0` restores the normal camera
+planner and time budget during the jump.
+
+The native viewer without the fixed map paused for 1.71–1.73 s at the jump
+to rebuild. With the fixed map and teleport planning lane, the next redraw
+arrived in 15.5–15.6 ms with GPU classification enabled. The moving focus
+came within 1 m of its target after 0.76–0.77 s, versus 1.72 s with the fixed
+map and GPU classification alone. Fine regions continued to fill after
+the moving focus reached the destination.
+
+Set `SDF_AUTOPILOT_TELEPORT_M=700` to start the viewer 700 m along negative X
+from its opening pose and jump back after eight redraws. The headless
+coverage replay accepts `teleport` and the same fallback and classifier
+settings.
 
 ## 3. Planning and budget
 

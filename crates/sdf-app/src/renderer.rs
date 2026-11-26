@@ -217,6 +217,9 @@ impl Renderer {
                 // coarse levels until the plan fits rather than failing the
                 // whole renderer; the HUD reports the chosen level count.
                 let mut levels = clipmap_config.levels;
+                let fixed_fallback = clipmap_streaming
+                    && clipmap_base_extent.is_some()
+                    && std::env::var("SDF_STREAM_FIXED_FALLBACK").as_deref() == Ok("1");
                 let plan = loop {
                     let config = ClipmapConfig {
                         levels,
@@ -224,6 +227,13 @@ impl Renderer {
                     };
                     let clipmap = Clipmap::around(config, focus)
                         .map_err(|error| format!("clipmap: {error}"))?;
+                    let clipmap = if fixed_fallback {
+                        clipmap
+                            .with_world_fallback(scene.aabb())
+                            .map_err(|error| format!("clipmap: {error}"))?
+                    } else {
+                        clipmap
+                    };
                     match ClipmapPlan::plan(scene, clipmap, capacity) {
                         Ok(plan) => break plan,
                         Err(_) if levels > 1 => levels -= 1,
@@ -236,9 +246,9 @@ impl Renderer {
                     height,
                     atlas_side,
                     step_scale,
-                    // Baked per-corner normals are the default. `field` keeps
-                    // the cheaper analytic gradient (512 MiB less atlas; the
-                    // image is bit-identical to Phase 6).
+                    // The analytic field gradient is the default: no second
+                    // atlas (512 MiB less). `SDF_CLIPMAP_NORMALS=atlas` opts
+                    // into the baked per-corner atlas for smoother coarse LODs.
                     normals: std::env::var("SDF_CLIPMAP_NORMALS")
                         .ok()
                         .and_then(|name| sdf_gpu::ClipmapNormalSource::from_name(&name))
@@ -402,10 +412,27 @@ impl Renderer {
         }
     }
 
+    pub fn classifier_batch_in_flight(&self) -> bool {
+        matches!(&self.kind, Kind::Clipmap(renderer) if renderer.classifier_batch_in_flight())
+    }
+
+    pub fn enable_world_pages(&mut self) -> bool {
+        match &mut self.kind {
+            Kind::Clipmap(renderer) => renderer.enable_world_pages(),
+            _ => false,
+        }
+    }
+
+    pub fn submit_background_streaming(&mut self) -> Option<sdf_gpu::ClassifierSubmission> {
+        match &mut self.kind {
+            Kind::Clipmap(renderer) => renderer.submit_background_streaming(),
+            _ => None,
+        }
+    }
+
     /// Advance the camera-following clipmap update, if this renderer streams.
     pub fn clipmap_stream_step(
         &mut self,
-        scene: &Node,
         eye: Vec3,
         forward: Vec3,
         fov_y: f64,
@@ -413,7 +440,7 @@ impl Renderer {
     ) -> Option<Result<sdf_gpu::StreamStep, String>> {
         match &mut self.kind {
             Kind::Clipmap(renderer) if renderer.is_streaming() => {
-                Some(renderer.stream_step(scene, eye, forward, fov_y, budget))
+                Some(renderer.stream_step_interactive(eye, forward, fov_y, budget))
             }
             _ => None,
         }
@@ -578,6 +605,9 @@ impl Renderer {
         match &self.kind {
             Kind::Teacher(r) => r.render(camera, settings, debug),
             Kind::Brickmap(r) => r.render(camera, settings, debug),
+            Kind::Clipmap(r) if std::env::var("SDF_VIEWER_PRESENT_ONLY").as_deref() != Ok("0") => {
+                r.render_for_presentation(camera, settings, debug)
+            }
             Kind::Clipmap(r) => r.render(camera, settings, debug),
             Kind::Dense(r) => r.render(camera, settings, debug),
         }

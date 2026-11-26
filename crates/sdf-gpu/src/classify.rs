@@ -113,9 +113,27 @@ pub struct ClassifySummary {
 }
 
 impl ClassifySummary {
+    fn from_header(header: &Header) -> Self {
+        Self {
+            job_count: header.job_count,
+            used_slots: header.used_slots,
+            ref_words: header.total_cell_act * 2,
+            overflow: header.overflow,
+            bad_edit: header.bad_edit,
+            tape_evals: header.tape_evals,
+            distance_drops: header.distance_drops,
+        }
+    }
+
     pub fn is_ok(&self) -> bool {
         self.overflow == 0 && self.bad_edit == u32::MAX
     }
+}
+
+pub(crate) struct ClassifyReadback {
+    buffer: wgpu::Buffer,
+    records_end: usize,
+    ready: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
 /// One compact bake job, exactly as the mode-4 bake reads it.
@@ -753,6 +771,7 @@ impl Classifier {
         encoder: &mut wgpu::CommandEncoder,
         queue: &wgpu::Queue,
         input: &ClassifyInput<'_>,
+        mut timers: Option<&mut crate::GpuTimers>,
     ) -> Result<(), String> {
         self.validate(input)?;
         self.upload(queue, input)?;
@@ -761,18 +780,21 @@ impl Classifier {
         let coarse_count = self.coarse_count as u32;
         let mid_count = (self.last_entries as u32) - coarse_count;
 
-        let pass = |encoder: &mut wgpu::CommandEncoder,
-                    label: &str,
-                    pipeline: &wgpu::ComputePipeline,
-                    bg: &wgpu::BindGroup,
-                    count: u32,
-                    workgroup: u32| {
+        let mut pass = |encoder: &mut wgpu::CommandEncoder,
+                        label: &'static str,
+                        pipeline: &wgpu::ComputePipeline,
+                        bg: &wgpu::BindGroup,
+                        count: u32,
+                        workgroup: u32| {
             if count == 0 {
                 return;
             }
+            let timestamp_writes = timers.as_deref_mut().and_then(|timers| {
+                timers.compute_pass_timestamps(crate::GpuSpanKind::Classify { pass: label }, count)
+            });
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some(label),
-                timestamp_writes: None,
+                timestamp_writes,
             });
             cpass.set_pipeline(pipeline);
             cpass.set_bind_group(0, bg, &[]);
@@ -885,7 +907,7 @@ impl Classifier {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("sdf-classify-run"),
             });
-        self.encode(&mut encoder, queue, input)?;
+        self.encode(&mut encoder, queue, input, None)?;
         queue.submit(Some(encoder.finish()));
         self.wait()?;
         self.read_summary()
@@ -1163,16 +1185,94 @@ impl Classifier {
     /// Read the deferred scalar summary (§4.6).
     pub fn read_summary(&self) -> Result<ClassifySummary, String> {
         let data = self.read_buffer(&self.header, size_of::<Header>())?;
-        let header: Header = *bytemuck::from_bytes(&data[..size_of::<Header>()]);
-        Ok(ClassifySummary {
-            job_count: header.job_count,
-            used_slots: header.used_slots,
-            ref_words: header.total_cell_act * 2,
-            overflow: header.overflow,
-            bad_edit: header.bad_edit,
-            tape_evals: header.tape_evals,
-            distance_drops: header.distance_drops,
-        })
+        Ok(ClassifySummary::from_header(bytemuck::from_bytes(&data)))
+    }
+
+    /// Append the result transfers to the bake submission so one mapping
+    /// signals that both the results and the atlas writes are ready.
+    pub(crate) fn submit_with_readback(
+        &self,
+        mut encoder: wgpu::CommandEncoder,
+    ) -> (wgpu::SubmissionIndex, ClassifyReadback) {
+        let header_bytes = size_of::<Header>();
+        let record_bytes = self.last_candidates.len() * 6 * size_of::<u32>();
+        let map_bytes = self.last_candidates.len() * size_of::<u32>();
+        let records_end = header_bytes + record_bytes;
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-classify-stream-readback"),
+            size: (records_end + map_bytes) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(&self.header, 0, &buffer, 0, header_bytes as u64);
+        encoder.copy_buffer_to_buffer(
+            &self.records,
+            (CELL_RECORD_BASE * size_of::<u32>()) as u64,
+            &buffer,
+            header_bytes as u64,
+            record_bytes as u64,
+        );
+        encoder.copy_buffer_to_buffer(
+            &self.map_patch,
+            0,
+            &buffer,
+            records_end as u64,
+            map_bytes as u64,
+        );
+        let submission = self.queue.submit(Some(encoder.finish()));
+        let (tx, ready) = std::sync::mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        (
+            submission,
+            ClassifyReadback {
+                buffer,
+                records_end,
+                ready,
+            },
+        )
+    }
+
+    pub(crate) fn try_read_batch(
+        &self,
+        readback: &ClassifyReadback,
+    ) -> Result<Option<Vec<CandidateResult>>, String> {
+        match readback.ready.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(format!("classifier readback map failed: {error:?}")),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+            Err(error) => return Err(format!("classifier readback channel failed: {error}")),
+        }
+        let data = readback.buffer.slice(..).get_mapped_range();
+        let header_bytes = size_of::<Header>();
+        let summary = ClassifySummary::from_header(bytemuck::from_bytes(&data[..header_bytes]));
+        if std::env::var_os("SDF_GPU_CLASSIFY_TRACE").is_some() {
+            eprintln!(
+                "classify trace: {} cells, {} levels, summary {:?}",
+                self.last_candidates.len(),
+                self.last_levels.len(),
+                summary,
+            );
+        }
+        let results = if summary.is_ok() {
+            self.decode_candidates(
+                &data[header_bytes..readback.records_end],
+                &data[readback.records_end..],
+                summary.job_count,
+            )
+            .map(Some)
+        } else {
+            Err(format!(
+                "GPU classifier failed: overflow {}, bad edit {}",
+                summary.overflow, summary.bad_edit
+            ))
+        };
+        drop(data);
+        readback.buffer.unmap();
+        results
     }
 
     /// Read the compact job table (`job_count` records).
@@ -1212,9 +1312,18 @@ impl Classifier {
             count * 6 * size_of::<u32>(),
         )?;
         let maps = self.read_buffer(&self.map_patch, count * size_of::<u32>())?;
-        let cells: &[u32] = bytemuck::cast_slice(&cells[..count * 6 * 4]);
-        let maps: &[u32] = bytemuck::cast_slice(&maps[..count * 4]);
-        let mut out = Vec::with_capacity(count);
+        self.decode_candidates(&cells[..count * 6 * 4], &maps[..count * 4], job_count)
+    }
+
+    fn decode_candidates(
+        &self,
+        cells: &[u8],
+        maps: &[u8],
+        job_count: u32,
+    ) -> Result<Vec<CandidateResult>, String> {
+        let cells: &[u32] = bytemuck::cast_slice(cells);
+        let maps: &[u32] = bytemuck::cast_slice(maps);
+        let mut out = Vec::with_capacity(maps.len());
         let mut seen_jobs = 0u32;
         for (i, slot) in maps.iter().enumerate() {
             let (cell, level) = self.last_candidates[i];
@@ -1824,7 +1933,7 @@ mod tests {
                             label: Some("timed-classify"),
                         });
                 classifier
-                    .encode(&mut encoder, ctx.queue(), &input)
+                    .encode(&mut encoder, ctx.queue(), &input, None)
                     .expect("encode");
                 let encoded = started.elapsed().as_secs_f64() * 1000.0;
                 ctx.queue().submit(Some(encoder.finish()));

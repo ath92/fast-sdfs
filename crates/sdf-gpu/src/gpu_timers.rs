@@ -23,6 +23,12 @@ const SLOTS: usize = 4;
 /// Which part of the frame a span measured.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuSpanKind {
+    /// One compute pass of GPU classification or compaction.
+    Classify { pass: &'static str },
+    /// A streaming bake dispatched from the classifier's output.
+    ClassifyBake { level: u32 },
+    /// Atlas copies for the classifier's reserved slot runs.
+    ClassifyCopies,
     /// One level's streaming bake compute dispatch.
     Bake { level: u32 },
     /// The 8³ atlas copies recorded after that level's bake dispatch.
@@ -36,6 +42,9 @@ pub enum GpuSpanKind {
 impl GpuSpanKind {
     pub fn label(self) -> String {
         match self {
+            Self::Classify { pass } => pass.to_string(),
+            Self::ClassifyBake { level } => format!("classify-bake-l{level}"),
+            Self::ClassifyCopies => "classify-copies".to_string(),
             Self::Bake { level } => format!("bake-l{level}"),
             Self::BakeCopies { level } => format!("copies-l{level}"),
             Self::DetailBake => "detail-bake".to_string(),
@@ -45,8 +54,10 @@ impl GpuSpanKind {
 
     pub fn level(self) -> Option<u32> {
         match self {
-            Self::Bake { level } | Self::BakeCopies { level } => Some(level),
-            Self::DetailBake | Self::Trace => None,
+            Self::Bake { level } | Self::BakeCopies { level } | Self::ClassifyBake { level } => {
+                Some(level)
+            }
+            Self::Classify { .. } | Self::ClassifyCopies | Self::DetailBake | Self::Trace => None,
         }
     }
 }
@@ -60,7 +71,9 @@ pub struct GpuSpan {
     /// Nanoseconds from the frame's first recorded timestamp.
     pub start_ns: u64,
     pub duration_ns: u64,
-    /// Bake jobs (dispatched workgroups) this span covered.
+    /// Work size for this stage. Classifier passes report input items, GPU
+    /// classifier bakes report candidate workgroups, and classifier copies
+    /// report reserved atlas slots.
     pub jobs: u32,
 }
 
@@ -101,7 +114,9 @@ impl GpuTimers {
     /// for. Returns `None` (silently, except for the unsupported-feature case)
     /// when disabled, so the render path is unchanged by default.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
-        std::env::var_os("SDF_GPU_TIMESTAMPS")?;
+        if !crate::gpu_timing_requested() {
+            return None;
+        }
         let features = device.features();
         let needed =
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
@@ -205,6 +220,27 @@ impl GpuTimers {
         let batch = self.batches[slot].as_mut()?;
         batch.count += 1;
         Some(count)
+    }
+
+    /// Time the GPU work at the compute pass boundaries.
+    pub(crate) fn compute_pass_timestamps(
+        &mut self,
+        kind: GpuSpanKind,
+        jobs: u32,
+    ) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        let (batch, slot) = self.batch()?;
+        let start = batch.count;
+        let end = start + 1;
+        if end >= QUERY_COUNT {
+            return None;
+        }
+        batch.count += 2;
+        batch.pairs.push((kind, end, start, jobs));
+        Some(wgpu::ComputePassTimestampWrites {
+            query_set: &self.slots[slot].query_set,
+            beginning_of_pass_write_index: Some(start),
+            end_of_pass_write_index: Some(end),
+        })
     }
 
     /// Open a span. `jobs` is the dispatched work size for bake spans (0

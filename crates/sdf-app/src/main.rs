@@ -367,6 +367,20 @@ impl ApplicationHandler for App {
                         "stream: {} recenters · {} baked · {} retired · {pending} pending · {} skipped",
                         stream.updates, stream.baked, stream.retired, stream.skipped
                     );
+                    if world_pages_enabled() {
+                        println!(
+                            "world pages: {} restored atlas slots",
+                            stream.world_page_reuses
+                        );
+                    }
+                    if stream.static_plan_hits > 0 || stream.static_bake_slots > 0 {
+                        println!(
+                            "static cache: {} regions · {} resolved cells · {} restored atlas slots",
+                            stream.static_plan_hits,
+                            stream.static_plan_cells,
+                            stream.static_bake_slots
+                        );
+                    }
                 }
                 event_loop.exit();
                 return;
@@ -533,6 +547,8 @@ struct State {
     /// Stop the autopilot after this many frames.
     autopilot_stop: Option<u64>,
     autopilot_look_back: bool,
+    autopilot_return: bool,
+    autopilot_teleport: Option<Vec3>,
     autopilot_level: bool,
     autopilot_brush: bool,
     next_autopilot_spray: Option<Instant>,
@@ -921,6 +937,15 @@ impl State {
             .ok()
             .and_then(|value| value.parse::<u64>().ok());
         let autopilot_look_back = std::env::var("SDF_AUTOPILOT_LOOK_BACK").as_deref() == Ok("1");
+        let autopilot_return = std::env::var("SDF_AUTOPILOT_RETURN").as_deref() == Ok("1");
+        let autopilot_teleport = std::env::var("SDF_AUTOPILOT_TELEPORT_M")
+            .ok()
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|distance| distance.is_finite() && *distance > 0.0)
+            .map(|distance| Vec3::X * distance);
+        if let Some(offset) = autopilot_teleport {
+            camera.target -= offset;
+        }
         let autopilot_brush = std::env::var("SDF_AUTOPILOT_BRUSH").as_deref() == Ok("1");
         let autopilot_level =
             autopilot_brush || std::env::var("SDF_AUTOPILOT_LEVEL").as_deref() == Ok("1");
@@ -1054,6 +1079,8 @@ impl State {
             autopilot,
             autopilot_stop,
             autopilot_look_back,
+            autopilot_return,
+            autopilot_teleport,
             autopilot_level,
             autopilot_brush,
             next_autopilot_spray: None,
@@ -1826,7 +1853,7 @@ impl State {
                 clipmap_focus,
                 clipmap_base_extent: world.map(|world| world.clipmap_base_extent),
                 clipmap_levels: world
-                    .map(|world| world.clipmap_levels)
+                    .map(|world| world_moving_levels(world, self.clipmap_streaming))
                     .unwrap_or(sdf_core::clipmap::DEFAULT_LEVEL_COUNT),
                 clipmap_streaming: self.clipmap_streaming,
                 clipmap_coverage: clipmap_coverage(self.scene_id, self.clipmap_streaming),
@@ -1836,6 +1863,11 @@ impl State {
             &sdf_platform_native::NATIVE,
         ) {
             Ok(mut renderer) => {
+                if world_pages_enabled() && !renderer.enable_world_pages() {
+                    log::warn!(
+                        "world pages require a streaming clipmap with a fixed world fallback"
+                    );
+                }
                 let revision = match self.animation.as_mut() {
                     Some(demo) => demo.rebuild_revision(),
                     None => self.freeze_authored_revision(),
@@ -2925,11 +2957,30 @@ impl State {
         let egui_ctx = self.egui_ctx.clone();
         let full_output = egui_ctx.run(raw_input, |ctx| self.ui(ctx));
 
+        if self.frame_index >= 8 {
+            if let Some(offset) = self.autopilot_teleport.take() {
+                self.camera.target += offset;
+                self.camera_dirty = true;
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.scenario = "teleport";
+                }
+            }
+        }
         if let Some(speed) = self.autopilot {
             let moving = self
                 .autopilot_stop
                 .is_none_or(|stop| self.frame_index < stop);
-            if moving {
+            let returning = self.autopilot_return
+                && self.autopilot_stop.is_some_and(|stop| {
+                    let start = stop.saturating_add(30);
+                    (start..start.saturating_add(stop)).contains(&self.frame_index)
+                });
+            if moving || returning {
+                let speed = if returning && !self.autopilot_look_back {
+                    -speed
+                } else {
+                    speed
+                };
                 if self.autopilot_level {
                     let forward = self.camera.forward();
                     self.camera.target +=
@@ -3085,9 +3136,23 @@ impl State {
             self.scene_dirty = true;
             self.status = "animation stopped".to_string();
         }
+        // The previous frame was submitted after its classifier batch on
+        // the same queue. Collect an outstanding batch after the existing
+        // frame fence so work that completes during the wait can publish
+        // before this redraw's trace.
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(Renderer::classifier_batch_in_flight)
+        {
+            self.wait_for_previous_frame(trace.as_deref_mut())?;
+        }
         if let Some(renderer) = self.renderer.as_ref() {
             let revision = renderer.clipmap_revision().unwrap_or(0);
             renderer.begin_gpu_frame(self.frame_index, revision);
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.gpu_frame = Some(self.frame_index);
+            }
         }
         if self.backend == Backend::Clipmap {
             let eye = self.camera.eye();
@@ -3095,13 +3160,7 @@ impl State {
             let budget = self.stream_budget;
             if let Some(renderer) = self.renderer.as_mut() {
                 let stream_start = trace.as_ref().map(|trace| trace.now());
-                let result = renderer.clipmap_stream_step(
-                    &self.scene,
-                    eye,
-                    forward,
-                    self.camera.fov_y,
-                    budget,
-                );
+                let result = renderer.clipmap_stream_step(eye, forward, self.camera.fov_y, budget);
                 if let (Some(trace), Some(result)) = (trace.as_deref_mut(), result.as_ref()) {
                     trace.stream_start = stream_start;
                     trace.stream_end = Some(trace.now());
@@ -3109,6 +3168,8 @@ impl State {
                     trace.stream_error = result.is_err();
                     if let Ok(step) = result {
                         trace.stream_plan_budget_ms = step.plan_budget_ms;
+                        trace.classifier_submitted = step.classifier_submitted;
+                        trace.classifier_completed = step.classifier_completed;
                     }
                     trace.requested_focus_offset = result
                         .as_ref()
@@ -3182,7 +3243,8 @@ impl State {
                         }
                         // Keep pumping even in on-demand mode while any edit or
                         // recenter work is still queued.
-                        let working = step.pending > 0
+                        let working = step.pending_work
+                            || step.pending > 0
                             || step.camera_pending
                             || step.queued_revisions > 0
                             || step.detail_remaining > 0
@@ -3368,9 +3430,16 @@ impl State {
                 })
             })
         };
-        if let Some(trace) = trace {
+        if let Some(trace) = trace.as_deref_mut() {
             trace.present_submitted = Some(trace.now());
             trace.present_image = presented_image;
+        }
+        let background_submission = self
+            .renderer
+            .as_mut()
+            .and_then(Renderer::submit_background_streaming);
+        if let (Some(trace), Some(submission)) = (trace, background_submission) {
+            trace.classifier_submitted = Some(submission);
         }
         // The first presented image showing a new revision is the edit's
         // visible latency endpoint. Recorded even without a frame trace, where
@@ -3612,6 +3681,9 @@ fn clipmap_coverage(scene: SceneId, streaming: bool) -> sdf_core::Coverage {
     if !streaming {
         return sdf_core::Coverage::Ring;
     }
+    if let Some(world) = scenes::world(scene).filter(|_| world_pages_enabled()) {
+        return sdf_core::Coverage::RingRegions(world_moving_levels(world, true));
+    }
     if let Ok(value) = std::env::var("SDF_STREAM_REGION_LEVELS") {
         match value.parse::<u32>() {
             Ok(0) => return sdf_core::Coverage::Ring,
@@ -3636,6 +3708,20 @@ fn clipmap_coverage(scene: SceneId, streaming: bool) -> sdf_core::Coverage {
         sdf_core::Coverage::RingRegions(region_levels)
     } else {
         sdf_core::Coverage::Ring
+    }
+}
+
+fn world_pages_enabled() -> bool {
+    std::env::var("SDF_STREAM_WORLD_PAGES").as_deref() == Ok("1")
+}
+
+fn world_moving_levels(world: scenes::WorldScene, streaming: bool) -> u32 {
+    if streaming && world_pages_enabled() {
+        world
+            .clipmap_levels
+            .min(sdf_core::clipmap::WORLD_PAGE_MOVING_LEVELS)
+    } else {
+        world.clipmap_levels
     }
 }
 
@@ -3753,13 +3839,14 @@ fn readback_to_rgb(
 
 #[cfg(test)]
 mod tests {
-    use super::{SceneId, clipmap_coverage, readback_to_rgb};
+    use super::{SceneId, clipmap_coverage, readback_to_rgb, world_pages_enabled};
 
     #[test]
     fn worlds_default_to_their_region_levels() {
         // Environment overrides are intentionally tested by the profile tools;
         // skip this default check when one is present.
-        if std::env::var_os("SDF_STREAM_REGION_LEVELS").is_some()
+        if world_pages_enabled()
+            || std::env::var_os("SDF_STREAM_REGION_LEVELS").is_some()
             || std::env::var_os("SDF_STREAM_L0_REGIONS").is_some()
             || std::env::var_os("SDF_STREAM_L1_REGIONS").is_some()
         {

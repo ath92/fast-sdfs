@@ -12,19 +12,19 @@
 //! `t` (a distance) and the field value is all the caller needs; no hit point is
 //! consumed in world coordinates yet.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use sdf_core::UNRESOLVED_SLOT;
 use sdf_core::brickmap::{BoxOccupancyProfile, EMPTY_SLOT};
-use sdf_core::clipmap::{ClipmapPlan, Coverage};
+use sdf_core::clipmap::{ClipmapLevel, ClipmapPlan, Coverage};
 use sdf_core::clipmap_stream::{
-    ClipmapStream, EditWorkerReport, PlanBudget, PlanTimings, PublishStats, RecenterStats,
-    StreamJob, StreamStats, StreamView,
+    ClassifyBatch, ClipmapStream, EditWorkerReport, PlanBudget, PlanTimings, PublishStats,
+    RecenterStats, StreamJob, StreamStats, StreamView,
 };
 use sdf_core::detail::{DetailBakeJob, DetailPlan, DetailRuntime, PendingDetail};
 use sdf_core::platform::{Clock, Platform};
@@ -49,6 +49,10 @@ const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 /// Bricks per axis in one occupancy-summary cell.
 const OCCUPANCY_BLOCK: usize = 4;
 const TRACE_WORKGROUP: (u32, u32) = (8, 8);
+// A bit for each cell in the two fine 64³ maps. Multiple rays can request
+// the same cell without growing the readback.
+const FEEDBACK_WORDS: usize = 2 * 64 * 64 * 64 / 32;
+const FEEDBACK_BYTES: u64 = (FEEDBACK_WORDS * size_of::<u32>()) as u64;
 /// Bricks a streaming bake submits in one dispatch. The job buffer is sized for
 /// this; larger frames split at a level boundary.
 const STREAM_JOBS: usize = 8192;
@@ -87,6 +91,59 @@ struct StreamBake {
     revision_identity: RevisionRef,
 }
 
+struct PendingClassification {
+    batch: ClassifyBatch,
+    readback: crate::classify::ClassifyReadback,
+    submission: ClassifierSubmission,
+}
+
+struct PendingPageFeedback {
+    buffer: wgpu::Buffer,
+    ready: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    eye: Vec3,
+    forward: Vec3,
+    origins: [[i64; 3]; 2],
+}
+
+const LOD_FADE_FRAMES: u32 = 8;
+// Keep promotion ages long enough to tell which ancestor was present when a
+// younger fade began, even after that ancestor has finished its own handoff.
+const LOD_FADE_TAG_FRAMES: u32 = 2 * LOD_FADE_FRAMES - 1;
+
+struct LodFade {
+    remaining: HashMap<u32, u32>,
+    /// Eight 4-bit slot weights per word, uploaded only during a handoff.
+    packed: Vec<u32>,
+}
+
+impl LodFade {
+    fn is_active(&self) -> bool {
+        self.remaining.values().any(|&left| left >= LOD_FADE_FRAMES)
+    }
+
+    fn advance(&mut self) -> bool {
+        if self.remaining.is_empty() {
+            return false;
+        }
+        self.packed.fill(0);
+        let mut active = false;
+        self.remaining.retain(|&slot, left| {
+            self.packed[slot as usize / 8] |= *left << ((slot % 8) * 4);
+            active |= *left > LOD_FADE_FRAMES;
+            *left -= 1;
+            *left > 0
+        });
+        active
+    }
+}
+
+#[derive(Default)]
+struct TraceOptions {
+    skip_counter_writes: bool,
+    record_primary_hits: bool,
+    unblended_capture: bool,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct ClipTraceParams {
@@ -105,7 +162,7 @@ struct ClipTraceParams {
     step_scale: [f32; 4],
     focus: [f32; 4],
     detail: [f32; 4],
-    /// Latest brick-bearing stream publication, then padding.
+    /// Latest brick publication, fade table offset and duration, then padding.
     debug_info: [u32; 4],
     /// `[shadows enabled, max distance, bias scale, coarse fade voxel]`.
     shadow: [f32; 4],
@@ -120,6 +177,27 @@ struct GpuLevelDesc {
     cell: [f32; 4],
     /// Map z offset, level index, grid, unused.
     info: [u32; 4],
+}
+
+impl GpuLevelDesc {
+    fn new(level: &ClipmapLevel, focus: Vec3) -> Self {
+        let origin = level.origin() - focus;
+        Self {
+            origin_extent: [
+                origin.x as f32,
+                origin.y as f32,
+                origin.z as f32,
+                level.extent() as f32,
+            ],
+            cell: [
+                level.brick_size() as f32,
+                level.cell_size() as f32,
+                level.brick_size() as f32,
+                0.0,
+            ],
+            info: [level.level() * level.grid(), level.level(), level.grid(), 0],
+        }
+    }
 }
 
 #[repr(C)]
@@ -230,16 +308,18 @@ pub struct ClipmapRenderConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClipmapNormalSource {
     /// Analytic gradient of the R8 trilinear field: bilinear blend of the hit
-    /// cell's forward differences. Cheapest, but its forward-difference bias
-    /// flattens coarse levels into one quad per voxel. Kept for A/B and for
-    /// backends without 3D storage textures.
+    /// cell's forward differences. The default: no second atlas, so the
+    /// footprint stays near 300 MB instead of ~810 MB, and it works on
+    /// backends without 3D storage textures. Its forward-difference bias
+    /// flattens coarse levels into one quad per voxel; select [`Self::Atlas`]
+    /// when smooth coarse shading matters more than the extra memory.
+    #[default]
     Field,
     /// Baked per-corner normal atlas, trilinearly blended at the hit. Costs a
     /// second atlas (`4 * atlas_side^3` bytes) and eight texture loads on the
     /// hit, and removes the forward-difference bias that flattens coarse LODs.
-    /// The default: on the 24 GB reference the extra 512 MiB still fits the
-    /// 1.5 GB acceleration budget.
-    #[default]
+    /// Opt in with `SDF_CLIPMAP_NORMALS=atlas`; on the 24 GB reference the
+    /// extra 512 MiB still fits the 1.5 GB acceleration budget.
     Atlas,
 }
 
@@ -427,6 +507,10 @@ pub struct StreamStep {
     /// Host-side publication: pointer/occupancy uploads, detail deltas, and
     /// descriptor refresh. Excludes the bake and the trace.
     pub publish_ms: f64,
+    /// A classifier batch submitted during this step.
+    pub classifier_submitted: Option<ClassifierSubmission>,
+    /// A classifier readback collected during this step.
+    pub classifier_completed: Option<ClassifierCompletion>,
     /// Distance from the camera eye to the published stack focus after this step.
     pub focus_lag: f64,
     /// Desired focus before the stream applies its recenter limits.
@@ -447,6 +531,28 @@ pub struct StreamStep {
     pub bake_levels: Vec<LevelBakeStats>,
     /// A CPU edit-planning worker finished during this step.
     pub edit_worker: Option<EditWorkerReport>,
+}
+
+/// Host-side timestamp and size for a submitted classifier batch.
+#[derive(Clone, Copy, Debug)]
+pub struct ClassifierSubmission {
+    pub submitted_at: Instant,
+    pub candidates: usize,
+}
+
+/// A completed classifier batch observed by the streaming thread.
+#[derive(Clone, Copy, Debug)]
+pub struct ClassifierCompletion {
+    pub submission: ClassifierSubmission,
+    /// Host observation after mapping and decoding. GPU completion may be earlier.
+    pub observed_at: Instant,
+}
+
+/// The clipmap level and atlas slot that supplied a primary surface hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrimaryHit {
+    pub level: u32,
+    pub slot: u32,
 }
 
 /// Work this step baked on one level (the fixed fallback is a level too).
@@ -537,7 +643,9 @@ pub struct ClipmapRenderer {
     bake_gpu_pipeline: wgpu::ComputePipeline,
     bake_gpu_layout: wgpu::BindGroupLayout,
     bake_gpu_bind_groups: Option<Vec<wgpu::BindGroup>>,
-    trace_pipeline: wgpu::ComputePipeline,
+    trace_layout: wgpu::BindGroupLayout,
+    trace_pipeline: OnceLock<wgpu::ComputePipeline>,
+    presentation_pipeline: OnceLock<wgpu::ComputePipeline>,
     bake_layout: wgpu::BindGroupLayout,
     bake_bind_groups: Vec<wgpu::BindGroup>,
     trace_bind_group: wgpu::BindGroup,
@@ -556,6 +664,7 @@ pub struct ClipmapRenderer {
     brick_updates: Vec<u32>,
     brick_update_number: u32,
     brick_updates_dirty: AtomicBool,
+    lod_fade: Option<Mutex<LodFade>>,
     atlas: wgpu::Texture,
     atlas_staging: wgpu::Buffer,
     alias_copy_scratch: Option<wgpu::Buffer>,
@@ -569,6 +678,7 @@ pub struct ClipmapRenderer {
     _maps: wgpu::Texture,
     /// 4³-block occupancy summary per level, used by the tracer's DDA.
     occupancy: wgpu::Texture,
+    macro_occupancy: bool,
     counters_texture: wgpu::Texture,
     output_texture: wgpu::Texture,
     output_view: wgpu::TextureView,
@@ -591,6 +701,7 @@ pub struct ClipmapRenderer {
     measure_plan_timings: bool,
     profile_box_occupancy: bool,
     camera_work_budget_ms: Option<f64>,
+    teleport_plan_budget_ms: f64,
     /// Set for a renderer built by [`Self::new_streaming`].
     stream: Option<ClipmapStream>,
     /// Revision-bound corpus and bind groups; `None` for the static build.
@@ -599,6 +710,15 @@ pub struct ClipmapRenderer {
     corpus_cache: CorpusCache,
     /// GPU brick classifier, present when [`ClassifyMode`] is not `Off`.
     classifier: Option<crate::classify::Classifier>,
+    pending_classification: Option<PendingClassification>,
+    render_first_streaming: bool,
+    deferred_classifier_budget: Option<usize>,
+    deferred_classifier_error: Option<String>,
+    background_candidate_cap: AtomicUsize,
+    page_feedback: wgpu::Buffer,
+    pending_page_feedback: Mutex<Option<PendingPageFeedback>>,
+    feedback_frame: AtomicUsize,
+    previous_stream_view: Option<(Instant, Vec3, Vec3)>,
     classify_mode: ClassifyMode,
     /// Candidate cap per classifier submission (`SDF_GPU_CLASSIFY_CAP`).
     classify_cap: usize,
@@ -720,16 +840,10 @@ impl ClipmapRenderer {
             include_str!("bake_tape_eval.wgsl"),
             include_str!("clipmap_bake.wgsl")
         );
-        let trace_source = include_str!("clipmap_trace.wgsl");
         let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-clipmap-bake"),
             source: wgpu::ShaderSource::Wgsl(bake_source.into()),
         });
-        let trace_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("sdf-clipmap-trace"),
-            source: wgpu::ShaderSource::Wgsl(trace_source.into()),
-        });
-
         let bake_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sdf-clipmap-bake-layout"),
             entries: &[
@@ -762,6 +876,7 @@ impl ClipmapRenderer {
                 storage_entry(11, true),
                 sampled_texture_entry_3d(12),
                 storage_entry(13, true),
+                storage_entry(14, false),
             ],
         });
         let bake_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -806,21 +921,7 @@ impl ClipmapRenderer {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        let trace_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("sdf-clipmap-trace-pipeline"),
-            layout: Some(
-                &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: Some("sdf-clipmap-trace-pipeline-layout"),
-                    bind_group_layouts: &[&trace_layout],
-                    push_constant_ranges: &[],
-                }),
-            ),
-            module: &trace_module,
-            entry_point: Some("main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
-
+        let grid = plan.clipmap.level(0).expect("level 0").grid();
         // --- atlas, maps, metadata ---------------------------------------
         let atlas = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sdf-clipmap-atlas"),
@@ -870,7 +971,6 @@ impl ClipmapRenderer {
         let normal_atlas_view = normal_atlas.create_view(&wgpu::TextureViewDescriptor::default());
 
         // One pointer grid per level, stacked along z. Cell -> global slot.
-        let grid = plan.clipmap.level(0).expect("level 0").grid();
         let maps = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sdf-clipmap-maps"),
             size: wgpu::Extent3d {
@@ -921,10 +1021,16 @@ impl ClipmapRenderer {
         // set when any cell is occupied or still needs ancestor fallback.
         // The DDA skips a block only when all 64 cells are resolved empty.
         let blocks = grid / OCCUPANCY_BLOCK as u32;
+        let macro_occupancy =
+            blocks % 2 == 0 && std::env::var("SDF_TRACE_MACRO_OCCUPANCY").as_deref() != Ok("0");
         let mut occupancy_words =
             Vec::with_capacity((blocks * blocks * blocks * level_count) as usize);
-        for level_plan in &plan.levels {
-            occupancy_words.extend(occupancy_of(&level_plan.cells, grid as usize));
+        for (level, level_plan) in plan.levels.iter().enumerate() {
+            let mut words = occupancy_of(&level_plan.cells, grid as usize);
+            if macro_occupancy && level >= 2 {
+                mark_empty_occupancy_groups(&mut words, [blocks as usize; 3]);
+            }
+            occupancy_words.extend(words);
         }
         let occupancy = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sdf-clipmap-occupancy"),
@@ -985,24 +1091,7 @@ impl ClipmapRenderer {
         // --- level descriptors (focus-relative) --------------------------
         let mut level_descs = Vec::with_capacity(plan.levels.len());
         for level in plan.clipmap.levels() {
-            let origin = level.origin() - focus;
-            level_descs.push(GpuLevelDesc {
-                origin_extent: [
-                    origin.x as f32,
-                    origin.y as f32,
-                    origin.z as f32,
-                    level.extent() as f32,
-                ],
-                // `cell.x` is the distance between brick origins (7 voxels),
-                // `cell.y` is one voxel; the shader names them cell and h.
-                cell: [
-                    level.brick_size() as f32,
-                    level.cell_size() as f32,
-                    level.brick_size() as f32,
-                    0.0,
-                ],
-                info: [level.level() * grid, level.level(), grid, 0],
-            });
+            level_descs.push(GpuLevelDesc::new(level, focus));
         }
         let levels = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-clipmap-levels"),
@@ -1125,7 +1214,7 @@ impl ClipmapRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let brick_update_bytes = (meta_count * size_of::<u32>()) as u64;
+        let brick_update_bytes = ((meta_count + meta_count.div_ceil(8)) * size_of::<u32>()) as u64;
         let brick_update_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-clipmap-brick-updates"),
             size: brick_update_bytes,
@@ -1199,6 +1288,14 @@ impl ClipmapRenderer {
         });
         queue.write_buffer(&detail_tree_buffer, 0, bytemuck::cast_slice(&detail_tree));
         queue.write_buffer(&detail_map_buffer, 0, bytemuck::cast_slice(&detail_maps));
+        let page_feedback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdf-primary-page-requests"),
+            size: FEEDBACK_BYTES,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let trace_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sdf-clipmap-trace-bindings"),
             layout: &trace_layout,
@@ -1258,6 +1355,10 @@ impl ClipmapRenderer {
                 wgpu::BindGroupEntry {
                     binding: 13,
                     resource: brick_update_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: page_feedback.as_entire_binding(),
                 },
             ],
         });
@@ -1324,7 +1425,9 @@ impl ClipmapRenderer {
             bake_gpu_pipeline,
             bake_gpu_layout,
             bake_gpu_bind_groups: None,
-            trace_pipeline,
+            trace_layout,
+            trace_pipeline: OnceLock::new(),
+            presentation_pipeline: OnceLock::new(),
             bake_layout: bake_layout.clone(),
             bake_bind_groups,
             trace_bind_group,
@@ -1341,6 +1444,7 @@ impl ClipmapRenderer {
             brick_updates: Vec::new(),
             brick_update_number: 0,
             brick_updates_dirty: AtomicBool::new(false),
+            lod_fade: None,
             atlas,
             atlas_staging,
             alias_copy_scratch: None,
@@ -1349,6 +1453,7 @@ impl ClipmapRenderer {
             normal_atlas_enabled,
             _maps: maps,
             occupancy,
+            macro_occupancy,
             counters_texture,
             output_texture,
             output_view,
@@ -1360,6 +1465,15 @@ impl ClipmapRenderer {
             stream_bake: None,
             corpus_cache: CorpusCache::default(),
             classifier,
+            pending_classification: None,
+            render_first_streaming: false,
+            deferred_classifier_budget: None,
+            deferred_classifier_error: None,
+            background_candidate_cap: AtomicUsize::new(4096),
+            page_feedback,
+            pending_page_feedback: Mutex::new(None),
+            feedback_frame: AtomicUsize::new(0),
+            previous_stream_view: None,
             classify_mode,
             classify_cap,
             revision: None,
@@ -1379,6 +1493,11 @@ impl ClipmapRenderer {
             measure_plan_timings: false,
             profile_box_occupancy: false,
             camera_work_budget_ms: None,
+            teleport_plan_budget_ms: std::env::var("SDF_STREAM_TELEPORT_PLAN_MS")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|budget| budget.is_finite())
+                .map_or(8.0, |budget| budget.clamp(0.0, 20.0)),
             plan,
             atlas_side: atlas_width,
             width: config.width,
@@ -1464,6 +1583,17 @@ impl ClipmapRenderer {
         stream.set_edit_alias_coincident(self.edit_alias_coincident);
         stream.set_edit_worker_threads(self.edit_worker_threads);
         stream.set_gpu_classify(self.classify_mode != ClassifyMode::Off);
+        let static_bakes = std::env::var("SDF_STREAM_STATIC_BAKES").as_deref() == Ok("1");
+        let static_plans = std::env::var("SDF_STREAM_STATIC_CACHE").as_deref() == Ok("1");
+        if static_plans || static_bakes {
+            if self.classify_mode != ClassifyMode::Off {
+                eprintln!("Static clipmap caching requires SDF_GPU_CLASSIFY=off.");
+            } else if static_bakes {
+                stream.enable_static_camera_bakes();
+            } else {
+                stream.enable_static_camera_plans();
+            }
+        }
         self.stream = Some(stream);
         self.revision = Some(revision.clone());
         self.detail_revision = revision.number;
@@ -1800,6 +1930,11 @@ impl ClipmapRenderer {
         self.classify_mode
     }
 
+    /// A submitted classifier batch still needs its result collected.
+    pub fn classifier_batch_in_flight(&self) -> bool {
+        self.pending_classification.is_some()
+    }
+
     pub fn set_stream_focus_step(&mut self, step: f64) {
         if let Some(stream) = self.stream.as_mut() {
             stream.set_max_focus_step(step);
@@ -1908,6 +2043,30 @@ impl ClipmapRenderer {
 
     pub fn has_world_fallback(&self) -> bool {
         self.plan.clipmap.world_fallback().is_some()
+    }
+
+    pub fn enable_world_pages(&mut self) -> bool {
+        let enabled = self
+            .stream
+            .as_mut()
+            .is_some_and(ClipmapStream::enable_world_pages);
+        self.render_first_streaming = enabled;
+        if enabled && std::env::var("SDF_STREAM_LOD_FADE").as_deref() == Ok("1") {
+            self.enable_lod_fade();
+        }
+        enabled
+    }
+
+    /// Smooth compatible camera-only regional promotions over subsequent traces.
+    pub fn enable_lod_fade(&mut self) {
+        if self.lod_fade.is_none() {
+            self.presentation_pipeline.take();
+            self.trace_pipeline.take();
+            self.lod_fade = Some(Mutex::new(LodFade {
+                remaining: HashMap::new(),
+                packed: vec![0; self.stats.atlas_capacity.div_ceil(8)],
+            }));
+        }
     }
 
     /// Advance the camera-following update by at most `max_bricks` edge bricks.
@@ -2094,9 +2253,9 @@ impl ClipmapRenderer {
 
     /// Row-run atlas copies for a reserved slot run set (§5.2).
     ///
-    /// Each run maps to contiguous 8-texel-wide strips in the staging mirror;
-    /// crossing a tile row starts a new copy. The CPU knows the runs before
-    /// classification, so no per-brick slot list is needed.
+    /// The middle of a run can cover whole rows in one copy per atlas slice.
+    /// The CPU knows the runs before classification, so no per-brick slot list
+    /// is needed.
     fn copy_slot_runs(&self, encoder: &mut wgpu::CommandEncoder, runs: &[sdf_core::SlotRun]) {
         let per_axis = self.atlas_side / 8;
         let side = self.atlas_side;
@@ -2109,7 +2268,11 @@ impl ClipmapRenderer {
                 let tx = tile % per_axis;
                 let ty = (tile / per_axis) % per_axis;
                 let tz = tile / (per_axis * per_axis);
-                let segment = left.min(per_axis - tx);
+                let (width, height) = if tx == 0 && left >= per_axis {
+                    (per_axis, (left / per_axis).min(per_axis - ty))
+                } else {
+                    (left.min(per_axis - tx), 1)
+                };
                 let x = tx * 8;
                 let y = ty * 8;
                 let z = tz * 8;
@@ -2130,13 +2293,13 @@ impl ClipmapRenderer {
                         aspect: wgpu::TextureAspect::All,
                     },
                     wgpu::Extent3d {
-                        width: segment * 8,
-                        height: 8,
+                        width: width * 8,
+                        height: height * 8,
                         depth_or_array_layers: 8,
                     },
                 );
-                slot += segment;
-                left -= segment;
+                slot += width * height;
+                left -= width * height;
             }
         }
     }
@@ -2437,6 +2600,9 @@ impl ClipmapRenderer {
         forward: Vec3,
         fov_y: f64,
     ) -> (bool, f64, f64) {
+        if self.pending_classification.is_some() {
+            return (false, 0.0, 0.0);
+        }
         let Some(stream) = self.stream.as_mut() else {
             return (false, 0.0, 0.0);
         };
@@ -2472,19 +2638,94 @@ impl ClipmapRenderer {
         fov_y: f64,
         max_bricks: usize,
     ) -> Result<StreamStep, String> {
+        self.advance_stream(eye, forward, fov_y, max_bricks, false)
+    }
+
+    /// Advance streaming in a frame loop. GPU classification submits at most
+    /// one budgeted batch and collects it on a later step without a GPU wait.
+    pub fn stream_step_interactive(
+        &mut self,
+        eye: Vec3,
+        forward: Vec3,
+        fov_y: f64,
+        max_bricks: usize,
+    ) -> Result<StreamStep, String> {
+        self.advance_stream(eye, forward, fov_y, max_bricks, true)
+    }
+
+    /// Submit the one background classifier batch offered by the last interactive
+    /// step. Call after queuing the trace and compositor, or after the headless
+    /// trace. Errors are handled by the next stream step's transaction cleanup.
+    pub fn submit_background_streaming(&mut self) -> Option<ClassifierSubmission> {
+        let budget = self.deferred_classifier_budget.take()?;
+        let free = self.stream.as_ref().expect("streaming").atlas_stats().free;
+        let result = self.queue_classification(budget.min(free));
+        self.finish_background_gpu_frame();
+        match result {
+            Ok(submission) => submission.map(|(timing, _)| timing),
+            Err(error) => {
+                self.deferred_classifier_error = Some(error);
+                None
+            }
+        }
+    }
+
+    fn advance_stream(
+        &mut self,
+        eye: Vec3,
+        forward: Vec3,
+        fov_y: f64,
+        max_bricks: usize,
+        interactive: bool,
+    ) -> Result<StreamStep, String> {
         if self.stream.is_none() {
             return Err("clipmap renderer is not streaming".to_string());
         }
         let profile = std::env::var_os("SDF_STREAM_PROFILE").is_some();
         let profile_start = Instant::now();
+        self.deferred_classifier_budget = None;
         // Build-time bake numbers must not leak into a frame that baked nothing.
         self.stats.bake_ms = 0.0;
+        let mut bake_levels = Vec::new();
+        let mut classify_baked = 0;
+        let (mut classifier_completed, mut failed) =
+            match self.poll_classification(&mut bake_levels, &mut classify_baked) {
+                Ok(completed) => (completed, None),
+                Err(error) => (None, Some(error)),
+            };
+        failed = failed.or(self.deferred_classifier_error.take());
+        let mut classifier_submitted = None;
+        // Keep the batch attached to the same clipmap and revision until its
+        // results arrive. Camera admission can retarget, park, or replace it.
+        let awaiting_classification = self.pending_classification.is_some();
         let forward = forward.normalize_or_zero();
         let level0 = self.plan.clipmap.level(0);
         let base_extent = level0.map_or(sdf_core::clipmap::DEFAULT_BASE_EXTENT, |level| {
             level.extent()
         });
-        let focus = eye + forward * (self.focus_bias * base_extent);
+        let mut focus = eye + forward * (self.focus_bias * base_extent);
+        if interactive && self.render_first_streaming {
+            self.collect_page_feedback(eye, forward, base_extent);
+            let now = Instant::now();
+            if let Some((last, old_eye, old_forward)) =
+                self.previous_stream_view.replace((now, eye, forward))
+            {
+                let travel = eye - old_eye;
+                let distance = travel.length();
+                let seconds = now.duration_since(last).as_secs_f64().max(1.0 / 240.0);
+                if distance > 2.0 * base_extent || old_forward.dot(forward) < 0.5 {
+                    self.stream
+                        .as_mut()
+                        .expect("streaming")
+                        .set_world_page_requests([]);
+                } else if distance / seconds >= 8.0 {
+                    // Lead the sprint within the fine window's footprint.
+                    // Large discontinuities above use the destination directly.
+                    let ahead = (distance / seconds * 0.10).min(base_extent * 0.25);
+                    focus += travel * (ahead / distance);
+                }
+            }
+        }
         let view = StreamView::new(eye, forward, fov_y, self.width as f64 / self.height as f64);
 
         let recenter_started = Instant::now();
@@ -2494,12 +2735,46 @@ impl ClipmapRenderer {
             .expect("checked above")
             .queued_revisions();
         let skipped_before = self.stream.as_ref().expect("checked above").stats().skipped;
-        let started = self
-            .stream
-            .as_mut()
-            .expect("checked above")
-            .update_camera(view, focus);
-        let recenter_ms = recenter_started.elapsed().as_secs_f64() * 1000.0;
+        let mut started = if failed.is_none() && !awaiting_classification {
+            self.stream
+                .as_mut()
+                .expect("checked above")
+                .update_camera(view, focus)
+        } else {
+            None
+        };
+        let mut recenter_ms = recenter_started.elapsed().as_secs_f64() * 1000.0;
+        let mut published = None;
+        let mut publish_ms = 0.0;
+        // Let camera admission discard obsolete coverage first. Then publish a
+        // completed region before planning so the same redraw can refill the
+        // classifier. Keep origin moves and edit revisions on the usual path.
+        if interactive
+            && classifier_completed.is_some()
+            && failed.is_none()
+            && self.detail_ready()
+            && self
+                .stream
+                .as_ref()
+                .expect("stream")
+                .regional_publication_ready()
+        {
+            let publish_started = Instant::now();
+            match self.publish_stream() {
+                Ok(publication) => published = Some(publication),
+                Err(error) => failed = Some(error),
+            }
+            publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
+            if published.is_some() && started.is_none() {
+                let recenter_started = Instant::now();
+                started = self
+                    .stream
+                    .as_mut()
+                    .expect("stream")
+                    .update_camera(view, focus);
+                recenter_ms += recenter_started.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
         if std::env::var_os("SDF_STREAM_LOG").is_some() {
             if started.is_some() {
                 self.stream_update_started = Some(Instant::now());
@@ -2529,29 +2804,30 @@ impl ClipmapRenderer {
         // Admission may reserve this turn for camera progress while an edit
         // waits. Bind the admitted scene, never the merely queued target.
         let corpus_started = Instant::now();
-        if let Some(target) = self.target_revision() {
-            self.prepare_stream_corpus(&target)?;
+        if failed.is_none() && !awaiting_classification {
+            if let Some(target) = self.target_revision() {
+                self.prepare_stream_corpus(&target)?;
+            }
         }
         let corpus_ms = corpus_started.elapsed().as_secs_f64() * 1000.0;
 
         let profile_maybe = profile_start.elapsed().as_secs_f64() * 1000.0;
         let stream = self.stream.as_ref().expect("stream");
-        let mut failed: Option<String> =
-            if stream.queued_revisions() < queued_before && started.is_none() {
-                // The queue was consumed but no transaction started: the stream
-                // refused the revision before staging and kept the published stack.
-                stream.failed_reason().map(str::to_string)
-            } else {
-                None
-            };
+        if stream.queued_revisions() < queued_before && started.is_none() {
+            // The queue was consumed but no transaction started: the stream
+            // refused the revision before staging and kept the published stack.
+            failed = stream.failed_reason().map(str::to_string);
+        }
         let detail_started = Instant::now();
-        if self.stream.as_ref().expect("stream").has_pending_update() {
+        let can_advance =
+            !awaiting_classification && self.stream.as_ref().expect("stream").has_pending_update();
+        if failed.is_none() && can_advance {
             failed = self.prepare_pending_detail();
         }
         let detail_prepare_ms = detail_started.elapsed().as_secs_f64() * 1000.0;
         let detail_bake_started = Instant::now();
         let mut detail_baked = 0usize;
-        if failed.is_none() && self.stream.as_ref().expect("stream").has_pending_update() {
+        if failed.is_none() && can_advance {
             match self.bake_pending_detail(max_bricks.min(STREAM_DETAIL_JOBS)) {
                 Ok(count) => detail_baked = count,
                 Err(error) => failed = Some(error),
@@ -2561,15 +2837,32 @@ impl ClipmapRenderer {
         let detail_bake_ms = detail_bake_started.elapsed().as_secs_f64() * 1000.0;
 
         let plan_started = Instant::now();
-        let clock = self.stream.as_ref().and_then(ClipmapStream::clock);
+        let stream = self.stream.as_ref().expect("stream");
+        let clock = stream.clock();
         let deadline_start = clock.map(Clock::now);
-        let camera_work_budget_ms = self.camera_work_budget_ms.filter(|_| {
-            self.stream
-                .as_ref()
-                .expect("stream")
-                .can_budget_camera_work()
-        });
-        let plan_budget_ms = camera_work_budget_ms.unwrap_or(self.stream_plan_budget_ms);
+        let camera_work_budget_ms = self
+            .camera_work_budget_ms
+            .filter(|_| stream.can_budget_camera_work());
+        let published_clipmap = stream.clipmap();
+        // Outside the moving stack, the fixed map is cheap to render and
+        // destination boxes are mostly empty. Let the CPU's hierarchical
+        // planner skip those boxes while the pinned map covers the view.
+        let teleport_catchup = camera_work_budget_ms.is_some()
+            && self.teleport_plan_budget_ms > 0.0
+            && published_clipmap.world_fallback().is_some()
+            && published_clipmap.region_levels() < published_clipmap.config().levels as usize
+            && published_clipmap
+                .level(published_clipmap.config().levels - 1)
+                .is_some_and(|outer| !outer.aabb().contains(eye));
+        let plan_budget_ms = camera_work_budget_ms
+            .map(|budget| {
+                if teleport_catchup {
+                    budget.max(self.teleport_plan_budget_ms)
+                } else {
+                    budget
+                }
+            })
+            .unwrap_or(self.stream_plan_budget_ms);
         let deadline = deadline_start
             .map(|start| start + std::time::Duration::from_secs_f64(plan_budget_ms / 1000.0));
         let can_plan = || {
@@ -2579,9 +2872,7 @@ impl ClipmapRenderer {
                     .is_none_or(|(clock, end)| clock.now() < end)
         };
         let mut jobs: Vec<StreamJob> = Vec::new();
-        let mut bake_levels: Vec<LevelBakeStats> = Vec::new();
         let mut plan_ms = 0.0;
-        let mut classify_baked = 0usize;
         let mut plan_timings =
             (self.measure_plan_timings || self.profile_box_occupancy).then(|| PlanTimings {
                 box_occupancy: self
@@ -2589,29 +2880,37 @@ impl ClipmapRenderer {
                     .then(BoxOccupancyProfile::default),
                 ..Default::default()
             });
-        let classify_on = self.classify_mode == ClassifyMode::On && self.classifier.is_some();
-        if failed.is_none()
-            && classify_on
-            && self.stream.as_ref().expect("stream").has_pending_update()
-        {
+        let classify_on = self.classify_mode == ClassifyMode::On
+            && self.classifier.is_some()
+            && !teleport_catchup
+            && !stream.has_pending_camera_scan();
+        if failed.is_none() && classify_on && can_advance {
             let classify_started = Instant::now();
-            // Candidate count, not baked bricks, is the classifier's unit of
-            // work: the GPU rejects empty cells in parallel, so a whole
-            // entering band fits one or two submissions.
-            let classify_cap = self.classify_cap;
-            match self.classify_and_bake(classify_cap) {
-                Ok((levels, baked_now)) => {
-                    bake_levels.extend(levels);
-                    classify_baked = baked_now;
+            // Every candidate may become a bake job, so budget candidates
+            // before encoding any GPU work for this frame.
+            let budget = if interactive {
+                max_bricks.min(self.classify_cap)
+            } else {
+                self.classify_cap
+            };
+            if interactive && self.render_first_streaming {
+                let cap = self.background_candidate_cap.load(Ordering::Relaxed);
+                self.deferred_classifier_budget = Some(budget.min(cap));
+            } else {
+                match self.classify_and_bake(
+                    budget,
+                    interactive,
+                    &mut bake_levels,
+                    &mut classify_baked,
+                    &mut classifier_completed,
+                ) {
+                    Ok(submitted) => classifier_submitted = submitted,
+                    Err(error) => failed = Some(error),
                 }
-                Err(error) => failed = Some(error),
             }
             plan_ms = classify_started.elapsed().as_secs_f64() * 1000.0;
         }
-        if !classify_on
-            && failed.is_none()
-            && self.stream.as_ref().expect("stream").has_pending_update()
-        {
+        if !classify_on && failed.is_none() && can_advance {
             let revision = self
                 .stream
                 .as_ref()
@@ -2726,12 +3025,8 @@ impl ClipmapRenderer {
                 }
             }
         }
-        let before_publish_ms = profile_start.elapsed().as_secs_f64() * 1000.0;
-
         if let Some(reason) = &failed {
-            // Abandon the whole transaction: level allocations and the tracked
-            // fine-patch allocations are retired together, and the published
-            // stack keeps rendering unchanged.
+            // Abandon the staged transaction and keep the current publication.
             self.pending_detail = None;
             self.detail_cursor = 0;
             if let Some(stream) = self.stream.as_mut() {
@@ -2739,46 +3034,27 @@ impl ClipmapRenderer {
             }
         }
 
-        let pending = self.stream.as_ref().expect("stream").pending_bricks();
-        let ready = failed.is_none()
+        let pending = self.stream.as_ref().expect("stream").pending_bricks()
+            + self
+                .pending_classification
+                .as_ref()
+                .map_or(0, |work| work.batch.cells.len());
+        let ready = published.is_none()
+            && failed.is_none()
+            && self.pending_classification.is_none()
             && self.stream.as_ref().expect("stream").ready_to_publish()
             && self.detail_ready();
-        let publish_started = Instant::now();
-        let published = if ready {
+        if ready {
+            let publish_started = Instant::now();
             match self.publish_stream() {
-                Ok(published) => Some(published),
-                Err(error) => {
-                    failed = Some(error);
-                    None
-                }
+                Ok(publication) => published = Some(publication),
+                Err(error) => failed = Some(error),
             }
-        } else {
-            None
-        };
-        let publish_ms = if ready {
-            publish_started.elapsed().as_secs_f64() * 1000.0
-        } else {
-            0.0
-        };
+            publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
+        }
         if published.is_none() && failed.is_none() {
             // Reclaim retired slots with frame/submission progress.
             self.stream.as_mut().expect("stream").tick();
-        }
-        if let Some(published) = &published {
-            if std::env::var_os("SDF_STREAM_LOG").is_some() {
-                let update_ms = self
-                    .stream_update_started
-                    .take()
-                    .map(|started| started.elapsed().as_secs_f64() * 1000.0)
-                    .unwrap_or(0.0);
-                eprintln!(
-                    "stream: published revision {} · {} level grids · {} retired · update {:.0} ms",
-                    published.revision,
-                    published.dirty_count(),
-                    published.retired,
-                    update_ms
-                );
-            }
         }
         if profile {
             let total = profile_start.elapsed().as_secs_f64() * 1000.0;
@@ -2787,8 +3063,7 @@ impl ClipmapRenderer {
                 eprintln!(
                     "profile: corpus {corpus_ms:.1} · maybe {profile_maybe:.1} · detail \
                      {detail_ms:.1} (prepare {detail_prepare_ms:.1}, submit {detail_bake_ms:.1}) · \
-                     plan {plan_ms:.1} · bake {bake:.1} · publish+ {:.1} · total {total:.1} ms",
-                    total - before_publish_ms
+                     plan {plan_ms:.1} · bake {bake:.1} · publish {publish_ms:.1} · total {total:.1} ms"
                 );
             }
         }
@@ -2819,229 +3094,326 @@ impl ClipmapRenderer {
             corpus_ms,
             detail_ms,
             publish_ms,
+            classifier_submitted,
+            classifier_completed,
             focus_lag: (eye - self.plan.clipmap.focus()).length(),
             requested_focus: focus,
             detail_baked,
             detail_remaining,
             revision: stream.revision_number(),
             queued_revisions: stream.queued_revisions(),
-            pending_work: stream.has_pending_work(),
+            pending_work: stream.has_pending_work()
+                || self
+                    .lod_fade
+                    .as_ref()
+                    .is_some_and(|fade| fade.lock().is_ok_and(|fade| fade.is_active())),
             failed,
             bake_levels,
             edit_worker,
         })
     }
 
-    /// Classify pending dirty cells on the GPU, bake them in the same
-    /// submission, copy the reserved slot runs, then commit the deferred result
-    /// table. Returns the per-level bake stats and the number of bricks baked.
-    ///
-    /// The encode path makes no per-brick decision: candidates go up, jobs and
-    /// slots stay on the GPU, and only the compact result table is read back
-    /// after the fence for the CPU's residency and published bounds.
+    /// Classify, compact, bake, and copy atlas slots in one submission.
     fn classify_and_bake(
         &mut self,
         max_cells: usize,
-    ) -> Result<(Vec<LevelBakeStats>, usize), String> {
-        let mut bake_stats = Vec::new();
-        let mut baked = 0usize;
-        let mut budget = max_cells.max(1);
-        while budget > 0 {
-            let batch = {
-                let stream = self
-                    .stream
+        interactive: bool,
+        bake_stats: &mut Vec<LevelBakeStats>,
+        baked: &mut usize,
+        completed: &mut Option<ClassifierCompletion>,
+    ) -> Result<Option<ClassifierSubmission>, String> {
+        let Some((timing, submission)) = self.queue_classification(max_cells)? else {
+            return Ok(None);
+        };
+        if interactive {
+            return Ok(Some(timing));
+        }
+        // Offline callers can drain the stream without a frame loop.
+        let wait_started = Instant::now();
+        let wait = self
+            .device
+            .poll(wgpu::PollType::WaitForSubmissionIndex(submission));
+        self.stats.bake_ms += wait_started.elapsed().as_secs_f64() * 1000.0;
+        if let Err(error) = wait {
+            self.abort_classification();
+            return Err(format!("classifier poll failed: {error:?}"));
+        }
+        *completed = self.poll_classification(bake_stats, baked)?;
+        if self.pending_classification.is_some() {
+            self.abort_classification();
+            return Err(
+                "classifier readback was unavailable after its submission completed".into(),
+            );
+        }
+        Ok(Some(timing))
+    }
+
+    fn queue_classification(
+        &mut self,
+        max_cells: usize,
+    ) -> Result<Option<(ClassifierSubmission, wgpu::SubmissionIndex)>, String> {
+        let stream = self.stream.as_mut().expect("streaming");
+        let Some(batch) = stream
+            .take_classify_batch(max_cells, crate::classify::MAX_RUNS)
+            .map_err(|error| format!("classify batch: {error}"))?
+        else {
+            return Ok(None);
+        };
+        if batch.cells.is_empty() {
+            // Account for already resident camera cells outside the GPU batch.
+            return stream
+                .commit_classified(&batch, &[])
+                .map(|_| None)
+                .map_err(|error| format!("classify commit: {error}"));
+        }
+
+        let started = Instant::now();
+        let (submission, readback) = match self.submit_classification(&batch) {
+            Ok(submitted) => submitted,
+            Err(error) => {
+                self.stream
                     .as_mut()
-                    .ok_or_else(|| "clipmap renderer is not streaming".to_string())?;
-                stream
-                    .take_classify_batch(budget, crate::classify::MAX_RUNS)
-                    .map_err(|error| format!("classify batch: {error}"))?
+                    .expect("streaming")
+                    .abort_classify(&batch);
+                return Err(error);
+            }
+        };
+        let timing = ClassifierSubmission {
+            submitted_at: Instant::now(),
+            candidates: batch.cells.len(),
+        };
+        self.pending_classification = Some(PendingClassification {
+            batch,
+            readback,
+            submission: timing,
+        });
+        self.stats.bake_ms += started.elapsed().as_secs_f64() * 1000.0;
+        Ok(Some((timing, submission)))
+    }
+
+    fn submit_classification(
+        &mut self,
+        batch: &ClassifyBatch,
+    ) -> Result<(wgpu::SubmissionIndex, crate::classify::ClassifyReadback), String> {
+        if self.bake_gpu_bind_groups.is_none() {
+            self.refresh_gpu_bake_bind_groups()?;
+        }
+
+        let levels: Vec<crate::classify::ClassifyLevel> = batch
+            .levels
+            .iter()
+            .map(|level| crate::classify::ClassifyLevel {
+                origin: [
+                    level.origin.x as f32,
+                    level.origin.y as f32,
+                    level.origin.z as f32,
+                ],
+                brick_size: level.brick_size as f32,
+                cell_start: level.cell_start,
+                cell_count: level.cell_count,
+                grid: level.grid,
+            })
+            .collect();
+        let candidates: Vec<(u32, u32)> = batch
+            .cells
+            .iter()
+            .map(|(level, cell)| (*cell, *level))
+            .collect();
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-clipmap-classify"),
+            });
+        {
+            let bake = self
+                .stream_bake
+                .as_ref()
+                .ok_or_else(|| "classifier transaction has no revision corpus".to_string())?;
+            let classifier = self
+                .classifier
+                .as_mut()
+                .ok_or_else(|| "GPU classifier is not enabled".to_string())?;
+            let input = crate::classify::ClassifyInput {
+                list: &bake.revision_identity.list,
+                corpus: &bake.corpus,
+                levels: &levels,
+                candidates: &candidates,
+                runs: &batch.runs,
             };
-            let Some(batch) = batch else { break };
-            let candidate_count = batch.cells.len();
-            budget = budget.saturating_sub(candidate_count.max(1));
-            if candidate_count == 0 {
-                // Only camera regions completed; commit them so publication can
-                // make progress.
-                let stream = self.stream.as_mut().expect("streaming");
-                stream
-                    .commit_classified(&batch, &[])
-                    .map_err(|error| format!("classify commit: {error}"))?;
+            let mut timers = self.timers.as_ref().and_then(|timers| timers.lock().ok());
+            classifier.encode(&mut encoder, &self.queue, &input, timers.as_deref_mut())?;
+        }
+
+        // One mode-4 dispatch per level; the workgroup count is the level's
+        // candidate count (an upper bound on its jobs).
+        let groups = self
+            .bake_gpu_bind_groups
+            .as_ref()
+            .ok_or_else(|| "mode-4 bake bind groups were not built".to_string())?;
+        for level_batch in &batch.levels {
+            let upper = level_batch.cell_count;
+            if upper == 0 {
                 continue;
             }
-            if self.bake_gpu_bind_groups.is_none() {
-                self.refresh_gpu_bake_bind_groups()?;
-            }
-
-            let levels: Vec<crate::classify::ClassifyLevel> = batch
-                .levels
-                .iter()
-                .map(|level| crate::classify::ClassifyLevel {
-                    origin: [
-                        level.origin.x as f32,
-                        level.origin.y as f32,
-                        level.origin.z as f32,
-                    ],
-                    brick_size: level.brick_size as f32,
-                    cell_start: level.cell_start,
-                    cell_count: level.cell_count,
-                    grid: level.grid,
-                })
-                .collect();
-            let candidates: Vec<(u32, u32)> = batch
-                .cells
-                .iter()
-                .map(|(level, cell)| (*cell, *level))
-                .collect();
-
-            let started = Instant::now();
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("sdf-clipmap-classify"),
-                });
-            {
-                let bake = self
-                    .stream_bake
-                    .as_ref()
-                    .ok_or_else(|| "classifier transaction has no revision corpus".to_string())?;
-                let classifier = self
-                    .classifier
-                    .as_mut()
-                    .ok_or_else(|| "GPU classifier is not enabled".to_string())?;
-                let input = crate::classify::ClassifyInput {
-                    list: &bake.revision_identity.list,
-                    corpus: &bake.corpus,
-                    levels: &levels,
-                    candidates: &candidates,
-                    runs: &batch.runs,
-                };
-                classifier.encode(&mut encoder, &self.queue, &input)?;
-            }
-
-            // One mode-4 dispatch per level; the workgroup count is the level's
-            // candidate count (an upper bound on its jobs).
-            let groups = self
-                .bake_gpu_bind_groups
-                .as_ref()
-                .ok_or_else(|| "mode-4 bake bind groups were not built".to_string())?;
-            for level_batch in &batch.levels {
-                let index = level_batch.level as usize;
-                let level = self
-                    .plan
-                    .clipmap
-                    .level(level_batch.level)
-                    .ok_or_else(|| format!("clipmap has no level {}", level_batch.level))?;
-                let params = BakeParams {
-                    grid_min: [
-                        level_batch.origin.x as f32,
-                        level_batch.origin.y as f32,
-                        level_batch.origin.z as f32,
-                        1.0,
-                    ],
-                    grid_extent: [
-                        level.extent() as f32,
-                        level.extent() as f32,
-                        level.extent() as f32,
-                        0.0,
-                    ],
-                    grid_info: [level_batch.grid, 0, 0, self.atlas_side],
-                    // Mode 4: [4, 0, 0, level index].
-                    bake_info: [4, 0, 0, level_batch.level],
-                    normal_info: self.normal_bake_info(),
-                };
-                self.queue
-                    .write_buffer(&self.bake_params[index], 0, bytemuck::bytes_of(&params));
-                let upper = level_batch.cell_count;
-                if upper == 0 {
-                    continue;
-                }
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("sdf-clipmap-classify-bake"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&self.bake_gpu_pipeline);
-                pass.set_bind_group(0, &groups[index], &[]);
-                pass.dispatch_workgroups(upper.min(65535), upper.div_ceil(65535), 1);
-            }
-            self.copy_slot_runs(&mut encoder, batch.runs.runs());
-            self.queue.submit(Some(encoder.finish()));
-
-            // The fence: every classify/compact/bake/copy command is complete,
-            // so the compact results can be consumed and publication can follow.
-            let summary = {
-                let classifier = self.classifier.as_ref().expect("checked above");
-                classifier.read_summary()?
+            let index = level_batch.level as usize;
+            let level = self
+                .plan
+                .clipmap
+                .level(level_batch.level)
+                .ok_or_else(|| format!("clipmap has no level {}", level_batch.level))?;
+            let params = BakeParams {
+                grid_min: [
+                    level_batch.origin.x as f32,
+                    level_batch.origin.y as f32,
+                    level_batch.origin.z as f32,
+                    1.0,
+                ],
+                grid_extent: [
+                    level.extent() as f32,
+                    level.extent() as f32,
+                    level.extent() as f32,
+                    0.0,
+                ],
+                grid_info: [level_batch.grid, 0, 0, self.atlas_side],
+                // Mode 4: [4, 0, 0, level index].
+                bake_info: [4, 0, 0, level_batch.level],
+                normal_info: self.normal_bake_info(),
             };
-            if !summary.is_ok() {
-                if let Some(stream) = self.stream.as_mut() {
-                    stream.abort_classify(&batch);
-                }
-                return Err(format!(
-                    "GPU classifier failed: overflow {}, bad edit {}",
-                    summary.overflow, summary.bad_edit
-                ));
-            }
-            let results = {
-                let classifier = self.classifier.as_ref().expect("checked above");
-                let results =
-                    classifier.read_candidates(candidate_count as u32, summary.job_count)?;
-                if std::env::var_os("SDF_GPU_CLASSIFY_TRACE").is_some() {
-                    eprintln!(
-                        "classify trace: {} cells, {} levels, summary {:?}, occupied {}",
-                        candidate_count,
-                        batch.levels.len(),
-                        summary,
-                        results.iter().filter(|result| result.occupied).count()
-                    );
-                    for (level, cell) in batch.cells.iter().take(3) {
-                        eprintln!(
-                            "classify trace: level {level} cell {cell} coords ({}, {}, {})",
-                            cell % 64,
-                            (cell / 64) % 64,
-                            cell / (64 * 64)
-                        );
-                    }
-                }
-                results
-            };
-            let outcomes: Vec<sdf_core::ClassifyOutcome> = results
-                .iter()
-                .map(|result| sdf_core::ClassifyOutcome {
-                    occupied: result.occupied,
-                    slot: result.slot,
-                    occ_lo: f64::from(result.occ_lo),
-                    occ_hi: f64::from(result.occ_hi),
-                })
-                .collect();
-            let (jobs, acknowledged) = {
-                let stream = self.stream.as_mut().expect("streaming");
-                let jobs = stream
-                    .commit_classified(&batch, &outcomes)
-                    .map_err(|error| format!("classify commit: {error}"))?;
-                stream
-                    .acknowledge(&jobs)
-                    .map_err(|error| format!("classify acknowledge: {error}"))?;
-                let acknowledged = jobs.len();
-                (jobs, acknowledged)
-            };
-            baked += acknowledged;
-            self.stats.bake_ms += started.elapsed().as_secs_f64() * 1000.0;
-            let mut per_level = std::collections::BTreeMap::<u32, usize>::new();
-            for job in &jobs {
-                *per_level.entry(job.level).or_default() += 1;
-            }
-            for (level, bricks) in per_level {
-                bake_stats.push(LevelBakeStats {
-                    level,
-                    bricks,
-                    active_refs: 0,
-                    chunks: 1,
-                    copied: 0,
-                    host_submit_us: started.elapsed().as_micros() as u64,
-                });
-            }
+            self.queue
+                .write_buffer(&self.bake_params[index], 0, bytemuck::bytes_of(&params));
+            let mut timers = self.timers.as_ref().and_then(|timers| timers.lock().ok());
+            let timestamp_writes = timers.as_deref_mut().and_then(|timers| {
+                timers.compute_pass_timestamps(
+                    GpuSpanKind::ClassifyBake {
+                        level: level_batch.level,
+                    },
+                    upper,
+                )
+            });
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sdf-clipmap-classify-bake"),
+                timestamp_writes,
+            });
+            pass.set_pipeline(&self.bake_gpu_pipeline);
+            pass.set_bind_group(0, &groups[index], &[]);
+            pass.dispatch_workgroups(upper.min(65535), upper.div_ceil(65535), 1);
         }
-        Ok((bake_stats, baked))
+        self.gpu_begin_span(
+            &mut encoder,
+            GpuSpanKind::ClassifyCopies,
+            batch.runs.slots(),
+        );
+        self.copy_slot_runs(&mut encoder, batch.runs.runs());
+        self.gpu_end_span(&mut encoder, GpuSpanKind::ClassifyCopies);
+        Ok(self
+            .classifier
+            .as_ref()
+            .expect("checked above")
+            .submit_with_readback(encoder))
+    }
+
+    fn abort_classification(&mut self) {
+        if let Some(work) = self.pending_classification.take() {
+            self.stream
+                .as_mut()
+                .expect("streaming")
+                .abort_classify(&work.batch);
+        }
+    }
+
+    fn poll_classification(
+        &mut self,
+        bake_stats: &mut Vec<LevelBakeStats>,
+        baked: &mut usize,
+    ) -> Result<Option<ClassifierCompletion>, String> {
+        let Some(work) = self.pending_classification.as_ref() else {
+            return Ok(None);
+        };
+        let started = Instant::now();
+        let read = self
+            .device
+            .poll(wgpu::PollType::Poll)
+            .map_err(|error| format!("classifier poll failed: {error:?}"))
+            .and_then(|_| {
+                self.classifier
+                    .as_ref()
+                    .expect("classifier submitted the batch")
+                    .try_read_batch(&work.readback)
+            });
+        if matches!(read, Ok(None)) {
+            return Ok(None);
+        }
+        let work = self.pending_classification.take().expect("checked above");
+        let observed_at = Instant::now();
+        let result = read.and_then(|results| {
+            self.commit_classification(
+                &work.batch,
+                &results.expect("readback is ready"),
+                started,
+                bake_stats,
+                baked,
+            )
+        });
+        if result.is_err() {
+            self.stream
+                .as_mut()
+                .expect("streaming")
+                .abort_classify(&work.batch);
+        }
+        self.stats.bake_ms += started.elapsed().as_secs_f64() * 1000.0;
+        result.map(|_| {
+            Some(ClassifierCompletion {
+                submission: work.submission,
+                observed_at,
+            })
+        })
+    }
+
+    fn commit_classification(
+        &mut self,
+        batch: &ClassifyBatch,
+        results: &[crate::classify::CandidateResult],
+        started: Instant,
+        bake_stats: &mut Vec<LevelBakeStats>,
+        baked: &mut usize,
+    ) -> Result<(), String> {
+        let outcomes: Vec<sdf_core::ClassifyOutcome> = results
+            .iter()
+            .map(|result| sdf_core::ClassifyOutcome {
+                occupied: result.occupied,
+                slot: result.slot,
+                occ_lo: f64::from(result.occ_lo),
+                occ_hi: f64::from(result.occ_hi),
+            })
+            .collect();
+        let (jobs, acknowledged) = {
+            let stream = self.stream.as_mut().expect("streaming");
+            let jobs = stream
+                .commit_classified(batch, &outcomes)
+                .map_err(|error| format!("classify commit: {error}"))?;
+            stream
+                .acknowledge(&jobs)
+                .map_err(|error| format!("classify acknowledge: {error}"))?;
+            let acknowledged = jobs.len();
+            (jobs, acknowledged)
+        };
+        *baked += acknowledged;
+        let mut per_level = std::collections::BTreeMap::<u32, usize>::new();
+        for job in &jobs {
+            *per_level.entry(job.level).or_default() += 1;
+        }
+        for (level, bricks) in per_level {
+            bake_stats.push(LevelBakeStats {
+                level,
+                bricks,
+                active_refs: 0,
+                chunks: 1,
+                copied: 0,
+                host_submit_us: started.elapsed().as_micros() as u64,
+            });
+        }
+        Ok(())
     }
 
     /// Shadow pass: classify the CPU plan's bricks on the GPU and compare.
@@ -3326,21 +3698,22 @@ impl ClipmapRenderer {
                     label: Some("sdf-clipmap-stream-bake"),
                 });
             let jobs_here = chunk.len() as u32;
-            self.gpu_begin_span(
-                &mut encoder,
-                GpuSpanKind::Bake { level: level_index },
-                jobs_here,
-            );
             {
+                let mut timers = self.timers.as_ref().and_then(|timers| timers.lock().ok());
+                let timestamp_writes = timers.as_deref_mut().and_then(|timers| {
+                    timers.compute_pass_timestamps(
+                        GpuSpanKind::Bake { level: level_index },
+                        jobs_here,
+                    )
+                });
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("sdf-clipmap-stream-bake-pass"),
-                    timestamp_writes: None,
+                    timestamp_writes,
                 });
                 pass.set_pipeline(&self.bake_pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
                 pass.dispatch_workgroups(jobs_here.min(65535), jobs_here.div_ceil(65535), 1);
             }
-            self.gpu_end_span(&mut encoder, GpuSpanKind::Bake { level: level_index });
             self.gpu_begin_span(
                 &mut encoder,
                 GpuSpanKind::BakeCopies { level: level_index },
@@ -3536,15 +3909,7 @@ impl ClipmapRenderer {
                     debug_assert_eq!(regions.level, level);
                     let mut words = Vec::new();
                     for &(min, max) in &regions.bounds {
-                        words.clear();
-                        let width = (max[0] - min[0] + 1) as usize;
-                        for z in min[2]..=max[2] {
-                            for y in min[1]..=max[1] {
-                                let start = (min[0] + grid * (y + grid * z)) as usize;
-                                words.extend_from_slice(&cells[start..start + width]);
-                            }
-                        }
-                        self.write_map_box(&self._maps, level * grid, min, max, &words);
+                        self.write_pointer_box(level, grid, min, max, cells, &mut words);
                     }
                     upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
                     // The trace skips blocks on levels 2 and up. Retain the
@@ -3554,8 +3919,15 @@ impl ClipmapRenderer {
                         let side = OCCUPANCY_BLOCK as u32;
                         let blocks = grid / side;
                         for &(min, max) in &regions.bounds {
-                            let min = min.map(|coord| coord / side);
-                            let max = max.map(|coord| coord / side);
+                            let mut min = min.map(|coord| coord / side);
+                            let mut max = max.map(|coord| coord / side);
+                            let original_words: u32 =
+                                (0..3).map(|axis| max[axis] - min[axis] + 1).product();
+                            let macro_occupancy = self.macro_occupancy && level >= 2;
+                            if macro_occupancy {
+                                min = min.map(|v| v & !1);
+                                max = max.map(|v| v | 1);
+                            }
                             words.clear();
                             for z in min[2]..=max[2] {
                                 for y in min[1]..=max[1] {
@@ -3564,9 +3936,19 @@ impl ClipmapRenderer {
                                     }
                                 }
                             }
+                            if macro_occupancy {
+                                let dims = std::array::from_fn(|axis| {
+                                    (max[axis] - min[axis] + 1) as usize
+                                });
+                                mark_empty_occupancy_groups(&mut words, dims);
+                            }
                             self.write_map_box(&self.occupancy, level * blocks, min, max, &words);
                             if published.regions.is_some() {
                                 published.upload_bytes += (words.len() * size_of::<u32>()) as u64;
+                            } else if macro_occupancy {
+                                published.upload_bytes += ((words.len() - original_words as usize)
+                                    * size_of::<u32>())
+                                    as u64;
                             }
                         }
                         occupancy_ms += occupancy_started.elapsed().as_secs_f64() * 1000.0;
@@ -3600,7 +3982,10 @@ impl ClipmapRenderer {
                 // Refresh this level's 4³-block occupancy summary too.
                 let occupancy_started = Instant::now();
                 let blocks = grid / OCCUPANCY_BLOCK as u32;
-                let words = occupancy_of(cells, grid as usize);
+                let mut words = occupancy_of(cells, grid as usize);
+                if self.macro_occupancy && level >= 2 {
+                    mark_empty_occupancy_groups(&mut words, [blocks as usize; 3]);
+                }
                 self.queue.write_texture(
                     wgpu::TexelCopyTextureInfo {
                         texture: &self.occupancy,
@@ -3704,7 +4089,36 @@ impl ClipmapRenderer {
             }
             self.brick_updates_dirty.store(true, Ordering::Relaxed);
         }
+        if let Some(fade) = self.lod_fade.as_mut().and_then(|fade| fade.get_mut().ok()) {
+            if published.edited {
+                fade.remaining.clear();
+            } else if published.regions.is_some() {
+                fade.remaining.extend(
+                    published
+                        .baked_slots
+                        .iter()
+                        .map(|&slot| (slot, LOD_FADE_TAG_FRAMES)),
+                );
+            } else {
+                for slot in &published.baked_slots {
+                    fade.remaining.remove(slot);
+                }
+            }
+        }
         self.refresh_stream_stats();
+        if std::env::var_os("SDF_STREAM_LOG").is_some() {
+            let update_ms = self
+                .stream_update_started
+                .take()
+                .map_or(0.0, |started| started.elapsed().as_secs_f64() * 1000.0);
+            eprintln!(
+                "stream: published revision {} · {} level grids · {} retired · update {:.0} ms",
+                published.revision,
+                published.dirty_count(),
+                published.retired,
+                update_ms
+            );
+        }
         if profile {
             eprintln!(
                 "profile publish: core {core_ms:.1} · pointer {upload_ms:.1} · occupancy \
@@ -3750,32 +4164,31 @@ impl ClipmapRenderer {
         );
     }
 
+    fn write_pointer_box(
+        &self,
+        level: u32,
+        grid: u32,
+        min: [u32; 3],
+        max: [u32; 3],
+        cells: &[u32],
+        words: &mut Vec<u32>,
+    ) {
+        words.clear();
+        let width = (max[0] - min[0] + 1) as usize;
+        for z in min[2]..=max[2] {
+            for y in min[1]..=max[1] {
+                let start = (min[0] + grid * (y + grid * z)) as usize;
+                words.extend_from_slice(&cells[start..start + width]);
+            }
+        }
+        self.write_map_box(&self._maps, level * grid, min, max, words);
+    }
+
     fn upload_level_descs(&mut self) -> Result<(), String> {
         let focus = self.plan.clipmap.focus();
-        let grid = self
-            .plan
-            .clipmap
-            .level(0)
-            .map(|level| level.grid())
-            .unwrap_or(sdf_core::BRICK_GRID);
         let mut level_descs = Vec::with_capacity(self.plan.clipmap.levels().len());
         for level in self.plan.clipmap.levels() {
-            let origin = level.origin() - focus;
-            level_descs.push(GpuLevelDesc {
-                origin_extent: [
-                    origin.x as f32,
-                    origin.y as f32,
-                    origin.z as f32,
-                    level.extent() as f32,
-                ],
-                cell: [
-                    level.brick_size() as f32,
-                    level.cell_size() as f32,
-                    level.brick_size() as f32,
-                    0.0,
-                ],
-                info: [level.level() * grid, level.level(), grid, 0],
-            });
+            level_descs.push(GpuLevelDesc::new(level, focus));
         }
         self.queue
             .write_buffer(&self._levels, 0, bytemuck::cast_slice(&level_descs));
@@ -3927,10 +4340,117 @@ impl ClipmapRenderer {
         let Some(timers) = &self.timers else {
             return Vec::new();
         };
-        match timers.lock() {
+        let spans = match timers.lock() {
             Ok(mut timers) => timers.poll(),
             Err(_) => Vec::new(),
+        };
+        if self.render_first_streaming {
+            self.adjust_background_budget(&spans);
         }
+        spans
+    }
+
+    fn adjust_background_budget(&self, spans: &[GpuSpan]) {
+        const TARGET_NS: f64 = 2_000_000.0;
+        let Some(compaction) = spans.iter().rev().find(|span| {
+            matches!(
+                span.kind,
+                GpuSpanKind::Classify {
+                    pass: "sdf-classify-compact"
+                }
+            )
+        }) else {
+            return;
+        };
+        let work = spans.iter().filter(|span| {
+            span.frame == compaction.frame
+                && matches!(
+                    span.kind,
+                    GpuSpanKind::Classify { .. }
+                        | GpuSpanKind::ClassifyBake { .. }
+                        | GpuSpanKind::ClassifyCopies
+                )
+        });
+        let mut elapsed_ns = 0;
+        let mut timed_copies = false;
+        for span in work {
+            elapsed_ns += span.duration_ns;
+            timed_copies |= span.kind == GpuSpanKind::ClassifyCopies;
+        }
+        if !timed_copies {
+            // Encoder-level copy markers are not always resolved on Metal.
+            // Leave part of the budget for copies when only compute was timed.
+            elapsed_ns += 500_000;
+        }
+        let current = self.background_candidate_cap.load(Ordering::Relaxed);
+        // Leave small edits at their current cap. Under full load, damp
+        // changes so one noisy timestamp does not swing the next batch.
+        if elapsed_ns == 0 || (compaction.jobs as usize) < current / 2 {
+            return;
+        }
+        let target = (f64::from(compaction.jobs) * TARGET_NS / elapsed_ns as f64) as usize;
+        let target = target.clamp((current / 2).max(512), (current * 3 / 2).min(8192));
+        self.background_candidate_cap
+            .store((current + target) / 2, Ordering::Relaxed);
+    }
+
+    fn finish_background_gpu_frame(&self) {
+        let Some(mut timers) = self.timers.as_ref().and_then(|timers| timers.lock().ok()) else {
+            return;
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdf-resolve-background-frame"),
+            });
+        timers.finish(&mut encoder);
+        self.queue.submit(Some(encoder.finish()));
+        timers.after_submit();
+    }
+
+    fn collect_page_feedback(&mut self, eye: Vec3, forward: Vec3, base_extent: f64) {
+        let Ok(mut pending) = self.pending_page_feedback.lock() else {
+            return;
+        };
+        let Some(work) = pending.as_ref() else { return };
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let mapped = match work.ready.try_recv() {
+            Ok(result) => result.is_ok(),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        };
+        let work = pending.take().expect("checked feedback");
+        drop(pending);
+        if !mapped {
+            return;
+        }
+        let mut requests = Vec::new();
+        {
+            let data = work.buffer.slice(..).get_mapped_range();
+            if forward.dot(work.forward) >= 0.5 && (eye - work.eye).length() <= base_extent {
+                for (index, mut word) in bytemuck::cast_slice::<u8, u32>(&data)
+                    .iter()
+                    .copied()
+                    .enumerate()
+                {
+                    while word != 0 {
+                        let id = index * 32 + word.trailing_zeros() as usize;
+                        word &= word - 1;
+                        let level = id / (64 * 64 * 64);
+                        let local = [id % 64, id / 64 % 64, id / (64 * 64) % 64];
+                        let cell = std::array::from_fn(|axis| {
+                            work.origins[level][axis] + local[axis] as i64
+                        });
+                        requests.push((level, cell));
+                    }
+                }
+            }
+        }
+        work.buffer.unmap();
+        self.stream
+            .as_mut()
+            .expect("streaming")
+            .set_world_page_requests(requests);
     }
 
     fn gpu_begin_span(&self, encoder: &mut wgpu::CommandEncoder, kind: GpuSpanKind, jobs: u32) {
@@ -4253,7 +4773,49 @@ impl ClipmapRenderer {
         settings: &RenderSettings,
         debug: DebugView,
     ) -> Result<(), String> {
-        self.render_inner(camera, settings, debug, &self.trace_pipeline, false)
+        self.render_inner(
+            camera,
+            settings,
+            debug,
+            self.trace_pipeline(),
+            TraceOptions::default(),
+        )
+    }
+
+    fn trace_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.trace_pipeline.get_or_init(|| {
+            let fade = f64::from(u8::from(self.lod_fade.is_some()));
+            Self::create_trace_pipeline(
+                &self.device,
+                &self.trace_layout,
+                "sdf-clipmap-trace",
+                self.atlas_side,
+                self.macro_occupancy,
+                &[("ENABLE_LOD_FADE", fade)],
+            )
+        })
+    }
+
+    /// Trace the viewer's color and picking depth without writing diagnostic
+    /// normal or traversal-counter textures.
+    pub fn render_for_presentation(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+    ) -> Result<(), String> {
+        let pipeline = self.presentation_pipeline.get_or_init(|| {
+            let fade = f64::from(u8::from(self.lod_fade.is_some()));
+            Self::create_trace_pipeline(
+                &self.device,
+                &self.trace_layout,
+                "sdf-clipmap-present",
+                self.atlas_side,
+                self.macro_occupancy,
+                &[("PRESENTATION_ONLY", 1.0), ("ENABLE_LOD_FADE", fade)],
+            )
+        });
+        self.render_inner(camera, settings, debug, pipeline, TraceOptions::default())
     }
 
     /// Measure trace cost without writing the per-pixel traversal counters.
@@ -4266,7 +4828,16 @@ impl ClipmapRenderer {
         settings: &RenderSettings,
         debug: DebugView,
     ) -> Result<(), String> {
-        self.render_inner(camera, settings, debug, &self.trace_pipeline, true)
+        self.render_inner(
+            camera,
+            settings,
+            debug,
+            self.trace_pipeline(),
+            TraceOptions {
+                skip_counter_writes: true,
+                ..TraceOptions::default()
+            },
+        )
     }
 
     /// Count DDA iterations and field samples with a separate trace pipeline.
@@ -4279,34 +4850,21 @@ impl ClipmapRenderer {
         camera: &Camera,
         settings: &RenderSettings,
     ) -> Result<ClipmapTraceWork, String> {
-        let module = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("sdf-clipmap-trace-work"),
-                source: wgpu::ShaderSource::Wgsl(include_str!("clipmap_trace.wgsl").into()),
-            });
-        let layout = self.trace_pipeline.get_bind_group_layout(0);
-        let pipeline_layout = self
-            .device
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("sdf-clipmap-trace-work-layout"),
-                bind_group_layouts: &[&layout],
-                push_constant_ranges: &[],
-            });
-        let pipeline = self
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("sdf-clipmap-trace-work"),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[("COUNT_TRACE_WORK", 1.0)],
-                    ..Default::default()
-                },
-                cache: None,
-            });
-        self.render_inner(camera, settings, DebugView::Shaded, &pipeline, false)?;
+        let pipeline = Self::create_trace_pipeline(
+            &self.device,
+            &self.trace_layout,
+            "sdf-clipmap-trace-work",
+            self.atlas_side,
+            self.macro_occupancy,
+            &[("COUNT_TRACE_WORK", 1.0)],
+        );
+        self.render_inner(
+            camera,
+            settings,
+            DebugView::Shaded,
+            &pipeline,
+            TraceOptions::default(),
+        )?;
         let [
             level_dda_iterations,
             detail_dda_iterations,
@@ -4321,13 +4879,53 @@ impl ClipmapRenderer {
         })
     }
 
+    fn create_trace_pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        label: &str,
+        atlas_side: u32,
+        macro_occupancy: bool,
+        constants: &[(&str, f64)],
+    ) -> wgpu::ComputePipeline {
+        let mut constants = constants.to_vec();
+        let bricks = atlas_side / 8;
+        if bricks.is_power_of_two()
+            && std::env::var("SDF_TRACE_SPECIALIZE_ATLAS").as_deref() != Ok("0")
+        {
+            constants.push(("ATLAS_BRICK_SHIFT", f64::from(bricks.trailing_zeros())));
+        }
+        if macro_occupancy {
+            constants.push(("MACRO_OCCUPANCY", 1.0));
+        }
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(include_str!("clipmap_trace.wgsl").into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &[layout],
+            push_constant_ranges: &[],
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(label),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &constants,
+                ..Default::default()
+            },
+            cache: None,
+        })
+    }
+
     fn render_inner(
         &self,
         camera: &Camera,
         settings: &RenderSettings,
         debug: DebugView,
         pipeline: &wgpu::ComputePipeline,
-        skip_counter_writes: bool,
+        options: TraceOptions,
     ) -> Result<(), String> {
         if settings.width as u32 != self.width || settings.height as u32 != self.height {
             return Err(format!(
@@ -4356,6 +4954,36 @@ impl ClipmapRenderer {
             reach = reach.max(far_corner.length());
         }
         let max_distance = settings.max_distance.min(reach).max(1.0);
+        let feedback_origins = if !options.unblended_capture
+            && self.render_first_streaming
+            && self.feedback_frame.fetch_add(1, Ordering::Relaxed) % 4 == 0
+            && self
+                .pending_page_feedback
+                .lock()
+                .is_ok_and(|pending| pending.is_none())
+        {
+            self.stream
+                .as_ref()
+                .and_then(|stream| Some([stream.published_origin(0)?, stream.published_origin(1)?]))
+        } else {
+            None
+        };
+        let mut fade_frames = 0;
+        if let Some(mut fade) = self
+            .lod_fade
+            .as_ref()
+            .filter(|_| !options.unblended_capture)
+            .and_then(|fade| fade.lock().ok())
+        {
+            if fade.advance() && debug == DebugView::Shaded {
+                self.queue.write_buffer(
+                    &self.brick_update_buffer,
+                    (self.stats.atlas_capacity * size_of::<u32>()) as u64,
+                    bytemuck::cast_slice(&fade.packed),
+                );
+                fade_frames = LOD_FADE_FRAMES;
+            }
+        }
         let params = ClipTraceParams {
             eye: [eye.x as f32, eye.y as f32, eye.z as f32, 1.0],
             forward: [forward.x as f32, forward.y as f32, forward.z as f32, 0.0],
@@ -4375,12 +5003,17 @@ impl ClipmapRenderer {
                 self.plan.levels.len() as u32,
                 0,
             ],
-            // y selects atlas normals. z suppresses the counter texture write.
+            // y selects atlas normals. z suppresses counters. w records hit residency.
             step_scale: [
                 self.step_scale,
                 if self.normal_atlas_enabled { 1.0 } else { 0.0 },
-                if skip_counter_writes { 1.0 } else { 0.0 },
-                0.0,
+                if options.skip_counter_writes {
+                    1.0
+                } else {
+                    0.0
+                },
+                (u32::from(options.record_primary_hits)
+                    | (u32::from(feedback_origins.is_some()) << 1)) as f32,
             ],
             focus: [focus.x as f32, focus.y as f32, focus.z as f32, 0.0],
             detail: [
@@ -4389,7 +5022,12 @@ impl ClipmapRenderer {
                 self.detail_nodes as f32,
                 0.0,
             ],
-            debug_info: [self.brick_update_number, 0, 0, 0],
+            debug_info: [
+                self.brick_update_number,
+                self.stats.atlas_capacity as u32,
+                fade_frames,
+                0,
+            ],
             shadow: [
                 if self.shadows.enabled { 1.0 } else { 0.0 },
                 self.shadows.distance,
@@ -4413,11 +5051,21 @@ impl ClipmapRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("sdf-clipmap-trace"),
             });
-        self.gpu_begin_span(&mut encoder, GpuSpanKind::Trace, 0);
+        if feedback_origins.is_some() {
+            encoder.clear_buffer(&self.page_feedback, 0, None);
+        }
         {
+            let mut timers = self
+                .timers
+                .as_ref()
+                .filter(|_| !options.unblended_capture)
+                .and_then(|timers| timers.lock().ok());
+            let timestamp_writes = timers
+                .as_deref_mut()
+                .and_then(|timers| timers.compute_pass_timestamps(GpuSpanKind::Trace, 0));
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("sdf-clipmap-trace-pass"),
-                timestamp_writes: None,
+                timestamp_writes,
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.trace_bind_group, &[]);
@@ -4427,15 +5075,42 @@ impl ClipmapRenderer {
                 1,
             );
         }
-        self.gpu_end_span(&mut encoder, GpuSpanKind::Trace);
-        if let Some(timers) = &self.timers {
-            if let Ok(mut timers) = timers.lock() {
+        let feedback_staging = feedback_origins.map(|origins| {
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sdf-primary-page-requests-readback"),
+                size: FEEDBACK_BYTES,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_buffer_to_buffer(&self.page_feedback, 0, &buffer, 0, FEEDBACK_BYTES);
+            (buffer, origins)
+        });
+        let finish_timers = !options.unblended_capture && self.deferred_classifier_budget.is_none();
+        if finish_timers {
+            if let Some(mut timers) = self.timers.as_ref().and_then(|timers| timers.lock().ok()) {
                 timers.finish(&mut encoder);
             }
         }
         self.queue.submit(Some(encoder.finish()));
-        if let Some(timers) = &self.timers {
-            if let Ok(mut timers) = timers.lock() {
+        if let Some((buffer, origins)) = feedback_staging {
+            let (tx, ready) = std::sync::mpsc::channel();
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = tx.send(result);
+                });
+            if let Ok(mut pending) = self.pending_page_feedback.lock() {
+                *pending = Some(PendingPageFeedback {
+                    buffer,
+                    ready,
+                    eye: camera.eye,
+                    forward,
+                    origins,
+                });
+            }
+        }
+        if finish_timers {
+            if let Some(mut timers) = self.timers.as_ref().and_then(|timers| timers.lock().ok()) {
                 timers.after_submit();
             }
         }
@@ -4447,6 +5122,60 @@ impl ClipmapRenderer {
             image: self.read_rgb()?,
             gbuffer: self.read_gbuffer()?,
         })
+    }
+
+    /// Capture the same published state without the presentation handoff.
+    /// Does not advance the handoff or submit streaming feedback.
+    pub fn capture_without_lod_fade(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+    ) -> Result<GpuFrame, String> {
+        self.render_inner(
+            camera,
+            settings,
+            DebugView::Shaded,
+            self.trace_pipeline(),
+            TraceOptions {
+                skip_counter_writes: true,
+                unblended_capture: true,
+                ..TraceOptions::default()
+            },
+        )?;
+        self.read_frame()
+    }
+
+    /// Render and read primary surface hits in row-major pixel order.
+    /// This synchronous readback is intended for coverage diagnostics.
+    pub fn trace_primary_hits(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+    ) -> Result<Vec<Option<PrimaryHit>>, String> {
+        if self.stats.atlas_capacity > (1 << 25) || self.plan.clipmap.levels().len() > 32 {
+            return Err("clipmap exceeds the primary hit diagnostic's encoding".into());
+        }
+        self.render_inner(
+            camera,
+            settings,
+            DebugView::Shaded,
+            self.trace_pipeline(),
+            TraceOptions {
+                record_primary_hits: true,
+                ..TraceOptions::default()
+            },
+        )?;
+        let normals = self.read_rgba32f(&self.normal_texture, "sdf-clipmap-primary-hits")?;
+        Ok(normals
+            .into_iter()
+            .map(|normal| {
+                let bits = normal[3].to_bits().checked_sub(0x0080_0000)?;
+                Some(PrimaryHit {
+                    level: bits & 31,
+                    slot: bits >> 5,
+                })
+            })
+            .collect())
     }
 
     /// Read the hit and ray distance for one pixel of the last trace.
@@ -4649,22 +5378,44 @@ fn occupancy_at(cells: &[u32], grid: usize, block: [u32; 3]) -> u32 {
 /// The tracer uses this to skip an empty block with one texture load instead of
 /// walking up to 64 pointer-grid cells.
 fn occupancy_of(cells: &[u32], grid: usize) -> Vec<u32> {
-    let blocks = grid / OCCUPANCY_BLOCK;
-    let mut words = vec![0u32; blocks * blocks * blocks];
-    for z in 0..grid {
-        for y in 0..grid {
-            let row = grid * (y + grid * z);
-            for x in 0..grid {
-                if cells[row + x] == EMPTY_SLOT {
-                    continue;
-                }
-                let block = (x / OCCUPANCY_BLOCK)
-                    + blocks * ((y / OCCUPANCY_BLOCK) + blocks * (z / OCCUPANCY_BLOCK));
-                words[block] = 1;
+    let blocks = (grid / OCCUPANCY_BLOCK) as u32;
+    let mut words = Vec::with_capacity(blocks.pow(3) as usize);
+    for z in 0..blocks {
+        for y in 0..blocks {
+            for x in 0..blocks {
+                words.push(occupancy_at(cells, grid, [x, y, z]));
             }
         }
     }
     words
+}
+
+/// The second bit certifies that all eight 4³ blocks in the enclosing 8³
+/// group are resolved empty. Patch uploads round out to whole groups first.
+fn mark_empty_occupancy_groups(words: &mut [u32], [width, height, depth]: [usize; 3]) {
+    let slice = width * height;
+    let children = [
+        0,
+        1,
+        width,
+        width + 1,
+        slice,
+        slice + 1,
+        slice + width,
+        slice + width + 1,
+    ];
+    for z in (0..depth).step_by(2) {
+        for y in (0..height).step_by(2) {
+            for x in (0..width).step_by(2) {
+                let base = x + width * y + slice * z;
+                if children.iter().all(|offset| words[base + offset] == 0) {
+                    for offset in children {
+                        words[base + offset] = 2;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
