@@ -142,6 +142,28 @@ cargo check -p sdf-core --target wasm32-unknown-unknown
 
 CLI options: `--scene <preset>|golden:<name>|example:<name>`, `--backend cpu|gpu|dense|brickmap`, `--grid <n>` (dense only), `--bricks <n>` (brickmap only; Phase 4 requires 64), `--brickmap-mode exact|lossy` (brickmap only), `--debug shaded|depth|normal|steps|hit|sdf`, `--width`, `--height`, `--out`, `--max-steps`, `--epsilon`, `--fov`, `--list-scenes`.
 
+## Cake World
+
+![Four cake houses on a sliced, multicoloured layer cake](artifacts/cake_world.png)
+
+Four sponge-cake houses sit on a 94 m pistachio-frosted island, linked by
+biscuit paths. The missing slice exposes eight shells that wrap around the
+centre of the cake. The house façades, gables, and candy cross-sections
+reveal smaller shells of sponge, jam, and icing. Shell materials also
+cover the windows, trim, and sprinkles.
+
+```bash
+cargo run --release -p sdf-cli -- --scene example:cake_world --backend gpu \
+  --width 1440 --height 1080 --out cake_world.ppm
+
+SDF_SCENE=example:cake_world SDF_BACKEND=clipmap cargo run --release -p sdf-app
+```
+
+The scene is also in both viewers' scene menus. In the browser, open
+`?scene=cake_world` for the same opening pose. The CPU, teacher, dense,
+brickmap and clipmap renderers sample the albedo at the shaded hit in world
+space, so the bands continue through the solid and show on cut surfaces.
+
 ## Two Menger sponges
 
 The level-2 Menger sponge is the project's stress case for primitive count, so
@@ -270,7 +292,10 @@ The scene list is discovered from `sdf-cli --list-scenes`; new golden scenes are
 - **CPU oracle:** pointwise samples for debugging; the Metal GPU teacher is the high-res reference.
 - The student will be compared against the GPU teacher at the same resolution and camera; no UI and no thumbnails in the metric path.
 
-Material IDs / a material tape are **not** implemented in the baseline; they are deferred to the game-presentation phase (Phase 10). The current teacher uses a single clay material.
+Cake World uses world-space albedo regions. Each shell's colour comes from
+the depth inside its uncut material shape. This keeps the layers aligned
+when a cut exposes the inside. Later regions take precedence where shapes
+overlap. Distance fields and debug views use the geometry data.
 
 ## Interactive viewer
 
@@ -278,7 +303,7 @@ Material IDs / a material tape are **not** implemented in the baseline; they are
 around, and watch the frame time. Everything it displays comes from the same renderers
 the harness verifies; only the camera controls and HUD are app-local.
 
-- **Scene:** the five presets plus all 24 golden scenes.
+- **Scene:** presets, golden scenes, examples, and the generated worlds.
 - **Backend:** teacher (exact sphere trace, no acceleration), brickmap, or dense grid
   (64³–384³). Switching rebuilds and bakes; the build time is in the HUD.
 - **Brickmap mode:** lossy (brickmap field only) or exact (tape refinement). The viewer

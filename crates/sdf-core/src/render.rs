@@ -6,6 +6,7 @@
 
 use crate::error::CompileError;
 use crate::gbuffer::GBuffer;
+use crate::material::{MaterialRegion, material_at};
 use crate::math::{Ray, Vec3};
 use crate::scene::Node;
 use crate::tape::{Tape, compile};
@@ -155,6 +156,16 @@ pub fn render_frame(
     camera: &Camera,
     settings: &RenderSettings,
 ) -> Result<RenderFrame, CompileError> {
+    render_frame_with_materials(scene, &[], camera, settings)
+}
+
+/// Render a reference frame with world-space albedo regions.
+pub fn render_frame_with_materials(
+    scene: &Node,
+    materials: &[MaterialRegion],
+    camera: &Camera,
+    settings: &RenderSettings,
+) -> Result<RenderFrame, CompileError> {
     let tape = compile(scene)?;
     let step_scale = 1.0 / scene.lipschitz().max(1.0);
     let mut image = Image::new(settings.width, settings.height);
@@ -185,7 +196,7 @@ pub fn render_frame(
                         hit.normal.y as f32,
                         hit.normal.z as f32,
                     ];
-                    shade(hit.normal)
+                    shade(hit.normal, material_at(materials, hit.point))
                 }
                 None => background(ray),
             };
@@ -266,9 +277,12 @@ fn background(ray: Ray) -> Vec3 {
     gamma(sky)
 }
 
-fn shade(normal: Vec3) -> Vec3 {
+fn shade(normal: Vec3, albedo: Option<Vec3>) -> Vec3 {
     let light = Vec3::new(-0.35, 0.8, 0.45).normalize();
     let ndl = normal.dot(light).max(0.0);
+    if let Some(albedo) = albedo {
+        return gamma(albedo * (0.42 + 0.58 * ndl));
+    }
     let base = Vec3::new(0.78, 0.73, 0.64);
     let ambient = Vec3::new(0.10, 0.12, 0.16);
     let sky = Vec3::new(0.16, 0.20, 0.28) * (0.5 + 0.5 * normal.y);

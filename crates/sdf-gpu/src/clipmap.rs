@@ -31,6 +31,7 @@ use sdf_core::platform::{Clock, Platform};
 use sdf_core::revision::{RevisionRef, RevisionScope, SceneRevision};
 
 use crate::gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
+use crate::material::MaterialBuffer;
 use sdf_core::{Aabb, Camera, EditIndex, EditList, GBuffer, Image, Node, RenderSettings, Vec3};
 
 use crate::brickmap::BakeParams;
@@ -399,6 +400,10 @@ pub fn atlas_side_for_limits(limits: &wgpu::Limits, requested: u32) -> Option<u3
     (side >= 8).then_some(side)
 }
 
+fn atlas_row_pitch(side: u32) -> u32 {
+    side.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
 impl ClipmapRenderConfig {
     /// Slots the configured atlas holds.
     pub fn atlas_capacity(&self) -> usize {
@@ -677,6 +682,7 @@ pub struct ClipmapRenderer {
     trace_bind_group: wgpu::BindGroup,
     bake_params: Vec<wgpu::Buffer>,
     trace_params: wgpu::Buffer,
+    materials: MaterialBuffer,
     _cells: Vec<wgpu::Buffer>,
     _instrs: wgpu::Buffer,
     _consts: wgpu::Buffer,
@@ -858,6 +864,7 @@ impl ClipmapRenderer {
         }
         let atlas_width = config.atlas_side;
         let atlas_bytes = u64::from(atlas_width).pow(3);
+        let staging_bytes = u64::from(atlas_row_pitch(atlas_width)) * u64::from(atlas_width).pow(2);
         let normal_atlas_enabled = config.normals == ClipmapNormalSource::Atlas;
         let normal_atlas_bytes = config.normals.atlas_bytes(atlas_width);
         let focus = plan.clipmap.focus();
@@ -907,6 +914,7 @@ impl ClipmapRenderer {
                 sampled_texture_entry_3d(12),
                 storage_entry(13, true),
                 storage_entry(14, false),
+                MaterialBuffer::layout_entry(),
             ],
         });
         let bake_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -971,7 +979,7 @@ impl ClipmapRenderer {
         });
         let atlas_staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sdf-clipmap-atlas-staging"),
-            size: atlas_bytes,
+            size: staging_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -1326,6 +1334,7 @@ impl ClipmapRenderer {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let materials = MaterialBuffer::new(device);
         let trace_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sdf-clipmap-trace-bindings"),
             layout: &trace_layout,
@@ -1390,6 +1399,7 @@ impl ClipmapRenderer {
                     binding: 14,
                     resource: page_feedback.as_entire_binding(),
                 },
+                materials.entry(),
             ],
         });
 
@@ -1410,7 +1420,6 @@ impl ClipmapRenderer {
             )?)
         };
         let level_slots = plan.level_slots();
-        let staging_bytes = atlas_bytes;
         let persistent_bytes = detail_bytes as u64
             + atlas_bytes
             + normal_atlas_bytes
@@ -1463,6 +1472,7 @@ impl ClipmapRenderer {
             trace_bind_group,
             bake_params,
             trace_params,
+            materials,
             _cells: cells_buffers,
             _instrs: instrs,
             _consts: consts,
@@ -2310,6 +2320,19 @@ impl ClipmapRenderer {
         Ok(())
     }
 
+    fn atlas_staging_copy(&self, origin: wgpu::Origin3d) -> wgpu::TexelCopyBufferInfo<'_> {
+        let pitch = atlas_row_pitch(self.atlas_side);
+        let row = u64::from(origin.y) + u64::from(self.atlas_side) * u64::from(origin.z);
+        wgpu::TexelCopyBufferInfo {
+            buffer: &self.atlas_staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: u64::from(origin.x) + u64::from(pitch) * row,
+                bytes_per_row: Some(pitch),
+                rows_per_image: Some(self.atlas_side),
+            },
+        }
+    }
+
     /// Row-run atlas copies for a reserved slot run set (§5.2).
     ///
     /// The middle of a run can cover whole rows in one copy per atlas slice.
@@ -2317,7 +2340,6 @@ impl ClipmapRenderer {
     /// is needed.
     fn copy_slot_runs(&self, encoder: &mut wgpu::CommandEncoder, runs: &[sdf_core::SlotRun]) {
         let per_axis = self.atlas_side / 8;
-        let side = self.atlas_side;
         let tiles = per_axis * per_axis * per_axis;
         for run in runs {
             let mut slot = run.base;
@@ -2336,15 +2358,7 @@ impl ClipmapRenderer {
                 let y = ty * 8;
                 let z = tz * 8;
                 encoder.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &self.atlas_staging,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: u64::from(x)
-                                + u64::from(side) * (u64::from(y) + u64::from(side) * u64::from(z)),
-                            bytes_per_row: Some(side),
-                            rows_per_image: Some(side),
-                        },
-                    },
+                    self.atlas_staging_copy(wgpu::Origin3d { x, y, z }),
                     wgpu::TexelCopyTextureInfo {
                         texture: &self.atlas,
                         mip_level: 0,
@@ -2605,21 +2619,12 @@ impl ClipmapRenderer {
     /// Copy each baked brick's 8³ staging region into its atlas slot.
     fn copy_bricks(&self, encoder: &mut wgpu::CommandEncoder, slots: impl Iterator<Item = u32>) {
         let per_axis = self.atlas_side / 8;
-        let side = self.atlas_side;
         for slot in slots {
             let x = (slot % per_axis) * 8;
             let y = ((slot / per_axis) % per_axis) * 8;
             let z = (slot / (per_axis * per_axis)) * 8;
             encoder.copy_buffer_to_texture(
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &self.atlas_staging,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: u64::from(x)
-                            + u64::from(side) * (u64::from(y) + u64::from(side) * u64::from(z)),
-                        bytes_per_row: Some(side),
-                        rows_per_image: Some(side),
-                    },
-                },
+                self.atlas_staging_copy(wgpu::Origin3d { x, y, z }),
                 wgpu::TexelCopyTextureInfo {
                     texture: &self.atlas,
                     mip_level: 0,
@@ -3845,7 +3850,6 @@ impl ClipmapRenderer {
                 rows_per_image: Some(8),
             },
         };
-        let side = u64::from(self.atlas_side);
         let extent = wgpu::Extent3d {
             width: 8,
             height: 8,
@@ -3871,15 +3875,7 @@ impl ClipmapRenderer {
             for (index, &(source, target)) in chunk.iter().enumerate() {
                 let from = self.brick_texture_copy(&self.atlas, source).origin;
                 encoder.copy_buffer_to_texture(
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &self.atlas_staging,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: u64::from(from.x)
-                                + side * (u64::from(from.y) + side * u64::from(from.z)),
-                            bytes_per_row: Some(self.atlas_side),
-                            rows_per_image: Some(self.atlas_side),
-                        },
-                    },
+                    self.atlas_staging_copy(from),
                     self.brick_texture_copy(&self.atlas, target),
                     extent,
                 );
@@ -4343,14 +4339,7 @@ impl ClipmapRenderer {
             pass.dispatch_workgroups(count.min(65535), count.div_ceil(65535), 1);
         }
         encoder.copy_buffer_to_texture(
-            wgpu::TexelCopyBufferInfo {
-                buffer: &self.atlas_staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.atlas_side),
-                    rows_per_image: Some(self.atlas_side),
-                },
-            },
+            self.atlas_staging_copy(wgpu::Origin3d::ZERO),
             wgpu::TexelCopyTextureInfo {
                 texture: &self.atlas,
                 mip_level: 0,
@@ -4603,6 +4592,11 @@ impl ClipmapRenderer {
         drop(data);
         buffer.unmap();
         Ok(totals)
+    }
+
+    /// Replace the world-space albedo regions used for shading.
+    pub fn set_materials(&self, regions: &[sdf_core::MaterialRegion]) -> Result<(), String> {
+        self.materials.write(&self.queue, regions)
     }
 
     pub fn width(&self) -> u32 {
@@ -4974,7 +4968,14 @@ impl ClipmapRenderer {
         }
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(include_str!("clipmap_trace.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("material.wgsl"),
+                    "\n",
+                    include_str!("clipmap_trace.wgsl")
+                )
+                .into(),
+            ),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),

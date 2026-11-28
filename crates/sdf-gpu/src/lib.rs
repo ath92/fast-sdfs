@@ -6,7 +6,7 @@
 use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
-use sdf_core::{Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile};
+use sdf_core::{Camera, GBuffer, Image, MaterialRegion, Node, RenderSettings, Tape, Vec3, compile};
 
 pub const MAX_REGS: u32 = 128;
 
@@ -17,6 +17,7 @@ pub(crate) mod clipmap_bake;
 mod dense;
 pub(crate) mod edit_bake;
 mod gpu_timers;
+mod material;
 pub use brickmap::{
     BakeSource, BrickmapConfig, BrickmapRenderMode, BrickmapRenderer, BrickmapStats, RebakeStats,
     TraceCounters,
@@ -28,6 +29,7 @@ pub use clipmap::{
 };
 pub use dense::DenseRenderer;
 pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
+use material::MaterialBuffer;
 
 /// Pack one tape instruction into two `u32` words for the GPU.
 ///
@@ -144,6 +146,7 @@ pub struct GpuTeacher {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     params_buffer: wgpu::Buffer,
+    materials: MaterialBuffer,
     instr_buffer: wgpu::Buffer,
     const_buffer: wgpu::Buffer,
     texture: wgpu::Texture,
@@ -172,11 +175,14 @@ impl GpuTeacher {
         if width == 0 || height == 0 {
             return Err("GPU teacher size must be non-zero".to_string());
         }
-        let source = format!(
-            "{}\n{}\n{}",
+        let source = concat!(
             include_str!("fbm_terrain.wgsl"),
+            "\n",
             include_str!("tape_eval.wgsl"),
-            include_str!("teacher.wgsl")
+            "\n",
+            include_str!("material.wgsl"),
+            "\n",
+            include_str!("teacher.wgsl"),
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-teacher"),
@@ -246,6 +252,7 @@ impl GpuTeacher {
                     },
                     count: None,
                 },
+                MaterialBuffer::layout_entry(),
             ],
         });
 
@@ -281,10 +288,12 @@ impl GpuTeacher {
         let const_buffer = create_const_buffer(device, queue, tape);
         let output_reg = tape.output() as u32;
         let registers = tape.register_count() as u32;
+        let materials = MaterialBuffer::new(device);
         let bind_group = create_bind_group(
             device,
             &bind_group_layout,
             &params_buffer,
+            &materials,
             &instr_buffer,
             &const_buffer,
             [&view, &depth_view, &normal_view],
@@ -296,6 +305,7 @@ impl GpuTeacher {
             pipeline,
             bind_group_layout,
             params_buffer,
+            materials,
             instr_buffer,
             const_buffer,
             texture,
@@ -311,6 +321,11 @@ impl GpuTeacher {
             output_reg,
             registers,
         })
+    }
+
+    /// Replace the world-space albedo regions used for shading.
+    pub fn set_materials(&self, regions: &[MaterialRegion]) -> Result<(), String> {
+        self.materials.write(&self.queue, regions)
     }
 
     pub fn width(&self) -> u32 {
@@ -338,6 +353,7 @@ impl GpuTeacher {
             &self.device,
             &self.bind_group_layout,
             &self.params_buffer,
+            &self.materials,
             &self.instr_buffer,
             &self.const_buffer,
             [&self.view, &self.depth_view, &self.normal_view],
@@ -369,6 +385,7 @@ impl GpuTeacher {
             &self.device,
             &self.bind_group_layout,
             &self.params_buffer,
+            &self.materials,
             &self.instr_buffer,
             &self.const_buffer,
             [&self.view, &self.depth_view, &self.normal_view],
@@ -643,6 +660,7 @@ fn create_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     params: &wgpu::Buffer,
+    materials: &MaterialBuffer,
     instrs: &wgpu::Buffer,
     constants: &wgpu::Buffer,
     views: [&wgpu::TextureView; 3],
@@ -675,6 +693,7 @@ fn create_bind_group(
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(views[2]),
             },
+            materials.entry(),
         ],
     })
 }
@@ -832,7 +851,22 @@ impl GpuContext {
         settings: &RenderSettings,
         debug: DebugView,
     ) -> Result<Image, String> {
+        self.render_scene_with_materials(scene, &[], camera, settings, debug)
+    }
+
+    /// Render once using world-space albedo regions.
+    pub fn render_scene_with_materials(
+        &self,
+        scene: &Node,
+        materials: &[MaterialRegion],
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+    ) -> Result<Image, String> {
         let teacher = self.teacher_for(scene, settings)?;
+        if !materials.is_empty() {
+            teacher.set_materials(materials)?;
+        }
         teacher.render(camera, settings, debug)?;
         teacher.read_rgb()
     }

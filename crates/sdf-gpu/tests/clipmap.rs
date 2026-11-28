@@ -8,7 +8,8 @@
 use sdf_core::bake::fold_active;
 use sdf_core::brickmap::BRICK_GRID;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
-use sdf_core::{Camera, EditIndex, EditList, Node, Preset, RenderSettings, Vec3};
+use sdf_core::material::MaterialShape;
+use sdf_core::{Camera, EditIndex, EditList, MaterialRegion, Node, Preset, RenderSettings, Vec3};
 use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext};
 
 fn context() -> GpuContext {
@@ -74,6 +75,68 @@ fn build_renderer(
         .expect("clipmap renderer");
     renderer.build().expect("clipmap bake");
     renderer
+}
+
+#[test]
+fn gpu_clipmap_samples_world_space_colour_with_a_padded_atlas() {
+    let ctx = context();
+    let focus = Vec3::new(24.0, -3.0, 12.0);
+    let radius = 0.9;
+    let scene = Node::translate(
+        focus,
+        Node::intersection([Node::sphere(radius), Node::plane(Vec3::Z, 0.0)]),
+    );
+    let list = EditList::from_node(&scene).unwrap();
+    let index = EditIndex::build(&list);
+    let clipmap = Clipmap::around(clipmap_config(1, Coverage::Ring, 8.0), focus).unwrap();
+    // R8 rows in a 384-wide texture need a 512-byte staging pitch.
+    let atlas_side = 384;
+    let plan = ClipmapPlan::plan(&scene, clipmap, atlas_capacity(atlas_side)).unwrap();
+    let mut renderer = ClipmapRenderer::new(
+        ctx.device(),
+        ctx.queue(),
+        &list,
+        &index,
+        plan,
+        ClipmapRenderConfig {
+            width: 64,
+            height: 48,
+            atlas_side,
+            step_scale: 1.0,
+            normals: Default::default(),
+        },
+    )
+    .unwrap();
+    renderer.build().unwrap();
+    renderer
+        .set_materials(&[MaterialRegion::shell(
+            focus,
+            Vec3::splat(radius),
+            MaterialShape::Sphere,
+            radius,
+            [
+                0xff0000, 0xff0000, 0xff0000, 0xff0000, 0xff0000, 0x0000ff, 0x0000ff, 0x0000ff,
+            ],
+        )])
+        .unwrap();
+    let camera = Camera {
+        eye: focus + Vec3::Z * 3.0,
+        target: focus,
+        ..Camera::default()
+    };
+    renderer
+        .render(&camera, &settings(64, 48), DebugView::Shaded)
+        .unwrap();
+    let frame = renderer.read_frame().unwrap();
+    for x in [32, 46] {
+        assert_eq!(frame.gbuffer.hit[frame.gbuffer.index(x, 24)], 1);
+    }
+    let [red, green, blue] = frame.image.pixel(32, 24);
+    assert!(blue > 100);
+    assert_eq!([red, green], [0, 0]);
+    let [red, green, blue] = frame.image.pixel(46, 24);
+    assert!(red > 100);
+    assert_eq!([green, blue], [0, 0]);
 }
 
 #[test]

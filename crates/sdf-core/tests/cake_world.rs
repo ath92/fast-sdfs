@@ -1,0 +1,66 @@
+use sdf_core::examples::{CAKE_WORLD_NAME, example_materials, example_pose};
+use sdf_core::{
+    Camera, RenderSettings, Vec3, example_scenes, material_at, render_frame,
+    render_frame_with_materials,
+};
+
+#[test]
+fn cake_world_exposes_coloured_layers_inside_the_cut() {
+    let (_, scene) = example_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == CAKE_WORLD_NAME)
+        .expect("Cake World is in the example catalog");
+    scene.validate().expect("valid cake geometry");
+    assert_eq!(scene.aabb().size().x, 94.0);
+    assert!(scene.eval(Vec3::new(7.0, -5.0, 9.0)) > 0.0);
+
+    let palette = example_materials(CAKE_WORLD_NAME);
+    assert!(palette.iter().all(|region| region.depth > 0.0));
+    let mut previous = None;
+    for radius in [45.0_f64, 39.0, 34.0, 29.0, 23.0, 17.0, 12.0, 8.0] {
+        let y = -7.575;
+        let point = Vec3::new(4.0, y, (radius * radius - 16.0).sqrt());
+        let opposite_face = Vec3::new((radius * radius - 30.25).sqrt(), y, 5.5);
+        assert!(
+            scene.eval(point).abs() < 1e-9,
+            "cut face at radius {radius}"
+        );
+        assert!(scene.eval(opposite_face).abs() < 1e-9);
+        let colour = material_at(palette, point);
+        assert!(colour.is_some());
+        assert_eq!(colour, material_at(palette, opposite_face));
+        assert_ne!(colour, previous);
+        previous = colour;
+    }
+
+    // The façade and a biscuit both expose several shells on a single face.
+    for points in [
+        [Vec3::new(-28.2, 5.4, 20.3), Vec3::new(-25.5, 5.4, 20.3)],
+        [Vec3::new(-5.0, 2.23, 36.5), Vec3::new(-3.96, 2.23, 36.5)],
+    ] {
+        for point in points {
+            assert!(scene.eval(point).abs() < 1e-9, "cross-section at {point:?}");
+            assert!(material_at(palette, point).is_some());
+        }
+        assert_ne!(
+            material_at(palette, points[0]),
+            material_at(palette, points[1])
+        );
+    }
+
+    let pose = example_pose(CAKE_WORLD_NAME).expect("opening pose");
+    let camera = Camera::new(pose.eye, pose.target, Vec3::Y, 45.0_f64.to_radians());
+    let settings = RenderSettings {
+        width: 32,
+        height: 24,
+        max_distance: 220.0,
+        ..RenderSettings::default()
+    };
+    let clay = render_frame(&scene, &camera, &settings).unwrap();
+    let painted = render_frame_with_materials(&scene, palette, &camera, &settings).unwrap();
+    assert!(painted.stats.hits > 150);
+    assert_ne!(painted.image.pixels, clay.image.pixels);
+    assert_eq!(painted.gbuffer.depth, clay.gbuffer.depth);
+    assert_eq!(painted.gbuffer.normal, clay.gbuffer.normal);
+    assert_eq!(painted.gbuffer.hit, clay.gbuffer.hit);
+}

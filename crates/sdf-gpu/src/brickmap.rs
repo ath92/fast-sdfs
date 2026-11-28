@@ -15,6 +15,7 @@ use sdf_core::brickmap::{
 };
 use sdf_core::{Aabb, Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile};
 
+use crate::material::MaterialBuffer;
 use crate::{
     DebugView, GpuContext, GpuFrame, create_const_buffer, create_gbuffer_texture,
     create_instr_buffer, create_texture, pack_instr,
@@ -253,6 +254,7 @@ pub struct BrickmapRenderer {
     trace_bind_group: wgpu::BindGroup,
     bake_params: wgpu::Buffer,
     trace_params: wgpu::Buffer,
+    materials: MaterialBuffer,
     brick_map: wgpu::Texture,
     brick_atlas: wgpu::Texture,
     atlas_staging: wgpu::Buffer,
@@ -335,9 +337,10 @@ impl BrickmapRenderer {
             include_str!("brickmap_bake.wgsl")
         );
         let trace_source = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
             include_str!("fbm_terrain.wgsl"),
             include_str!("tape_eval.wgsl"),
+            include_str!("material.wgsl"),
             include_str!("brickmap_trace.wgsl")
         );
         let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -380,6 +383,7 @@ impl BrickmapRenderer {
                 storage_entry(10, true),
                 storage_entry(11, true),
                 storage_entry(12, true),
+                MaterialBuffer::layout_entry(),
             ],
         });
 
@@ -690,6 +694,7 @@ impl BrickmapRenderer {
                 },
             ],
         });
+        let materials = MaterialBuffer::new(device);
         let trace_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sdf-brickmap-trace-bindings"),
             layout: &trace_layout,
@@ -750,6 +755,7 @@ impl BrickmapRenderer {
                     binding: 12,
                     resource: tape_info.as_entire_binding(),
                 },
+                materials.entry(),
             ],
         });
 
@@ -799,6 +805,7 @@ impl BrickmapRenderer {
             trace_bind_group,
             bake_params,
             trace_params,
+            materials,
             brick_map,
             brick_atlas,
             atlas_staging,
@@ -859,6 +866,11 @@ impl BrickmapRenderer {
     /// independent. This is what lets the viewer A/B exact vs lossy cheaply.
     pub fn set_render_mode(&mut self, mode: BrickmapRenderMode) {
         self.render_mode = mode;
+    }
+
+    /// Replace the world-space albedo regions used for shading.
+    pub fn set_materials(&self, regions: &[sdf_core::MaterialRegion]) -> Result<(), String> {
+        self.materials.write(&self.queue, regions)
     }
 
     pub fn width(&self) -> u32 {

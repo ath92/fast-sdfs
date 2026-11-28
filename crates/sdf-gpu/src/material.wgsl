@@ -1,0 +1,94 @@
+struct MaterialRegion {
+    // xyz = centre (lower bound for solid paint), w = cos(yaw)
+    centre: vec4<f32>,
+    // xyz = half extents (upper bound for solid paint), w = sin(yaw)
+    half_size: vec4<f32>,
+    // shape enumeration, rounding, minimum world y, palette depth
+    shape: vec4<f32>,
+    outer: vec4<u32>,
+    inner: vec4<u32>,
+};
+
+struct Materials {
+    // x is the number of authored regions. Layout must match MaterialBuffer.
+    header: vec4<u32>,
+    regions: array<MaterialRegion, 200>,
+};
+
+@group(0) @binding(15) var<uniform> materials: Materials;
+
+struct ShellSample {
+    field: f32,
+    depth: f32,
+};
+
+fn sample_shell(shape: vec2<f32>, p: vec3<f32>, half_size: vec3<f32>) -> ShellSample {
+    if (shape.x == 1.0) {
+        let radius = length(p.xz);
+        let q = vec2<f32>(radius, abs(p.y)) - (half_size.xy - shape.y);
+        let field = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - shape.y;
+        let aspect = vec2<f32>(radius, abs(p.y)) / half_size.xy;
+        let squared = aspect * aspect;
+        let level = sqrt(length(squared));
+        return ShellSample(field, (1.0 - level) * half_size.x);
+    }
+    if (shape.x == 2.0) {
+        let field = length(p) - half_size.x;
+        return ShellSample(field, -field);
+    }
+    if (shape.x == 3.0) {
+        let slope = 2.0 * half_size.y / half_size.x;
+        let pitched = (abs(p.x) * slope + p.y - half_size.y) * inverseSqrt(1.0 + slope * slope);
+        let field = max(pitched, max(-p.y - half_size.y, abs(p.z) - half_size.z));
+        return ShellSample(field, -field);
+    }
+
+    let q = abs(p) - (half_size - shape.y);
+    let field = length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0) - shape.y;
+    return ShellSample(field, -field);
+}
+
+fn linear_rgb(rgb: u32) -> vec3<f32> {
+    let display = vec3<f32>(vec3<u32>(rgb >> 16u, rgb >> 8u, rgb) & vec3<u32>(255u)) / 255.0;
+    return pow(display, vec3<f32>(2.2));
+}
+
+fn shade_surface(point: vec3<f32>, normal: vec3<f32>, diffuse: f32) -> vec3<f32> {
+    let lighting = 0.42 + 0.58 * diffuse;
+    for (var i = materials.header.x; i > 0u; i -= 1u) {
+        let region = materials.regions[i - 1u];
+        if (region.shape.x == 4.0) {
+            if (all(point >= region.centre.xyz) && all(point <= region.half_size.xyz)) {
+                return linear_rgb(region.outer.x) * lighting;
+            }
+            continue;
+        }
+        let local = point - region.centre.xyz;
+        let h = region.half_size.xyz;
+        let depth = region.shape.w;
+        let padding = select(0.0, clamp(0.18 * min(h.x, min(h.y, h.z)), 0.025, 0.18), depth > 0.0);
+        if (point.y < region.shape.z || abs(local.y) > h.y + padding) {
+            continue;
+        }
+        let c = region.centre.w;
+        let s = region.half_size.w;
+        let p = vec3<f32>(local.x * c - local.z * s, local.y, local.x * s + local.z * c);
+        if (any(abs(p) > h + padding)) {
+            continue;
+        }
+        let sample = sample_shell(region.shape.xy, p, h);
+        if (sample.field > padding) {
+            continue;
+        }
+        var layer = 0u;
+        if (depth > 0.0) {
+            layer = min(u32(clamp(sample.depth / depth, 0.0, 1.0) * 8.0), 7u);
+        }
+        let rgb = select(region.outer[layer & 3u], region.inner[layer & 3u], layer >= 4u);
+        return linear_rgb(rgb) * lighting;
+    }
+    let base = vec3<f32>(0.78, 0.73, 0.64);
+    let ambient = vec3<f32>(0.10, 0.12, 0.16);
+    let sky = vec3<f32>(0.16, 0.20, 0.28) * (0.5 + 0.5 * normal.y);
+    return base * (0.18 + 0.82 * diffuse) + ambient + sky * 0.35;
+}

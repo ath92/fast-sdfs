@@ -1,5 +1,8 @@
-use sdf_core::{Camera, RenderSettings, golden_scenes, render_frame};
-use sdf_gpu::{DebugView, GpuContext};
+use sdf_core::{
+    Aabb, Camera, MaterialRegion, Node, RenderSettings, Vec3, compile, golden_scenes, render_frame,
+    render_frame_with_materials,
+};
+use sdf_gpu::{DebugView, GpuContext, GpuTeacher};
 use sdf_harness::{compare_gbuffers, compare_images};
 use std::time::Instant;
 
@@ -11,6 +14,44 @@ fn settings() -> RenderSettings {
         epsilon: 1e-4,
         max_distance: 50.0,
     }
+}
+
+#[test]
+fn gpu_material_regions_match_cpu_and_leave_debug_intact() {
+    let ctx = GpuContext::new_metal().expect("Metal adapter required");
+    let scene = Node::cuboid(Vec3::ONE);
+    let settings = settings();
+    let camera = Camera::default();
+    let regions = [
+        MaterialRegion::from_rgb(Aabb::new(Vec3::splat(-1.1), Vec3::splat(1.1)), 0xfcbf68),
+        MaterialRegion::from_rgb(
+            Aabb::new(Vec3::new(-1.1, 0.2, -1.1), Vec3::splat(1.1)),
+            0xe24c8d,
+        ),
+    ];
+    let teacher = GpuTeacher::new(
+        ctx.device(),
+        ctx.queue(),
+        &compile(&scene).unwrap(),
+        settings.width as u32,
+        settings.height as u32,
+        1.0,
+    )
+    .unwrap();
+    let render = |debug| {
+        teacher.render(&camera, &settings, debug).unwrap();
+        teacher.read_rgb().unwrap()
+    };
+    let clay = render(DebugView::Shaded);
+    let normals = render(DebugView::Normal);
+    teacher.set_materials(&regions).unwrap();
+    let painted = render(DebugView::Shaded);
+    let cpu = render_frame_with_materials(&scene, &regions, &camera, &settings).unwrap();
+    assert_ne!(painted.pixels, clay.pixels);
+    assert!(compare_images(&cpu.image, &painted, 24).psnr > 40.0);
+    assert_eq!(render(DebugView::Normal).pixels, normals.pixels);
+    teacher.set_materials(&[]).unwrap();
+    assert_eq!(render(DebugView::Shaded).pixels, clay.pixels);
 }
 
 // Metal-only verification. ci/gate.sh skips all gpu_ tests;

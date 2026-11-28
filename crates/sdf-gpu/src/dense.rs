@@ -6,6 +6,7 @@ use std::mem::size_of;
 use bytemuck::{Pod, Zeroable};
 use sdf_core::{Aabb, Camera, GBuffer, Image, Node, RenderSettings, Tape, Vec3, compile};
 
+use crate::material::MaterialBuffer;
 use crate::{
     DebugView, GpuContext, GpuFrame, create_const_buffer, create_gbuffer_texture,
     create_instr_buffer, create_texture,
@@ -50,6 +51,7 @@ pub struct DenseRenderer {
     trace_bind_group: wgpu::BindGroup,
     bake_params: wgpu::Buffer,
     trace_params: wgpu::Buffer,
+    materials: MaterialBuffer,
     _grid_texture: wgpu::Texture,
     output_texture: wgpu::Texture,
     output_view: wgpu::TextureView,
@@ -100,9 +102,10 @@ impl DenseRenderer {
             include_str!("dense_bake.wgsl")
         );
         let trace_source = format!(
-            "{}\n{}\n{}",
+            "{}\n{}\n{}\n{}",
             include_str!("fbm_terrain.wgsl"),
             include_str!("tape_eval.wgsl"),
+            include_str!("material.wgsl"),
             include_str!("dense_trace.wgsl")
         );
         let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -133,6 +136,7 @@ impl DenseRenderer {
                 storage_texture_entry_2d(4, wgpu::TextureFormat::Rgba8Unorm),
                 storage_texture_entry_2d(5, wgpu::TextureFormat::Rgba32Float),
                 storage_texture_entry_2d(6, wgpu::TextureFormat::Rgba32Float),
+                MaterialBuffer::layout_entry(),
             ],
         });
 
@@ -228,6 +232,7 @@ impl DenseRenderer {
                 },
             ],
         });
+        let materials = MaterialBuffer::new(device);
         let trace_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sdf-dense-trace-bindings"),
             layout: &trace_layout,
@@ -260,6 +265,7 @@ impl DenseRenderer {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(&normal_view),
                 },
+                materials.entry(),
             ],
         });
 
@@ -272,6 +278,7 @@ impl DenseRenderer {
             trace_bind_group,
             bake_params,
             trace_params,
+            materials,
             _grid_texture: grid_texture,
             output_texture,
             output_view,
@@ -290,6 +297,11 @@ impl DenseRenderer {
 
     pub fn resolution(&self) -> u32 {
         self.resolution
+    }
+
+    /// Replace the world-space albedo regions used for shading.
+    pub fn set_materials(&self, regions: &[sdf_core::MaterialRegion]) -> Result<(), String> {
+        self.materials.write(&self.queue, regions)
     }
 
     pub fn width(&self) -> u32 {

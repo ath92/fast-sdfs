@@ -4,8 +4,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use sdf_core::examples::{example_materials, example_pose};
 use sdf_core::{
-    Camera, Preset, RenderSettings, Vec3, compile, example_scenes, golden_scenes, render,
+    Camera, Preset, RenderSettings, compile, example_scenes, golden_scenes,
+    render_frame_with_materials,
 };
 use sdf_gpu::{DebugView, GpuContext};
 
@@ -258,18 +260,24 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("invalid scene '{label}': {e}"))?;
     let tape = compile(&scene).map_err(|e| format!("compile failed: {e}"))?;
 
-    let camera = Camera::new(
-        Vec3::new(3.0, 2.2, 4.0),
-        Vec3::ZERO,
-        Vec3::Y,
-        args.fov_degrees.to_radians(),
-    );
+    let example = label.strip_prefix("example:").unwrap_or_default();
+    let materials = example_materials(example);
+    let mut camera = Camera::default();
+    let pose = example_pose(example);
+    if let Some(pose) = pose {
+        camera.eye = pose.eye;
+        camera.target = pose.target;
+    }
+    camera.fov_y = args.fov_degrees.to_radians();
     let settings = RenderSettings {
         width: args.width,
         height: args.height,
         max_steps: args.max_steps,
         epsilon: args.epsilon,
-        max_distance: 100.0,
+        max_distance: pose.map_or(100.0, |_| {
+            let bounds = scene.aabb();
+            (camera.eye - bounds.center()).length() + bounds.size().length()
+        }),
     };
 
     println!(
@@ -302,6 +310,9 @@ fn run() -> Result<(), String> {
         let mut renderer = ctx
             .brickmap_renderer(&scene, config)
             .map_err(|e| format!("brickmap init failed: {e}"))?;
+        if !materials.is_empty() {
+            renderer.set_materials(materials)?;
+        }
         let build_start = Instant::now();
         renderer
             .build()
@@ -367,6 +378,9 @@ fn run() -> Result<(), String> {
                 true,
             )
             .map_err(|e| format!("dense init failed: {e}"))?;
+        if !materials.is_empty() {
+            dense.set_materials(materials)?;
+        }
 
         let aabb = scene.aabb();
         println!(
@@ -414,7 +428,7 @@ fn run() -> Result<(), String> {
         let debug = DebugView::from_name(&args.debug).expect("validated debug view");
         let ctx = GpuContext::new().map_err(|e| format!("GPU init failed: {e}"))?;
         let image = ctx
-            .render_scene(&scene, &camera, &settings, debug)
+            .render_scene_with_materials(&scene, materials, &camera, &settings, debug)
             .map_err(|e| format!("GPU render failed: {e}"))?;
         let elapsed = start.elapsed();
         fs::write(&args.out, image.to_ppm())
@@ -430,7 +444,8 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
-    let result = render(&scene, &camera, &settings).map_err(|e| format!("render failed: {e}"))?;
+    let result = render_frame_with_materials(&scene, materials, &camera, &settings)
+        .map_err(|e| format!("render failed: {e}"))?;
     let elapsed = start.elapsed();
 
     fs::write(&args.out, result.image.to_ppm())

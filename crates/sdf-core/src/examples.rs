@@ -5,8 +5,40 @@
 //! Examples exist to show off an op and to compare representations, e.g. the
 //! same sponge as 400 literal cubes versus one periodic repeat.
 
+use std::sync::OnceLock;
+
+use crate::large_world::CameraPose;
+use crate::material::MaterialRegion;
 use crate::math::Vec3;
 use crate::scene::Node;
+
+mod cake_world;
+
+pub use cake_world::{
+    CLIPMAP_EXTENT as CAKE_WORLD_CLIPMAP_EXTENT, FLY_SPEED as CAKE_WORLD_FLY_SPEED,
+    NAME as CAKE_WORLD_NAME,
+};
+
+fn cake_world() -> &'static (Node, Vec<MaterialRegion>) {
+    static CAKE: OnceLock<(Node, Vec<MaterialRegion>)> = OnceLock::new();
+    CAKE.get_or_init(cake_world::cake_world)
+}
+
+/// World-space colours authored for a named example.
+pub fn example_materials(name: &str) -> &'static [MaterialRegion] {
+    match name {
+        CAKE_WORLD_NAME => &cake_world().1,
+        _ => &[],
+    }
+}
+
+/// An example's authored opening camera, if one is specified.
+pub fn example_pose(name: &str) -> Option<CameraPose> {
+    match name {
+        CAKE_WORLD_NAME => Some(cake_world::POSE),
+        _ => None,
+    }
+}
 
 /// Level-`level` Menger sponge built from a periodic repeat.
 ///
@@ -73,5 +105,6 @@ pub fn example_scenes() -> Vec<(&'static str, Node)> {
             // 8000 cubes in the literal formulation; still a tiny tape here.
             menger_mod(3, 1.85),
         ),
+        (CAKE_WORLD_NAME, cake_world().0.clone()),
     ]
 }

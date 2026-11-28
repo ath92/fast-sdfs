@@ -32,6 +32,7 @@ pub mod gbuffer;
 pub mod golden;
 pub mod interval;
 pub mod large_world;
+pub mod material;
 pub mod math;
 pub mod ops;
 pub mod platform;
@@ -89,12 +90,13 @@ pub use gbuffer::GBuffer;
 pub use golden::{GOLDEN_COUNT, golden_scenes, menger_sponge};
 pub use interval::Interval;
 pub use large_world::{BandCounts, CameraPose, LargeWorld, LargeWorldParams, default_poses};
+pub use material::{MaterialRegion, material_at};
 pub use math::{Aabb, Mat4, Quat, Ray, Transform, Vec3};
 pub use presets::Preset;
 pub use primitive::{FBM_TERRAIN_MAX_OCTAVES, FBM_TERRAIN_RELIEF, FbmTerrain, Primitive};
 pub use render::{
     Camera, Hit, Image, RenderFrame, RenderResult, RenderSettings, RenderStats, render,
-    render_frame, trace_ray,
+    render_frame, render_frame_with_materials, trace_ray,
 };
 pub use revision::{
     ChangeKind, EditChange, EditHandle, EditSession, RevisionPrep, RevisionRef, RevisionScope,

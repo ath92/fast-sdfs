@@ -129,6 +129,15 @@ enum Kind {
 }
 
 impl Renderer {
+    pub fn set_materials(&self, regions: &[sdf_core::MaterialRegion]) -> Result<(), String> {
+        match &self.kind {
+            Kind::Teacher(renderer) => renderer.set_materials(regions),
+            Kind::Brickmap(renderer) => renderer.set_materials(regions),
+            Kind::Clipmap(renderer) => renderer.set_materials(regions),
+            Kind::Dense(renderer) => renderer.set_materials(regions),
+        }
+    }
+
     /// Build (and, where needed, bake) the selected backend.
     ///
     /// This is the expensive step: a brickmap bake or a dense 256³ bake takes

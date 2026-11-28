@@ -38,6 +38,10 @@ use renderer::{Backend, BuildRequest, OutputSize, Renderer};
 use scenes::{SceneEntry, SceneId};
 use sdf_core::animation_workload::AnimationScenario;
 use sdf_core::brickmap::BRICK_GRID;
+use sdf_core::examples::{
+    CAKE_WORLD_CLIPMAP_EXTENT, CAKE_WORLD_FLY_SPEED, CAKE_WORLD_NAME, example_materials,
+    example_pose,
+};
 use sdf_core::revision::EditSession;
 use sdf_core::{BrickmapDomain, EditOp, Node, Preset, RenderSettings, Tape, Vec3};
 use sdf_gpu::{BrickmapRenderMode, DebugView};
@@ -228,8 +232,7 @@ impl ApplicationHandler for App {
                     return;
                 }
                 KeyCode::KeyR => {
-                    state.camera.reset();
-                    state.camera_dirty = true;
+                    state.reset_camera();
                     state.window.request_redraw();
                     return;
                 }
@@ -861,6 +864,8 @@ impl State {
             // thing to frame. Start at its committed hero pose.
             let pose = world_pose(scene_id);
             camera.look_from(pose.eye, pose.target);
+        } else if let Some(pose) = example_pose(scene_id.example_name()) {
+            camera.look_from(pose.eye, pose.target);
         } else {
             camera.frame(scene.aabb());
         }
@@ -936,11 +941,7 @@ impl State {
             );
         // The world is 2 km across; the old distance-scaled fly speed crossed
         // it at ~63 m/s, far faster than the edge bake can follow.
-        let fly_speed = std::env::var("SDF_FLY_SPEED")
-            .ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|speed| *speed > 0.0)
-            .or(scenes::world(scene_id).map(|world| world.fly_speed));
+        let fly_speed = scene_fly_speed(scene_id);
         let autopilot = std::env::var("SDF_AUTOPILOT")
             .ok()
             .and_then(|value| value.parse::<f64>().ok())
@@ -1335,11 +1336,7 @@ impl State {
                         .ok()
                         .map(|value| value != "0")
                         .unwrap_or(id.is_world());
-                    self.fly_speed = std::env::var("SDF_FLY_SPEED")
-                        .ok()
-                        .and_then(|value| value.parse::<f64>().ok())
-                        .filter(|speed| *speed > 0.0)
-                        .or(scenes::world(id).map(|world| world.fly_speed));
+                    self.fly_speed = scene_fly_speed(id);
                     if id.is_world() {
                         // The world's product path is the clipmap; a viewer that
                         // started on a compact preset should switch to it rather
@@ -1350,6 +1347,8 @@ impl State {
                         // Framing a world's AABB would put the camera outside
                         // it. Use the committed hero pose.
                         let pose = world_pose(id);
+                        self.camera.look_from(pose.eye, pose.target);
+                    } else if let Some(pose) = example_pose(id.example_name()) {
                         self.camera.look_from(pose.eye, pose.target);
                     } else {
                         self.camera.frame(self.scene.aabb());
@@ -1379,6 +1378,14 @@ impl State {
         self.camera_dirty = true;
         self.render_needed = true;
         self.window.request_redraw();
+    }
+
+    fn reset_camera(&mut self) {
+        self.camera.reset();
+        if let Some(pose) = example_pose(self.scene_id.example_name()) {
+            self.camera.look_from(pose.eye, pose.target);
+        }
+        self.camera_dirty = true;
     }
 
     /// `SDF_EDITS="add:x,y,z,r;cut:x,y,z,r"` applies edits at startup.
@@ -1816,6 +1823,10 @@ impl State {
         }
     }
 
+    fn has_fixed_cake_clipmap(&self) -> bool {
+        self.scene_id.example_name() == CAKE_WORLD_NAME && !self.clipmap_streaming
+    }
+
     fn rebuild_renderer(&mut self) {
         if self.animation.is_some() {
             self.scene_dirty = true;
@@ -1830,7 +1841,10 @@ impl State {
         let eye = self.camera.eye();
         let forward = (self.camera.target - eye).normalize_or_zero();
         let world = scenes::world(self.scene_id);
-        let clipmap_focus = if let (Some(world), true) = (world, self.focus_bias > 0.0) {
+        let cake_world = self.has_fixed_cake_clipmap();
+        let clipmap_focus = if cake_world {
+            self.scene.aabb().center()
+        } else if let (Some(world), true) = (world, self.focus_bias > 0.0) {
             eye + forward * (self.focus_bias * world.clipmap_base_extent)
         } else {
             eye
@@ -1871,10 +1885,16 @@ impl State {
                 brickmap_mode: self.brickmap_mode,
                 brickmap_domain: domain,
                 clipmap_focus,
-                clipmap_base_extent: world.map(|world| world.clipmap_base_extent),
+                clipmap_base_extent: world
+                    .map(|world| world.clipmap_base_extent)
+                    .or(cake_world.then_some(CAKE_WORLD_CLIPMAP_EXTENT)),
                 clipmap_levels: world
                     .map(|world| world_moving_levels(world, self.clipmap_streaming))
-                    .unwrap_or(sdf_core::clipmap::DEFAULT_LEVEL_COUNT),
+                    .unwrap_or(if cake_world {
+                        1
+                    } else {
+                        sdf_core::clipmap::DEFAULT_LEVEL_COUNT
+                    }),
                 clipmap_streaming: self.clipmap_streaming,
                 clipmap_coverage: clipmap_coverage(self.scene_id, self.clipmap_streaming),
                 detail_regions: &detail_regions,
@@ -1884,6 +1904,13 @@ impl State {
             &sdf_platform_native::NATIVE,
         ) {
             Ok(mut renderer) => {
+                let materials = example_materials(self.scene_id.example_name());
+                if !materials.is_empty() {
+                    if let Err(error) = renderer.set_materials(materials) {
+                        self.status = format!("materials: {error}");
+                        return;
+                    }
+                }
                 if world_pages_enabled() && !renderer.enable_world_pages() {
                     log::warn!(
                         "world pages require a streaming clipmap with a fixed world fallback"
@@ -2263,8 +2290,7 @@ impl State {
                     self.frame_scene();
                 }
                 if ui.button("Reset").clicked() {
-                    self.camera.reset();
-                    self.camera_dirty = true;
+                    self.reset_camera();
                 }
                 if ui.button("Snapshot").clicked() {
                     self.capture_requested = true;
@@ -3094,10 +3120,11 @@ impl State {
                 }
             }
         }
-        if self
-            .renderer
-            .as_ref()
-            .is_some_and(|renderer| renderer.clipmap_needs_camera_rebuild(self.camera.eye()))
+        if !self.has_fixed_cake_clipmap()
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|renderer| renderer.clipmap_needs_camera_rebuild(self.camera.eye()))
         {
             self.needs_rebuild = true;
         }
@@ -3744,6 +3771,15 @@ fn world_moving_levels(world: scenes::WorldScene, streaming: bool) -> u32 {
     } else {
         world.clipmap_levels
     }
+}
+
+fn scene_fly_speed(scene: SceneId) -> Option<f64> {
+    std::env::var("SDF_FLY_SPEED")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|speed| *speed > 0.0)
+        .or_else(|| scenes::world(scene).map(|world| world.fly_speed))
+        .or_else(|| (scene.example_name() == CAKE_WORLD_NAME).then_some(CAKE_WORLD_FLY_SPEED))
 }
 
 fn scene_id_from_env(name: &str) -> Option<SceneId> {

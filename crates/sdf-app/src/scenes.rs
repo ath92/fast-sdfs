@@ -141,6 +141,13 @@ pub fn golden_names() -> Vec<&'static str> {
 }
 
 impl SceneId {
+    pub fn example_name(self) -> &'static str {
+        match self {
+            Self::Example(name) => name,
+            _ => "",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             SceneId::Preset(preset) => preset.label(),

@@ -279,7 +279,8 @@ fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>) {
     let atlas_x = slice_x * 8u + x0;
     let atlas_y = slice_y * 8u + ty;
     let atlas_z = slice_z * 8u + tz;
-    let words_per_row = atlas_width / 4u;
+    // WebGPU buffer-to-texture copies require a 256-byte row pitch.
+    let words_per_row = ((atlas_width + 255u) / 256u) * 64u;
     let word = (atlas_x / 4u) + words_per_row * (atlas_y + atlas_width * atlas_z);
     atlas[word] = packed;
 

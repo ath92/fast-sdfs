@@ -995,10 +995,7 @@ fn shade(hit: Hit, shadow_strength: f32) -> vec3<f32> {
     if (shadow_strength > 0.0) {
         visibility = mix(1.0, sun_visibility(hit), shadow_strength);
     }
-    let base = vec3<f32>(0.78, 0.73, 0.64);
-    let ambient = vec3<f32>(0.10, 0.12, 0.16);
-    let sky = vec3<f32>(0.16, 0.20, 0.28) * (0.5 + 0.5 * normal.y);
-    return base * (0.18 + 0.82 * ndl * visibility) + ambient + sky * 0.35;
+    return shade_surface(hit.p + params.focus.xyz, normal, ndl * visibility);
 }
 
 fn background(dir: vec3<f32>) -> vec3<f32> {

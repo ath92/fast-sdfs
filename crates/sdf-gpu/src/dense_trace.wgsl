@@ -213,12 +213,9 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
     return hit;
 }
 
-fn shade(normal: vec3<f32>) -> vec3<f32> {
-    let ndl = max(dot(normal, params.light.xyz), 0.0);
-    let base = vec3<f32>(0.78, 0.73, 0.64);
-    let ambient = vec3<f32>(0.10, 0.12, 0.16);
-    let sky = vec3<f32>(0.16, 0.20, 0.28) * (0.5 + 0.5 * normal.y);
-    return base * (0.18 + 0.82 * ndl) + ambient + sky * 0.35;
+fn shade(hit: Hit) -> vec3<f32> {
+    let ndl = max(dot(hit.normal, params.light.xyz), 0.0);
+    return shade_surface(hit.p, hit.normal, ndl);
 }
 
 fn background(dir: vec3<f32>) -> vec3<f32> {
@@ -252,7 +249,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (hit.hit) {
         if (debug == 0u) {
-            color = shade(hit.normal);
+            color = shade(hit);
         } else if (debug == 1u) {
             let x = clamp(hit.t / params.misc.w, 0.0, 1.0);
             color = vec3<f32>(x, x, x);
@@ -265,7 +262,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             color = vec3<f32>(1.0);
         } else if (debug == 8u) {
             // Sun shadows are clipmap-only; fall back to the shaded view.
-            color = shade(hit.normal);
+            color = shade(hit);
         } else {
             color = vec3<f32>(abs(hit.d) / max(params.misc.z, 1e-8));
         }

@@ -27,6 +27,10 @@ use gpu::Gpu;
 use input::Input;
 use scenes::SceneId;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, atlas_capacity};
+use sdf_core::examples::{
+    CAKE_WORLD_CLIPMAP_EXTENT, CAKE_WORLD_FLY_SPEED, CAKE_WORLD_NAME, example_materials,
+    example_pose,
+};
 use sdf_core::revision::EditSession;
 use sdf_core::{Aabb, Camera, Coverage, EditIndex, EditOp, Node, RenderSettings, Vec3};
 use sdf_gpu::{
@@ -888,9 +892,14 @@ impl App {
         let bounds = loaded.node.aabb();
         let lipschitz = loaded.node.lipschitz().max(1.0);
 
+        let example = match scene {
+            SceneId::Example(name) => name,
+            _ => "",
+        };
         let pose = world
             .as_ref()
-            .and_then(|world| pick_pose(&world.poses, self.pose_name.as_deref()));
+            .and_then(|world| pick_pose(&world.poses, self.pose_name.as_deref()).copied())
+            .or_else(|| example_pose(example));
         let focus_eye = if scene_changed {
             pose.map(|pose| pose.eye)
                 .unwrap_or_else(|| self.camera.eye())
@@ -906,6 +915,14 @@ impl App {
                     ..ClipmapConfig::default()
                 },
                 focus_eye,
+            ),
+            None if example == CAKE_WORLD_NAME => (
+                ClipmapConfig {
+                    base_extent: CAKE_WORLD_CLIPMAP_EXTENT,
+                    levels: 1,
+                    ..ClipmapConfig::default()
+                },
+                bounds.center(),
             ),
             None => sdf_core::fitted(
                 &bounds,
@@ -987,6 +1004,10 @@ impl App {
             renderer
         };
         renderer.set_plan_ms(plan_ms);
+        let materials = example_materials(example);
+        if !materials.is_empty() {
+            renderer.set_materials(materials)?;
+        }
         renderer.set_shadows(self.shadows);
         renderer.set_stream_plan_budget_ms(2.0);
         renderer.set_camera_work_budget(Some(4.0));
@@ -1026,7 +1047,10 @@ impl App {
         self.scene = scene;
         self.quality = quality;
         self.bounds = bounds;
-        self.fly_speed = world.as_ref().map(|world| world.fly_speed);
+        self.fly_speed = world
+            .as_ref()
+            .map(|world| world.fly_speed)
+            .or((example == CAKE_WORLD_NAME).then_some(CAKE_WORLD_FLY_SPEED));
         self.build_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         if scene_changed {
