@@ -170,10 +170,10 @@ fn gpu_lod_handoff_eases_compatible_depths_without_changing_coverage() {
             .stream_step(&scene, focus, Vec3::X, 0.8, 4096)
             .unwrap();
         assert!(step.failed.is_none(), "{:?}", step.failed);
-        if !step
+        if step
             .published
             .as_ref()
-            .is_some_and(|publication| publication.regions.is_some())
+            .is_none_or(|publication| publication.regions.is_none())
         {
             continue;
         }

@@ -5529,7 +5529,6 @@ fn origin_lattice(level: &ClipmapLevel) -> BrickLattice {
 /// The inclusive cell box on `level` whose bricks are wholly inside the next
 /// finer level's cube. Those bricks are not owned by this level under ring
 /// coverage; every other cell is.
-
 fn unowned_box(
     level: &ClipmapLevel,
     index: usize,
