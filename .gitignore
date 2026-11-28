@@ -23,3 +23,6 @@ __pycache__/
 
 # Phase 8 gate per-frame traces are large and reproducible; keep summaries/JSON.
 harness/perf/experiments/phase8_gate_*/*.jsonl
+
+# Browser viewer build output
+web/pkg/

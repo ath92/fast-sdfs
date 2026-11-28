@@ -4,7 +4,7 @@
 //! the GPU bake, and the fixed-tree traversal.
 
 use std::mem::size_of;
-use std::time::Instant;
+use web_time::Instant;
 
 use bytemuck::{Pod, Zeroable};
 use sdf_core::SlotAllocator;

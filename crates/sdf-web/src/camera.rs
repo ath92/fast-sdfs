@@ -1,0 +1,121 @@
+//! Orbit + fly camera for the browser viewer.
+//!
+//! This is the native viewer's turntable camera, without its egui input adapter:
+//! the eye direction comes from `yaw`/`pitch` and sits `distance` from `target`.
+//! WASD/QE translate the pivot so flying keeps the view direction.
+
+use sdf_core::{Aabb, Camera, Vec3};
+
+#[derive(Clone, Copy, Debug)]
+pub struct OrbitCamera {
+    pub target: Vec3,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub distance: f64,
+    pub fov_y: f64,
+}
+
+impl Default for OrbitCamera {
+    fn default() -> Self {
+        Self {
+            target: Vec3::ZERO,
+            yaw: 0.62,
+            pitch: 0.32,
+            distance: 4.6,
+            fov_y: 45.0_f64.to_radians(),
+        }
+    }
+}
+
+impl OrbitCamera {
+    pub fn eye(&self) -> Vec3 {
+        let pitch = self.pitch;
+        let yaw = self.yaw;
+        self.target
+            + Vec3::new(
+                self.distance * pitch.cos() * yaw.sin(),
+                self.distance * pitch.sin(),
+                self.distance * pitch.cos() * yaw.cos(),
+            )
+    }
+
+    pub fn to_camera(self) -> Camera {
+        Camera::new(self.eye(), self.target, Vec3::Y, self.fov_y)
+    }
+
+    /// Unit vector from the eye toward the target.
+    pub fn forward(&self) -> Vec3 {
+        (self.target - self.eye()).normalize()
+    }
+
+    /// Camera right/up basis vectors in world space.
+    pub fn basis(&self) -> (Vec3, Vec3) {
+        let forward = self.forward();
+        let right = forward.cross(Vec3::Y).normalize();
+        let up = right.cross(forward);
+        (right, up)
+    }
+
+    /// Drag orbit: `dx`/`dy` are pixel deltas.
+    pub fn orbit(&mut self, dx: f64, dy: f64) {
+        let sensitivity = 0.006;
+        self.yaw = (self.yaw - dx * sensitivity).rem_euclid(std::f64::consts::TAU);
+        self.pitch = (self.pitch + dy * sensitivity).clamp(-1.5533, 1.5533);
+    }
+
+    /// First-person look: `dx`/`dy` are pointer-lock movement in CSS pixels.
+    ///
+    /// The eye stays put and the pivot swings around it, so mouse motion turns
+    /// the view in place instead of orbiting a target.
+    pub fn look(&mut self, dx: f64, dy: f64) {
+        let eye = self.eye();
+        let sensitivity = 0.0032;
+        self.yaw = (self.yaw - dx * sensitivity).rem_euclid(std::f64::consts::TAU);
+        self.pitch = (self.pitch + dy * sensitivity).clamp(-1.5533, 1.5533);
+        self.target += eye - self.eye();
+    }
+
+    /// Drag pan: `dx`/`dy` are CSS-pixel deltas within `viewport_height` pixels.
+    pub fn pan(&mut self, dx: f64, dy: f64, viewport_height: f64) {
+        if viewport_height <= 0.0 {
+            return;
+        }
+        let (right, up) = self.basis();
+        let world_per_pixel = 2.0 * self.distance * (self.fov_y * 0.5).tan() / viewport_height;
+        self.target += -right * (dx * world_per_pixel) + up * (dy * world_per_pixel);
+    }
+
+    /// Wheel zoom (positive scroll = closer).
+    pub fn zoom(&mut self, scroll: f64) {
+        self.distance = (self.distance * (-scroll * 0.0015).exp()).clamp(0.02, 2000.0);
+    }
+
+    /// Fly in camera-local direction; amounts are in world units.
+    ///
+    /// Q/E move along world Y rather than camera up, so the horizon stays level.
+    pub fn translate(&mut self, forward: f64, right: f64, up: f64) {
+        let (right_axis, _) = self.basis();
+        self.target += self.forward() * forward + right_axis * right + Vec3::Y * up;
+    }
+
+    /// Frame an AABB: center the target and back off until it fits.
+    pub fn frame(&mut self, bounds: Aabb) {
+        if bounds.is_empty() || !bounds.is_finite() {
+            return;
+        }
+        let center = bounds.center();
+        let radius = (bounds.size().length() * 0.5).max(1e-3);
+        self.target = center;
+        self.distance = (radius / (self.fov_y * 0.5).sin() * 1.1).clamp(0.02, 2000.0);
+    }
+
+    /// Place the eye at `eye`, looking at `target`.
+    pub fn look_from(&mut self, eye: Vec3, target: Vec3) {
+        self.target = target;
+        let offset = eye - target;
+        self.distance = offset.length().max(0.02);
+        let direction = offset / self.distance;
+        self.pitch = direction.y.clamp(-1.0, 1.0).asin();
+        self.yaw = direction.x.atan2(direction.z);
+    }
+}

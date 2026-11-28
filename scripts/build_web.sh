@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Build the browser viewer into web/pkg and optionally serve it.
+#
+#   scripts/build_web.sh            # release wasm + wasm-bindgen bundle
+#   scripts/build_web.sh --dev      # faster compile, much slower runtime
+#   scripts/build_web.sh --serve    # build, then serve web/ on :8080
+#
+# Requires the wasm32-unknown-unknown target and wasm-bindgen-cli 0.2.100
+# (the version pinned by wgpu's wasm-bindgen dependency).
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$root"
+
+profile="release"
+serve=0
+for arg in "$@"; do
+  case "$arg" in
+    --dev) profile="dev" ;;
+    --serve) serve=1 ;;
+    -h|--help)
+      sed -n '2,9p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "unknown option: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if ! command -v wasm-bindgen >/dev/null 2>&1; then
+  echo "wasm-bindgen-cli not found (cargo install wasm-bindgen-cli --version 0.2.100)" >&2
+  exit 1
+fi
+
+echo "==> cargo build -p sdf-web --profile $profile --target wasm32-unknown-unknown"
+cargo build -p sdf-web --profile "$profile" --target wasm32-unknown-unknown
+
+if [[ "$profile" == "release" ]]; then
+  artefact="target/wasm32-unknown-unknown/release/sdf_web.wasm"
+else
+  artefact="target/wasm32-unknown-unknown/debug/sdf_web.wasm"
+fi
+
+echo "==> wasm-bindgen $artefact -> web/pkg"
+rm -rf web/pkg
+wasm-bindgen --target web --out-dir web/pkg "$artefact"
+
+if [[ "$serve" == "1" ]]; then
+  port="${PORT:-8080}"
+  echo "==> serving web/ on http://127.0.0.1:${port}/"
+  exec python3 -m http.server "$port" --directory web
+fi
+
+echo "==> bundle ready: web/index.html (serve web/ over HTTP; file:// will not work)"

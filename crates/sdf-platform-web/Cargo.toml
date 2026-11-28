@@ -1,0 +1,11 @@
+[package]
+name = "sdf-platform-web"
+description = "Web clock and serial planning services for the portable SDF core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sdf-core = { path = "../sdf-core" }
+web-time = "1"

@@ -1,0 +1,44 @@
+[package]
+name = "sdf-web"
+description = "Browser (wasm + WebGPU) viewer for the field-only SDF clipmap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sdf-core = { path = "../sdf-core" }
+sdf-gpu = { path = "../sdf-gpu" }
+sdf-platform-web = { path = "../sdf-platform-web" }
+wgpu = "25"
+bytemuck = { version = "1", features = ["derive"] }
+log = "0.4"
+console_error_panic_hook = "0.1"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-time = "1"
+web-sys = { version = "0.3", features = [
+    "AddEventListenerOptions",
+    "console",
+    "CssStyleDeclaration",
+    "Document",
+    "Element",
+    "Event",
+    "EventTarget",
+    "HtmlButtonElement",
+    "HtmlCanvasElement",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlOptionElement",
+    "HtmlSelectElement",
+    "KeyboardEvent",
+    "Location",
+    "MouseEvent",
+    "PointerEvent",
+    "WheelEvent",
+    "Window",
+] }

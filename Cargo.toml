@@ -7,6 +7,8 @@ members = [
     "crates/sdf-gpu",
     "crates/sdf-harness",
     "crates/sdf-platform-native",
+    "crates/sdf-platform-web",
+    "crates/sdf-web",
 ]
 
 [workspace.package]

@@ -29,6 +29,7 @@ A portable CSG signed-distance-field core, a field-only brickmap renderer, and a
 - **Debug views**: shaded, depth, normal, step count, hit/miss, SDF-at-hit, clipmap level colouring, and the sun-shadow mask.
 - **Twenty-four golden scenes** used by CPU/GPU parity tests.
 - **Interactive viewer** (`sdf-app`): load any preset/golden scene, orbit + WASD-fly the camera, switch between teacher/clipmap/brickmap/dense backends, A/B exact vs lossy brickmap, read live frame times, and **edit the world in place**: click a surface to add or cut a sphere, with undo and clear. Press **F** for a locked-pointer first-person camera where moving the mouse looks around (no drag), **T** to toggle edit mode, **N** to start or stop the continuous-animation demo (movable spheres with geometry-age and publication HUD and a regenerated-brick overlay), and **P** to show the performance panel (hidden by default). The large world opens on the clipmap and follows the camera with budgeted edge updates; normal flight is 8 m/s (`SDF_FLY_SPEED`), Shift is 4x, `SDF_FOCUS_BIAS` shifts the stack toward the gaze, `B` is an explicit full rebuild, and `SDF_CLIPMAP_STREAM=0` restores the static build. The HUD shows recenters, pending edge bricks, and recenters skipped because the camera outran the entering-band cap.
+- **Browser viewer** (`sdf-web`): the clipmap product path in Chrome/Edge via wasm + WebGPU, with orbit/WASD flight, F pointer-lock look, scene and output pickers, sun shadows, debug views, the camera-following stream, and **click-to-add/cut/smooth sphere editing with undo**. The 2 km world builds in ~5 s and runs ~57 fps static / ~46 fps flying at 720p on the M4 Pro; the browser build is single-threaded and keeps selective detail off by default. See [`docs/web-viewer.md`](docs/web-viewer.md).
 - **Clipmap verification**: a per-pose no-holes gate against the GPU teacher (160×90, block coverage), shell-face/corner/grazing tests, an occupancy panel in the viewer, and clipmap captures in `scripts/review.sh`; streaming adds core recenter-equivalence, GPU streamed-vs-fresh, and far-camera no-holes tests.
 - **Portability guardrails**: wasm32 check for the core, naga WGSL validation, native-API scan; not a verification tier.
 
@@ -98,6 +99,9 @@ cargo test -p sdf-gpu --test clipmap
 
 # Opt-in hard sun shadows (clipmap path)
 SDF_SHADOWS=1 cargo run --release -p sdf-app
+
+# Browser viewer (wasm + WebGPU): build web/pkg and serve it on http://127.0.0.1:8080/
+./scripts/build_web.sh --serve
 
 # Interactive viewer (scene/backend/resolution pickers, orbit + WASD camera)
 #   In Edit, choose Add sphere, Cut sphere, Smooth union, or Smooth subtract.

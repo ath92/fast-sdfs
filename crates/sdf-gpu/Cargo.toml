@@ -12,6 +12,7 @@ wgpu = "25"
 pollster = "0.3"
 bytemuck = { version = "1", features = ["derive"] }
 log = "0.4"
+web-time = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 sdf-platform-native = { path = "../sdf-platform-native" }

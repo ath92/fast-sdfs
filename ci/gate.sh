@@ -17,6 +17,9 @@ cargo test --workspace -- --skip gpu_
 echo "== wasm32 check (sdf-core) =="
 cargo check -p sdf-core --target wasm32-unknown-unknown
 
+echo "== wasm32 check (browser viewer) =="
+cargo check -p sdf-web --target wasm32-unknown-unknown
+
 echo "== forbidden native APIs in sdf-core =="
 if grep -RInE 'std::(fs|thread|process|net)|std::time::Instant' crates/sdf-core/src; then
   echo "error: native-only API found in sdf-core; move it behind a platform trait" >&2

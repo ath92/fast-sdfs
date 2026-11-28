@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <title>Fast SDF — web clipmap viewer</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
+
+    <section id="hud" aria-live="polite">
+      <div id="hud-title" class="hud-title">loading…</div>
+      <div id="hud-fps" class="hud-fps">—</div>
+      <div id="hud-stats" class="hud-line">—</div>
+      <div id="hud-stream" class="hud-line dim">—</div>
+      <div id="hud-status" class="hud-line dim">—</div>
+    </section>
+
+    <section id="panel" aria-label="Viewer controls">
+      <label class="control">
+        <span>Scene</span>
+        <select id="scene"></select>
+      </label>
+      <label class="control">
+        <span>Output</span>
+        <select id="quality"></select>
+      </label>
+      <label class="control">
+        <span>Edit</span>
+        <select id="edit-mode">
+          <option value="0">Off</option>
+          <option value="1">Add sphere</option>
+          <option value="2">Cut sphere</option>
+          <option value="3">Smooth union</option>
+          <option value="4">Smooth subtract</option>
+        </select>
+      </label>
+      <label class="control range">
+        <span>Brush</span>
+        <input id="brush" type="range" min="0.1" max="4" step="0.05" value="0.5" />
+        <output id="brush-value" class="value">0.50 m</output>
+      </label>
+      <label class="control range">
+        <span>Smooth</span>
+        <input id="smoothness" type="range" min="0" max="100" step="1" value="25" />
+        <output id="smooth-value" class="value">25%</output>
+      </label>
+      <label class="control check">
+        <input id="shadows" type="checkbox" checked />
+        <span>Sun shadows</span>
+      </label>
+      <div class="buttons">
+        <button id="undo" type="button">Undo edit</button>
+      </div>
+      <div class="buttons">
+        <button id="reset" type="button">Reset camera</button>
+        <button id="frame" type="button">Frame scene</button>
+        <button id="fullscreen" type="button">Fullscreen</button>
+      </div>
+      <div id="adapter" class="adapter">WebGPU</div>
+    </section>
+
+    <aside id="help">
+      <div class="help-title">field-only clipmap · WASM + WebGPU</div>
+      <div><b>Left-drag</b> orbit · <b>Right-drag</b> pan · <b>Wheel</b> zoom</div>
+      <div><b>WASD</b> fly · <b>Q/E</b> down/up · <b>Shift</b> 4× · <b>Ctrl</b> slow</div>
+      <div><b>R</b> reset · <b>G</b> frame · <b>V</b> debug view · <b>H</b> hide help</div>
+      <div><b>T</b> edit · <b>X</b> add/cut · <b>Z</b> undo · <b>[</b>/<b>]</b> brush · click a surface to stamp · mode + smoothness in the panel</div>
+      <div><b>F</b> pointer-lock first person · <b>F</b>/<b>Esc</b> releases · looks with the mouse, WASD still flies, click stamps at the crosshair</div>
+      <div class="dim">The world streams around the camera; the HUD shows recenters and pending edge bricks.
+        The web build runs the plain clipmap: add <b>?detail=1</b> for the near-field fence patches.
+        Click-editing works on streaming world scenes; an output change keeps edits and clears undo history.</div>
+    </aside>
+
+    <div id="overlay">
+      <div class="spinner" aria-hidden="true"></div>
+      <div id="overlay-text">Starting…</div>
+      <div class="overlay-hint">First build bakes the R8 atlas on the GPU (~5 s for the 2 km world).</div>
+    </div>
+
+    <script type="module">
+      import init, { start } from './pkg/sdf_web.js';
+
+      const overlay = document.getElementById('overlay');
+      const overlayText = document.getElementById('overlay-text');
+      const fail = (error) => {
+        console.error(error);
+        overlay.style.display = 'flex';
+        overlayText.textContent = String(error && error.message ? error.message : error);
+      };
+
+      try {
+        await init();
+        await start();
+      } catch (error) {
+        fail(error);
+      }
+    </script>
+  </body>
+</html>
