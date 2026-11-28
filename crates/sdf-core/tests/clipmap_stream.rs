@@ -138,12 +138,12 @@ fn static_camera_plans_restore_regional_occupancy_on_a_revisit() {
         atlas_capacity(512),
     )
     .unwrap();
-    for level in 0..2 {
+    for (level, reference_level) in reference.levels.iter().take(2).enumerate() {
         for (&actual, &expected) in stream
             .published_cells(level)
             .unwrap()
             .iter()
-            .zip(&reference.levels[level].cells)
+            .zip(&reference_level.cells)
         {
             assert_ne!(actual, UNRESOLVED_SLOT);
             assert_eq!(actual == EMPTY_SLOT, expected == EMPTY_SLOT);
