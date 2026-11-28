@@ -25,7 +25,7 @@ python3 -m http.server 8080 --directory web
 ```
 
 Open <http://127.0.0.1:8080/>. The page must be served over HTTP(S); `file://`
-will not load the wasm module. The viewer loads `fbm_world` by default. Click
+will not load the wasm module. The viewer loads `cake_world` by default. Click
 **Start** over the rendered scene to capture the pointer and begin walking. The brush
 starts in **Smooth subtract** mode with a **0.5 m** radius and **80%** smoothness.
 
@@ -77,7 +77,7 @@ panel at the top right.
 Useful for sharing a view and for captures:
 
 ```
-?scene=large_world|fbm_world|csg|golden:menger|example:...   default: fbm_world
+?scene=cake_world|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
 &quality=540|720|900|1080                                     default: 720
 &pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave         world camera pose
 &debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow
@@ -438,8 +438,8 @@ The flight values are single-run measurements at the same starting pose.
 - Scene builds, camera planning and atlas packing run on the main thread.
 - The brush is a sphere with flat or smooth union/subtract: no box/capsule
   brushes or clear-all yet. Undo is per stamp.
-- Live editing exists only on streaming world scenes; compact presets build a
-  static clipmap and have no revision pipeline.
+- Live editing is available in `fbm_world`, `large_world` and `cake_world`
+  with streaming enabled.
 - Changing the output resolution keeps the geometry but folds it into the new
   base, which clears the undo history (the HUD labels those edits as baked).
 - Teacher/brickmap debug backends and snapshot capture remain native-only.

@@ -33,8 +33,9 @@ use perf::Perf;
 use scenes::SceneId;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, atlas_capacity};
 use sdf_core::examples::{
-    CAKE_WORLD_CLIPMAP_EXTENT, CAKE_WORLD_FLY_SPEED, CAKE_WORLD_NAME, example_materials,
-    example_pose,
+    CAKE_WORLD_CLIPMAP_EXTENT, CAKE_WORLD_FLY_SPEED, CAKE_WORLD_NAME,
+    CAKE_WORLD_STREAM_BASE_EXTENT, CAKE_WORLD_STREAM_LEVELS, example_materials, example_pose,
+    example_walk_pose,
 };
 use sdf_core::player::PlayerPhysics;
 use sdf_core::revision::EditSession;
@@ -328,6 +329,7 @@ struct App {
     session: Option<EditSession>,
     edit_tool: EditTool,
     last_edit_tool: EditTool,
+    tool_before_smooth_union: EditTool,
     brush: f64,
     smoothness: f64,
     next_spray: Option<Instant>,
@@ -438,6 +440,7 @@ impl App {
             session: None,
             edit_tool: EditTool::SmoothCut,
             last_edit_tool: EditTool::SmoothCut,
+            tool_before_smooth_union: EditTool::SmoothCut,
             brush: 0.5,
             smoothness: 0.8,
             next_spray: None,
@@ -461,6 +464,17 @@ impl App {
             .get(quality)
             .unwrap_or(&QUALITIES[DEFAULT_QUALITY]);
         (quality.width, quality.height)
+    }
+
+    fn spawn_walking_player(&mut self) -> bool {
+        let (Some(_), SceneId::Example(name)) = (&self.player, self.scene) else {
+            return false;
+        };
+        let Some(pose) = example_walk_pose(name) else {
+            return false;
+        };
+        self.camera.look_from(pose.eye, pose.target);
+        true
     }
 
     fn frame(&mut self) -> bool {
@@ -545,6 +559,14 @@ impl App {
             let next = self.edit_tool.swapped();
             self.set_edit_tool(next);
         }
+        if frame.smooth_union_toggle {
+            let next = if self.edit_tool == EditTool::SmoothAdd {
+                self.tool_before_smooth_union
+            } else {
+                EditTool::SmoothAdd
+            };
+            self.set_edit_tool(next);
+        }
         if let Some(radius) = frame.brush_request {
             self.brush = radius.clamp(0.05, 8.0);
             self.status = format!("brush radius {:.2} m", self.brush);
@@ -580,6 +602,7 @@ impl App {
         .then(|| self.camera.forward());
         if frame.walking != self.player.is_some() {
             self.player = frame.walking.then(PlayerPhysics::default);
+            moved |= self.spawn_walking_player();
         }
         if frame.pointer_lock_error {
             self.status = "pointer lock was refused by the browser".into();
@@ -675,6 +698,8 @@ impl App {
             self.camera = self.home;
             if frame.frame_scene {
                 self.camera.frame(self.bounds);
+            } else {
+                self.spawn_walking_player();
             }
             if let Some(player) = self.player.as_mut() {
                 *player = PlayerPhysics::default();
@@ -954,10 +979,13 @@ impl App {
                 self.last_edit_tool = self.edit_tool;
             }
         } else if self.session.is_none() {
-            self.status = "live editing needs a streaming world scene".into();
+            self.status = "live editing needs a streaming clipmap".into();
             return;
         } else {
             self.last_edit_tool = tool;
+        }
+        if tool == EditTool::SmoothAdd && self.edit_tool != EditTool::SmoothAdd {
+            self.tool_before_smooth_union = self.edit_tool;
         }
         self.edit_tool = tool;
         self.input
@@ -984,7 +1012,7 @@ impl App {
         let perf_start = self.perf.as_ref().map(Perf::now);
         let revision = {
             let Some(session) = self.session.as_mut() else {
-                self.status = "live editing needs a streaming world scene".into();
+                self.status = "live editing needs a streaming clipmap".into();
                 return;
             };
             if !self
@@ -1152,7 +1180,7 @@ impl App {
         );
         let perf_start = self.perf.as_ref().map(Perf::now);
         let Some(edits) = self.composed_edits() else {
-            self.status = "live editing needs a streaming world scene".into();
+            self.status = "live editing needs a streaming clipmap".into();
             return;
         };
         let scene = edits.to_node();
@@ -1352,12 +1380,17 @@ impl App {
             SceneId::Example(name) => name,
             _ => "",
         };
+        let cake_world = example == CAKE_WORLD_NAME;
+        let streaming = self.stream_enabled && (world.is_some() || cake_world);
         let pose = world
             .as_ref()
             .and_then(|world| pick_pose(&world.poses, self.pose_name.as_deref()).copied())
             .or_else(|| example_pose(example));
         let focus_eye = if scene_changed {
-            pose.map(|pose| pose.eye)
+            example_walk_pose(example)
+                .filter(|_| self.player.is_some())
+                .or(pose)
+                .map(|pose| pose.eye)
                 .unwrap_or_else(|| self.camera.eye())
         } else {
             self.camera.eye()
@@ -1372,7 +1405,16 @@ impl App {
                 },
                 focus_eye,
             ),
-            None if example == CAKE_WORLD_NAME => (
+            None if cake_world && streaming => (
+                ClipmapConfig {
+                    base_extent: CAKE_WORLD_STREAM_BASE_EXTENT,
+                    levels: CAKE_WORLD_STREAM_LEVELS,
+                    coverage: Coverage::RingRegions(1),
+                    ..ClipmapConfig::default()
+                },
+                focus_eye,
+            ),
+            None if cake_world => (
                 ClipmapConfig {
                     base_extent: CAKE_WORLD_CLIPMAP_EXTENT,
                     levels: 1,
@@ -1388,8 +1430,8 @@ impl App {
             ),
         };
 
-        // Compact scenes are a few thousand bricks; only the worlds need a
-        // 512³ atlas. A smaller atlas saves ~200 MiB on the compact presets.
+        // The generated terrain worlds need a 512³ atlas. Cake World fits in
+        // the smaller atlas even with all six levels enabled.
         let requested_atlas = if world.is_some() { 512 } else { 384 };
         let atlas_side = atlas_side_for_limits(&self.gpu.device.limits(), requested_atlas)
             .ok_or_else(|| "adapter cannot hold a brick atlas".to_string())?;
@@ -1420,7 +1462,6 @@ impl App {
             normals: ClipmapNormalSource::default(),
         };
 
-        let streaming = world.is_some() && self.stream_enabled;
         let mut renderer = if let Some(world) = world
             .as_ref()
             .filter(|w| self.detail_enabled && !w.detail_regions.is_empty())
@@ -1555,6 +1596,9 @@ impl App {
             }
         }
         self.home = self.camera;
+        if scene_changed {
+            self.spawn_walking_player();
+        }
         self.refresh_cursor();
         if self.started {
             self.hud.set_overlay(false, "");

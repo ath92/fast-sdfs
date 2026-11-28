@@ -1,8 +1,65 @@
-use sdf_core::examples::{CAKE_WORLD_NAME, example_materials, example_pose};
+use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
+use sdf_core::examples::{
+    CAKE_WORLD_NAME, CAKE_WORLD_STREAM_BASE_EXTENT, CAKE_WORLD_STREAM_LEVELS, example_materials,
+    example_pose, example_walk_pose,
+};
+use sdf_core::player::PlayerPhysics;
 use sdf_core::{
     Camera, RenderSettings, Vec3, example_scenes, material_at, render_frame,
     render_frame_with_materials,
 };
+
+#[test]
+fn cake_world_streaming_clipmap_fits_the_web_atlas_at_both_opening_poses() {
+    let (_, scene) = example_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == CAKE_WORLD_NAME)
+        .expect("Cake World is in the example catalog");
+    let config = ClipmapConfig {
+        base_extent: CAKE_WORLD_STREAM_BASE_EXTENT,
+        levels: CAKE_WORLD_STREAM_LEVELS,
+        coverage: Coverage::RingRegions(1),
+        ..ClipmapConfig::default()
+    };
+    let bounds = scene.aabb();
+    let walking = example_walk_pose(CAKE_WORLD_NAME).expect("walking spawn");
+    for pose in [
+        example_pose(CAKE_WORLD_NAME).expect("overview pose"),
+        walking,
+    ] {
+        let clipmap = Clipmap::around(config, pose.eye).expect("clipmap around the camera");
+        let outer = clipmap.level(config.levels - 1).unwrap().aabb();
+        assert!(outer.contains(bounds.min) && outer.contains(bounds.max));
+        let plan = ClipmapPlan::plan(&scene, clipmap, atlas_capacity(384))
+            .expect("Cake World fits the web atlas at full LOD");
+        if pose == walking {
+            assert!(
+                plan.level_slots()[0] > 0,
+                "fine bricks at the walking spawn"
+            );
+        }
+    }
+}
+
+#[test]
+fn cake_world_walking_spawn_lands_on_the_frosting() {
+    let (_, scene) = example_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == CAKE_WORLD_NAME)
+        .expect("Cake World is in the example catalog");
+    let spawn = example_walk_pose(CAKE_WORLD_NAME).expect("walking spawn");
+    let mut player = PlayerPhysics::default();
+    let mut eye = spawn.eye;
+
+    for _ in 0..20 {
+        eye += player.advance(eye, 0.0, [0.0, 0.0], false, 0.1, &scene);
+    }
+
+    assert!(eye.y < spawn.eye.y);
+    // The eye settles 1.6 m above the frosting at y = 1.65 m.
+    assert!((eye.y - 3.25).abs() < 0.002, "landed at {eye:?}");
+    assert!(player.advance(eye, 0.0, [0.0, 0.0], true, 0.1, &scene).y > 0.0);
+}
 
 #[test]
 fn cake_world_exposes_coloured_layers_inside_the_cut() {

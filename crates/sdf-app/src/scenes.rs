@@ -164,6 +164,10 @@ impl SceneId {
     pub fn is_world(self) -> bool {
         matches!(self, Self::LargeWorld | Self::FbmWorld)
     }
+
+    pub fn prefers_clipmap(self) -> bool {
+        self.is_world() || self.example_name() == sdf_core::examples::CAKE_WORLD_NAME
+    }
 }
 
 pub fn build(id: SceneId) -> Result<Node, String> {

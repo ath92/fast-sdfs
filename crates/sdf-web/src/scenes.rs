@@ -6,6 +6,7 @@
 
 use std::sync::OnceLock;
 
+use sdf_core::examples::CAKE_WORLD_NAME;
 use sdf_core::fbm_world::{
     CLIPMAP_BASE_EXTENT as FBM_BASE_EXTENT, CLIPMAP_LEVELS as FBM_LEVELS, FbmWorld, FbmWorldParams,
 };
@@ -152,7 +153,7 @@ impl SceneId {
 }
 
 pub fn default_scene() -> SceneId {
-    SceneId::FbmWorld
+    SceneId::Example(CAKE_WORLD_NAME)
 }
 
 pub fn load(id: SceneId) -> Result<LoadedScene, String> {

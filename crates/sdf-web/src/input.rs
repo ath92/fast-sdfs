@@ -56,6 +56,7 @@ pub struct Input {
     pub smoothness_request: Option<f64>,
     pub edit_toggle: bool,
     pub edit_swap: bool,
+    pub smooth_union_toggle: bool,
     pub undo: bool,
     pub brush_minus: bool,
     pub brush_plus: bool,
@@ -227,6 +228,7 @@ impl Input {
             smoothness_request: self.smoothness_request.take(),
             edit_toggle: std::mem::take(&mut self.edit_toggle),
             edit_swap: std::mem::take(&mut self.edit_swap),
+            smooth_union_toggle: std::mem::take(&mut self.smooth_union_toggle),
             undo: std::mem::take(&mut self.undo),
             brush_minus: std::mem::take(&mut self.brush_minus),
             brush_plus: std::mem::take(&mut self.brush_plus),
@@ -264,6 +266,7 @@ pub struct FrameInput {
     pub smoothness_request: Option<f64>,
     pub edit_toggle: bool,
     pub edit_swap: bool,
+    pub smooth_union_toggle: bool,
     pub undo: bool,
     pub brush_minus: bool,
     pub brush_plus: bool,
@@ -442,6 +445,9 @@ pub fn install(
                             "Space" if state.walking => state.jump = true,
                             "KeyT" => state.edit_toggle = true,
                             "KeyX" => state.edit_swap = true,
+                            "KeyU" if !key.ctrl_key() && !key.meta_key() && !key.alt_key() => {
+                                state.smooth_union_toggle ^= true;
+                            }
                             "KeyZ" => state.undo = true,
                             "BracketLeft" => state.brush_minus = true,
                             "BracketRight" => state.brush_plus = true,

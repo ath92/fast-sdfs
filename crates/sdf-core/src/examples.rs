@@ -16,7 +16,8 @@ mod cake_world;
 
 pub use cake_world::{
     CLIPMAP_EXTENT as CAKE_WORLD_CLIPMAP_EXTENT, FLY_SPEED as CAKE_WORLD_FLY_SPEED,
-    NAME as CAKE_WORLD_NAME,
+    NAME as CAKE_WORLD_NAME, STREAM_BASE_EXTENT as CAKE_WORLD_STREAM_BASE_EXTENT,
+    STREAM_LEVELS as CAKE_WORLD_STREAM_LEVELS,
 };
 
 fn cake_world() -> &'static (Node, Vec<MaterialRegion>) {
@@ -36,6 +37,14 @@ pub fn example_materials(name: &str) -> &'static [MaterialRegion] {
 pub fn example_pose(name: &str) -> Option<CameraPose> {
     match name {
         CAKE_WORLD_NAME => Some(cake_world::POSE),
+        _ => None,
+    }
+}
+
+/// An example's spawn camera for walking, if one is specified.
+pub fn example_walk_pose(name: &str) -> Option<CameraPose> {
+    match name {
+        CAKE_WORLD_NAME => Some(cake_world::WALK_POSE),
         _ => None,
     }
 }

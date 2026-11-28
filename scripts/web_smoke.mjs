@@ -247,7 +247,7 @@ if (!await waitFor(`window.__sdfFrames > ${state.frames} &&
 }
 const query = new URL(url).searchParams;
 if (!query.has('scene') && query.get('stream') !== '0' && !query.has('autopilot')) {
-  if (state.scene !== 'fbm_world_500m' || !state.status.includes(' · walking · ') ||
+  if (state.scene !== 'cake_world' || !state.status.includes(' · walking · ') ||
       state.editMode !== '4' || state.brush !== '0.50 m' || state.smoothness !== '80%') {
     throw new Error(`unexpected default viewer settings: ${JSON.stringify(state)}`);
   }

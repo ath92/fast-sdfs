@@ -162,9 +162,11 @@ SDF_SCENE=example:cake_world SDF_BACKEND=clipmap cargo run --release -p sdf-app
 ```
 
 The scene is also in both viewers' scene menus. In the browser, open
-`?scene=cake_world` for the same opening pose. The CPU, teacher, dense,
-brickmap and clipmap renderers sample the albedo at the shaded hit in world
-space, so the bands continue through the solid and show on cut surfaces.
+`?scene=cake_world` to spawn above the frosting in walking mode. Both viewers
+use a streaming clipmap with a 16 m finest level for close-up detail and live
+brush edits. The CPU, teacher, dense, brickmap and clipmap renderers sample
+the albedo at the shaded hit in world space, so the bands continue through
+the solid and show on cut surfaces.
 
 ## Two Menger sponges
 

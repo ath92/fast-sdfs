@@ -5,11 +5,19 @@ use crate::{CameraPose, MaterialRegion, Node, Vec3};
 
 pub const NAME: &str = "cake_world";
 pub const CLIPMAP_EXTENT: f64 = 100.0;
+pub const STREAM_BASE_EXTENT: f64 = 16.0;
+// The 512 m outer level covers the whole cake from the overview pose.
+pub const STREAM_LEVELS: u32 = 6;
 pub const FLY_SPEED: f64 = 12.0;
 pub const POSE: CameraPose = CameraPose {
     name: "cake_world_overview",
     eye: Vec3::new(55.0, 52.0, 95.0),
     target: Vec3::new(0.0, -6.0, 0.0),
+};
+pub const WALK_POSE: CameraPose = CameraPose {
+    name: "cake_world_walk",
+    eye: Vec3::new(-10.0, FROSTING_TOP + 4.0, 34.0),
+    target: Vec3::new(-8.0, 5.5, 10.0),
 };
 
 const CREAM: u32 = 0xffe5ad;

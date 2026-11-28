@@ -39,8 +39,9 @@ use scenes::{SceneEntry, SceneId};
 use sdf_core::animation_workload::AnimationScenario;
 use sdf_core::brickmap::BRICK_GRID;
 use sdf_core::examples::{
-    CAKE_WORLD_CLIPMAP_EXTENT, CAKE_WORLD_FLY_SPEED, CAKE_WORLD_NAME, example_materials,
-    example_pose,
+    CAKE_WORLD_CLIPMAP_EXTENT, CAKE_WORLD_FLY_SPEED, CAKE_WORLD_NAME,
+    CAKE_WORLD_STREAM_BASE_EXTENT, CAKE_WORLD_STREAM_LEVELS, example_materials, example_pose,
+    example_walk_pose,
 };
 use sdf_core::player::PlayerPhysics;
 use sdf_core::revision::EditSession;
@@ -898,8 +899,7 @@ impl State {
         let backend = std::env::var("SDF_BACKEND")
             .ok()
             .and_then(|name| backend_from_env(&name))
-            .unwrap_or(if scene_id.is_world() {
-                // The product path for a generated world is the multi-level clipmap.
+            .unwrap_or(if scene_id.prefers_clipmap() {
                 Backend::Clipmap
             } else {
                 Backend::Brickmap
@@ -908,12 +908,10 @@ impl State {
             .ok()
             .and_then(|name| BrickmapRenderMode::from_name(&name))
             .unwrap_or(BrickmapRenderMode::Lossy);
-        // The world's product path streams; compact debug scenes keep the static
-        // build so captures stay comparable.
         let clipmap_streaming = std::env::var("SDF_CLIPMAP_STREAM")
             .ok()
             .map(|value| value != "0")
-            .unwrap_or(scene_id.is_world());
+            .unwrap_or(scene_id.prefers_clipmap());
         let stream_budget = std::env::var("SDF_STREAM_BUDGET")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
@@ -1227,6 +1225,10 @@ impl State {
     fn set_walking(&mut self, enabled: bool) {
         self.player = enabled.then(PlayerPhysics::default);
         self.jump_requested = false;
+        if let Some(pose) = example_walk_pose(self.scene_id.example_name()).filter(|_| enabled) {
+            self.camera.look_from(pose.eye, pose.target);
+            self.camera_dirty = true;
+        }
         self.status = if enabled {
             "walking · WASD moves · Space jumps".to_string()
         } else {
@@ -1368,20 +1370,17 @@ impl State {
                     self.clipmap_streaming = std::env::var("SDF_CLIPMAP_STREAM")
                         .ok()
                         .map(|value| value != "0")
-                        .unwrap_or(id.is_world());
+                        .unwrap_or(id.prefers_clipmap());
                     self.fly_speed = scene_fly_speed(id);
+                    if id.prefers_clipmap() && self.backend == Backend::Brickmap {
+                        self.backend = Backend::Clipmap;
+                    }
                     if id.is_world() {
-                        // The world's product path is the clipmap; a viewer that
-                        // started on a compact preset should switch to it rather
-                        // than keeping the single-cascade brickmap.
-                        if self.backend == Backend::Brickmap {
-                            self.backend = Backend::Clipmap;
-                        }
                         // Framing a world's AABB would put the camera outside
                         // it. Use the committed hero pose.
                         let pose = world_pose(id);
                         self.camera.look_from(pose.eye, pose.target);
-                    } else if let Some(pose) = example_pose(id.example_name()) {
+                    } else if let Some(pose) = self.example_camera_pose() {
                         self.camera.look_from(pose.eye, pose.target);
                     } else {
                         self.camera.frame(self.scene.aabb());
@@ -1418,10 +1417,17 @@ impl State {
     fn reset_camera(&mut self) {
         self.camera.reset();
         self.reset_player();
-        if let Some(pose) = example_pose(self.scene_id.example_name()) {
+        if let Some(pose) = self.example_camera_pose() {
             self.camera.look_from(pose.eye, pose.target);
         }
         self.camera_dirty = true;
+    }
+
+    fn example_camera_pose(&self) -> Option<sdf_core::CameraPose> {
+        let name = self.scene_id.example_name();
+        example_walk_pose(name)
+            .filter(|_| self.player.is_some())
+            .or_else(|| example_pose(name))
     }
 
     /// `SDF_EDITS="add:x,y,z,r;cut:x,y,z,r"` applies edits at startup.
@@ -1877,11 +1883,26 @@ impl State {
         let eye = self.camera.eye();
         let forward = (self.camera.target - eye).normalize_or_zero();
         let world = scenes::world(self.scene_id);
-        let cake_world = self.has_fixed_cake_clipmap();
-        let clipmap_focus = if cake_world {
+        let cake_world = self.scene_id.example_name() == CAKE_WORLD_NAME;
+        let (clipmap_base_extent, clipmap_levels) = if let Some(world) = world {
+            (
+                Some(world.clipmap_base_extent),
+                world_moving_levels(world, self.clipmap_streaming),
+            )
+        } else if cake_world && self.clipmap_streaming {
+            (
+                Some(CAKE_WORLD_STREAM_BASE_EXTENT),
+                CAKE_WORLD_STREAM_LEVELS,
+            )
+        } else if cake_world {
+            (Some(CAKE_WORLD_CLIPMAP_EXTENT), 1)
+        } else {
+            (None, sdf_core::clipmap::DEFAULT_LEVEL_COUNT)
+        };
+        let clipmap_focus = if self.has_fixed_cake_clipmap() {
             self.scene.aabb().center()
-        } else if let (Some(world), true) = (world, self.focus_bias > 0.0) {
-            eye + forward * (self.focus_bias * world.clipmap_base_extent)
+        } else if let Some(base_extent) = clipmap_base_extent {
+            eye + forward * (self.focus_bias * base_extent)
         } else {
             eye
         };
@@ -1921,16 +1942,8 @@ impl State {
                 brickmap_mode: self.brickmap_mode,
                 brickmap_domain: domain,
                 clipmap_focus,
-                clipmap_base_extent: world
-                    .map(|world| world.clipmap_base_extent)
-                    .or(cake_world.then_some(CAKE_WORLD_CLIPMAP_EXTENT)),
-                clipmap_levels: world
-                    .map(|world| world_moving_levels(world, self.clipmap_streaming))
-                    .unwrap_or(if cake_world {
-                        1
-                    } else {
-                        sdf_core::clipmap::DEFAULT_LEVEL_COUNT
-                    }),
+                clipmap_base_extent,
+                clipmap_levels,
                 clipmap_streaming: self.clipmap_streaming,
                 clipmap_coverage: clipmap_coverage(self.scene_id, self.clipmap_streaming),
                 detail_regions: &detail_regions,
@@ -3839,7 +3852,7 @@ fn clipmap_coverage(scene: SceneId, streaming: bool) -> sdf_core::Coverage {
     let enabled = match std::env::var("SDF_STREAM_L0_REGIONS").as_deref() {
         Ok("0") => false,
         Ok("1") => true,
-        _ => scene.is_world(),
+        _ => scene.prefers_clipmap(),
     };
     if enabled {
         let default_levels = scenes::world(scene)
