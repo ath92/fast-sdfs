@@ -1241,7 +1241,7 @@ publication, and retirement.
 
 | §7.1 invariant | Test |
 |---|---|
-| No false negatives vs the planner / true field | `gpu_classification_is_sound_and_deterministic`, `golden_scenes_have_no_false_negatives` |
+| No false negatives vs the planner / true field | `gpu_classification_is_sound_and_deterministic`, `gpu_golden_scenes_have_no_false_negatives` |
 | GPU interval encloses the f64 tape interval | `gpu_interval_interpreter_matches_the_cpu_tape` (golden scenes + terrain) |
 | Two-box separation | `the_two_boxes_select_different_edit_sets` (CPU), `gpu_two_boxes_keep_an_edit_the_exact_box_drops` (GPU) |
 | Order / determinism | `gpu_classification_is_sound_and_deterministic` (ascending refs, repeat runs) |

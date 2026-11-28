@@ -1966,7 +1966,7 @@ mod tests {
     }
 
     #[test]
-    fn golden_scenes_have_no_false_negatives() {
+    fn gpu_golden_scenes_have_no_false_negatives() {
         let ctx = context();
         for (name, scene) in sdf_core::golden_scenes().into_iter().take(8) {
             let Ok(list) = EditList::from_node(&scene) else {
