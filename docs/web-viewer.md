@@ -25,8 +25,9 @@ python3 -m http.server 8080 --directory web
 ```
 
 Open <http://127.0.0.1:8080/>. The page must be served over HTTP(S); `file://`
-will not load the wasm module. The first build of the 2 km world takes about
-five seconds and blocks the page behind a loading overlay.
+will not load the wasm module. The viewer loads `fbm_world` by default. Click
+**Start** after loading to capture the pointer and begin walking. The brush
+starts in **Smooth subtract** mode with a **0.5 m** radius and **80%** smoothness.
 
 `--dev` builds an unoptimized wasm binary (fast to compile, much slower to run).
 
@@ -34,36 +35,39 @@ five seconds and blocks the page behind a loading overlay.
 
 | Input | Action |
 |---|---|
-| Left drag | Orbit |
+| Left drag with editing off | Orbit, or look around in walking mode |
 | Right drag / Shift+left drag | Pan |
 | Wheel | Zoom |
-| W/A/S/D | Fly forward/left/back/right |
-| Q/E | Down/up |
+| W/A/S/D | Fly or walk forward/left/back/right |
+| Q/E | Fly down/up |
 | Shift / Ctrl | 4× / 0.25× fly speed |
 | R / G | Reset camera / frame the scene |
 | V | Cycle debug views (shaded, depth, normal, steps, hit, SDF, level, updates, shadow) |
-| H | Toggle the help panel |
+| H | Show or hide the HUD, controls, and help |
 | F | Capture the pointer for first-person look (press F again or Esc to release) |
+| C | Toggle walking with gravity and distance-field footing |
+| Space | Jump from a surface in walking mode |
 | Edit select | Off · Add sphere · Cut sphere · Smooth union · Smooth subtract |
 | Brush slider | Sphere radius, 0.1–4 m (the keyboard goes to 8 m) |
 | Smooth slider | Blend width as a percentage of the radius (smooth modes only) |
 | T | Toggle the brush off/on, restoring the last mode |
-| Click | Stamp a sphere at the surface under the cursor while the brush is on |
+| Left press / hold with editing on | Stamp one sphere / paint repeated stamps |
 | X | Swap add ↔ cut (or smooth union ↔ smooth subtract) |
 | Z | Undo the last authored edit |
 | `[` / `]` | Shrink / grow the brush radius (0.05–8 m) |
 
-**Pointer lock (F).** `F` captures the pointer for first-person mouse-look: the
-eye stays put, the pivot swings around it, and WASD still flies. While locked,
-a left click stamps the brush at the centre of the view (like a crosshair), and
-`F` or `Esc` releases the pointer. The status line reports the locked state.
+**Pointer lock.** Press **Esc** to release the pointer and **F** to capture it
+again. While captured, the mouse turns the view and the brush aims at the
+center of the view. With the pointer free, drag the brush over a surface to
+paint. The HUD, controls, and help start hidden. The shortcuts at the bottom of
+the screen stay visible during play.
 
 The panel exposes the same controls as the native viewer: a five-mode `Edit`
 select, brush radius, smoothness, and `Undo edit`. The smooth modes pass
 `k = radius × smoothness` to `EditOp::SmoothUnion` / `SmoothSubtract`; at 0 %
-they fall back to a hard union/subtract, matching the native behavior. A click
-that moves less than five CSS pixels is a stamp; a drag still orbits, so editing
-does not take the camera away.
+they fall back to a hard union/subtract, matching the native behavior. A press
+stamps immediately. Holding repeats up to 30 times per second as stream capacity
+allows, and release ends the stroke.
 
 The scene, output resolution (540p–1080p), and sun-shadow toggle are in the
 panel at the top right.
@@ -73,7 +77,7 @@ panel at the top right.
 Useful for sharing a view and for captures:
 
 ```
-?scene=large_world|fbm_world|csg|golden:menger|example:...   default: large_world
+?scene=large_world|fbm_world|csg|golden:menger|example:...   default: fbm_world
 &quality=540|720|900|1080                                     default: 720
 &pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave         world camera pose
 &debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow
@@ -102,7 +106,7 @@ step, so they are opt-in with `?detail=1`.
 
 Streaming world scenes support the same click-to-edit loop as the native viewer:
 pick a mode (hard add/cut or a smooth union/subtract), set the brush radius and
-smoothness, click a surface to stamp, and undo it. Edits go through the ordered
+smoothness, click or hold on a surface to stamp, and undo it. Edits go through the ordered
 `EditSession`, freeze a revision, and publish through the clipmap stream, so they
 bake only the bricks the sphere can touch.
 
@@ -185,8 +189,8 @@ artificial load.
 - One thread. Scene planning and atlas packing run on the main thread; the
   browser build has no worker pool (that needs wasm threads plus COOP/COEP
   headers).
-- The brush is a sphere with flat or smooth union/subtract: no drag spray,
-  box/capsule brushes, or clear-all yet. Undo is per stamp.
+- The brush is a sphere with flat or smooth union/subtract: no box/capsule
+  brushes or clear-all yet. Undo is per stamp.
 - Live editing exists only on streaming world scenes; compact presets build a
   static clipmap and have no revision pipeline.
 - Changing the output resolution keeps the geometry but folds it into the new
@@ -211,16 +215,16 @@ python3 -m http.server 8080 --directory web &
 
 node scripts/web_smoke.mjs \
   --url "http://127.0.0.1:8080/?scene=large_world&quality=720&pose=hero_eye" \
-  --out artifacts/web_large_world.png
+  --fly --out artifacts/web_large_world.png
 ```
 
-The same script exercises the edit path: it turns the brush on, grows it, stamps
-clicks, waits for the expected authored-edit count, and fails on a mismatch:
+The same script exercises painting. It checks that holding produces multiple
+stamps and that the edit count stops changing after release.
 
 ```bash
 node scripts/web_smoke.mjs \
   --url "http://127.0.0.1:8080/?scene=large_world&quality=720&pose=hero_eye" \
-  --edit --brush-presses 2 --click "640,600" --expect-edits 1 \
+  --fly --edit --click "640,600" --hold-ms 800 \
   --out artifacts/web_edit.png
 ```
 
@@ -229,11 +233,11 @@ viewer exposes `__sdfReady`, `__sdfBuildMs`, `__sdfScene`, `__sdfError`,
 `__sdfPointerLocked`, and throttled `__sdfFrames`/`__sdfCamera`/`__sdfTiming`
 values for probes.
 
-Headless Chrome refuses a real pointer lock (no visible cursor), so the harness
-verifies `F` by intercepting the canvas' `requestPointerLock` call and then
-fakes `document.pointerLockElement` plus `pointerlockchange` to exercise the
-look, cursor, and crosshair-stamp paths. Try `F` in a visible browser for the
-end-to-end check.
+The harness intercepts the Start button's `requestPointerLock` call and
+simulates pointer capture and release for headless Chrome. It also checks that
+**H** shows and hides the UI. Run it without a scene override to test the
+default world and brush settings. Use `--fly` to keep gravity from changing a
+camera pose for a capture.
 
 ## Next steps
 
@@ -243,4 +247,4 @@ end-to-end check.
   default without the rebake stalls.
 - Adaptive output resolution from measured frame time, and a pinch gesture.
 - A brush lane that batches stamps into one revision and moves the rebake off
-  the render frame; then smooth blends, drag spray, and clear-all.
+  the render frame.

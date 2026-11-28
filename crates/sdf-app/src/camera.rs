@@ -162,6 +162,11 @@ impl OrbitCamera {
     }
 }
 
+pub enum Movement {
+    Fly { dt: f64, speed: Option<f64> },
+    Walk,
+}
+
 /// Apply orbit / first-person look / pan / zoom / WASD flight from the viewport
 /// image response.
 ///
@@ -169,14 +174,13 @@ impl OrbitCamera {
 /// since the previous frame (pointer-locked look needs no button held). A
 /// primary drag is only a fallback when the platform could not lock the pointer
 /// (`look_delta` stays zero), so a drag cannot count the same motion twice.
-/// Editing reserves primary drags in orbit mode. Panning still uses drags, and
-/// WASD still flies. Returns true when the camera changed, so the viewer knows
+/// Editing reserves primary drags when the pointer is free. Walking handles
+/// translation separately. Returns true when the camera changed, so the viewer knows
 /// it must re-render even when live rendering is paused.
 pub fn apply_input(
     camera: &mut OrbitCamera,
     response: &egui::Response,
-    dt: f64,
-    fly_speed: Option<f64>,
+    movement: Movement,
     first_person: bool,
     look_delta: (f64, f64),
     editing: bool,
@@ -191,7 +195,8 @@ pub fn apply_input(
     let other_drag = response.dragged_by(egui::PointerButton::Secondary)
         || response.dragged_by(egui::PointerButton::Middle);
     // A pan gesture owns the frame: do not also turn the view.
-    let panning = (first_person && primary_drag && shift) || other_drag;
+    let walking = matches!(movement, Movement::Walk);
+    let panning = !walking && ((first_person && primary_drag && shift) || other_drag);
 
     let raw_look = first_person && !panning && (look_delta.0 != 0.0 || look_delta.1 != 0.0);
     if raw_look {
@@ -199,26 +204,26 @@ pub fn apply_input(
         moved = true;
     }
 
-    if primary_drag && (!editing || shift || first_person) {
-        if shift {
+    if primary_drag && (!editing || (!walking && shift) || first_person) {
+        if shift && !walking {
             camera.pan(drag.x as f64, drag.y as f64, viewport_height);
             moved = true;
-        } else if !first_person {
+        } else if !first_person && !walking {
             camera.orbit(drag.x as f64, drag.y as f64);
             moved = true;
         } else if !raw_look {
-            // Pointer lock unavailable: drag still looks in first person.
+            // Drag looks in place when the pointer is free.
             camera.look(drag.x as f64, drag.y as f64);
             moved = true;
         }
-    } else if other_drag {
+    } else if other_drag && !walking {
         camera.pan(drag.x as f64, drag.y as f64, viewport_height);
         moved = true;
     }
 
     // A locked pointer keeps the window-level wheel events; do not require
     // egui's hover test to have caught up with the freshly centred pointer.
-    if response.hovered() || first_person {
+    if !walking && (response.hovered() || first_person) {
         let (scroll, zoom) = ctx.input(|i| (i.smooth_scroll_delta.y as f64, i.zoom_delta() as f64));
         if scroll != 0.0 {
             camera.zoom(scroll);
@@ -230,6 +235,9 @@ pub fn apply_input(
         }
     }
 
+    let Movement::Fly { dt, speed } = movement else {
+        return moved;
+    };
     let (w, s, a, d, q, e, fast, slow) = ctx.input(|i| {
         (
             i.key_down(egui::Key::W),
@@ -246,7 +254,7 @@ pub fn apply_input(
         // Compact scenes scale flight with the orbit distance; the 2 km world
         // uses an explicit metres-per-second speed so the streaming update can
         // keep up (SDF_FLY_SPEED overrides it).
-        let mut speed = fly_speed.unwrap_or(camera.distance * 1.5);
+        let mut speed = speed.unwrap_or(camera.distance * 1.5);
         if fast {
             speed *= 4.0;
         } else if slow {
@@ -266,7 +274,7 @@ pub fn apply_input(
 
 #[cfg(test)]
 mod tests {
-    use super::{OrbitCamera, apply_input};
+    use super::{Movement, OrbitCamera, apply_input};
     use sdf_core::{Aabb, Vec3};
 
     fn approx(a: f64, b: f64, eps: f64) -> bool {
@@ -374,8 +382,10 @@ mod tests {
                 changed = apply_input(
                     camera,
                     &response,
-                    1.0 / 60.0,
-                    None,
+                    Movement::Fly {
+                        dt: 1.0 / 60.0,
+                        speed: None,
+                    },
                     first_person,
                     look_delta,
                     false,

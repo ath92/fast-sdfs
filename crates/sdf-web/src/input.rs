@@ -11,7 +11,8 @@ use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use web_sys::{
-    AddEventListenerOptions, HtmlCanvasElement, KeyboardEvent, MouseEvent, PointerEvent, WheelEvent,
+    AddEventListenerOptions, Element, HtmlCanvasElement, HtmlElement, KeyboardEvent, MouseEvent,
+    PointerEvent, WheelEvent,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,21 +21,29 @@ pub enum DragMode {
     Pan,
 }
 
+enum PointerGesture {
+    Drag(DragMode),
+    Paint,
+}
+
 #[derive(Default)]
 pub struct Input {
     keys: HashSet<String>,
-    drag: Option<DragMode>,
+    gesture: Option<PointerGesture>,
+    pointer_id: Option<i32>,
     last_x: f64,
     last_y: f64,
     drag_dx: f64,
     drag_dy: f64,
-    press_button: Option<i16>,
-    press_moved: f64,
     scroll: f64,
     viewport_height: f64,
-    clicks: VecDeque<(f64, f64)>,
+    brush_enabled: bool,
+    brush_presses: VecDeque<(f64, f64)>,
+    started: bool,
     pointer_locked: bool,
     pointer_lock_error: bool,
+    walking: bool,
+    jump: bool,
     look_dx: f64,
     look_dy: f64,
     pub edit_mode_request: Option<u8>,
@@ -51,33 +60,71 @@ pub struct Input {
     pub reset_camera: bool,
     pub frame_scene: bool,
     pub cycle_debug: bool,
-    pub toggle_help: bool,
+    pub toggle_ui: bool,
 }
 
 impl Input {
-    pub fn begin_drag(&mut self, mode: DragMode, button: i16, x: f64, y: f64) {
-        self.drag = Some(mode);
-        self.press_button = Some(button);
-        self.press_moved = 0.0;
+    pub fn new(walking: bool) -> Self {
+        Self {
+            walking,
+            ..Self::default()
+        }
+    }
+
+    pub fn set_brush_enabled(&mut self, enabled: bool) {
+        self.brush_enabled = enabled;
+        if !enabled {
+            self.brush_presses.clear();
+            if matches!(self.gesture, Some(PointerGesture::Paint)) {
+                self.end_pointer();
+            }
+        }
+    }
+
+    fn begin_pointer(&mut self, id: i32, button: i16, shift: bool, x: f64, y: f64) -> bool {
+        if !self.started || self.pointer_id.is_some() {
+            return false;
+        }
+        let gesture = match button {
+            0 if !shift && self.brush_enabled => {
+                self.brush_presses.push_back((x, y));
+                PointerGesture::Paint
+            }
+            0 if !shift => PointerGesture::Drag(DragMode::Orbit),
+            0..=2 => PointerGesture::Drag(DragMode::Pan),
+            _ => return false,
+        };
+        self.gesture = Some(gesture);
+        self.pointer_id = Some(id);
         self.last_x = x;
         self.last_y = y;
         self.drag_dx = 0.0;
         self.drag_dy = 0.0;
+        true
     }
 
-    pub fn drag_to(&mut self, x: f64, y: f64) {
-        if self.drag.is_some() {
-            let dx = x - self.last_x;
-            let dy = y - self.last_y;
-            self.drag_dx += dx;
-            self.drag_dy += dy;
-            self.press_moved += dx.abs() + dy.abs();
+    fn move_pointer(&mut self, id: i32, buttons: u16, x: f64, y: f64) {
+        if self.pointer_id != Some(id) {
+            return;
+        }
+        if matches!(self.gesture, Some(PointerGesture::Paint)) && buttons & 1 == 0 {
+            // A chorded mouse release can arrive as pointermove.
+            self.end_pointer();
+        } else if !self.pointer_locked {
+            if matches!(self.gesture, Some(PointerGesture::Drag(_))) {
+                self.drag_dx += x - self.last_x;
+                self.drag_dy += y - self.last_y;
+            }
             self.last_x = x;
             self.last_y = y;
         }
     }
 
     pub fn set_pointer_locked(&mut self, locked: bool) {
+        if self.pointer_locked != locked {
+            self.cancel_pointer();
+        }
+        self.started |= locked;
         self.pointer_locked = locked;
         self.look_dx = 0.0;
         self.look_dy = 0.0;
@@ -90,28 +137,20 @@ impl Input {
         }
     }
 
-    /// Finish a drag; a left press that barely moved becomes a click.
-    pub fn end_drag(&mut self, button: i16, x: f64, y: f64) {
-        if button == 0 && self.press_moved < 5.0 {
-            self.clicks.push_back((x, y));
-        }
-        self.drag = None;
-        self.press_button = None;
+    fn end_pointer(&mut self) {
+        self.gesture = None;
+        self.pointer_id = None;
     }
 
-    /// Finish a drag without producing a click (`pointercancel`,
-    /// `lostpointercapture`, which the browser fires after `pointerup`).
-    pub fn cancel_drag(&mut self) {
-        self.drag = None;
-        self.press_button = None;
-    }
-
-    pub fn dragging(&self) -> bool {
-        self.drag.is_some()
+    pub fn cancel_pointer(&mut self) {
+        self.end_pointer();
+        self.brush_presses.clear();
     }
 
     pub fn take_drag(&mut self) -> Option<(DragMode, f64, f64)> {
-        let mode = self.drag?;
+        let Some(PointerGesture::Drag(mode)) = self.gesture else {
+            return None;
+        };
         let delta = (self.drag_dx, self.drag_dy);
         self.drag_dx = 0.0;
         self.drag_dy = 0.0;
@@ -147,7 +186,10 @@ impl Input {
             reset_camera: std::mem::take(&mut self.reset_camera),
             frame_scene: std::mem::take(&mut self.frame_scene),
             cycle_debug: std::mem::take(&mut self.cycle_debug),
-            toggle_help: std::mem::take(&mut self.toggle_help),
+            toggle_ui: std::mem::take(&mut self.toggle_ui),
+            started: self.started,
+            walking: self.walking,
+            jump: std::mem::take(&mut self.jump),
             drag: self.take_drag(),
             scroll: self.take_scroll(),
             forward: self.axis("KeyS", "KeyW"),
@@ -156,7 +198,9 @@ impl Input {
             fast: self.keys.contains("ShiftLeft") || self.keys.contains("ShiftRight"),
             slow: self.keys.contains("ControlLeft") || self.keys.contains("ControlRight"),
             viewport_height: self.viewport_height,
-            click: self.clicks.pop_front(),
+            brush_press: self.brush_presses.pop_front(),
+            brush_held: matches!(self.gesture, Some(PointerGesture::Paint))
+                .then_some((self.last_x, self.last_y)),
             look: if self.pointer_locked && (self.look_dx != 0.0 || self.look_dy != 0.0) {
                 let look = (self.look_dx, self.look_dy);
                 self.look_dx = 0.0;
@@ -187,7 +231,10 @@ pub struct FrameInput {
     pub reset_camera: bool,
     pub frame_scene: bool,
     pub cycle_debug: bool,
-    pub toggle_help: bool,
+    pub toggle_ui: bool,
+    pub started: bool,
+    pub walking: bool,
+    pub jump: bool,
     pub drag: Option<(DragMode, f64, f64)>,
     pub scroll: f64,
     pub forward: f64,
@@ -196,7 +243,8 @@ pub struct FrameInput {
     pub fast: bool,
     pub slow: bool,
     pub viewport_height: f64,
-    pub click: Option<(f64, f64)>,
+    pub brush_press: Option<(f64, f64)>,
+    pub brush_held: Option<(f64, f64)>,
     pub look: Option<(f64, f64)>,
     pub pointer_locked: bool,
     pub pointer_lock_error: bool,
@@ -215,10 +263,27 @@ pub struct InputHandlers {
     _closures: Vec<Closure<dyn FnMut(web_sys::Event)>>,
 }
 
-pub fn install(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> InputHandlers {
+pub fn install(
+    canvas: &HtmlCanvasElement,
+    start_button: &HtmlElement,
+    input: Rc<RefCell<Input>>,
+) -> InputHandlers {
     let mut closures: Vec<Closure<dyn FnMut(web_sys::Event)>> = Vec::new();
 
-    // Pointer down: choose orbit vs pan and capture the pointer.
+    {
+        let canvas = canvas.clone();
+        let closure = Closure::wrap(Box::new(move |_: web_sys::Event| {
+            // Pointer lock needs the browser's click activation, so request it
+            // here instead of deferring it to the frame loop.
+            canvas.request_pointer_lock();
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        start_button
+            .add_event_listener_with_callback("click", closure.as_ref().unchecked_ref())
+            .ok();
+        closures.push(closure);
+    }
+
+    // A press starts either a camera gesture or a brush stroke.
     {
         let input = Rc::clone(&input);
         let canvas_for_capture = canvas.clone();
@@ -226,23 +291,19 @@ pub fn install(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> InputHa
             let Ok(pointer) = event.dyn_into::<PointerEvent>() else {
                 return;
             };
-            let button = pointer.button();
-            let mode = if button == 0 && !pointer.shift_key() {
-                DragMode::Orbit
-            } else if button == 0 || button == 1 || button == 2 {
-                DragMode::Pan
-            } else {
-                return;
-            };
             let mut state = input.borrow_mut();
-            state.begin_drag(
-                mode,
-                button,
+            if state.begin_pointer(
+                pointer.pointer_id(),
+                pointer.button(),
+                pointer.shift_key(),
                 pointer.client_x() as f64,
                 pointer.client_y() as f64,
-            );
-            let _ = canvas_for_capture.set_pointer_capture(pointer.pointer_id());
-            pointer.prevent_default();
+            ) {
+                if !state.pointer_locked {
+                    let _ = canvas_for_capture.set_pointer_capture(pointer.pointer_id());
+                }
+                pointer.prevent_default();
+            }
         }) as Box<dyn FnMut(web_sys::Event)>);
         canvas
             .add_event_listener_with_callback("pointerdown", closure.as_ref().unchecked_ref())
@@ -250,20 +311,19 @@ pub fn install(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> InputHa
         closures.push(closure);
     }
 
-    // Pointer move: accumulate drag deltas.
+    // Pointer move: update the brush position or the camera drag.
     {
         let input = Rc::clone(&input);
         let closure = Closure::wrap(Box::new(move |event: web_sys::Event| {
             let Ok(pointer) = event.dyn_into::<PointerEvent>() else {
                 return;
             };
-            let mut state = input.borrow_mut();
-            if state.pointer_locked {
-                return;
-            }
-            if state.dragging() {
-                state.drag_to(pointer.client_x() as f64, pointer.client_y() as f64);
-            }
+            input.borrow_mut().move_pointer(
+                pointer.pointer_id(),
+                pointer.buttons(),
+                pointer.client_x() as f64,
+                pointer.client_y() as f64,
+            );
         }) as Box<dyn FnMut(web_sys::Event)>);
         canvas
             .add_event_listener_with_callback("pointermove", closure.as_ref().unchecked_ref())
@@ -271,34 +331,21 @@ pub fn install(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> InputHa
         closures.push(closure);
     }
 
-    // Pointer up: end the drag. A left press that barely moved is a click (the
-    // edit tool uses it to pick a surface).
-    {
+    // A release preserves the initial stamp even if it happened between frames.
+    for name in ["pointerup", "pointercancel", "lostpointercapture"] {
         let input = Rc::clone(&input);
         let closure = Closure::wrap(Box::new(move |event: web_sys::Event| {
-            let (button, x, y) = event
-                .dyn_into::<PointerEvent>()
-                .map(|pointer| {
-                    (
-                        pointer.button(),
-                        pointer.client_x() as f64,
-                        pointer.client_y() as f64,
-                    )
-                })
-                .unwrap_or((-1, 0.0, 0.0));
-            input.borrow_mut().end_drag(button, x, y);
-        }) as Box<dyn FnMut(web_sys::Event)>);
-        canvas
-            .add_event_listener_with_callback("pointerup", closure.as_ref().unchecked_ref())
-            .ok();
-        closures.push(closure);
-    }
-    // Cancel and capture loss only end the drag; counting them as clicks would
-    // stamp twice for one press.
-    for name in ["pointercancel", "lostpointercapture"] {
-        let input = Rc::clone(&input);
-        let closure = Closure::wrap(Box::new(move |_: web_sys::Event| {
-            input.borrow_mut().cancel_drag();
+            let Ok(pointer) = event.dyn_into::<PointerEvent>() else {
+                return;
+            };
+            let mut state = input.borrow_mut();
+            if state.pointer_id == Some(pointer.pointer_id()) {
+                if name == "pointerup" {
+                    state.end_pointer();
+                } else {
+                    state.cancel_pointer();
+                }
+            }
         }) as Box<dyn FnMut(web_sys::Event)>);
         canvas
             .add_event_listener_with_callback(name, closure.as_ref().unchecked_ref())
@@ -346,6 +393,18 @@ pub fn install(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> InputHa
 
     // Keyboard on the window so keys work before the canvas is focused.
     if let Some(window) = web_sys::window() {
+        {
+            let input = Rc::clone(&input);
+            let closure = Closure::wrap(Box::new(move |_: web_sys::Event| {
+                let mut state = input.borrow_mut();
+                state.cancel_pointer();
+                state.keys.clear();
+            }) as Box<dyn FnMut(web_sys::Event)>);
+            window
+                .add_event_listener_with_callback("blur", closure.as_ref().unchecked_ref())
+                .ok();
+            closures.push(closure);
+        }
         let lock_canvas = canvas.clone();
         {
             let input = Rc::clone(&input);
@@ -355,8 +414,14 @@ pub fn install(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> InputHa
                 };
                 let code = key.code();
                 let mut state = input.borrow_mut();
+                if !state.started {
+                    return;
+                }
                 if key.type_() == "keydown" {
                     state.keys.insert(code.clone());
+                    if code == "Space" && state.walking {
+                        key.prevent_default();
+                    }
                     // One-shot actions ignore auto-repeat; holding F must not
                     // bounce pointer lock on and off.
                     if !key.repeat() {
@@ -364,7 +429,12 @@ pub fn install(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> InputHa
                             "KeyR" => state.reset_camera = true,
                             "KeyG" => state.frame_scene = true,
                             "KeyV" => state.cycle_debug = true,
-                            "KeyH" => state.toggle_help = true,
+                            "KeyH" => state.toggle_ui = true,
+                            "KeyC" if !key.ctrl_key() && !key.meta_key() && !key.alt_key() => {
+                                state.walking = !state.walking;
+                                state.jump = false;
+                            }
+                            "Space" if state.walking => state.jump = true,
                             "KeyT" => state.edit_toggle = true,
                             "KeyX" => state.edit_swap = true,
                             "KeyZ" => state.undo = true,
@@ -410,8 +480,10 @@ pub fn install(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> InputHa
             {
                 let input = Rc::clone(&input);
                 let locked_document = document.clone();
+                let lock_target = canvas.unchecked_ref::<Element>().clone();
                 let closure = Closure::wrap(Box::new(move |_: web_sys::Event| {
-                    let locked = locked_document.pointer_lock_element().is_some();
+                    let locked =
+                        locked_document.pointer_lock_element().as_ref() == Some(&lock_target);
                     input.borrow_mut().set_pointer_locked(locked);
                 }) as Box<dyn FnMut(web_sys::Event)>);
                 document

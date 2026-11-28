@@ -21,6 +21,7 @@ mod scenes;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use camera::OrbitCamera;
 use gpu::Gpu;
@@ -31,6 +32,7 @@ use sdf_core::examples::{
     CAKE_WORLD_CLIPMAP_EXTENT, CAKE_WORLD_FLY_SPEED, CAKE_WORLD_NAME, example_materials,
     example_pose,
 };
+use sdf_core::player::PlayerPhysics;
 use sdf_core::revision::EditSession;
 use sdf_core::{Aabb, Camera, Coverage, EditIndex, EditOp, Node, RenderSettings, Vec3};
 use sdf_gpu::{
@@ -78,6 +80,7 @@ const QUALITIES: &[Quality] = &[
 
 const DEFAULT_QUALITY: usize = 1;
 const DEFAULT_STREAM_BUDGET: usize = 512;
+const SPRAY_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 #[wasm_bindgen]
 pub async fn start() -> Result<(), JsValue> {
@@ -125,14 +128,7 @@ pub async fn start() -> Result<(), JsValue> {
         });
     }
 
-    let input = Rc::new(RefCell::new(Input::default()));
-    let app = Rc::new(RefCell::new(App::new(
-        gpu,
-        canvas,
-        document,
-        hud,
-        input.clone(),
-    )?));
+    let app = Rc::new(RefCell::new(App::new(gpu, canvas, document, hud)?));
     {
         let app = app.borrow_mut();
         app.hud.set_overlay(true, "Building the first clipmap…");
@@ -146,8 +142,11 @@ pub async fn start() -> Result<(), JsValue> {
         }
     }
 
-    let handlers = input::install(canvas, input.clone());
-    let resize = input::watch_viewport(canvas, input);
+    let app_ref = app.borrow();
+    let handlers = input::install(canvas, &app_ref.hud.start_button, app_ref.input.clone());
+    let resize = input::watch_viewport(canvas, app_ref.input.clone());
+    app_ref.hud.show_start("");
+    drop(app_ref);
     // Event listeners live for the page.
     Box::leak(Box::new(handlers));
     Box::leak(Box::new(resize));
@@ -259,6 +258,8 @@ struct App {
     input: Rc<RefCell<Input>>,
     renderer: Option<ClipmapRenderer>,
     camera: OrbitCamera,
+    player: Option<PlayerPhysics>,
+    scene_field: Option<Node>,
     home: OrbitCamera,
     bounds: Aabb,
     scene: SceneId,
@@ -288,10 +289,11 @@ struct App {
     last_edit_tool: EditTool,
     brush: f64,
     smoothness: f64,
+    next_spray: Option<Instant>,
     baked_edits: usize,
     pointer_locked: bool,
     last_camera: Camera,
-    help_visible: bool,
+    started: bool,
     pending_scene: Option<SceneId>,
     pending_quality: Option<usize>,
     defer: u32,
@@ -306,7 +308,6 @@ impl App {
         canvas: &'static HtmlCanvasElement,
         document: Document,
         hud: Hud,
-        input: Rc<RefCell<Input>>,
     ) -> Result<Self, JsValue> {
         let scene = input::query_param("scene")
             .and_then(|name| SceneId::from_name(&name))
@@ -323,6 +324,12 @@ impl App {
             .unwrap_or(DebugView::Shaded);
         let shadows = input::query_param("shadows").as_deref() != Some("0");
         let pose_name = input::query_param("pose");
+        let autopilot = input::query_param("autopilot")
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|speed| speed.is_finite() && *speed > 0.0)
+            .unwrap_or(0.0);
+        let walking = autopilot == 0.0;
+        let input = Rc::new(RefCell::new(Input::new(walking)));
 
         populate_scene_select(&document, &hud.scene_select)?;
         populate_quality_select(&document, &hud.quality_select)?;
@@ -340,6 +347,8 @@ impl App {
             input,
             renderer: None,
             camera: OrbitCamera::default(),
+            player: walking.then(PlayerPhysics::default),
+            scene_field: None,
             home: OrbitCamera::default(),
             bounds: Aabb::empty(),
             scene,
@@ -361,10 +370,7 @@ impl App {
             present_ms: 0.0,
             queue_ms: 0.0,
             stream_enabled: input::query_param("stream").as_deref() != Some("0"),
-            autopilot: input::query_param("autopilot")
-                .and_then(|value| value.parse::<f64>().ok())
-                .filter(|speed| speed.is_finite() && *speed > 0.0)
-                .unwrap_or(0.0),
+            autopilot,
             stream_budget: input::query_param("stream_budget")
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|budget| *budget > 0)
@@ -374,14 +380,15 @@ impl App {
             // so the web shell keeps the plain clipmap unless asked.
             detail_enabled: input::query_param("detail").as_deref() == Some("1"),
             session: None,
-            edit_tool: EditTool::Off,
-            last_edit_tool: EditTool::Add,
+            edit_tool: EditTool::SmoothCut,
+            last_edit_tool: EditTool::SmoothCut,
             brush: 0.5,
-            smoothness: 0.25,
+            smoothness: 0.8,
+            next_spray: None,
             baked_edits: 0,
             pointer_locked: false,
             last_camera: Camera::default(),
-            help_visible: true,
+            started: false,
             pending_scene: None,
             pending_quality: None,
             defer: 0,
@@ -400,6 +407,22 @@ impl App {
 
     fn frame(&mut self) -> bool {
         let now = Instant::now();
+        let frame = self.input.borrow_mut().take_frame();
+        if !self.started {
+            if !frame.started {
+                if frame.pointer_lock_error {
+                    self.hud
+                        .show_start("Pointer capture was blocked. Click Start to try again.");
+                }
+                return true;
+            }
+            self.started = true;
+            self.last = now;
+            self.hud.set_overlay(false, "");
+        }
+        if frame.toggle_ui {
+            self.hud.viewer_ui.set_hidden(!self.hud.viewer_ui.hidden());
+        }
         let raw_dt = now.saturating_duration_since(self.last).as_secs_f64();
         let dt = raw_dt.min(0.1);
         self.last = now;
@@ -415,8 +438,6 @@ impl App {
         if self.frame_count % 10 == 0 {
             set_global("__sdfFrames", &JsValue::from_f64(self.frame_count as f64));
         }
-        let frame = self.input.borrow_mut().take_frame();
-
         if frame.scene_request.is_some() || frame.quality_request.is_some() {
             if let Some(index) = frame.scene_request {
                 if let Some(entry) = scenes::catalog().get(index) {
@@ -492,9 +513,6 @@ impl App {
         if frame.undo {
             self.undo_edit();
         }
-        if let Some((x, y)) = frame.click {
-            self.begin_pick(x, y);
-        }
         if let Some(shadows) = frame.shadows_request {
             self.shadows = shadows;
             if let Some(renderer) = self.renderer.as_mut() {
@@ -503,6 +521,9 @@ impl App {
         }
 
         let mut moved = false;
+        if frame.walking != self.player.is_some() {
+            self.player = frame.walking.then(PlayerPhysics::default);
+        }
         if frame.pointer_lock_error {
             self.status = "pointer lock was refused by the browser".into();
         }
@@ -519,24 +540,49 @@ impl App {
                 "pointer released".into()
             };
         }
+        self.paint_brush(&frame, now);
         if let Some((mode, dx, dy)) = frame.drag {
             if dx != 0.0 || dy != 0.0 {
-                match mode {
-                    input::DragMode::Orbit => self.camera.orbit(dx, dy),
-                    input::DragMode::Pan => self.camera.pan(dx, dy, frame.viewport_height.max(1.0)),
+                match (mode, frame.walking) {
+                    (input::DragMode::Orbit, true) => self.camera.look(dx, dy),
+                    (input::DragMode::Orbit, false) => self.camera.orbit(dx, dy),
+                    (input::DragMode::Pan, false) => {
+                        self.camera.pan(dx, dy, frame.viewport_height.max(1.0));
+                    }
+                    (input::DragMode::Pan, true) => {}
                 }
-                moved = true;
+                moved |= mode == input::DragMode::Orbit || !frame.walking;
             }
         }
-        if frame.scroll != 0.0 {
+        if frame.scroll != 0.0 && !frame.walking {
             self.camera.zoom(frame.scroll);
             moved = true;
         }
-        if self.autopilot > 0.0 {
+        if self.autopilot > 0.0 && !frame.walking {
             self.camera.translate(self.autopilot * dt, 0.0, 0.0);
             moved = true;
         }
-        if frame.forward != 0.0 || frame.right != 0.0 || frame.up != 0.0 {
+        if let Some(player) = self.player.as_mut() {
+            let published = self
+                .renderer
+                .as_ref()
+                .and_then(ClipmapRenderer::published_revision);
+            if let Some(scene) = published
+                .map(|revision| &revision.scene)
+                .or(self.scene_field.as_ref())
+            {
+                let translation = player.advance(
+                    self.camera.eye(),
+                    self.camera.yaw,
+                    [frame.forward, frame.right],
+                    frame.jump,
+                    dt,
+                    scene,
+                );
+                self.camera.target += translation;
+                moved |= translation != Vec3::ZERO;
+            }
+        } else if frame.forward != 0.0 || frame.right != 0.0 || frame.up != 0.0 {
             let mut speed = self.fly_speed.unwrap_or(self.camera.distance * 1.5);
             if frame.fast {
                 speed *= 4.0;
@@ -548,13 +594,14 @@ impl App {
                 .translate(frame.forward * step, frame.right * step, frame.up * step);
             moved = true;
         }
-        if frame.reset_camera {
+        if frame.reset_camera || frame.frame_scene {
             self.camera = self.home;
-            moved = true;
-        }
-        if frame.frame_scene {
-            self.camera = self.home;
-            self.camera.frame(self.bounds);
+            if frame.frame_scene {
+                self.camera.frame(self.bounds);
+            }
+            if let Some(player) = self.player.as_mut() {
+                *player = PlayerPhysics::default();
+            }
             moved = true;
         }
         if frame.cycle_debug {
@@ -566,21 +613,15 @@ impl App {
             self.debug = views[(index + 1) % views.len()];
             self.status = format!("debug view: {}", self.debug.label());
         }
-        if frame.toggle_help {
-            self.help_visible = !self.help_visible;
-            self.hud.show_help(self.help_visible);
-        }
-
         if self.streaming {
             if let Some(renderer) = self.renderer.as_mut() {
-                let (pending, queued) = renderer
-                    .stream()
-                    .map(|stream| (stream.pending_bricks(), stream.queued_revisions()))
-                    .unwrap_or((0, 0));
+                let stream_working = renderer.stream().is_some_and(|stream| {
+                    stream.has_pending_work() || stream.queued_revisions() > 0
+                });
                 // The stream can still owe edge bricks from the previous
                 // transaction; keep advancing it so a released camera never
                 // leaves holes. `moved` only gates the cheap path.
-                if moved || pending > 0 || queued > 0 {
+                if moved || stream_working {
                     let eye = self.camera.eye();
                     let forward = self.camera.forward();
                     let stream_started = Instant::now();
@@ -677,6 +718,9 @@ impl App {
             self.last_edit_tool = tool;
         }
         self.edit_tool = tool;
+        self.input
+            .borrow_mut()
+            .set_brush_enabled(tool != EditTool::Off);
         self.status = format!("edit: {}", tool.label());
         self.refresh_cursor();
     }
@@ -722,7 +766,34 @@ impl App {
         }
     }
 
-    /// Map a click in CSS pixels to an output pixel inside the letterbox.
+    fn paint_brush(&mut self, frame: &input::FrameInput, now: Instant) {
+        if self.edit_tool == EditTool::Off {
+            self.next_spray = None;
+            return;
+        }
+        let held = frame.brush_held.filter(|_| !frame.fast);
+        if let Some((x, y)) = frame.brush_press {
+            self.next_spray = held.map(|_| now + SPRAY_INTERVAL);
+            self.begin_pick(x, y);
+        } else if let Some((x, y)) = held {
+            if self.next_spray.is_some_and(|next| now >= next)
+                && self
+                    .renderer
+                    .as_ref()
+                    .and_then(ClipmapRenderer::stream)
+                    .is_some_and(|stream| stream.queued_revisions() == 0)
+            {
+                // Leave room for the stream to keep up and aim each new stamp
+                // at the current cursor instead of banking missed intervals.
+                self.next_spray = Some(now + SPRAY_INTERVAL);
+                self.begin_pick(x, y);
+            }
+        } else {
+            self.next_spray = None;
+        }
+    }
+
+    /// Map a brush position in CSS pixels to an output pixel inside the letterbox.
     fn pick_pixel(&self, x: f64, y: f64) -> Option<(u32, u32)> {
         let (width, height) = self.quality_dims(self.quality);
         let canvas_width = self.canvas.client_width() as f64;
@@ -762,7 +833,7 @@ impl App {
         };
         let Some(pixel) = self.pick_pixel(x, y) else {
             self.status = format!(
-                "click {x:.0},{y:.0} is outside the {}x{} letterbox",
+                "brush position {x:.0},{y:.0} is outside the {}x{} letterbox",
                 self.canvas.client_width(),
                 self.canvas.client_height()
             );
@@ -869,6 +940,8 @@ impl App {
     }
 
     fn rebuild(&mut self) -> Result<(), String> {
+        self.input.borrow_mut().cancel_pointer();
+        self.next_spray = None;
         let started = Instant::now();
         let scene = self.pending_scene.take().unwrap_or(self.scene);
         let quality = self.pending_quality.take().unwrap_or(self.quality);
@@ -1021,6 +1094,9 @@ impl App {
             self.edit_tool = EditTool::Off;
             None
         };
+        self.input
+            .borrow_mut()
+            .set_brush_enabled(self.edit_tool != EditTool::Off);
         // Rebuilding from the composed list keeps the geometry but folds the
         // authored suffix into the new base, so undo history cannot span it.
         self.baked_edits = if scene_changed {
@@ -1043,6 +1119,7 @@ impl App {
         let view = renderer.texture_view();
         self.gpu.set_source(view);
         self.renderer = Some(renderer);
+        self.scene_field = Some(loaded.node);
         self.streaming = streaming;
         self.scene = scene;
         self.quality = quality;
@@ -1054,6 +1131,9 @@ impl App {
         self.build_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         if scene_changed {
+            if let Some(player) = self.player.as_mut() {
+                *player = PlayerPhysics::default();
+            }
             self.pose_name = None;
             if let Some(pose) = pose {
                 self.camera.look_from(pose.eye, pose.target);
@@ -1064,11 +1144,13 @@ impl App {
         }
         self.home = self.camera;
         self.refresh_cursor();
-        self.hud.set_overlay(false, "");
+        if self.started {
+            self.hud.set_overlay(false, "");
+        }
         self.status = if streaming {
-            "clipmap follows the camera · drag to orbit, WASD to fly".into()
+            "clipmap follows the camera".into()
         } else {
-            "static clipmap · drag to orbit, WASD to fly".into()
+            "static clipmap".into()
         };
         self.update_hud();
         set_global("__sdfReady", &JsValue::TRUE);
@@ -1124,8 +1206,13 @@ impl App {
             self.hud.stream.set_inner_text("static build");
         }
         self.hud.status.set_inner_text(&format!(
-            "{} · view: {} · shadows: {} · edit: {} · r {:.2} m{}",
+            "{} · {} · view: {} · shadows: {} · edit: {} · r {:.2} m{}",
             self.status,
+            if self.player.is_some() {
+                "walking"
+            } else {
+                "flight"
+            },
             self.debug.label(),
             if self.shadows { "on" } else { "off" },
             self.edit_tool.label(),
@@ -1390,7 +1477,9 @@ struct Hud {
     status: HtmlElement,
     overlay: HtmlElement,
     overlay_text: HtmlElement,
-    help: HtmlElement,
+    spinner: HtmlElement,
+    start_button: HtmlElement,
+    viewer_ui: HtmlElement,
     adapter: Option<HtmlElement>,
     scene_select: HtmlSelectElement,
     quality_select: HtmlSelectElement,
@@ -1417,7 +1506,9 @@ impl Hud {
             status: element(document, "hud-status")?,
             overlay: element(document, "overlay")?,
             overlay_text: element(document, "overlay-text")?,
-            help: element(document, "help")?,
+            spinner: element(document, "spinner")?,
+            start_button: element(document, "start")?,
+            viewer_ui: element(document, "viewer-ui")?,
             adapter: document
                 .get_element_by_id("adapter")
                 .map(|el| el.unchecked_into()),
@@ -1443,13 +1534,15 @@ impl Hud {
             .set_property("display", if visible { "flex" } else { "none" })
             .ok();
         self.overlay_text.set_inner_text(text);
+        self.spinner.set_hidden(!visible);
+        self.start_button.set_hidden(true);
     }
 
-    fn show_help(&self, visible: bool) {
-        self.help
-            .style()
-            .set_property("display", if visible { "block" } else { "none" })
-            .ok();
+    fn show_start(&self, message: &str) {
+        self.set_overlay(true, message);
+        self.spinner.set_hidden(true);
+        self.start_button.set_hidden(false);
+        let _ = self.start_button.focus();
     }
 
     fn adapter(&self) -> Option<&HtmlElement> {

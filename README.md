@@ -321,14 +321,15 @@ the harness verifies; only the camera controls and HUD are app-local.
 | Left press / hold with editing on | Place one sphere / spray spheres |
 | Right/middle drag, Shift+left drag | Pan |
 | Wheel / pinch | Zoom |
-| W / A / S / D | Fly forward/left/back/right |
-| Q / E | Down / up |
+| W / A / S / D | Fly or walk forward/left/back/right |
+| Q / E | Fly down / up |
 | Shift (held during flight) | 4× fly speed |
 | F | Toggle first person (hidden, locked pointer; move the mouse to look) |
+| C | Toggle walking with gravity and distance-field footing |
 | G / R | Frame the scene / reset the camera |
 | T | Toggle edit mode on/off (remembers the last brush) |
 | X | Switch between add and cut within the current brush pair (enables editing) |
-| Space | Pause or resume live rendering |
+| Space | Jump while walking, or pause/resume live rendering in flight mode |
 | M | Toggle brickmap exact/lossy mode (no rebake) |
 | P | Toggle the performance panel |
 | O | Save a UI snapshot |
@@ -339,6 +340,8 @@ First person locks and hides the pointer: moving the mouse turns the view in pla
 crosshair marks the aim point, so an edit click places the brush there rather than
 under a cursor. **F** or **Esc** releases the pointer and returns to the orbit camera;
 if the platform refuses the pointer lock, the mode falls back to drag-to-look.
+While walking, WASD moves along the ground plane and Space jumps from a surface.
+Use **F** for pointer-lock mouse look, or left-drag with editing off.
 
 The performance panel is hidden by default; **P** or the **Performance** button shows
 it. It reports last and rolling-average frame time (wall clock around submit +

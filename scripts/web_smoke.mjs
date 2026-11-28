@@ -3,12 +3,11 @@
 //
 // Usage:
 //   node scripts/web_smoke.mjs --url http://127.0.0.1:8080/?scene=csg \
-//     --out artifacts/web_csg.png [--timeout 180] [--port 9222]
+//     --fly --out artifacts/web_csg.png [--timeout 180] [--port 9222]
 //
-// Edit smoke: turn on the click brush, stamp two spheres, require at least two
-// authored edits, and capture the result:
+// Edit smoke: hold the brush, require multiple stamps, and capture the result:
 //   node scripts/web_smoke.mjs --url '.../large_world&pose=hero_eye' \
-//     --edit-mode 3 --smoothness 100 --brush 1.0 --click '640,600' --expect-edits 1 --out artifacts/web_edit.png
+//     --edit-mode 3 --brush 1.0 --click '640,600' --hold-ms 800 --out artifacts/web_edit.png
 //
 // The script attaches to an already-running Chrome DevTools endpoint, opens a
 // tab, waits for the viewer's `window.__sdfReady` bridge, writes a screenshot,
@@ -45,10 +44,11 @@ const clicks = (args.get('click') ?? '')
   .map((pair) => pair.split(',').map(Number))
   .filter((pair) => pair.length === 2 && pair.every(Number.isFinite));
 const brushPresses = Number(args.get('brush-presses') ?? 0);
+const holdMs = Number(args.get('hold-ms') ?? 0);
 const expectEdits = args.has('expect-edits')
   ? Number(args.get('expect-edits'))
   : clicks.length > 0
-    ? clicks.length
+    ? clicks.length * (holdMs > 0 ? 2 : 1)
     : -1;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -147,6 +147,11 @@ const probe = `
     stats: text('hud-stats'),
     stream: text('hud-stream'),
     status: text('hud-status'),
+    editMode: document.getElementById('edit-mode').value,
+    brush: text('brush-value'),
+    smoothness: text('smooth-value'),
+    uiHidden: document.getElementById('viewer-ui').hidden,
+    startVisible: !document.getElementById('start').hidden,
     overlay: document.getElementById('overlay').style.display,
     adapter: text('adapter'),
   });
@@ -199,6 +204,61 @@ async function waitFor(expression, timeoutMs = 15000) {
     await sleep(150);
   }
   return false;
+}
+
+async function pressKey(code, key) {
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', code, key });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', code, key });
+}
+
+if (!state.startVisible || !state.uiHidden || state.frames !== 0) {
+  throw new Error('expected a Start button, hidden UI, and a paused viewer');
+}
+const query = new URL(url).searchParams;
+if (!query.has('scene') && query.get('stream') !== '0' && !query.has('autopilot')) {
+  if (state.scene !== 'fbm_world_500m' || !state.status.includes(' · walking · ') ||
+      state.editMode !== '4' || state.brush !== '0.50 m' || state.smoothness !== '80%') {
+    throw new Error(`unexpected default viewer settings: ${JSON.stringify(state)}`);
+  }
+}
+
+// Model the browser's pointer-lock event in headless Chrome. Dispatch it only
+// when the Start button actually calls requestPointerLock on the canvas.
+await send('Runtime.evaluate', {
+  expression: `(() => {
+    const canvas = document.getElementById('view');
+    canvas.requestPointerLock = () => {
+      Object.defineProperty(document, 'pointerLockElement', { configurable: true, value: canvas });
+      document.dispatchEvent(new Event('pointerlockchange'));
+    };
+    document.getElementById('start').click();
+    delete canvas.requestPointerLock;
+  })()`,
+});
+if (!await waitFor(`window.__sdfPointerLocked === true &&
+    getComputedStyle(document.getElementById('overlay')).display === 'none'`)) {
+  throw new Error('clicking Start did not activate the viewer');
+}
+await send('Runtime.evaluate', {
+  expression: `delete document.pointerLockElement;
+    document.dispatchEvent(new Event('pointerlockchange'));`,
+});
+if (!await waitFor('window.__sdfPointerLocked === false')) {
+  throw new Error('the viewer did not register pointer release');
+}
+await pressKey('KeyH', 'h');
+if (!await waitFor("!document.getElementById('viewer-ui').hidden")) {
+  throw new Error('H did not show the viewer UI');
+}
+await pressKey('KeyH', 'h');
+if (!await waitFor("document.getElementById('viewer-ui').hidden")) {
+  throw new Error('H did not hide the viewer UI');
+}
+if (args.has('fly') && state.status.includes(' · walking · ')) {
+  await pressKey('KeyC', 'c');
+  if (!await waitFor("document.getElementById('hud-status').textContent.includes(' · flight · ')")) {
+    throw new Error('C did not switch the viewer to flight');
+  }
 }
 
 // Let the first render compile its pipelines before scripting input; otherwise
@@ -256,9 +316,7 @@ for (let i = 0; i < brushPresses; i++) {
   await sleep(180);
 }
 if (brushPresses > 0) {
-  // The key handler is a frame behind; wait for the status to show the new
-  // radius before clicking, so the stamp uses it.
-  await waitFor("!document.getElementById('hud-status').textContent.includes('r 0.50 m')");
+  await waitFor("document.getElementById('hud-status').textContent.includes('brush radius')");
 }
 for (const [x, y] of clicks) {
   await send('Input.dispatchMouseEvent', {
@@ -269,7 +327,9 @@ for (const [x, y] of clicks) {
     buttons: 1,
     clickCount: 1,
   });
-  await sleep(50);
+  if (holdMs > 0) {
+    await sleep(holdMs);
+  }
   await send('Input.dispatchMouseEvent', {
     type: 'mouseReleased',
     x,
@@ -280,8 +340,8 @@ for (const [x, y] of clicks) {
   });
   await sleep(600);
 }
+let edits = 0;
 if (expectEdits >= 0) {
-  let edits = 0;
   for (let i = 0; i < 40 && edits < expectEdits; i++) {
     const result = await send('Runtime.evaluate', {
       expression: 'window.__sdfEdits || 0',
@@ -299,8 +359,17 @@ if (expectEdits >= 0) {
   }
 }
 
-// Let a few frames run so the HUD, not just the first build, is in the capture.
+// Let a few rendered frames settle before the capture.
 await sleep(1500);
+if (holdMs > 0 && clicks.length > 0 && expectEdits >= 0) {
+  const result = await send('Runtime.evaluate', {
+    expression: 'window.__sdfEdits || 0',
+    returnByValue: true,
+  });
+  if (result.result.value !== edits) {
+    throw new Error('the brush continued stamping after release');
+  }
+}
 
 const shot = await send('Page.captureScreenshot', {
   format: 'png',

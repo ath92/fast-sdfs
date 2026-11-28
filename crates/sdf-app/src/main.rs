@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use animation::AnimationDemo;
-use camera::OrbitCamera;
+use camera::{Movement, OrbitCamera};
 use egui_wgpu::ScreenDescriptor;
 use frame_trace::{EditEvent, EditTrace, FrameTrace, RenderedImage, ViewerTrace};
 use renderer::{Backend, BuildRequest, OutputSize, Renderer};
@@ -42,6 +42,7 @@ use sdf_core::examples::{
     CAKE_WORLD_CLIPMAP_EXTENT, CAKE_WORLD_FLY_SPEED, CAKE_WORLD_NAME, example_materials,
     example_pose,
 };
+use sdf_core::player::PlayerPhysics;
 use sdf_core::revision::EditSession;
 use sdf_core::{BrickmapDomain, EditOp, Node, Preset, RenderSettings, Tape, Vec3};
 use sdf_gpu::{BrickmapRenderMode, DebugView};
@@ -218,9 +219,17 @@ impl ApplicationHandler for App {
                     return;
                 }
                 KeyCode::Space => {
-                    state.live = !state.live;
-                    state.render_needed = true;
+                    if state.player.is_some() {
+                        state.jump_requested = true;
+                    } else {
+                        state.live = !state.live;
+                        state.render_needed = true;
+                    }
                     state.window.request_redraw();
+                    return;
+                }
+                KeyCode::KeyC if state.egui_state.egui_input().modifiers.is_none() => {
+                    state.set_walking(state.player.is_none());
                     return;
                 }
                 KeyCode::KeyF => {
@@ -486,6 +495,8 @@ struct State {
     tape: Tape,
 
     camera: OrbitCamera,
+    player: Option<PlayerPhysics>,
+    jump_requested: bool,
     /// First-person camera: the cursor is hidden and the view turns in place
     /// instead of orbiting around the pivot.
     first_person: bool,
@@ -1055,6 +1066,8 @@ impl State {
             tape,
             last_camera: camera.to_camera(),
             camera,
+            player: None,
+            jump_requested: false,
             first_person: std::env::var("SDF_FIRST_PERSON")
                 .ok()
                 .is_some_and(|value| value != "0"),
@@ -1211,6 +1224,24 @@ impl State {
         self.window.request_redraw();
     }
 
+    fn set_walking(&mut self, enabled: bool) {
+        self.player = enabled.then(PlayerPhysics::default);
+        self.jump_requested = false;
+        self.status = if enabled {
+            "walking · WASD moves · Space jumps".to_string()
+        } else {
+            "flight · WASD moves · Q/E lowers or raises the camera".to_string()
+        };
+        self.window.request_redraw();
+    }
+
+    fn reset_player(&mut self) {
+        if let Some(player) = self.player.as_mut() {
+            *player = PlayerPhysics::default();
+        }
+        self.jump_requested = false;
+    }
+
     /// Enter or leave first-person mode.
     ///
     /// First person locks and hides the pointer, switches the view to mouse
@@ -1242,7 +1273,9 @@ impl State {
             self.mouse_look = false;
             self.window.set_cursor_visible(true);
         }
-        self.status = if !enabled {
+        self.status = if !enabled && self.player.is_some() {
+            "walking · drag to look · F locks the pointer".to_string()
+        } else if !enabled {
             "orbit camera · drag to orbit · Shift+drag to pan".to_string()
         } else if self.mouse_look {
             "first person · move the mouse to look · F/esc releases the pointer · T edit · P performance".to_string()
@@ -1353,6 +1386,7 @@ impl State {
                     } else {
                         self.camera.frame(self.scene.aabb());
                     }
+                    self.reset_player();
                     self.history.clear();
                     self.needs_rebuild = true;
                     self.render_needed = true;
@@ -1375,6 +1409,7 @@ impl State {
             None => self.scene.aabb(),
         };
         self.camera.frame(bounds);
+        self.reset_player();
         self.camera_dirty = true;
         self.render_needed = true;
         self.window.request_redraw();
@@ -1382,6 +1417,7 @@ impl State {
 
     fn reset_camera(&mut self) {
         self.camera.reset();
+        self.reset_player();
         if let Some(pose) = example_pose(self.scene_id.example_name()) {
             self.camera.look_from(pose.eye, pose.target);
         }
@@ -2327,10 +2363,22 @@ impl State {
                 {
                     self.set_first_person(first_person);
                 }
+                let mut walking = self.player.is_some();
+                if ui
+                    .toggle_value(&mut walking, "Walk")
+                    .on_hover_text("C toggles walking. WASD moves, Space jumps, F locks the pointer.")
+                    .changed()
+                {
+                    self.set_walking(walking);
+                }
                 ui.separator();
                 ui.small(
-                    "Drag: orbit · shift-drag: pan · F: first person (mouse look) · WASD: fly · \
-                     G: frame · T: edit · X: add/cut · P: perf · O: snapshot · R: reset · esc: quit",
+                    if self.player.is_some() {
+                        "WASD: walk · Space: jump · C: fly · F: mouse lock · R: reset · T: edit · X: add/cut"
+                    } else {
+                        "Drag: orbit · shift-drag: pan · F: mouse lock · WASD: fly · C: walk · \
+                         G: frame · T: edit · X: add/cut · P: perf · O: snapshot · R: reset · esc: quit"
+                    },
                 );
             });
 
@@ -2383,15 +2431,29 @@ impl State {
                 let dt = ctx.input(|i| i.stable_dt as f64).clamp(1.0 / 240.0, 0.1);
                 let look_delta = std::mem::take(&mut self.raw_look);
                 let editing = self.tool != EditTool::Off && self.animation.is_none();
-                if camera::apply_input(
+                let movement = if self.player.is_some() {
+                    Movement::Walk
+                } else {
+                    Movement::Fly {
+                        dt,
+                        speed: self.fly_speed,
+                    }
+                };
+                let looked = camera::apply_input(
                     &mut self.camera,
                     &response,
-                    dt,
-                    self.fly_speed,
+                    movement,
                     self.first_person,
                     look_delta,
                     editing,
-                ) {
+                );
+                let walked = self.walk(ctx, dt);
+                if walked || (self.player.is_some() && self.needs_rebuild) {
+                    // Keep gravity advancing even when live rendering is paused
+                    // or the scene rebuild deferred this physics step.
+                    ctx.request_repaint();
+                }
+                if looked || walked {
                     self.camera_dirty = true;
                     self.maybe_recenter_world();
                 }
@@ -2426,6 +2488,41 @@ impl State {
                     self.place_viewport_edit(rect, pos, width, height);
                 }
             });
+    }
+
+    fn walk(&mut self, ctx: &egui::Context, dt: f64) -> bool {
+        if self.needs_rebuild {
+            return false;
+        }
+        let Some(player) = self.player.as_mut() else {
+            return false;
+        };
+        let axes = ctx.input(|i| {
+            let axis = |negative, positive| {
+                f64::from(i.key_down(positive)) - f64::from(i.key_down(negative))
+            };
+            [
+                axis(egui::Key::S, egui::Key::W),
+                axis(egui::Key::A, egui::Key::D),
+            ]
+        });
+        let published = self
+            .renderer
+            .as_ref()
+            .and_then(Renderer::clipmap_published_revision);
+        let scene = published
+            .as_ref()
+            .map_or(&self.scene, |revision| &revision.scene);
+        let translation = player.advance(
+            self.camera.eye(),
+            self.camera.yaw,
+            axes,
+            std::mem::take(&mut self.jump_requested),
+            dt,
+            scene,
+        );
+        self.camera.target += translation;
+        translation != Vec3::ZERO
     }
 
     fn place_viewport_edit(&mut self, rect: egui::Rect, pos: egui::Pos2, width: u32, height: u32) {
