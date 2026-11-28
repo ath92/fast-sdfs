@@ -5,13 +5,16 @@
 //! renderer's own resolution is independent of the canvas so timings stay
 //! comparable when the window changes.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use web_sys::HtmlCanvasElement;
 
-/// The engine's output format is `Rgba8Unorm`; sample it 1:1.
+/// Sample the portion of the engine's `Rgba8Unorm` output written this frame.
 const PRESENT_WGSL: &str = r#"
 struct Params {
     scale: vec2f,
-    _pad: vec2f,
+    source_crop: vec2f,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -40,7 +43,9 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
-    return textureSample(source, source_sampler, in.uv);
+    let half_texel = 0.5 / vec2f(textureDimensions(source));
+    let uv = clamp(in.uv * params.source_crop, half_texel, params.source_crop - half_texel);
+    return textureSample(source, source_sampler, uv);
 }
 "#;
 
@@ -53,13 +58,85 @@ pub struct Gpu {
     present: Presenter,
 }
 
+/// Mark the end of an optional stream batch with a mappable queue operation.
+/// The foreground never waits on it. A busy or failed marker gates extra work.
+pub struct StreamFence {
+    marker: QueueMarker,
+}
+
+impl StreamFence {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self {
+            marker: QueueMarker::new(device, "sdf-between-frames-fence"),
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.marker.ready()
+    }
+
+    pub fn mark(&self, gpu: &Gpu) {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        self.marker.encode(&mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        self.marker.map(false);
+    }
+}
+
+struct QueueMarker {
+    marker: wgpu::Buffer,
+    ready: Arc<AtomicBool>,
+}
+
+impl QueueMarker {
+    fn new(device: &wgpu::Device, label: &str) -> Self {
+        Self {
+            marker: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 4,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            ready: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.ready.load(Ordering::Relaxed)
+    }
+
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.ready.store(false, Ordering::Relaxed);
+        encoder.clear_buffer(&self.marker, 0, None);
+    }
+
+    fn map(&self, release_on_error: bool) {
+        let marker = self.marker.clone();
+        let ready = self.ready.clone();
+        self.marker
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                if result.is_ok() {
+                    marker.unmap();
+                }
+                if result.is_ok() || release_on_error {
+                    ready.store(true, Ordering::Relaxed);
+                }
+            });
+    }
+}
+
 impl Gpu {
     /// Boot WebGPU against `canvas`.
     ///
     /// Returns a readable string for the overlay when the browser has no
     /// adapter: WebGPU can be unavailable because of the browser, a flag, or a
     /// managed/remote GPU process, and a blank canvas would be a worse answer.
-    pub async fn new(canvas: &'static HtmlCanvasElement) -> Result<Self, String> {
+    pub async fn new(
+        canvas: &'static HtmlCanvasElement,
+        measure_gpu: bool,
+        limit_frame_queue: bool,
+    ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::BROWSER_WEBGPU,
             ..Default::default()
@@ -81,10 +158,15 @@ impl Gpu {
                 )
             })?;
         let info = adapter.get_info();
+        let timestamp_features = if measure_gpu {
+            adapter.features() & wgpu::Features::TIMESTAMP_QUERY
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("sdf-web-device"),
-                required_features: wgpu::Features::empty(),
+                required_features: timestamp_features,
                 required_limits: wgpu::Limits::default(),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
@@ -115,7 +197,7 @@ impl Gpu {
         };
         surface.configure(&device, &config);
 
-        let present = Presenter::new(&device, format);
+        let present = Presenter::new(&device, format, limit_frame_queue);
         log::info!(
             "WebGPU adapter: {} ({:?}), surface {:?} {width}x{height}",
             info.name,
@@ -150,8 +232,19 @@ impl Gpu {
         self.present.set_source(&self.device, view);
     }
 
+    pub fn can_present(&self) -> bool {
+        self.present
+            .frame_markers
+            .as_ref()
+            .is_none_or(|markers| markers.iter().any(QueueMarker::ready))
+    }
+
     /// Blit the last rendered image to the canvas.
-    pub fn present(&mut self, source_size: (u32, u32)) -> Result<(), String> {
+    pub fn present(
+        &mut self,
+        source_size: (u32, u32),
+        trace_size: (u32, u32),
+    ) -> Result<(), String> {
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -169,8 +262,12 @@ impl Gpu {
             source: source_size,
             target: (self.config.width, self.config.height),
         };
+        let crop = [
+            trace_size.0 as f32 / source_size.0 as f32,
+            trace_size.1 as f32 / source_size.1 as f32,
+        ];
         self.present
-            .draw(&self.device, &self.queue, &view, aspect.scale());
+            .draw(&self.device, &self.queue, &view, aspect.scale(), crop);
         frame.present();
         Ok(())
     }
@@ -218,10 +315,11 @@ struct Presenter {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     bind_group: Option<wgpu::BindGroup>,
+    frame_markers: Option<[QueueMarker; 2]>,
 }
 
 impl Presenter {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, limit_frame_queue: bool) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sdf-web-present"),
             source: wgpu::ShaderSource::Wgsl(PRESENT_WGSL.into()),
@@ -308,6 +406,10 @@ impl Presenter {
             layout,
             sampler,
             bind_group: None,
+            // Permit overlap with the previous frame while bounding the queue
+            // when tracing is slower than the browser's frame timer.
+            frame_markers: limit_frame_queue
+                .then(|| std::array::from_fn(|_| QueueMarker::new(device, "sdf-web-frame-fence"))),
         }
     }
 
@@ -338,6 +440,7 @@ impl Presenter {
         queue: &wgpu::Queue,
         target: &wgpu::TextureView,
         scale: [f32; 2],
+        crop: [f32; 2],
     ) {
         let Some(bind_group) = self.bind_group.as_ref() else {
             log::error!("present: no source texture bound");
@@ -346,7 +449,7 @@ impl Presenter {
         queue.write_buffer(
             &self.uniform,
             0,
-            bytemuck::cast_slice(&[scale[0], scale[1], 0.0, 0.0]),
+            bytemuck::cast_slice(&[scale[0], scale[1], crop[0], crop[1]]),
         );
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("sdf-web-present-encoder"),
@@ -370,6 +473,18 @@ impl Presenter {
             pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        let marker = self.frame_markers.as_ref().map(|markers| {
+            markers
+                .iter()
+                .find(|marker| marker.ready())
+                .expect("presentation requires an available frame slot")
+        });
+        if let Some(marker) = marker {
+            marker.encode(&mut encoder);
+        }
         queue.submit(Some(encoder.finish()));
+        if let Some(marker) = marker {
+            marker.map(true);
+        }
     }
 }

@@ -143,6 +143,7 @@ struct TraceOptions {
     skip_counter_writes: bool,
     record_primary_hits: bool,
     unblended_capture: bool,
+    presentation_extent: Option<(u32, u32)>,
 }
 
 #[repr(C)]
@@ -531,6 +532,10 @@ pub struct StreamStep {
     pub bake_ms: f64,
     pub plan_timings: Option<PlanTimings>,
     pub plan_budget_ms: f64,
+    /// Number of host planner calls and the net decrease in pending cells.
+    pub plan_calls: usize,
+    pub plan_cells_resolved: usize,
+    pub plan_deadline_reached: bool,
     /// Admission corpus preparation.
     pub corpus_ms: f64,
     /// Fine-patch preparation and bake submission.
@@ -542,6 +547,8 @@ pub struct StreamStep {
     pub classifier_submitted: Option<ClassifierSubmission>,
     /// A classifier readback collected during this step.
     pub classifier_completed: Option<ClassifierCompletion>,
+    /// The classifier map was still outstanding after this step.
+    pub classifier_waiting: bool,
     /// Distance from the camera eye to the published stack focus after this step.
     pub focus_lag: f64,
     /// Desired focus before the stream applies its recenter limits.
@@ -551,6 +558,8 @@ pub struct StreamStep {
     pub detail_remaining: usize,
     /// Published scene revision after this step.
     pub revision: u64,
+    /// Edit revision worked on by this step, including one published in it.
+    pub active_edit_revision: Option<u64>,
     /// Revisions waiting behind the in-flight transaction.
     pub queued_revisions: usize,
     /// A transaction is still staged, even if it currently has no visible
@@ -1906,6 +1915,10 @@ impl ClipmapRenderer {
         self.stream.as_ref()
     }
 
+    pub fn stream_mut(&mut self) -> Option<&mut ClipmapStream> {
+        self.stream.as_mut()
+    }
+
     /// Discard revisions waiting behind the in-flight transaction.
     pub fn discard_queued_edits(&mut self) -> usize {
         self.stream
@@ -2702,7 +2715,7 @@ impl ClipmapRenderer {
         fov_y: f64,
         max_bricks: usize,
     ) -> Result<StreamStep, String> {
-        self.advance_stream(eye, forward, fov_y, max_bricks, false)
+        self.advance_stream(eye, forward, fov_y, max_bricks, false, None)
     }
 
     /// Advance streaming in a frame loop. GPU classification submits at most
@@ -2714,7 +2727,23 @@ impl ClipmapRenderer {
         fov_y: f64,
         max_bricks: usize,
     ) -> Result<StreamStep, String> {
-        self.advance_stream(eye, forward, fov_y, max_bricks, true)
+        self.advance_stream(eye, forward, fov_y, max_bricks, true, None)
+    }
+
+    /// Advance the CPU planner and bake its jobs for an admitted transaction.
+    /// Admission, detail work, publication, and retirement stay on the frame path.
+    pub fn stream_step_between_frames(
+        &mut self,
+        eye: Vec3,
+        forward: Vec3,
+        fov_y: f64,
+        max_bricks: usize,
+        plan_cap: std::time::Duration,
+    ) -> Result<StreamStep, String> {
+        if self.classify_mode != ClassifyMode::Off {
+            return Err("between-frame streaming requires CPU planning".into());
+        }
+        self.advance_stream(eye, forward, fov_y, max_bricks, true, Some(plan_cap))
     }
 
     /// Submit the one background classifier batch offered by the last interactive
@@ -2741,6 +2770,7 @@ impl ClipmapRenderer {
         fov_y: f64,
         max_bricks: usize,
         interactive: bool,
+        between_frames: Option<std::time::Duration>,
     ) -> Result<StreamStep, String> {
         if self.stream.is_none() {
             return Err("clipmap renderer is not streaming".to_string());
@@ -2768,7 +2798,7 @@ impl ClipmapRenderer {
             level.extent()
         });
         let mut focus = eye + forward * (self.focus_bias * base_extent);
-        if interactive && self.render_first_streaming {
+        if between_frames.is_none() && interactive && self.render_first_streaming {
             self.collect_page_feedback(eye, forward, base_extent);
             let now = Instant::now();
             if let Some((last, old_eye, old_forward)) =
@@ -2799,21 +2829,23 @@ impl ClipmapRenderer {
             .expect("checked above")
             .queued_revisions();
         let skipped_before = self.stream.as_ref().expect("checked above").stats().skipped;
-        let mut started = if failed.is_none() && !awaiting_classification {
-            self.stream
-                .as_mut()
-                .expect("checked above")
-                .update_camera(view, focus)
-        } else {
-            None
-        };
+        let mut started =
+            if between_frames.is_none() && failed.is_none() && !awaiting_classification {
+                self.stream
+                    .as_mut()
+                    .expect("checked above")
+                    .update_camera(view, focus)
+            } else {
+                None
+            };
         let mut recenter_ms = recenter_started.elapsed().as_secs_f64() * 1000.0;
         let mut published = None;
         let mut publish_ms = 0.0;
         // Let camera admission discard obsolete coverage first. Then publish a
         // completed region before planning so the same redraw can refill the
         // classifier. Keep origin moves and edit revisions on the usual path.
-        if interactive
+        if between_frames.is_none()
+            && interactive
             && classifier_completed.is_some()
             && failed.is_none()
             && self.detail_ready()
@@ -2885,13 +2917,13 @@ impl ClipmapRenderer {
         let detail_started = Instant::now();
         let can_advance =
             !awaiting_classification && self.stream.as_ref().expect("stream").has_pending_update();
-        if failed.is_none() && can_advance {
+        if between_frames.is_none() && failed.is_none() && can_advance {
             failed = self.prepare_pending_detail();
         }
         let detail_prepare_ms = detail_started.elapsed().as_secs_f64() * 1000.0;
         let detail_bake_started = Instant::now();
         let mut detail_baked = 0usize;
-        if failed.is_none() && can_advance {
+        if between_frames.is_none() && failed.is_none() && can_advance {
             match self.bake_pending_detail(max_bricks.min(STREAM_DETAIL_JOBS)) {
                 Ok(count) => detail_baked = count,
                 Err(error) => failed = Some(error),
@@ -2902,6 +2934,7 @@ impl ClipmapRenderer {
 
         let plan_started = Instant::now();
         let stream = self.stream.as_ref().expect("stream");
+        let active_edit_revision = stream.pending_revision().map(|revision| revision.number);
         let clock = stream.clock();
         let deadline_start = clock.map(Clock::now);
         let camera_work_budget_ms = self
@@ -2927,6 +2960,9 @@ impl ClipmapRenderer {
                 }
             })
             .unwrap_or(self.stream_plan_budget_ms);
+        let plan_budget_ms = between_frames.map_or(plan_budget_ms, |cap| {
+            plan_budget_ms.min(cap.saturating_sub(profile_start.elapsed()).as_secs_f64() * 1000.0)
+        });
         let deadline = deadline_start
             .map(|start| start + std::time::Duration::from_secs_f64(plan_budget_ms / 1000.0));
         let can_plan = || {
@@ -2937,6 +2973,9 @@ impl ClipmapRenderer {
         };
         let mut jobs: Vec<StreamJob> = Vec::new();
         let mut plan_ms = 0.0;
+        let mut plan_calls = 0usize;
+        let mut plan_cells_resolved = 0usize;
+        let mut plan_deadline_reached = false;
         let mut plan_timings =
             (self.measure_plan_timings || self.profile_box_occupancy).then(|| PlanTimings {
                 box_occupancy: self
@@ -2991,8 +3030,6 @@ impl ClipmapRenderer {
                 .expect("stream")
                 .pending_revision()
                 .is_some();
-            let mut plan_calls = 0usize;
-            let mut plan_consumed = 0usize;
             let mut plan_call_ms = 0.0_f64;
             let pending_before_loop = self
                 .stream
@@ -3042,17 +3079,20 @@ impl ClipmapRenderer {
                     .as_ref()
                     .expect("checked above")
                     .pending_bricks();
-                plan_consumed += before.saturating_sub(after);
+                plan_cells_resolved += before.saturating_sub(after);
                 remaining = remaining.saturating_sub(before.saturating_sub(after));
                 jobs.extend(batch);
                 if budget_camera_work || (timed_edit && deadline.is_none()) || after == before {
                     break;
                 }
             }
+            plan_deadline_reached = clock
+                .zip(deadline)
+                .is_some_and(|(clock, end)| clock.now() >= end);
             plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
             if profile {
                 eprintln!(
-                    "profile plan loop: {plan_calls} calls · {plan_consumed}/{pending_before_loop} \
+                    "profile plan loop: {plan_calls} calls · {plan_cells_resolved}/{pending_before_loop} \
                      cells in {plan_call_ms:.1} ms · loop total {plan_ms:.1} ms · remaining {} · deadline now {}",
                     self.stream.as_ref().expect("stream").pending_bricks(),
                     can_plan(),
@@ -3103,7 +3143,8 @@ impl ClipmapRenderer {
                 .pending_classification
                 .as_ref()
                 .map_or(0, |work| work.batch.cells.len());
-        let ready = published.is_none()
+        let ready = between_frames.is_none()
+            && published.is_none()
             && failed.is_none()
             && self.pending_classification.is_none()
             && self.stream.as_ref().expect("stream").ready_to_publish()
@@ -3116,7 +3157,7 @@ impl ClipmapRenderer {
             }
             publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
         }
-        if published.is_none() && failed.is_none() {
+        if between_frames.is_none() && published.is_none() && failed.is_none() {
             // Reclaim retired slots with frame/submission progress.
             self.stream.as_mut().expect("stream").tick();
         }
@@ -3154,17 +3195,22 @@ impl ClipmapRenderer {
             plan_ms,
             plan_timings,
             plan_budget_ms,
+            plan_calls,
+            plan_cells_resolved,
+            plan_deadline_reached,
             bake_ms: self.stats.bake_ms,
             corpus_ms,
             detail_ms,
             publish_ms,
             classifier_submitted,
             classifier_completed,
+            classifier_waiting: self.pending_classification.is_some(),
             focus_lag: (eye - self.plan.clipmap.focus()).length(),
             requested_focus: focus,
             detail_baked,
             detail_remaining,
             revision: stream.revision_number(),
+            active_edit_revision,
             queued_revisions: stream.queued_revisions(),
             pending_work: stream.has_pending_work()
                 || self
@@ -4372,6 +4418,13 @@ impl ClipmapRenderer {
         self.timers.is_some()
     }
 
+    /// Enable compute-pass timestamps on hosts that support them.
+    pub fn enable_gpu_pass_timing(&mut self) {
+        if self.timers.is_none() {
+            self.timers = GpuTimers::for_passes(&self.device, &self.queue).map(Mutex::new);
+        }
+    }
+
     /// Start GPU timestamp collection for a redraw. The trace submit resolves
     /// the batch; a later frame reads it back asynchronously.
     pub fn begin_gpu_frame(&self, frame: u64, revision: u64) {
@@ -4869,6 +4922,25 @@ impl ClipmapRenderer {
         settings: &RenderSettings,
         debug: DebugView,
     ) -> Result<(), String> {
+        self.render_for_presentation_extent(camera, settings, debug, (self.width, self.height))
+    }
+
+    /// Trace into the top-left portion of the existing color and depth textures,
+    /// with the same projection as a full-size render. The presenter must
+    /// sample only the written area.
+    pub fn render_for_presentation_extent(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+        extent: (u32, u32),
+    ) -> Result<(), String> {
+        if extent.0 == 0 || extent.1 == 0 || extent.0 > self.width || extent.1 > self.height {
+            return Err(format!(
+                "presentation extent {}x{} is outside the {}x{} output",
+                extent.0, extent.1, self.width, self.height
+            ));
+        }
         let pipeline = self.presentation_pipeline.get_or_init(|| {
             let fade = f64::from(u8::from(self.lod_fade.is_some()));
             let mut constants = vec![("PRESENTATION_ONLY", 1.0), ("ENABLE_LOD_FADE", fade)];
@@ -4882,7 +4954,16 @@ impl ClipmapRenderer {
                 &constants,
             )
         });
-        self.render_inner(camera, settings, debug, pipeline, TraceOptions::default())
+        self.render_inner(
+            camera,
+            settings,
+            debug,
+            pipeline,
+            TraceOptions {
+                presentation_extent: Some(extent),
+                ..TraceOptions::default()
+            },
+        )
     }
 
     /// Measure trace cost without writing the per-pixel traversal counters.
@@ -5009,6 +5090,9 @@ impl ClipmapRenderer {
                 self.width, self.height, settings.width, settings.height
             ));
         }
+        let (trace_width, trace_height) = options
+            .presentation_extent
+            .unwrap_or((self.width, self.height));
         let focus = self.plan.clipmap.focus();
         let eye = camera.eye - focus;
         let target = camera.target - focus;
@@ -5066,7 +5150,12 @@ impl ClipmapRenderer {
             right: [right.x as f32, right.y as f32, right.z as f32, 0.0],
             up: [up.x as f32, up.y as f32, up.z as f32, 0.0],
             light: [light.x as f32, light.y as f32, light.z as f32, 0.0],
-            resolution: [self.width, self.height, debug.as_u32(), settings.max_steps],
+            resolution: [
+                trace_width,
+                trace_height,
+                debug.as_u32(),
+                settings.max_steps,
+            ],
             misc: [
                 tan_half as f32,
                 aspect as f32,
@@ -5146,8 +5235,8 @@ impl ClipmapRenderer {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &self.trace_bind_group, &[]);
             pass.dispatch_workgroups(
-                self.width.div_ceil(TRACE_WORKGROUP.0),
-                self.height.div_ceil(TRACE_WORKGROUP.1),
+                trace_width.div_ceil(TRACE_WORKGROUP.0),
+                trace_height.div_ceil(TRACE_WORKGROUP.1),
                 1,
             );
         }

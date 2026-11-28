@@ -33,6 +33,8 @@ use std::sync::{
 };
 use std::time::Duration;
 
+pub mod edit_planning;
+
 use crate::atlas::{RunSet, SlotAllocator};
 use crate::bake::{
     ActivePolicy, active_edits_with, dominance_active_edits_prefix, extend_dominance, field_bounds,
@@ -293,6 +295,8 @@ pub struct StreamStats {
     pub static_bake_slots: u64,
     /// Times compatible camera work yielded to an edit.
     pub camera_pauses: u64,
+    /// Incomplete camera moves dropped to publish an edit on current coverage.
+    pub camera_yields_for_edits: u64,
     /// Camera publications remapped after one or more compatible edits.
     pub camera_rebases: u64,
     /// Pending camera updates redirected or dropped as the eye moves away.
@@ -785,6 +789,7 @@ struct PendingUpdate {
     camera: Option<CameraWork>,
     regions: Option<RegionBatch>,
     edit_worker: Option<EditWorker>,
+    external_plan_requested: bool,
     prepared_edit: VecDeque<PreparedBrick>,
     /// Slots assigned to this transaction's edit bricks, keyed by world brick,
     /// so a coincident-lattice level can copy instead of baking.
@@ -795,14 +800,15 @@ struct PendingUpdate {
     bound_updates: Vec<(u32, f64, f64)>,
 }
 
-struct PreparedBrick {
-    level: usize,
-    cell: u32,
-    active: Vec<u32>,
-    bounds: (f64, f64),
+/// An occupied edit cell and its bake inputs, before atlas slots are assigned.
+pub struct PreparedBrick {
+    pub level: usize,
+    pub cell: u32,
+    pub active: Vec<u32>,
+    pub bounds: (f64, f64),
     /// World brick this one duplicates, when another level covers the same AABB
     /// at the same brick size.
-    alias_of: Option<WorldBrick>,
+    pub alias_of: Option<(u64, [i64; 3])>,
 }
 
 /// One world brick on a given brick size, independent of the level window.
@@ -893,6 +899,17 @@ struct RegionBatch {
 }
 
 impl PendingUpdate {
+    fn can_offload_edit(&self) -> bool {
+        self.edited
+            && self
+                .levels
+                .iter()
+                .any(|level| !level.direct_cells.is_empty())
+            && self.levels.iter().all(|level| {
+                !level.has_camera_work() && level.edit_boxes.is_empty() && level.edit_scan.is_none()
+            })
+    }
+
     fn region_ready(&self, index: usize, region: CellBox) -> bool {
         let level = &self.levels[index];
         let untouched = |box_: &CellBox| region.intersection(*box_).is_none();
@@ -1076,6 +1093,9 @@ pub struct ClipmapStream {
     edit_alias_coincident: bool,
     /// Threads the edit-planning worker may use; `0` picks from the machine.
     edit_worker_threads: usize,
+    external_edit_planning: bool,
+    prefer_edits_on_published_stack: bool,
+    camera_yielded_for_edit: bool,
     /// An edit deferred camera work; the next oversized combined request gives
     /// the camera its own transaction without consuming the queued edit.
     camera_deferred: bool,
@@ -1191,6 +1211,9 @@ impl ClipmapStream {
             edit_plan_chunk: MAX_EDIT_PLAN_CHUNK,
             edit_alias_coincident: true,
             edit_worker_threads: 0,
+            external_edit_planning: false,
+            prefer_edits_on_published_stack: false,
+            camera_yielded_for_edit: false,
             camera_deferred: false,
             skipped_run: 0,
             failed: None,
@@ -1393,7 +1416,7 @@ impl ClipmapStream {
         {
             return false;
         }
-        if self.queued.len() >= MAX_QUEUED_REVISIONS {
+        if !self.can_queue_revision() {
             // Backpressure: keep every authored revision and let the caller
             // coalesce or retry. Dropping intermediate revisions would lose
             // their incremental changes and force a whole-resident rebuild.
@@ -1442,6 +1465,11 @@ impl ClipmapStream {
 
     pub fn queued_revisions(&self) -> usize {
         self.queued.len()
+    }
+
+    /// Whether the ordered queue can accept one more frozen revision.
+    pub fn can_queue_revision(&self) -> bool {
+        self.queued.len() < MAX_QUEUED_REVISIONS
     }
 
     /// Take the last finished CPU edit-planning worker report, if any.
@@ -1628,6 +1656,11 @@ impl ClipmapStream {
     /// camera update is paused between batches.
     pub fn set_interleave_camera_edits(&mut self, enabled: bool) {
         self.interleave_camera_edits = enabled;
+    }
+
+    /// Let a bounded edit update the resident stack before a camera move.
+    pub fn set_prefer_edits_on_published_stack(&mut self, enabled: bool) {
+        self.prefer_edits_on_published_stack = enabled;
     }
 
     /// Set how many edit cells one planning call may schedule.
@@ -1943,6 +1976,30 @@ impl ClipmapStream {
         self.stats.planner_tape_compiles += stats.planner_tape_compiles;
     }
 
+    fn next_edit_fits_published_stack(&self) -> bool {
+        let Some(target) = self
+            .queued
+            .front()
+            .filter(|target| target.scope.is_local_like())
+        else {
+            return false;
+        };
+        let Some(outer) = self
+            .published
+            .world_fallback()
+            .or_else(|| self.published.levels().last())
+        else {
+            return false;
+        };
+        let covered = outer.aabb();
+        target
+            .changes
+            .iter()
+            .flat_map(|change| [change.old_aabb, change.new_aabb])
+            .flatten()
+            .all(|bounds| covered.contains(bounds.min) && covered.contains(bounds.max))
+    }
+
     /// Start a transaction if the focus moved far enough or an edit revision is
     /// queued. Returns the work the transaction will need.
     ///
@@ -1981,6 +2038,22 @@ impl ClipmapStream {
             self.retire_slots(&region.allocations);
         }
         if self.pending.is_some() {
+            if self.prefer_edits_on_published_stack
+                && !self.camera_yielded_for_edit
+                && self.pending.as_ref().is_some_and(|update| {
+                    update.revision.is_none() && update.outstanding.is_empty()
+                })
+                && self.next_edit_fits_published_stack()
+                && !self.ready_to_publish()
+            {
+                let camera = self.pending.take().expect("camera move is staged");
+                self.retire_slots(&camera.allocations);
+                self.stats.camera_yields_for_edits += 1;
+                self.camera_yielded_for_edit = true;
+                self.camera_deferred = true;
+                let mutation = self.take_mutation();
+                return self.start_update(self.published.clone(), mutation, false);
+            }
             if !self.interleave_camera_edits || !self.can_park_camera() {
                 return self.retarget_camera(focus);
             }
@@ -2035,7 +2108,9 @@ impl ClipmapStream {
             0.0
         };
         let interleave = self.interleave_camera_edits && self.interleavable_edit();
-        let separate = interleave || estimate > self.combine_edit_limit;
+        let separate = interleave
+            || estimate > self.combine_edit_limit
+            || (self.prefer_edits_on_published_stack && self.next_edit_fits_published_stack());
         let camera_turn = recentered
             && has_mutation
             && self.camera_deferred
@@ -2560,6 +2635,7 @@ impl ClipmapStream {
             camera: None,
             regions: None,
             edit_worker: None,
+            external_plan_requested: false,
             prepared_edit: VecDeque::new(),
             edit_slots: HashMap::new(),
             bound_updates: Vec::new(),
@@ -3005,16 +3081,7 @@ impl ClipmapStream {
             self.stats.base_active_hits += result.stats.base_active_hits;
             self.stats.base_active_misses += result.stats.base_active_misses;
             self.stats.base_active_evictions += result.stats.base_active_evictions;
-        } else if start_worker
-            && update.edited
-            && update
-                .levels
-                .iter()
-                .any(|level| !level.direct_cells.is_empty())
-            && update.levels.iter().all(|level| {
-                !level.has_camera_work() && level.edit_boxes.is_empty() && level.edit_scan.is_none()
-            })
-        {
+        } else if start_worker && update.can_offload_edit() {
             let revision = update.revision.clone().expect("edit has a revision");
             let revision_number = revision.number;
             let base_len = revision.base_len.min(revision.list.len());
@@ -3072,7 +3139,14 @@ impl ClipmapStream {
         } else if update.prepared_edit.is_empty() {
             return Ok(None);
         }
+        self.plan_prepared_edit(budget).map(Some)
+    }
 
+    fn plan_prepared_edit(&mut self, budget: usize) -> Result<Vec<StreamJob>, ClipmapError> {
+        let update = self
+            .pending
+            .as_mut()
+            .expect("prepared edit has a transaction");
         let count = budget
             .min(self.edit_plan_chunk)
             .min(update.prepared_edit.len());
@@ -3117,7 +3191,7 @@ impl ClipmapStream {
         }
         self.stats.baked += count as u64;
         self.stats.rebaked += count as u64;
-        Ok(Some(jobs))
+        Ok(jobs)
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -3146,6 +3220,14 @@ impl ClipmapStream {
         let deadline_reached = || deadline.is_some_and(|(clock, end)| clock.now() >= end);
         if budget == 0 || deadline_reached() {
             return Ok(Vec::new());
+        }
+        if let Some(update) = self.pending.as_ref() {
+            if !update.prepared_edit.is_empty() {
+                return self.plan_prepared_edit(budget);
+            }
+            if self.external_edit_planning && edit_work && update.can_offload_edit() {
+                return Ok(Vec::new());
+            }
         }
         if let Some(executor) = executor {
             if let Some(jobs) = self.plan_local_edit(executor, edit_work, budget)? {
@@ -3955,6 +4037,7 @@ impl ClipmapStream {
             camera: _,
             regions: _,
             edit_worker: _,
+            external_plan_requested: _,
             prepared_edit: _,
             edit_slots: _,
             bound_updates,
@@ -4219,6 +4302,9 @@ impl ClipmapStream {
             }
         }
         self.allocator.advance_epoch();
+        if self.camera_yielded_for_edit && self.published.levels() != next_clipmap.levels() {
+            self.camera_yielded_for_edit = false;
+        }
         self.published = next_clipmap;
         if let Some(revision) = revision {
             self.revision = Some(revision);

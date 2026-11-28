@@ -172,11 +172,25 @@ fn edit_planning_schedules_the_same_bricks_with_or_without_workers() {
         }
     }
 
-    let schedule = |platform: &'static dyn Platform, threads, cells| -> Vec<(u32, u32, Vec<u32>)> {
+    type Schedule = Vec<(u32, u32, Vec<u32>)>;
+    let schedule = |platform: &'static dyn Platform, threads, cells, external| -> Schedule {
         let mut stream = stream_at_with_platform(&scene, Vec3::ZERO, 2, 16.0, platform);
         stream.set_edit_worker_threads(threads);
         assert!(stream.queue_revision(revision.clone()));
         stream.maybe_recenter(Vec3::ZERO).expect("edit transaction");
+        if external {
+            stream.set_external_edit_planning(true);
+            let request = stream.take_edit_plan_request().expect("worker request");
+            assert!(stream.waiting_for_edit_plan());
+            assert!(stream.take_edit_plan_request().is_none());
+            assert!(!stream.complete_edit_plan(revision.number + 1, Vec::new()));
+            let mut worker = sdf_core::clipmap_stream::edit_planning::EditPlanner::default();
+            let bricks = worker.plan(request).expect("worker plan");
+            assert!(stream.complete_edit_plan(revision.number, bricks));
+            assert!(!stream.waiting_for_edit_plan());
+            // A worker can exit after returning a valid plan.
+            stream.set_external_edit_planning(false);
+        }
         let mut jobs: Vec<StreamJob> = Vec::new();
         for turn in 0..4000 {
             if stream.ready_to_publish() {
@@ -225,12 +239,14 @@ fn edit_planning_schedules_the_same_bricks_with_or_without_workers() {
         scheduled
     };
 
-    let serial = schedule(&sdf_platform_native::NATIVE, 1, 512);
-    let parallel = schedule(&sdf_platform_native::NATIVE, 4, 512);
-    let cooperative = schedule(&ClockOnly, 1, 1);
-    let count_only = schedule(&SERIAL, 1, 1);
+    let serial = schedule(&sdf_platform_native::NATIVE, 1, 512, false);
+    let parallel = schedule(&sdf_platform_native::NATIVE, 4, 512, false);
+    let cooperative = schedule(&ClockOnly, 1, 1, false);
+    let count_only = schedule(&SERIAL, 1, 1, false);
+    let external = schedule(&ClockOnly, 1, 512, true);
     assert!(!serial.is_empty(), "the edit dirtied nothing");
     assert_eq!(parallel, serial, "the parallel worker changed the schedule");
+    assert_eq!(external, serial, "the external worker changed the schedule");
     assert_eq!(
         cooperative, serial,
         "cooperative planning changed the schedule"

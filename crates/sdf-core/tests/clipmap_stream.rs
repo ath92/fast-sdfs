@@ -581,6 +581,52 @@ fn an_edit_replaces_the_l1_fallback_before_missing_l0_is_filled() {
 }
 
 #[test]
+fn a_moving_edit_can_publish_on_coarse_coverage_before_the_camera_move() {
+    let base = scene();
+    let regional = ClipmapConfig {
+        coverage: Coverage::RingRegions(1),
+        ..config(2)
+    };
+    let capacity = atlas_capacity(512);
+    let published = Clipmap::around(regional, Vec3::ZERO).unwrap();
+    let plan = ClipmapPlan::plan(&base, published.clone(), capacity).unwrap();
+    let mut stream = ClipmapStream::from_plan(&plan, capacity).unwrap();
+    let mut session = EditSession::new(base).unwrap();
+    stream.set_revision(session.freeze());
+    stream.seed_bounds().unwrap();
+    stream.set_prefer_edits_on_published_stack(true);
+
+    let focus = Vec3::X * 10.0;
+    stream.maybe_recenter(focus).expect("camera move");
+    assert!(!stream.ready_to_publish());
+    session.add(
+        EditOp::SmoothUnion { k: 0.2 },
+        Node::translate(Vec3::new(9.0, 0.5, 0.0), Node::sphere(0.5)),
+    );
+    let edit = session.freeze();
+    assert!(stream.queue_revision(edit.clone()));
+    stream
+        .maybe_recenter(focus)
+        .expect("edit takes the next turn");
+    assert_eq!(stream.stats().camera_yields_for_edits, 1);
+    assert_eq!(stream.pending_clipmap().unwrap(), &published);
+
+    let jobs = drain(&mut stream, &edit.scene, &edit.list, &edit.index, 4096);
+    assert!(jobs.iter().any(|job| job.level == 1));
+    assert!(stream.publish().unwrap().edited);
+    assert_eq!(stream.revision_number(), edit.number);
+    assert_eq!(stream.clipmap(), &published);
+    stream.validate_published().unwrap();
+
+    stream.maybe_recenter(focus).expect("camera catches up");
+    assert!(session.undo());
+    assert!(stream.queue_revision(session.freeze()));
+    assert!(stream.maybe_recenter(focus).is_none());
+    assert_eq!(stream.stats().camera_yields_for_edits, 1);
+    assert_eq!(stream.queued_revisions(), 1);
+}
+
+#[test]
 fn a_recenter_reuses_bricks_and_matches_a_fresh_stack() {
     let scene = scene();
     let list = EditList::from_node(&scene).expect("edit list");

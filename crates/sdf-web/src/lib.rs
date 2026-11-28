@@ -2,7 +2,7 @@
 //!
 //! The native `sdf-app` shell owns winit and egui. This crate is the same
 //! renderer without a window system: WebGPU through `wgpu`, a DOM HUD, and a
-//! requestAnimationFrame loop. It deliberately supports one backend, the
+//! timer-driven frame loop. It deliberately supports one backend, the
 //! product clipmap path; the teacher/brickmap debug backends stay native.
 //!
 //! Query parameters (also handy for captures):
@@ -15,8 +15,10 @@
 #![cfg(target_arch = "wasm32")]
 
 mod camera;
+mod edit_worker;
 mod gpu;
 mod input;
+mod perf;
 mod scenes;
 
 use std::cell::RefCell;
@@ -24,8 +26,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use camera::OrbitCamera;
-use gpu::Gpu;
+use edit_worker::BrowserEditWorker;
+use gpu::{Gpu, StreamFence};
 use input::Input;
+use perf::Perf;
 use scenes::SceneId;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, atlas_capacity};
 use sdf_core::examples::{
@@ -34,7 +38,7 @@ use sdf_core::examples::{
 };
 use sdf_core::player::PlayerPhysics;
 use sdf_core::revision::EditSession;
-use sdf_core::{Aabb, Camera, Coverage, EditIndex, EditOp, Node, RenderSettings, Vec3};
+use sdf_core::{Aabb, Camera, Coverage, EditIndex, EditList, EditOp, Node, RenderSettings, Vec3};
 use sdf_gpu::{
     ClipmapNormalSource, ClipmapRenderConfig, ClipmapRenderer, DebugView, atlas_side_for_limits,
 };
@@ -80,7 +84,16 @@ const QUALITIES: &[Quality] = &[
 
 const DEFAULT_QUALITY: usize = 1;
 const DEFAULT_STREAM_BUDGET: usize = 512;
+const FRAME_DELAY_MS: i32 = 16;
+const TURN_TRACE_HEIGHT: u32 = 540;
+const FAST_TURN_DEGREES_PER_SECOND: f64 = 35.0;
+const TURN_QUALITY_HOLD: Duration = Duration::from_millis(120);
+const EDIT_PLAN_MS: f64 = 2.0;
+const CAMERA_PLAN_MS: f64 = 4.0;
+const BACKGROUND_PLAN_CAP: Duration = Duration::from_millis(4);
+const FRAME_RESERVE: Duration = Duration::from_millis(2);
 const SPRAY_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
+const STROKE_BATCH_SIZE: usize = 2;
 
 #[wasm_bindgen]
 pub async fn start() -> Result<(), JsValue> {
@@ -111,7 +124,9 @@ pub async fn start() -> Result<(), JsValue> {
     next_frame().await;
     next_frame().await;
 
-    let gpu = match Gpu::new(canvas).await {
+    let measure_gpu = Perf::gpu_requested();
+    let limit_frame_queue = input::query_param("perf_frame_queue").as_deref() != Some("0");
+    let gpu = match Gpu::new(canvas, measure_gpu, limit_frame_queue).await {
         Ok(gpu) => gpu,
         Err(error) => {
             hud.set_overlay(true, &error);
@@ -119,16 +134,28 @@ pub async fn start() -> Result<(), JsValue> {
             return Ok(());
         }
     };
+    let worker_enabled = input::query_param("perf_edit_worker").as_deref() != Some("0");
     if let Some(adapter_line) = hud.adapter() {
         let name = gpu.adapter_name.trim();
-        adapter_line.set_inner_text(&if name.is_empty() {
-            "WebGPU · wasm · single-threaded planning".to_string()
+        let planning = if worker_enabled {
+            "edit worker for streaming worlds"
         } else {
-            format!("WebGPU · {name} · single-threaded planning")
+            "single-threaded planning"
+        };
+        adapter_line.set_inner_text(&if name.is_empty() {
+            format!("WebGPU · wasm · {planning}")
+        } else {
+            format!("WebGPU · {name} · {planning}")
         });
     }
 
-    let app = Rc::new(RefCell::new(App::new(gpu, canvas, document, hud)?));
+    let app = Rc::new(RefCell::new(App::new(
+        gpu,
+        canvas,
+        document,
+        hud,
+        worker_enabled,
+    )?));
     {
         let app = app.borrow_mut();
         app.hud.set_overlay(true, "Building the first clipmap…");
@@ -145,7 +172,6 @@ pub async fn start() -> Result<(), JsValue> {
     let app_ref = app.borrow();
     let handlers = input::install(canvas, &app_ref.hud.start_button, app_ref.input.clone());
     let resize = input::watch_viewport(canvas, app_ref.input.clone());
-    app_ref.hud.show_start("");
     drop(app_ref);
     // Event listeners live for the page.
     Box::leak(Box::new(handlers));
@@ -251,6 +277,13 @@ impl EditTool {
     }
 }
 
+struct BrushStamp {
+    op: EditOp,
+    node: Node,
+    perf_start: Option<f64>,
+    pointer_timestamp: Option<f64>,
+}
+
 struct App {
     gpu: Gpu,
     canvas: &'static HtmlCanvasElement,
@@ -272,6 +305,7 @@ struct App {
     status: String,
     build_ms: f64,
     last: Instant,
+    last_present: Option<Instant>,
     last_hud: Instant,
     frame_ms: f64,
     interval_ms: f64,
@@ -283,6 +317,13 @@ struct App {
     stream_enabled: bool,
     autopilot: f64,
     stream_budget: usize,
+    camera_work_pending: bool,
+    turn_quality_enabled: bool,
+    turn_quality_until: Option<Instant>,
+    worker_enabled: bool,
+    edit_worker: Option<BrowserEditWorker>,
+    perf: Option<Perf>,
+    stream_fence: Option<StreamFence>,
     detail_enabled: bool,
     session: Option<EditSession>,
     edit_tool: EditTool,
@@ -290,6 +331,8 @@ struct App {
     brush: f64,
     smoothness: f64,
     next_spray: Option<Instant>,
+    batch_strokes: bool,
+    pending_stamps: Vec<BrushStamp>,
     baked_edits: usize,
     pointer_locked: bool,
     last_camera: Camera,
@@ -308,6 +351,7 @@ impl App {
         canvas: &'static HtmlCanvasElement,
         document: Document,
         hud: Hud,
+        worker_enabled: bool,
     ) -> Result<Self, JsValue> {
         let scene = input::query_param("scene")
             .and_then(|name| SceneId::from_name(&name))
@@ -340,6 +384,10 @@ impl App {
         wire_controls(&hud, &input);
 
         let now = Instant::now();
+        let perf = Perf::from_query();
+        let stream_fence = (input::query_param("perf_pacing").as_deref() != Some("0"))
+            .then(|| StreamFence::new(&gpu.device));
+        let batch_strokes = input::query_param("perf_batch_strokes").as_deref() == Some("1");
         Ok(Self {
             gpu,
             canvas,
@@ -361,6 +409,7 @@ impl App {
             status: "Loading…".into(),
             build_ms: 0.0,
             last: now,
+            last_present: None,
             last_hud: now,
             frame_ms: 16.7,
             interval_ms: 16.7,
@@ -375,6 +424,13 @@ impl App {
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|budget| *budget > 0)
                 .unwrap_or(DEFAULT_STREAM_BUDGET),
+            camera_work_pending: false,
+            turn_quality_enabled: input::query_param("perf_turn_scale").as_deref() != Some("0"),
+            turn_quality_until: None,
+            worker_enabled,
+            edit_worker: None,
+            perf,
+            stream_fence,
             // Selective detail patches are ~80k extra bricks at 0.25 m. Their
             // streaming rebakes cost seconds on the browser's single thread,
             // so the web shell keeps the plain clipmap unless asked.
@@ -385,6 +441,8 @@ impl App {
             brush: 0.5,
             smoothness: 0.8,
             next_spray: None,
+            batch_strokes,
+            pending_stamps: Vec::new(),
             baked_edits: 0,
             pointer_locked: false,
             last_camera: Camera::default(),
@@ -408,35 +466,28 @@ impl App {
     fn frame(&mut self) -> bool {
         let now = Instant::now();
         let frame = self.input.borrow_mut().take_frame();
-        if !self.started {
-            if !frame.started {
-                if frame.pointer_lock_error {
-                    self.hud
-                        .show_start("Pointer capture was blocked. Click Start to try again.");
-                }
-                return true;
-            }
+        if !self.started && frame.started {
             self.started = true;
             self.last = now;
             self.hud.set_overlay(false, "");
-        }
-        if frame.toggle_ui {
-            self.hud.viewer_ui.set_hidden(!self.hud.viewer_ui.hidden());
         }
         let raw_dt = now.saturating_duration_since(self.last).as_secs_f64();
         let dt = raw_dt.min(0.1);
         self.last = now;
         self.interval_ms = raw_dt * 1000.0;
-        self.frame_ms = if self.frame_ms <= 0.0 {
-            self.interval_ms
-        } else {
-            self.frame_ms * 0.9 + self.interval_ms * 0.1
-        };
         let frame_started = Instant::now();
+        self.stream_ms = 0.0;
+        self.queue_ms = 0.0;
 
-        self.frame_count += 1;
-        if self.frame_count % 10 == 0 {
-            set_global("__sdfFrames", &JsValue::from_f64(self.frame_count as f64));
+        if !self.started {
+            if frame.pointer_lock_error {
+                self.hud
+                    .show_start("Pointer capture was blocked. Click Start to try again.");
+            }
+            return self.present_scene(frame_started);
+        }
+        if frame.toggle_ui {
+            self.hud.viewer_ui.set_hidden(!self.hud.viewer_ui.hidden());
         }
         if frame.scene_request.is_some() || frame.quality_request.is_some() {
             if let Some(index) = frame.scene_request {
@@ -521,6 +572,12 @@ impl App {
         }
 
         let mut moved = false;
+        let before_turn = (self.turn_quality_enabled
+            && (frame.look.is_some()
+                || frame
+                    .drag
+                    .is_some_and(|(mode, _, _)| mode == input::DragMode::Orbit)))
+        .then(|| self.camera.forward());
         if frame.walking != self.player.is_some() {
             self.player = frame.walking.then(PlayerPhysics::default);
         }
@@ -529,6 +586,19 @@ impl App {
         }
         if let Some((dx, dy)) = frame.look {
             self.camera.look(dx, dy);
+            if let Some(perf) = self.perf.as_ref() {
+                let now = perf.now();
+                perf.span(
+                    "look",
+                    now,
+                    now,
+                    &[
+                        ("frame", (self.frame_count + 1) as f64),
+                        ("dx", dx),
+                        ("dy", dy),
+                    ],
+                );
+            }
             moved = true;
         }
         if frame.pointer_locked != self.pointer_locked {
@@ -552,6 +622,12 @@ impl App {
                     (input::DragMode::Pan, true) => {}
                 }
                 moved |= mode == input::DragMode::Orbit || !frame.walking;
+            }
+        }
+        if let Some(before) = before_turn {
+            let threshold = FAST_TURN_DEGREES_PER_SECOND.to_radians() * dt.max(0.001);
+            if before.dot(self.camera.forward()) < threshold.cos() {
+                self.turn_quality_until = Some(now + TURN_QUALITY_HOLD);
             }
         }
         if frame.scroll != 0.0 && !frame.walking {
@@ -595,6 +671,7 @@ impl App {
             moved = true;
         }
         if frame.reset_camera || frame.frame_scene {
+            self.turn_quality_until = None;
             self.camera = self.home;
             if frame.frame_scene {
                 self.camera.frame(self.bounds);
@@ -613,37 +690,153 @@ impl App {
             self.debug = views[(index + 1) % views.len()];
             self.status = format!("debug view: {}", self.debug.label());
         }
-        if self.streaming {
-            if let Some(renderer) = self.renderer.as_mut() {
-                let stream_working = renderer.stream().is_some_and(|stream| {
-                    stream.has_pending_work() || stream.queued_revisions() > 0
-                });
-                // The stream can still owe edge bricks from the previous
-                // transaction; keep advancing it so a released camera never
-                // leaves holes. `moved` only gates the cheap path.
-                if moved || stream_working {
-                    let eye = self.camera.eye();
-                    let forward = self.camera.forward();
-                    let stream_started = Instant::now();
-                    if let Err(error) = renderer.stream_step_interactive(
-                        eye,
-                        forward,
-                        self.camera.fov_y,
-                        self.stream_budget,
-                    ) {
-                        self.status = format!("stream: {error}");
-                    }
-                    self.stream_ms = stream_started.elapsed().as_secs_f64() * 1000.0;
+        // Drain pending work even after camera motion stops.
+        let stream_working = self
+            .renderer
+            .as_ref()
+            .and_then(ClipmapRenderer::stream)
+            .is_some_and(|stream| stream.has_pending_work() || stream.queued_revisions() > 0);
+        if self.streaming && (moved || stream_working || self.camera_work_pending) {
+            self.advance_stream(None);
+        }
+        self.sync_edit_failure();
+        self.present_scene(frame_started)
+    }
+
+    fn advance_stream(&mut self, between_frames: Option<Duration>) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        if between_frames.is_none() {
+            if let (Some(worker), Some(stream)) = (&mut self.edit_worker, renderer.stream_mut()) {
+                worker.poll(stream, self.perf.as_ref());
+            }
+        }
+        let eye = self.camera.eye();
+        let forward = self.camera.forward();
+        let fov = self.camera.fov_y;
+        let started = Instant::now();
+        let perf_start = self.perf.as_ref().map(Perf::now);
+        let (budget, result) = if let Some(cap) = between_frames {
+            let budget = self.stream_budget.min(DEFAULT_STREAM_BUDGET);
+            (
+                budget,
+                renderer.stream_step_between_frames(eye, forward, fov, budget, cap),
+            )
+        } else {
+            let budget = self.stream_budget;
+            (
+                budget,
+                renderer.stream_step_interactive(eye, forward, fov, budget),
+            )
+        };
+        if between_frames.is_none() {
+            self.stream_ms = started.elapsed().as_secs_f64() * 1000.0;
+            self.camera_work_pending = result.as_ref().is_ok_and(|step| step.camera_pending);
+            if result.as_ref().is_ok_and(|step| step.failed.is_none()) {
+                if let (Some(worker), Some(stream)) = (&mut self.edit_worker, renderer.stream_mut())
+                {
+                    worker.submit(stream, self.perf.as_ref());
                 }
             }
         }
-        self.sync_edit_failure();
+        if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+            perf.stream_step(
+                start,
+                self.frame_count + 1,
+                budget,
+                renderer,
+                &result,
+                between_frames.is_some(),
+            );
+        }
+        if let Some(fence) = self
+            .stream_fence
+            .as_ref()
+            .filter(|_| between_frames.is_some())
+        {
+            if result.as_ref().map_or(true, |step| {
+                step.baked > 0 || step.classifier_submitted.is_some()
+            }) {
+                fence.mark(&self.gpu);
+            }
+        }
+        if let Err(error) = result {
+            self.status = format!("stream: {error}");
+        }
+    }
 
-        self.gpu.resize_to_canvas(self.canvas);
+    fn can_schedule_background_stream(&self) -> bool {
+        self.stream_fence.is_some()
+            && self.streaming
+            && self
+                .renderer
+                .as_ref()
+                .and_then(ClipmapRenderer::stream)
+                .is_some_and(|stream| {
+                    stream.has_pending_update()
+                        && stream.pending_bricks() > 0
+                        && !stream.waiting_for_edit_plan()
+                })
+    }
+
+    fn run_background_stream(&mut self, next_frame_at: Instant) {
+        let Some(fence) = &self.stream_fence else {
+            return;
+        };
+        let now = Instant::now();
+        let slack = next_frame_at
+            .saturating_duration_since(now)
+            .saturating_sub(FRAME_RESERVE);
+        let busy = !fence.ready();
+        let too_late = slack < Duration::from_millis(1);
+        let perf_start = self.perf.as_ref().map(Perf::now);
+        if !busy && !too_late {
+            self.advance_stream(Some(slack.min(BACKGROUND_PLAN_CAP)));
+            self.sync_edit_failure();
+        }
+        if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+            let kind = if busy || too_late {
+                "background-skip"
+            } else {
+                "background-task"
+            };
+            perf.span(
+                kind,
+                start,
+                perf.now(),
+                &[("gpuBusy", f64::from(busy)), ("late", f64::from(too_late))],
+            );
+        }
+    }
+
+    fn present_scene(&mut self, frame_started: Instant) -> bool {
         let Some(renderer) = self.renderer.as_ref() else {
             return true;
         };
+        if renderer.gpu_timers_enabled() {
+            if let Some(perf) = self.perf.as_ref() {
+                perf.gpu_spans(renderer);
+            }
+        }
+        if !self.gpu.can_present() {
+            if let Some(perf) = self.perf.as_ref() {
+                let now = perf.now();
+                perf.span("frame-backpressure", now, now, &[]);
+            }
+            return true;
+        }
+        self.gpu.resize_to_canvas(self.canvas);
         let (width, height) = self.quality_dims(self.quality);
+        let trace_size = if height > TURN_TRACE_HEIGHT
+            && self
+                .turn_quality_until
+                .is_some_and(|until| frame_started < until)
+        {
+            (width * TURN_TRACE_HEIGHT / height, TURN_TRACE_HEIGHT)
+        } else {
+            (width, height)
+        };
         let settings = RenderSettings {
             width: width as usize,
             height: height as usize,
@@ -652,20 +845,69 @@ impl App {
             max_distance: 2100.0,
         };
         let camera = self.camera.to_camera();
-        self.last_camera = camera;
+        if renderer.gpu_timers_enabled() {
+            renderer.begin_gpu_frame(self.frame_count + 1, renderer.revision_number());
+        }
         let started = Instant::now();
-        let result = renderer.render_for_presentation(&camera, &settings, self.debug);
+        let perf_start = self.perf.as_ref().map(Perf::now);
+        let result =
+            renderer.render_for_presentation_extent(&camera, &settings, self.debug, trace_size);
+        self.render_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+            perf.span(
+                "render-submit",
+                start,
+                perf.now(),
+                &[
+                    ("frame", (self.frame_count + 1) as f64),
+                    ("traceWidth", f64::from(trace_size.0)),
+                    ("traceHeight", f64::from(trace_size.1)),
+                ],
+            );
+        }
         if let Err(error) = result {
+            if self.frame_count == 0 {
+                self.fail(&format!("render: {error}"));
+                return false;
+            }
             self.status = format!("render: {error}");
         } else {
-            self.render_ms = started.elapsed().as_secs_f64() * 1000.0;
             let source = (renderer.width(), renderer.height());
             let present_started = Instant::now();
-            if let Err(error) = self.gpu.present(source) {
+            let perf_start = self.perf.as_ref().map(Perf::now);
+            if let Err(error) = self.gpu.present(source, trace_size) {
                 self.fail(&error);
                 return false;
             }
+            self.last_camera = camera;
+            if let Some(last) = self.last_present.replace(frame_started) {
+                let interval_ms =
+                    frame_started.saturating_duration_since(last).as_secs_f64() * 1000.0;
+                self.frame_ms = self.frame_ms * 0.9 + interval_ms * 0.1;
+            }
             self.present_ms = present_started.elapsed().as_secs_f64() * 1000.0;
+            if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+                let end = perf.now();
+                let frame = self.frame_count + 1;
+                perf.span(
+                    "present-submit",
+                    start,
+                    end,
+                    &[
+                        ("frame", frame as f64),
+                        ("revision", renderer.revision_number() as f64),
+                    ],
+                );
+                perf.camera_coverage(end, frame, &camera, renderer);
+            }
+            self.frame_count += 1;
+            if self.frame_count == 1 {
+                self.hud.show_start("");
+                set_global("__sdfReady", &JsValue::TRUE);
+            }
+            if self.frame_count == 1 || self.frame_count % 10 == 0 {
+                set_global("__sdfFrames", &JsValue::from_f64(self.frame_count as f64));
+            }
         }
 
         let work_ms = frame_started.elapsed().as_secs_f64() * 1000.0;
@@ -680,15 +922,15 @@ impl App {
                 self.interval_ms
             );
         }
-        if now.duration_since(self.last_hud).as_secs_f64() > 0.2 {
-            self.last_hud = now;
+        if frame_started.duration_since(self.last_hud).as_secs_f64() > 0.2 {
+            self.last_hud = frame_started;
             self.update_hud();
         }
         true
     }
 
     fn edit_count(&self) -> usize {
-        self.session.as_ref().map_or(0, |session| session.len())
+        self.session.as_ref().map_or(0, |session| session.len()) + self.pending_stamps.len()
     }
 
     fn total_edits(&self) -> usize {
@@ -735,11 +977,25 @@ impl App {
     }
 
     fn undo_edit(&mut self) {
+        if self.pending_stamps.pop().is_some() {
+            self.status = "undid buffered stamp".into();
+            return;
+        }
+        let perf_start = self.perf.as_ref().map(Perf::now);
         let revision = {
             let Some(session) = self.session.as_mut() else {
                 self.status = "live editing needs a streaming world scene".into();
                 return;
             };
+            if !self
+                .renderer
+                .as_ref()
+                .and_then(ClipmapRenderer::stream)
+                .is_some_and(|stream| stream.can_queue_revision())
+            {
+                self.status = "undo rejected: the stream queue is full".into();
+                return;
+            }
             if !session.undo() {
                 self.status = if self.baked_edits > 0 {
                     format!(
@@ -757,8 +1013,19 @@ impl App {
             return;
         };
         let queue_started = Instant::now();
+        let revision_number = revision.number;
         let queued = renderer.queue_revision(revision);
         self.queue_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
+        if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+            perf.edit(
+                "undo-enqueue",
+                start,
+                None,
+                revision_number,
+                queued,
+                self.queue_ms,
+            );
+        }
         if queued {
             self.status = "undo queued".into();
         } else {
@@ -769,28 +1036,65 @@ impl App {
     fn paint_brush(&mut self, frame: &input::FrameInput, now: Instant) {
         if self.edit_tool == EditTool::Off {
             self.next_spray = None;
+            self.flush_stamps();
             return;
         }
         let held = frame.brush_held.filter(|_| !frame.fast);
-        if let Some((x, y)) = frame.brush_press {
+        if let Some(press) = &frame.brush_press {
             self.next_spray = held.map(|_| now + SPRAY_INTERVAL);
-            self.begin_pick(x, y);
+            self.flush_stamps();
+            if self.pending_stamps.is_empty() {
+                let (x, y) = press.position;
+                self.begin_pick(x, y, Some(press.timestamp));
+            } else {
+                self.status = "edit rejected: the stream queue is full".into();
+            }
         } else if let Some((x, y)) = held {
-            if self.next_spray.is_some_and(|next| now >= next)
-                && self
-                    .renderer
-                    .as_ref()
-                    .and_then(ClipmapRenderer::stream)
-                    .is_some_and(|stream| stream.queued_revisions() == 0)
-            {
+            let Some(stream) = self.renderer.as_ref().and_then(ClipmapRenderer::stream) else {
+                return;
+            };
+            let queue_empty = stream.queued_revisions() == 0;
+            let edit_in_flight = stream.pending_revision().is_some();
+            let can_stamp = queue_empty && self.pending_stamps.len() < STROKE_BATCH_SIZE;
+            if self.next_spray.is_some_and(|next| now >= next) && can_stamp {
                 // Leave room for the stream to keep up and aim each new stamp
                 // at the current cursor instead of banking missed intervals.
                 self.next_spray = Some(now + SPRAY_INTERVAL);
-                self.begin_pick(x, y);
+                self.begin_pick(x, y, None);
+            }
+            // Collect stamps only while an edit is already occupying the
+            // stream. An available stream gets the current stamps immediately.
+            if queue_empty && (!edit_in_flight || self.pending_stamps.len() >= STROKE_BATCH_SIZE) {
+                self.flush_stamps();
             }
         } else {
             self.next_spray = None;
+            self.flush_stamps();
         }
+    }
+
+    fn flush_stamps(&mut self) {
+        if self.pending_stamps.is_empty()
+            || !self
+                .renderer
+                .as_ref()
+                .and_then(ClipmapRenderer::stream)
+                .is_some_and(|stream| stream.can_queue_revision())
+        {
+            return;
+        }
+        let stamps = std::mem::take(&mut self.pending_stamps);
+        if !self.queue_stamps(&stamps) {
+            self.status = "stroke batch rejected".into();
+        }
+    }
+
+    fn composed_edits(&self) -> Option<EditList> {
+        let mut list = self.session.as_ref()?.composed_list();
+        for stamp in &self.pending_stamps {
+            list.push(stamp.op, stamp.node.clone());
+        }
+        Some(list)
     }
 
     /// Map a brush position in CSS pixels to an output pixel inside the letterbox.
@@ -826,7 +1130,7 @@ impl App {
         Some((px, py))
     }
 
-    fn begin_pick(&mut self, x: f64, y: f64) {
+    fn begin_pick(&mut self, x: f64, y: f64, pointer_timestamp: Option<f64>) {
         let Some(op) = self.edit_tool.op(self.brush, self.smoothness) else {
             self.status = "edit is off".into();
             return;
@@ -846,70 +1150,146 @@ impl App {
             (f64::from(py) + 0.5) / f64::from(height),
             f64::from(width) / f64::from(height),
         );
-        let Some(session) = self.session.as_ref() else {
+        let perf_start = self.perf.as_ref().map(Perf::now);
+        let Some(edits) = self.composed_edits() else {
             self.status = "live editing needs a streaming world scene".into();
             return;
         };
-        let scene = session.scene();
+        let scene = edits.to_node();
         let started = Instant::now();
         let hit = trace_scene(&scene, &ray);
         let pick_ms = started.elapsed().as_secs_f64() * 1000.0;
+        if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+            perf.span(
+                "pick",
+                start,
+                perf.now(),
+                &[("hit", f64::from(hit.is_some()))],
+            );
+        }
         let Some((_, centre)) = hit else {
             self.status = format!("edit: the brush ray missed ({pick_ms:.0} ms pick)");
             return;
         };
-        self.apply_sphere(op, centre, self.brush, pick_ms);
+        self.apply_sphere(
+            op,
+            centre,
+            self.brush,
+            pick_ms,
+            pointer_timestamp,
+            perf_start,
+        );
     }
 
-    fn apply_sphere(&mut self, op: EditOp, centre: Vec3, radius: f64, pick_ms: f64) {
+    fn apply_sphere(
+        &mut self,
+        op: EditOp,
+        centre: Vec3,
+        radius: f64,
+        pick_ms: f64,
+        pointer_timestamp: Option<f64>,
+        perf_start: Option<f64>,
+    ) {
+        let stamp = BrushStamp {
+            op,
+            node: Node::translate(centre, Node::sphere(radius)),
+            perf_start,
+            pointer_timestamp,
+        };
+        let accepted = if self.batch_strokes && pointer_timestamp.is_none() {
+            self.pending_stamps.push(stamp);
+            true
+        } else {
+            self.queue_stamps(&[stamp])
+        };
+        if accepted {
+            self.note_stamp(op, centre, radius, pick_ms);
+        } else {
+            self.status = "edit rejected: the stream queue is full".into();
+        }
+    }
+
+    fn queue_stamps(&mut self, stamps: &[BrushStamp]) -> bool {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return false;
+        };
+        if !renderer
+            .stream()
+            .is_some_and(|stream| stream.can_queue_revision())
+        {
+            return false;
+        }
+        let perf_start = self.perf.as_ref().map(Perf::now);
         let revision = {
             let Some(session) = self.session.as_mut() else {
-                return;
+                return false;
             };
-            session.add(op, Node::translate(centre, Node::sphere(radius)));
+            for stamp in stamps {
+                session.add(stamp.op, stamp.node.clone());
+            }
             session.freeze()
         };
-        let Some(renderer) = self.renderer.as_mut() else {
-            return;
-        };
         let queue_started = Instant::now();
+        let revision_number = revision.number;
         let queued = renderer.queue_revision(revision);
         self.queue_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
-        if queued {
-            set_global(
-                "__sdfPick",
-                &JsValue::from_str(&format!(
-                    "centre {:.2},{:.2},{:.2} pick {pick_ms:.0} ms",
-                    centre.x, centre.y, centre.z
-                )),
+        if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+            perf.edit(
+                "edit-enqueue",
+                start,
+                stamps.first().and_then(|stamp| stamp.pointer_timestamp),
+                revision_number,
+                queued,
+                self.queue_ms,
             );
-            let smooth_note = if self.edit_tool.is_smooth() {
-                format!(" · smooth {:.0}%", self.smoothness * 100.0)
-            } else {
-                String::new()
-            };
-            self.status = format!(
-                "{} at {:.1}, {:.1}, {:.1} · r {:.2} m{smooth_note} · pick {pick_ms:.0} ms",
-                match op {
-                    EditOp::Subtract => "cut sphere",
-                    EditOp::SmoothUnion { .. } => "smooth union",
-                    EditOp::SmoothSubtract { .. } => "smooth subtract",
-                    _ => "added sphere",
-                },
-                centre.x,
-                centre.y,
-                centre.z,
-                radius,
-            );
-        } else {
-            // The stream refused the revision (queue backpressure or a
-            // non-streaming renderer). Roll the authored edit back so the
-            // session keeps matching what is on screen.
-            if let Some(session) = self.session.as_mut() {
-                session.undo();
+            if queued {
+                for stamp in stamps {
+                    if let Some(start) = stamp.perf_start {
+                        let sampled = stamp
+                            .pointer_timestamp
+                            .filter(|time| *time >= 0.0 && *time <= start)
+                            .unwrap_or(start);
+                        perf.stamp(revision_number, sampled);
+                    }
+                }
             }
-            self.status = "edit rejected: the stream queue is full; rolled back".into();
         }
+        if !queued {
+            if let Some(session) = self.session.as_mut() {
+                for _ in stamps {
+                    session.undo();
+                }
+            }
+        }
+        queued
+    }
+
+    fn note_stamp(&mut self, op: EditOp, centre: Vec3, radius: f64, pick_ms: f64) {
+        set_global(
+            "__sdfPick",
+            &JsValue::from_str(&format!(
+                "centre {:.2},{:.2},{:.2} pick {pick_ms:.0} ms",
+                centre.x, centre.y, centre.z
+            )),
+        );
+        let smooth_note = if self.edit_tool.is_smooth() {
+            format!(" · smooth {:.0}%", self.smoothness * 100.0)
+        } else {
+            String::new()
+        };
+        self.status = format!(
+            "{} at {:.1}, {:.1}, {:.1} · r {:.2} m{smooth_note} · pick {pick_ms:.0} ms",
+            match op {
+                EditOp::Subtract => "cut sphere",
+                EditOp::SmoothUnion { .. } => "smooth union",
+                EditOp::SmoothSubtract { .. } => "smooth subtract",
+                _ => "added sphere",
+            },
+            centre.x,
+            centre.y,
+            centre.z,
+            radius,
+        );
     }
 
     /// Rebase the authored session if the stream rejected a queued revision.
@@ -932,6 +1312,7 @@ impl App {
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.clear_failed_reason();
         }
+        self.pending_stamps.clear();
         self.status = if restored {
             format!("edit failed: {reason} · rebased on the published revision")
         } else {
@@ -940,6 +1321,7 @@ impl App {
     }
 
     fn rebuild(&mut self) -> Result<(), String> {
+        let perf_start = self.perf.as_ref().map(Perf::now);
         self.input.borrow_mut().cancel_pointer();
         self.next_spray = None;
         let started = Instant::now();
@@ -952,11 +1334,12 @@ impl App {
         let (width, height) = self.quality_dims(quality);
 
         let mut loaded = scenes::load(scene)?;
+        let generated_base_len = loaded.list.len();
         // Keeping the same scene while changing the output size must not throw
         // away authored edits: rebuild from the composed list. Undo history is
         // dropped because the new renderer's revision 0 is the composed base.
         if !scene_changed {
-            if let Some(composed) = self.session.as_ref().map(|session| session.composed_list()) {
+            if let Some(composed) = self.composed_edits() {
                 loaded.node = composed.to_node();
                 loaded.list = composed;
             }
@@ -1077,17 +1460,38 @@ impl App {
             renderer
         };
         renderer.set_plan_ms(plan_ms);
+        if Perf::gpu_requested() {
+            renderer.enable_gpu_pass_timing();
+            set_global(
+                "__sdfGpuTiming",
+                &JsValue::from_bool(renderer.gpu_timers_enabled()),
+            );
+        }
         let materials = example_materials(example);
         if !materials.is_empty() {
             renderer.set_materials(materials)?;
         }
         renderer.set_shadows(self.shadows);
-        renderer.set_stream_plan_budget_ms(2.0);
-        renderer.set_camera_work_budget(Some(4.0));
+        renderer.set_stream_plan_budget_ms(
+            self.perf
+                .as_ref()
+                .map_or(EDIT_PLAN_MS, |perf| perf.edit_plan_ms),
+        );
+        renderer.set_camera_work_budget(Some(
+            self.perf
+                .as_ref()
+                .map_or(CAMERA_PLAN_MS, |perf| perf.camera_plan_ms),
+        ));
+        if let Some(stream) = renderer.stream_mut() {
+            stream.set_prefer_edits_on_published_stack(
+                input::query_param("perf_edit_priority").as_deref() == Some("1"),
+            );
+        }
 
         // A streaming clipmap owns a revision pipeline; the edit session is
         // its authored base. Static compact builds have no live edit path.
         let previous_edits = self.edit_count();
+        self.pending_stamps.clear();
         self.session = if streaming {
             Some(EditSession::from_edit_list(loaded.list.clone()))
         } else {
@@ -1121,6 +1525,14 @@ impl App {
         self.renderer = Some(renderer);
         self.scene_field = Some(loaded.node);
         self.streaming = streaming;
+        self.camera_work_pending = false;
+        self.edit_worker = None;
+        if self.worker_enabled && streaming {
+            match BrowserEditWorker::new(scene, generated_base_len, self.perf.as_ref()) {
+                Ok(worker) => self.edit_worker = Some(worker),
+                Err(error) => log::warn!("edit worker could not start: {error:?}"),
+            }
+        }
         self.scene = scene;
         self.quality = quality;
         self.bounds = bounds;
@@ -1153,9 +1565,11 @@ impl App {
             "static clipmap".into()
         };
         self.update_hud();
-        set_global("__sdfReady", &JsValue::TRUE);
         set_global("__sdfBuildMs", &JsValue::from_f64(self.build_ms));
         set_global("__sdfScene", &JsValue::from_str(scene.label()));
+        if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+            perf.span("build", start, perf.now(), &[("planMs", plan_ms)]);
+        }
         log::info!(
             "built {} at {width}x{height} in {:.0} ms ({} levels, {} slots)",
             scene.label(),
@@ -1561,32 +1975,63 @@ fn element<T: JsCast>(document: &Document, id: &str) -> Result<T, JsValue> {
 /// A timer-driven frame loop.
 ///
 /// `requestAnimationFrame` is the usual choice, but headless Chrome (needed for
-/// screenshots in CI) does not reliably drive it for a WebGPU canvas. A 16 ms
-/// timer still yields to the compositor between frames, and the swap chain's
-/// FIFO present mode paces it to the display.
+/// screenshots in CI) does not reliably drive it for a WebGPU canvas. Schedule
+/// the next callback after this one finishes to yield to the browser.
 fn start_loop(state: Rc<RefCell<App>>) {
+    let tick_ms = state
+        .borrow()
+        .perf
+        .as_ref()
+        .map_or(FRAME_DELAY_MS, |perf| perf.tick_ms);
     let frame_slot: Rc<RefCell<Option<Closure<dyn FnMut()>>>> = Rc::new(RefCell::new(None));
     let loop_slot = Rc::clone(&frame_slot);
     *frame_slot.borrow_mut() = Some(Closure::wrap(Box::new(move || {
+        let mut schedule_background = false;
         let keep_going = match state.try_borrow_mut() {
-            Ok(mut app) => app.frame(),
+            Ok(mut app) => {
+                let prior_frame = app.frame_count;
+                let profile = app.perf.as_ref().map(Perf::now);
+                let keep_going = app.frame();
+                let frame = app.frame_count;
+                if let (Some(perf), Some(start)) = (&mut app.perf, profile) {
+                    perf.frame(start, frame, frame > prior_frame);
+                }
+                schedule_background = frame > prior_frame && app.can_schedule_background_stream();
+                keep_going
+            }
             Err(_) => true,
         };
         if keep_going {
-            schedule(&loop_slot);
+            let next_frame_at =
+                schedule_background.then(|| Instant::now() + Duration::from_millis(tick_ms as u64));
+            schedule(&loop_slot, tick_ms);
+            if let (Some(next_frame_at), Some(window)) = (next_frame_at, web_sys::window()) {
+                let state = Rc::clone(&state);
+                let callback = Closure::once_into_js(move || {
+                    if let Ok(mut app) = state.try_borrow_mut() {
+                        // The original deadline rejects a callback delayed
+                        // until a later render.
+                        app.run_background_stream(next_frame_at);
+                    }
+                });
+                let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+                    callback.unchecked_ref(),
+                    0,
+                );
+            }
         }
     }) as Box<dyn FnMut()>));
-    schedule(&frame_slot);
+    schedule(&frame_slot, tick_ms);
     // The loop owns itself for the lifetime of the page.
     std::mem::forget(frame_slot);
 }
 
-fn schedule(slot: &Rc<RefCell<Option<Closure<dyn FnMut()>>>>) {
+fn schedule(slot: &Rc<RefCell<Option<Closure<dyn FnMut()>>>>, delay_ms: i32) {
     if let Some(window) = web_sys::window() {
         if let Some(closure) = slot.borrow().as_ref() {
             let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
                 closure.as_ref().unchecked_ref(),
-                16,
+                delay_ms,
             );
         }
     }

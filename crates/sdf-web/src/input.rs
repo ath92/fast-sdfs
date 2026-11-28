@@ -26,6 +26,11 @@ enum PointerGesture {
     Paint,
 }
 
+pub struct BrushPress {
+    pub position: (f64, f64),
+    pub timestamp: f64,
+}
+
 #[derive(Default)]
 pub struct Input {
     keys: HashSet<String>,
@@ -38,7 +43,7 @@ pub struct Input {
     scroll: f64,
     viewport_height: f64,
     brush_enabled: bool,
-    brush_presses: VecDeque<(f64, f64)>,
+    brush_presses: VecDeque<BrushPress>,
     started: bool,
     pointer_locked: bool,
     pointer_lock_error: bool,
@@ -81,13 +86,19 @@ impl Input {
         }
     }
 
-    fn begin_pointer(&mut self, id: i32, button: i16, shift: bool, x: f64, y: f64) -> bool {
+    fn begin_pointer(&mut self, pointer: &PointerEvent) -> bool {
         if !self.started || self.pointer_id.is_some() {
             return false;
         }
-        let gesture = match button {
+        let x = f64::from(pointer.client_x());
+        let y = f64::from(pointer.client_y());
+        let shift = pointer.shift_key();
+        let gesture = match pointer.button() {
             0 if !shift && self.brush_enabled => {
-                self.brush_presses.push_back((x, y));
+                self.brush_presses.push_back(BrushPress {
+                    position: (x, y),
+                    timestamp: pointer.time_stamp(),
+                });
                 PointerGesture::Paint
             }
             0 if !shift => PointerGesture::Drag(DragMode::Orbit),
@@ -95,7 +106,7 @@ impl Input {
             _ => return false,
         };
         self.gesture = Some(gesture);
-        self.pointer_id = Some(id);
+        self.pointer_id = Some(pointer.pointer_id());
         self.last_x = x;
         self.last_y = y;
         self.drag_dx = 0.0;
@@ -243,7 +254,7 @@ pub struct FrameInput {
     pub fast: bool,
     pub slow: bool,
     pub viewport_height: f64,
-    pub brush_press: Option<(f64, f64)>,
+    pub brush_press: Option<BrushPress>,
     pub brush_held: Option<(f64, f64)>,
     pub look: Option<(f64, f64)>,
     pub pointer_locked: bool,
@@ -292,13 +303,7 @@ pub fn install(
                 return;
             };
             let mut state = input.borrow_mut();
-            if state.begin_pointer(
-                pointer.pointer_id(),
-                pointer.button(),
-                pointer.shift_key(),
-                pointer.client_x() as f64,
-                pointer.client_y() as f64,
-            ) {
+            if state.begin_pointer(&pointer) {
                 if !state.pointer_locked {
                     let _ = canvas_for_capture.set_pointer_capture(pointer.pointer_id());
                 }

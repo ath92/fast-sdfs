@@ -274,6 +274,11 @@ button:hover {
   display: none;
 }
 
+#overlay:has(#start:not([hidden])) {
+  background: rgba(5, 7, 10, 0.26);
+  text-shadow: 0 1px 4px #000, 0 0 10px #000;
+}
+
 #start {
   flex: 0 0 auto;
   padding: 10px 24px;

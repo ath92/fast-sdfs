@@ -26,7 +26,7 @@ python3 -m http.server 8080 --directory web
 
 Open <http://127.0.0.1:8080/>. The page must be served over HTTP(S); `file://`
 will not load the wasm module. The viewer loads `fbm_world` by default. Click
-**Start** after loading to capture the pointer and begin walking. The brush
+**Start** over the rendered scene to capture the pointer and begin walking. The brush
 starts in **Smooth subtract** mode with a **0.5 m** radius and **80%** smoothness.
 
 `--dev` builds an unoptimized wasm binary (fast to compile, much slower to run).
@@ -85,7 +85,16 @@ Useful for sharing a view and for captures:
 &detail=0|1        near-field detail patches (off in the web build; see below)
 &stream=0|1        disable/enable camera-following updates
 &autopilot=8       fly forward at N m/s (demo/profiling)
-&stream_budget=512 bricks planned per streaming step
+&stream_budget=512 planner work units per streaming step
+&perf=1            record browser performance samples and User Timing spans
+&perf_pacing=0     disable the default between-frame stream step for comparison
+&perf_batch_strokes=1  experiment with batching stamps during held strokes
+&perf_camera_probe=1   sample near-view fine coverage with perf=1
+&perf_edit_worker=0    disable the default edit-planning worker for comparison
+&perf_edit_priority=1 try publishing edits on resident coverage before camera moves
+&perf_gpu=1        collect GPU trace-pass timestamps with perf=1 when supported
+&perf_turn_scale=0 keep the selected resolution throughout a fast turn
+&perf_frame_queue=0 disable the WebGPU frame queue limit for comparison
 ```
 
 ## What it renders
@@ -119,12 +128,11 @@ sphere-traces the *authored* field with `Node::eval` for one ray (0–15 ms for 
 2 km world's 1,503 edits; 0–6 ms once warm). That is also exactly the field an edit is applied to,
 so picking cannot disagree with the bake.
 
-**Publication** is where the cost is. A stamp at the default 0.5 m radius
-touches a few dozen bricks (≤100 ms in the headless test); a 1.2 m brush touches
-~800 bricks and has measured ~330 ms. The stream queues up to 16 revisions, so
-rapid clicks are kept in order; if the queue is full the shell rolls the
-authored edit back and reports it instead of letting the session drift from the
-screen.
+**Publication** waits for the whole revision. The planner may visit thousands
+of candidate cells for a stamp that bakes hundreds of bricks. Brush radius,
+blend width, and the scene under the brush affect the work. The stream queues
+up to 16 revisions to keep rapid clicks in order. If the queue is full, the
+shell rolls back the latest authored edit and reports the rejection.
 
 **Rebuilds keep the geometry.** Changing the output resolution rebuilds the
 clipmap from the session's composed list, so edits stay on screen. That folds
@@ -132,6 +140,238 @@ the authored suffix into the new base: undo history does not span a rebuild, and
 the HUD shows `N edits (M baked)` for the carried-over work. Compact preset
 scenes are static builds and have no live edit path (the brush reports that
 instead of silently doing nothing).
+
+## Profiling clicks and LOD streaming
+
+Add `?perf=1` (or `&perf=1`) and start the viewer. In Chrome DevTools,
+record a Performance trace while clicking or moving. The Timings track includes
+`sdf.frame`, `sdf.pick`, `sdf.stream`, `sdf.render-submit` and
+`sdf.present-submit`. For an accepted press, `sdf.edit-to-submit` spans the
+pointer event through submission of the first canvas frame carrying that
+revision. `sdf.stamp-to-submit` measures each stamp separately, including
+any time it spends waiting for its batch. Render,
+bake and present timings are host-side API timings. The end of canvas
+submission does not measure GPU completion or display scanout.
+
+The console retains the latest 4,096 samples with durations and counters.
+Clear the capture after loading and before reproducing the issue:
+
+```js
+window.__sdfPerf.clear()
+// Click the brush or fly, then read the capture.
+const samples = window.__sdfPerf.snapshot()
+console.table(samples.filter(s => s.kind === 'edit-to-submit'))
+console.table(samples.filter(s => s.kind === 'stream' && (s.pending || s.published)))
+```
+
+- `timerGapMs` is the wall time between frame callbacks. The default 16 ms
+  timeout is scheduled after each callback finishes.
+- Stream samples break out admission/recenter, corpus preparation, planning,
+  bake submission, detail and publication. Compare `planMs`,
+  `planDeadlineReached`, `planCellsResolved` and `workBudget` while
+  `pending` stays positive. Camera work can spend its budget on occupancy
+  checks that resolve no cells, so resolved cells can be below the check limit.
+- Use `queuedRevisions`, `activeEdit` and `publishedEdit` to distinguish time
+  waiting for an edit to start from time spent planning it. For camera
+  streaming, compare `cameraPending`, `requestedFocusLagM` and publications.
+  `classifierObservedMs` reports submission-to-readback observation when the
+  classifier is active. The default browser path uses CPU planning.
+
+For controlled comparisons with `perf=1`, change `perf_tick_ms` (default
+16), `perf_edit_ms` (default 2), `perf_camera_ms` (default 4), or the existing
+`stream_budget` (default 512). Keep scene, pose and output resolution fixed.
+The edit and camera deadlines are cooperative and can be exceeded by work
+that runs between deadline checks. For headless capture, pass `--perf-out
+/tmp/sdf-perf.json` to the smoke script and add `perf=1` to its URL.
+
+### Between-frame streaming
+
+The viewer gives an admitted transaction one extra planning and bake
+step between canvas submissions when the timer leaves room. It caps the
+additional step at 512 planner work units and uses a cooperative planning
+deadline of up to 4 ms. A WebGPU readback marker gates the next optional
+bake. Transaction admission and publication still run in the frame callback.
+Look for `sdf.background-task`, `sdf.background-skip`, and the
+`betweenFrames` field in stream samples. Use `perf_pacing=0` for the
+frame-only control.
+
+Matched headless Chrome 158 captures used the 2 km world at 720p, the
+`hero_eye` starting pose, and the 16 ms render timer.
+
+| Measurement | Frame callbacks only | With between-frame streaming |
+|---|---:|---:|
+| 1.20 m smooth subtract, default settings, one pair | 567 ms | 247 ms |
+| Same edit with 8 ms and 2,048 work units, median of three runs | 168 ms | 134 ms |
+| 8 m/s flight, p95 requested-to-published focus lag, two runs | 7.7–8.2 m | 3.9–4.0 m |
+| Same flights, p95 frame callback interval | 23.6–24.1 ms | 23.0–23.6 ms |
+
+Edit latency ends at canvas submission. Each test flight compares its first
+three seconds of streaming. Extra callbacks reached 9.8 ms despite the 4 ms
+planning cap because the deadline is checked cooperatively and excludes
+bake submission. The default single-stamp pair had a longest main frame
+callback of 20 ms for the control and 27 ms with the experiment.
+After enabling between-frame streaming by default, a fresh paired capture
+measured 639 ms with `perf_pacing=0` and 242 ms using the default.
+
+### Held-stroke batching experiment
+
+With `perf_batch_strokes=1`, the first press queues immediately. While an edit
+is in flight, the viewer can collect two more stamps and queue them together.
+It submits sooner if the stream becomes available or the stroke ends. A
+group freezes one revision while preserving stamp order and per-stamp undo.
+`stamp-to-submit` reports per-stamp latency and batch size.
+
+Three runs per mode used headless Chrome 158, the 2 km world at 720p, a
+reset camera, and a browser-timed 1.2 s stroke. Between-frame streaming was
+enabled in both modes. This table reports the median across runs.
+
+| Measurement | One revision per stamp | Held-stroke batching |
+|---|---:|---:|
+| 0.50 m smooth subtract drag, stamps / revisions | 20 / 20 | 25 / 20 |
+| Same drag, p95 stamp-to-submit | 115 ms | 102 ms |
+| Same drag, p95 frame interval | 27.8 ms | 31.3 ms |
+| 1.20 m overlapping smooth union, stamps / revisions | 12 / 12 | 17 / 9 |
+| Same overlap, wall time to the 11th stamp | 1,188 ms | 714 ms |
+| Same overlap through the 11th stamp, bricks baked | 2,744 | 1,803 |
+| Same overlap across the full stroke, p95 stamp-to-submit | 352 ms | 1,203 ms |
+
+Batching saves work at equal progress and lets the brush admit more stamps
+during the same hold. In the large overlap test, later stamps build a larger
+shape and leave a longer queue to drain. The browser smoke verified one
+undo removes one stamp and publishes the revised geometry.
+
+### Camera retargeting experiment
+
+Web retargeting was evaluated and removed. The viewer continues to drain
+deferred camera work after movement stops.
+
+To capture these routes with the current scheduler, add
+`perf=1&perf_camera_probe=1` and run
+`scripts/web_smoke.mjs` with `--camera-route sprint-return`,
+`--camera-route sprint-turn`, or `--camera-route sprint-stop` and
+`--perf-out /tmp/camera.json`. Each route starts a sprint from the scene's
+home pose and changes direction or stops after 1.6 s. Camera samples check
+27 points in the published finest-level grid at depths of 2, 4 and 6 m.
+They measure available near-view cells, including resolved empty cells.
+Stream samples report retargets, retained bricks and region publications.
+
+Headless Chrome 158 captures used 720p with between-frame streaming enabled.
+Recovery is the time after stopping until all 27 near-view samples stay
+resolved for at least 125 ms. Values are medians of three runs for each
+route and mode, except the broad latest-camera 2 km comparison used two.
+
+| Route | Current scheduler | Latest-camera scheduler | Reversal-only scheduler |
+|---|---:|---:|---:|
+| 500 m world, 24 m/s sprint and reverse | 416 ms | 1,005 ms | 436 ms |
+| 500 m world, 24 m/s sprint and 180° turn | 175 ms | 314 ms | 209 ms |
+| 2 km world, 32 m/s sprint and reverse | 873 ms | 426 ms | 211 ms |
+
+The broad scheduler reduces moving focus lag on the 500 m turn route
+(19.6 m to 14.5 m at p95), while extending recovery after the stop. The
+reversal-only mode did not redirect any transactions on the two 500 m
+routes. Its differences there reflect run-to-run variation.
+On the 2 km route, the reversal-only mode redirected work in two of the
+three runs. Recovery ranged from 175–291 ms versus 213–1,100 ms for the
+current scheduler. The median p95 frame interval was 23.7 ms versus 23.2 ms.
+
+### Browser edit-planning worker
+
+Streaming worlds start a dedicated edit-planning worker by default. Set
+`perf_edit_worker=0` to use serial planning. The worker loads the generated
+base once and retains its planner and caches
+between revisions. It receives the ordered sphere suffix and the dirty-cell
+lists for an admitted edit. The browser transfers the request and reply as
+typed buffers. Each Wasm instance owns its memory.
+
+The viewer still admits transactions, finds dirty cells, and owns the atlas,
+bake submission and publication. Camera planning and edits combined with a
+camera move use the normal in-frame path. If the worker is unavailable,
+returns an invalid reply or times out, the viewer finishes with serial
+planning. Scenes and quality changes start a fresh worker.
+
+With `perf=1`, `edit-worker-warmup` records when the worker becomes ready,
+`edit-worker-submit` records request preparation and size, and
+`edit-worker-plan` records the wall time to apply the reply. Its `workerMs`
+field is processing time measured inside the worker, and
+`workerMemoryBytes` reports the size of the worker's Wasm linear memory. Compare
+`stamp-to-submit` and frame timings in the control and worker captures.
+
+Matched headless Chrome 158 runs in the 2 km world used 720p with
+between-frame streaming enabled.
+
+| Workload | Serial planning | Worker planning |
+|---|---:|---:|
+| 50-brick edit, median of three runs | 70 ms | 50 ms |
+| 193-brick edit, median of three runs | 117 ms | 61 ms |
+| 774-brick edit, median of two runs | 248 ms | 102 ms |
+| Held stroke, p95 stamp latency, median of two runs | 387 ms | 212 ms |
+
+The held stroke published a median of 13 stamps with serial planning and 17
+with the worker. A separate 1,459-brick edit in the default 500 m world went
+from 188 to 77 ms across two runs per mode. The worker used 5.8 MiB of Wasm
+linear memory on that edit, 20.4 MiB on the 774-brick workload, and up to
+29 MiB during the combined worker and batching check. For the 774-brick
+workload the median request-to-application time was 52 ms, of which 47 ms was
+spent in the worker. Latencies end at canvas submission.
+
+Fixed-camera control, worker, and injected-failure captures matched
+pixel-for-pixel on the 193-brick edit. The browser also verified per-stamp
+undo with the worker and stroke batching enabled together.
+
+### Editing while moving
+
+Unresolved fine cells already fall back to a published coarser level. An edit
+can update those coarse bricks without filling the missing fine cells.
+An in-flight camera origin update can still delay admission of an edit.
+
+`perf_edit_priority=1` lets a local edit covered by the published stack take
+the next turn. The streamer can discard an unfinished camera-only move,
+publish the edit on the existing stack, and let a camera move publish before
+yielding again. Fine regions that stream in later use the same edit revision.
+`cameraYieldsForEdits` counts the camera moves dropped by this policy. Very
+small edits can be below the sampling resolution of the available coarse
+level.
+
+In three matched headless Chrome runs per mode on the 500 m world at 720p,
+a 0.50 m smooth-union stamp during a fast strafe reached canvas submission
+in a median of 487 ms on the current scheduler and 57 ms with edit
+priority. Median time from enqueue to admission went from 430 ms to under
+1 ms. The priority runs each yielded one unfinished camera move. Median
+p95 frame interval during the strafe went from 20.5 to 21.3 ms.
+
+### Mouse-look responsiveness
+
+Fast mouse-look and orbit trace at up to 540p, with shadows and the same
+camera projection. The selected trace resolution returns after 120 ms
+without a fast turn. The canvas size stays fixed. Two asynchronous WebGPU
+frame markers cap in-flight trace and canvas submissions. When both slots
+are occupied the viewer still consumes input and advances streaming, and
+the next submission uses the latest camera.
+
+For a 2.4 s full yaw sweep in the 500 m world at 720p on the M4 Pro,
+Chrome submitted frames about every 17 ms before the fix. Its GPU trace
+pass reached 19.7–20.0 ms at p95 while the frame callback took 0.4 ms at p95.
+Disabling streaming still left comparable GPU times. The gap from canvas
+submission to observing the GPU timestamp was 364–381 ms at p95 across
+two baseline sweeps and 18 ms with both changes. GPU pass time fell to
+12.3 ms at p95.
+The timestamp gap includes browser readback and polling and does not
+measure when a frame reaches the display.
+
+```bash
+node scripts/web_smoke.mjs \
+  --url "http://127.0.0.1:8080/?scene=fbm_world&quality=720&pose=hero_eye&perf=1&perf_gpu=1" \
+  --camera-route look-sweep --expect-turn-quality \
+  --perf-out /tmp/sdf-look.json --out /tmp/sdf-look.png
+```
+
+Use `look-ground` to repeat the sweep with a downward tilt. Add
+`perf_turn_scale=0&perf_frame_queue=0` and omit
+`--expect-turn-quality` for the baseline. In the capture, join
+`gpu-trace` and `present-submit` by frame number. The `gpuMs` field
+measures the trace pass itself. `frame-backpressure` records skipped
+submissions and `render-submit.traceHeight` records the active
+resolution. Timestamp samples can be sparse when the GPU is backed up.
 
 ## Measured
 
@@ -144,16 +384,26 @@ adapter, 720p output, HUD frame interval:
 | `fbm_world_500m` (540p) | 1.3 s | 112,088 | 42.8 % | 293 MiB | 57 fps | — |
 | `csg` preset (720p) | 37 ms | 8,490 | 7.7 % | 137 MiB | 57 fps | — |
 
-The 2 km world's streaming steps measure 1–6 ms with the default 512-brick
-budget; the frame loop's 16 ms timer and FIFO present dominate the interval.
-Build time is dominated by CPU planning and the 128 MiB atlas bake; the native
+Build time is dominated by CPU planning and the 128 MiB atlas bake. The native
 Metal build of the same scene builds in about 3 s.
 
-Click picks measure 0–15 ms. A 0.5 m sphere stamp publishes in a frame or two
-(few dozen bricks); the 1.22 m brush in the captured example touched 805 bricks
-and cost one ~330 ms frame. Stress-clicking 24 stamps in ~0.4 s kept all 24
-authored revisions and published them, with a single 1.5 s stall under that
-artificial load.
+In headless Chrome 158 at 720p in the 2 km world (`hero_eye`), a 1.20 m smooth
+subtract stamp baked 774 bricks. Before between-frame streaming, two runs
+took 571–607 ms from pointer press to first canvas submission, across 28–30
+steps. Time between callbacks
+accounted for 459–496 ms. An 8 ms edit deadline alone reduced one run to 299 ms,
+and pairing it with 2,048 work units gave 167–172 ms over two runs. Increasing
+work units alone gave 626 ms in one run. A 4 ms frame timer also reduced edit
+latency in one capture, but caused intermittent host submission stalls over
+100 ms even when the scene was stationary.
+
+During the first three seconds of a flight at 8 m/s, the frame-only planner
+reached its deadline in 102 of 126 planning steps. Increasing the work-unit
+cap to 2,048 yielded about the same number of baked bricks (12.5k vs 12.4k).
+Increasing the camera deadline to 8 ms raised that to 17.1k and reduced the
+95th-percentile distance from requested to published focus from 8.2 m to
+6.6 m. The 95th-percentile host callback also grew from 6.7 ms to 9.4 ms.
+The flight values are single-run measurements at the same starting pose.
 
 ## Port notes
 
@@ -162,15 +412,14 @@ artificial load.
   `web_time::Instant` (a `std::time` re-export off the web). The streaming
   planner therefore gets real deadlines on the web too.
 - **Platform services.** `crates/sdf-platform-web` supplies a monotonic
-  `performance.now()` clock and no executor. The core treats the missing
-  executor as "plan on the calling thread"; everything else is the same path
-  the native build uses.
+  `performance.now()` clock. The optional message-based edit worker uses the
+  same local planner as the native executor.
 - **Present.** The clipmap writes an `Rgba8Unorm` texture. A three-vertex pass
   samples it into the swap chain (chosen non-sRGB) and letterboxes to preserve
   the output aspect.
 - **Frame loop.** `requestAnimationFrame` is not reliably driven for a WebGPU
-  canvas in headless Chrome, so the shell uses a 16 ms `setTimeout` loop. FIFO
-  present still paces it to the display; the swap chain is where the loop waits.
+  canvas in headless Chrome, so the shell uses a 16 ms `setTimeout` loop.
+  Browser scheduling and WebGPU submission can add time on top of that delay.
 - **Synchronous build.** Scene generation, clipmap planning, and the atlas bake
   are synchronous. The shell paints a loading overlay by yielding two
   macrotasks before rebuilding, and defers a scene/quality switch by one frame
@@ -186,9 +435,7 @@ artificial load.
 
 ## Limitations
 
-- One thread. Scene planning and atlas packing run on the main thread; the
-  browser build has no worker pool (that needs wasm threads plus COOP/COEP
-  headers).
+- Scene builds, camera planning and atlas packing run on the main thread.
 - The brush is a sphere with flat or smooth union/subtract: no box/capsule
   brushes or clear-all yet. Undo is per stamp.
 - Live editing exists only on streaming world scenes; compact presets build a

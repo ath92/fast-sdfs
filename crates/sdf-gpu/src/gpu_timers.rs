@@ -98,12 +98,13 @@ struct Batch {
 }
 
 pub struct GpuTimers {
+    encoder_timestamps: bool,
     period_ns: f64,
     slots: Vec<Slot>,
     free: Vec<usize>,
     batches: Vec<Option<Batch>>,
-    tx: Sender<usize>,
-    rx: Receiver<usize>,
+    tx: Sender<(usize, bool)>,
+    rx: Receiver<(usize, bool)>,
     spans: Vec<GpuSpan>,
     skipped: u64,
     active: Option<usize>,
@@ -127,6 +128,16 @@ impl GpuTimers {
                 needed - (features & needed),
                 features
             );
+            return None;
+        }
+        Self::for_passes(device, queue)
+    }
+
+    /// WebGPU supports timestamps at compute-pass boundaries without
+    /// supporting explicit timestamp writes on an encoder.
+    pub(crate) fn for_passes(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        let features = device.features();
+        if !features.contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
         let slots = (0..SLOTS)
@@ -162,6 +173,7 @@ impl GpuTimers {
             queue.get_timestamp_period()
         );
         Some(Self {
+            encoder_timestamps: features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
             period_ns: f64::from(queue.get_timestamp_period()),
             slots,
             free: (0..SLOTS).collect(),
@@ -211,6 +223,9 @@ impl GpuTimers {
     }
 
     fn stamp(&mut self, encoder: &mut wgpu::CommandEncoder) -> Option<u32> {
+        if !self.encoder_timestamps {
+            return None;
+        }
         let slot = self.active?;
         let count = self.batches[slot].as_ref()?.count;
         if count >= QUERY_COUNT {
@@ -308,18 +323,22 @@ impl GpuTimers {
         self.slots[slot]
             .read
             .slice(0..bytes)
-            .map_async(wgpu::MapMode::Read, move |_| {
-                let _ = tx.send(slot);
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send((slot, result.is_ok()));
             });
     }
 
     /// Collect finished batches. Never blocks: only completed mappings are
     /// consumed, and their query sets return to the pool.
     pub fn poll(&mut self) -> Vec<GpuSpan> {
-        while let Ok(slot) = self.rx.try_recv() {
+        while let Ok((slot, mapped)) = self.rx.try_recv() {
             let Some(batch) = self.batches[slot].take() else {
                 continue;
             };
+            if !mapped {
+                self.free.push(slot);
+                continue;
+            }
             let bytes = u64::from(batch.count) * size_of::<u64>() as u64;
             let read = &self.slots[slot].read;
             let data = read.slice(0..bytes).get_mapped_range();
