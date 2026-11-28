@@ -152,8 +152,11 @@ Each row prints its per-level slot counts as well.
 
 ## 4. Streaming recenter
 
-A 4 m base extent means level-0 bricks are only 6.25 cm, and a camera flying at
-6 m/s crosses several of them per frame. The first version streamed with
+The scene now defaults to a 16 m base with eight levels, a 5 m world-anchored
+patch set (0.71 m samples) as its pinned floor, and `RingRegions(4)`. The
+measurements in this section were taken on the earlier 4 m base with
+`RingRegions(2)`: level-0 bricks were 6.25 cm, and a camera flying at 6 m/s
+crossed several of them per frame. The first version streamed with
 `RingRegions(1)`: level 0 published independently, but **L1 was a full fallback
 map**. A near-field recenter that crossed an L0 region boundary then had to move
 the whole L1 window to keep the stack nested, and the planner saw ~122k entering

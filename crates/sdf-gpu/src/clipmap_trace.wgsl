@@ -90,6 +90,9 @@ const UNRESOLVED: u32 = 0xfffffffeu;
 override COUNT_TRACE_WORK: bool = false;
 override ENABLE_LOD_FADE: bool = false;
 override PRESENTATION_ONLY: bool = false;
+override PINNED_MID_START: f32 = 0.0;
+override PINNED_FLOOR: bool = false;
+override PINNED_BLEND_WIDTH: f32 = 0.0;
 override ATLAS_BRICK_SHIFT: u32 = 0u;
 override MACRO_OCCUPANCY: bool = false;
 // Per-ray counters used only by the diagnostic pipeline.
@@ -463,6 +466,9 @@ fn trace_level(
             let centre = cell_min + vec3<f32>(0.5 * cell_size);
             for (var ancestor = level_index + 1u; ancestor < params.atlas_info.z; ancestor++) {
                 sample_desc = levels[ancestor];
+                if (PINNED_FLOOR && params.detail.z > 0.0 && sample_desc.cell.y > params.detail.y) {
+                    break;
+                }
                 sample_cell = vec3<i32>(floor(
                     (centre - sample_desc.origin_extent.xyz) / sample_desc.cell.x
                 ));
@@ -474,6 +480,18 @@ fn trace_level(
                 }
                 slot = pointer_at(sample_desc, sample_cell);
                 if (slot != UNRESOLVED) { break; }
+            }
+        }
+        if (PINNED_FLOOR && params.detail.z > 0.0 && slot == UNRESOLVED) {
+            let begin = max(t, t_enter);
+            let end = min(min(tmax.x, min(tmax.y, tmax.z)), t_exit);
+            if (begin < end) {
+                var hit = trace_cached_pinned(ro, rd, begin, end, counters);
+                *steps += hit.steps;
+                if (hit.hit) {
+                    hit.steps = *steps;
+                    return hit;
+                }
             }
         }
         if (slot < UNRESOLVED) {
@@ -540,13 +558,36 @@ fn trace_detail(ro: vec3<f32>, rd: vec3<f32>, node: DetailNode, lo: f32, hi: f32
     for (var i = 0u; i < 196u; i++) {
         if (t >= hi || any(cell < vec3<i32>(0)) || any(cell >= dims)) { break; }
         if (COUNT_TRACE_WORK) { trace_work.y++; }
+        if (node.dims.w != 0u) {
+            let block = cell / 4;
+            let blocks = vec3<u32>((dims + vec3<i32>(3)) / 4);
+            let index = u32(block.x) + blocks.x * (u32(block.y) + blocks.y * u32(block.z));
+            if (detail_maps[node.dims.w + index] == 0u) {
+                let block_min = origin + vec3<f32>(block * 4) * size;
+                let block_max = origin + vec3<f32>(min((block + vec3<i32>(1)) * 4, dims)) * size;
+                let cross = intersect_aabb(ro, rd, block_min, block_max);
+                let jump = min(cross.y, hi);
+                if (jump >= hi) { break; }
+                if (jump > t) {
+                    t = min(jump + size * 1e-4, hi);
+                    cell = vec3<i32>(floor((ro + rd * t - origin) / size));
+                    let boundary = origin + vec3<f32>(cell + max(step, vec3<i32>(0))) * size;
+                    tmax = select((boundary - ro) / rd, vec3<f32>(1e30), safe);
+                    steps++;
+                    continue;
+                }
+            }
+        }
         let end = min(hi, min(tmax.x, min(tmax.y, tmax.z)));
         let index = u32(cell.x) + node.dims.x * (u32(cell.y) + node.dims.y * u32(cell.z));
         let slot = detail_maps[node.map + index];
         if (slot != EMPTY && end > t) {
             (*counters).x++;
-            let hit = march_brick(ro, rd, desc, vec3<u32>(cell), slot, brick_meta[slot], t, end, &steps, counters);
-            if (hit.hit) { return hit; }
+            var hit = march_brick(ro, rd, desc, vec3<u32>(cell), slot, brick_meta[slot], t, end, &steps, counters);
+            if (hit.hit) {
+                if (PINNED_FLOOR || PINNED_MID_START > 0.0) { hit.level = 31u; }
+                return hit;
+            }
         }
         if (tmax.x < tmax.y && tmax.x < tmax.z) { cell.x += step.x; t = tmax.x; tmax.x += delta.x; }
         else if (tmax.y < tmax.z) { cell.y += step.y; t = tmax.y; tmax.y += delta.y; }
@@ -556,11 +597,17 @@ fn trace_detail(ro: vec3<f32>, rd: vec3<f32>, node: DetailNode, lo: f32, hi: f32
 }
 
 
-fn trace_range(ro: vec3<f32>, rd: vec3<f32>, lo: f32, hi: f32, counters: ptr<function, vec4<u32>>) -> Hit {
+fn trace_range_levels(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    lo: f32,
+    hi: f32,
+    level_count: u32,
+    counters: ptr<function, vec4<u32>>,
+) -> Hit {
     let max_distance = min(params.misc.w, hi);
     var best = miss(0u);
     best.t = max_distance;
-    let level_count = params.atlas_info.z;
     var steps: u32 = 0u;
     for (var level: u32 = 0u; level < level_count; level = level + 1u) {
         let desc = levels[level];
@@ -622,6 +669,145 @@ fn trace_range(ro: vec3<f32>, rd: vec3<f32>, lo: f32, hi: f32, counters: ptr<fun
     return best;
 }
 
+fn trace_range(ro: vec3<f32>, rd: vec3<f32>, lo: f32, hi: f32, counters: ptr<function, vec4<u32>>) -> Hit {
+    return trace_range_levels(ro, rd, lo, hi, params.atlas_info.z, counters);
+}
+
+// The pinned map is authoritative within its tiles. This function only
+// traverses those tiles, so unresolved moving cells can call it safely.
+fn trace_pinned_range(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    lo: f32,
+    hi: f32,
+    counters: ptr<function, vec4<u32>>,
+) -> Hit {
+    let count = u32(params.detail.z);
+    var cursor = lo;
+    var steps = 0u;
+    for (var segment = 0u; segment < count && cursor < hi; segment++) {
+        var nearest = hi;
+        var end = cursor;
+        var chosen = EMPTY;
+        var index = 0u;
+        loop {
+            if (index >= count) { break; }
+            let node = detail_tree[index];
+            let ab = intersect_aabb(ro, rd, node.bmin - params.focus.xyz, node.bmax - params.focus.xyz);
+            let enter = max(ab.x, cursor);
+            let exit = min(ab.y, hi);
+            if (exit <= enter || enter > nearest) { index = node.escape; continue; }
+            if (node.dims.x == 0u) { index++; continue; }
+            if (enter < nearest || (enter == nearest && exit > end)) { nearest = enter; end = exit; chosen = index; }
+            index = node.escape;
+        }
+        if (chosen == EMPTY) { break; }
+        var hit = trace_detail(ro, rd, detail_tree[chosen], nearest, end, counters);
+        steps += hit.steps;
+        if (hit.hit) {
+            hit.steps = steps;
+            return hit;
+        }
+        cursor = end;
+    }
+    return miss(steps);
+}
+
+// Cache the next pinned crossing along this ray. A ray typically asks for
+// many adjacent unresolved fine cells and only one needs the crossing.
+var<private> pinned_scan_start: f32;
+var<private> pinned_limit: f32;
+var<private> pinned_crossing: Hit;
+
+fn trace_cached_pinned(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    lo: f32,
+    hi: f32,
+    counters: ptr<function, vec4<u32>>,
+) -> Hit {
+    var work = 0u;
+    if (lo < pinned_scan_start || (pinned_crossing.hit && pinned_crossing.t < lo)) {
+        pinned_crossing = trace_pinned_range(ro, rd, lo, pinned_limit, counters);
+        pinned_scan_start = lo;
+        work = pinned_crossing.steps;
+    }
+    if (pinned_crossing.hit && pinned_crossing.t <= hi) {
+        var hit = pinned_crossing;
+        hit.steps = work;
+        return hit;
+    }
+    return miss(work);
+}
+
+// Query the pinned field outside the finest stack that improves on it.
+// Within that stack, finer occupied and empty cells keep ownership.
+fn trace_with_floor(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    limit: f32,
+    counters: ptr<function, vec4<u32>>,
+) -> Hit {
+    pinned_scan_start = limit + 1.0;
+    pinned_limit = limit;
+    pinned_crossing = miss(0u);
+    var fine_count = 0u;
+    for (var level = 0u; level < params.atlas_info.z; level++) {
+        if (levels[level].cell.y > params.detail.y) { break; }
+        fine_count++;
+    }
+    if (fine_count == 0u) {
+        return trace_cached_pinned(ro, rd, 0.0, limit, counters);
+    }
+    let outer = levels[fine_count - 1u].origin_extent;
+    let ab = intersect_aabb(ro, rd, outer.xyz, outer.xyz + vec3<f32>(outer.w));
+    let enter = max(ab.x, 0.0);
+    // Limit the fine trace separately from the minimum-detail coverage.
+    let fine_limit = select(limit, min(PINNED_MID_START, limit), PINNED_MID_START > 0.0);
+    let exit = min(ab.y, fine_limit);
+    if (enter >= exit) {
+        return trace_cached_pinned(ro, rd, 0.0, limit, counters);
+    }
+
+    var steps = 0u;
+    if (enter > 0.0) {
+        let hit = trace_cached_pinned(ro, rd, 0.0, enter, counters);
+        if (hit.hit) { return hit; }
+        steps += hit.steps;
+    }
+    var fine = trace_range_levels(ro, rd, enter, exit, fine_count, counters);
+    steps += fine.steps;
+    if (fine.hit || exit >= limit) {
+        fine.steps = steps;
+        if (PINNED_BLEND_WIDTH > 0.0 && fine.hit && fine.level != 31u && all(ro == params.eye.xyz)) {
+            let begin_blend = max(enter, exit - PINNED_BLEND_WIDTH);
+            if (fine.t > begin_blend && exit > begin_blend) {
+                let span = 2.0 * params.detail.y;
+                let first = max(0.0, fine.t - span);
+                let last = min(limit, fine.t + span);
+                let parent = trace_pinned_range(ro, rd, first, last, counters);
+                // A nearby crossing with a similar normal is the same surface.
+                // Reject crossings that merely started inside the parent brick.
+                if (parent.hit && parent.t > first + 0.001
+                    && dot(parent.normal, fine.normal) > 0.85
+                    && abs(dot(fine.normal, rd) * (parent.t - fine.t)) < params.detail.y * 0.5) {
+                    let weight = smoothstep(begin_blend, exit, fine.t);
+                    fine.t = mix(fine.t, parent.t, weight);
+                    fine.p = ro + rd * fine.t;
+                    fine.normal = normalize(mix(fine.normal, parent.normal, weight));
+                    fine.d = mix(fine.d, parent.d, weight);
+                    fine.voxel = mix(fine.voxel, parent.voxel, weight);
+                    if ((u32(params.step_scale.w) & 1u) != 0u) { fine.level = 30u; }
+                }
+            }
+        }
+        return fine;
+    }
+    var outer_hit = trace_cached_pinned(ro, rd, exit, limit, counters);
+    outer_hit.steps += steps;
+    return outer_hit;
+}
+
 /// Nearest hit along the ray, capped at `tmax`. Primary rendering passes the
 /// camera max distance; secondary shadow/AO rays pass their own cap.
 fn trace_bounded(
@@ -633,8 +819,22 @@ fn trace_bounded(
     let limit = min(params.misc.w, max(tmax, 0.0));
     let count = u32(params.detail.z);
     if (count == 0u) { return trace_range(ro, rd, 0.0, limit, counters); }
+    if (PINNED_FLOOR) { return trace_with_floor(ro, rd, limit, counters); }
     var cursor = 0.0;
     var steps = 0u;
+    // This diagnostic only uses the pinned map for primary camera rays.
+    if (PINNED_MID_START > 0.0) {
+        if (any(ro != params.eye.xyz)) {
+            return trace_range(ro, rd, 0.0, limit, counters);
+        }
+        let near_end = min(PINNED_MID_START, limit);
+        let near_hit = trace_range(ro, rd, 0.0, near_end, counters);
+        if (near_hit.hit || near_end >= limit) {
+            return near_hit;
+        }
+        cursor = near_end;
+        steps = near_hit.steps;
+    }
     // Each iteration consumes a patch exit, even with overlapping patches.
     for (var segment = 0u; segment <= count; segment++) {
         var nearest = limit;

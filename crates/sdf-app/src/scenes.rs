@@ -73,7 +73,7 @@ pub fn world(id: SceneId) -> Option<WorldScene> {
             detail_regions: &[],
             clipmap_base_extent: FBM_CLIPMAP_BASE_EXTENT,
             clipmap_levels: FBM_CLIPMAP_LEVELS,
-            stream_region_levels: 2,
+            stream_region_levels: 4,
             fly_speed: 6.0,
         }),
         _ => None,
@@ -212,14 +212,14 @@ mod tests {
     }
 
     #[test]
-    fn the_fbm_world_regionizes_two_near_levels() {
-        // Level-0 bricks are 6.25 cm; one region level made every camera step
-        // move the whole L1 fallback and re-plan a ~122k-cell terrain slab.
+    fn the_fbm_world_regionizes_four_near_levels() {
+        // The pinned-floor default runs a 16 m base with eight levels; L0-L3
+        // publish as independent regions and L4 is the fallback.
         assert_eq!(
             super::world(SceneId::FbmWorld)
                 .expect("fbm world")
                 .stream_region_levels,
-            2
+            4
         );
     }
 

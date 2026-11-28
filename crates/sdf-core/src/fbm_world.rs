@@ -31,9 +31,9 @@ pub const OCTAVES: u8 = 10;
 /// How far the island's skirt extends below y = 0.
 pub const DEPTH: f64 = 80.0;
 /// Clipmap level-0 extent: four times finer than the 2 km world's 16 m.
-pub const CLIPMAP_BASE_EXTENT: f64 = 4.0;
+pub const CLIPMAP_BASE_EXTENT: f64 = 16.0;
 /// Nine levels reach a 1024 m cube / 512 m draw, enough for a 500 m island.
-pub const CLIPMAP_LEVELS: u32 = 9;
+pub const CLIPMAP_LEVELS: u32 = 8;
 
 /// Knobs for regenerating the world.
 #[derive(Clone, Copy, Debug, PartialEq)]

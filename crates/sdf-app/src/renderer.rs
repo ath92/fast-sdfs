@@ -33,7 +33,7 @@ impl Backend {
         match self {
             Self::Teacher => "Teacher (exact sphere trace)",
             Self::Brickmap => "Brickmap (single cascade)",
-            Self::Clipmap => "Clipmap (9-level LOD)",
+            Self::Clipmap => "Clipmap (LOD)",
             Self::Dense => "Dense grid",
         }
     }
@@ -107,6 +107,9 @@ pub struct BuildRequest<'a> {
     pub clipmap_streaming: bool,
     pub clipmap_coverage: Coverage,
     pub detail_regions: &'a [sdf_core::Aabb],
+    /// Turn the fine patches into a world-anchored floor at this resolution.
+    /// The generated worlds use it; compact scenes leave it off.
+    pub pinned_detail: Option<sdf_gpu::PinnedDetail>,
     /// The composed ordered edit list when the caller already owns it (the
     /// viewer's edit session). Using it avoids re-flattening the scene.
     pub edit_list: Option<&'a EditList>,
@@ -152,6 +155,7 @@ impl Renderer {
             clipmap_streaming,
             clipmap_coverage,
             detail_regions,
+            pinned_detail,
             edit_list,
         } = request;
         let started = Instant::now();
@@ -210,7 +214,10 @@ impl Renderer {
                     ),
                 };
                 let plan_started = Instant::now();
-                let atlas_side = sdf_gpu::atlas_side_for_limits(&device.limits(), 512)
+                // The pinned 5 m patch set (122k slots) cannot share a 512³
+                // atlas with 8 levels; other scenes keep the smaller atlas.
+                let requested_atlas = if pinned_detail.is_some() { 768 } else { 512 };
+                let atlas_side = sdf_gpu::atlas_side_for_limits(&device.limits(), requested_atlas)
                     .ok_or_else(|| "adapter cannot hold an 8-texel 3D atlas".to_string())?;
                 let capacity = atlas_capacity(atlas_side);
                 // A smaller atlas may not hold the requested level count. Drop
@@ -255,7 +262,7 @@ impl Renderer {
                         .unwrap_or_default(),
                 };
                 let mut renderer = if !detail_regions.is_empty() {
-                    ClipmapRenderer::new_refined_list_with_platform(
+                    ClipmapRenderer::new_refined_list_pinned_with_platform(
                         device,
                         queue,
                         scene,
@@ -264,6 +271,7 @@ impl Renderer {
                         config,
                         detail_regions,
                         clipmap_streaming,
+                        pinned_detail,
                         platform,
                     )?
                 } else if clipmap_streaming {
@@ -281,6 +289,9 @@ impl Renderer {
                     renderer
                 };
                 renderer.set_plan_ms(plan_ms);
+                // The world presets ship with sun shadows on; SDF_SHADOWS=0
+                // keeps the cheaper unshadowed path for A/B.
+                renderer.set_shadows(std::env::var("SDF_SHADOWS").as_deref() != Ok("0"));
                 Kind::Clipmap(Box::new(renderer))
             }
             Backend::Dense => {

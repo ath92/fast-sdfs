@@ -769,10 +769,22 @@ impl State {
             force_fallback_adapter: false,
         }))
         .map_err(|e| format!("request_adapter: {e:?}"))?;
+        // The generated worlds ask for a 768³ atlas, whose 452 MiB staging
+        // buffer exceeds wgpu's conservative default limits. Raise them to the
+        // adapter's real capability when it supports that allocation.
+        let atlas_staging = 768u64 * 768 * 768;
+        let supported = adapter.limits();
+        let mut limits = wgpu::Limits::default();
+        if supported.max_buffer_size >= atlas_staging
+            && u64::from(supported.max_storage_buffer_binding_size) >= atlas_staging
+        {
+            limits.max_buffer_size = atlas_staging;
+            limits.max_storage_buffer_binding_size = atlas_staging as u32;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("sdf-app"),
             required_features: sdf_gpu::timestamp_features(&adapter),
-            required_limits: wgpu::Limits::default(),
+            required_limits: limits,
             memory_hints: wgpu::MemoryHints::default(),
             trace: wgpu::Trace::Off,
         }))
@@ -1823,13 +1835,21 @@ impl State {
         } else {
             eye
         };
-        let detail_regions = if let (Some(world), true) = (
-            world,
-            std::env::var("SDF_SELECTIVE_DETAIL").as_deref() != Ok("0"),
-        ) {
+        let selective_detail = std::env::var("SDF_SELECTIVE_DETAIL").as_deref() != Ok("0");
+        let detail_regions = if !selective_detail {
+            Vec::new()
+        } else if matches!(self.scene_id, SceneId::FbmWorld) {
+            // The 500 m world uses one world-anchored patch set as its floor.
+            vec![self.scene.aabb()]
+        } else if let Some(world) = world {
             world.detail_regions.to_vec()
         } else {
             Vec::new()
+        };
+        let pinned_detail = if matches!(self.scene_id, SceneId::FbmWorld) && selective_detail {
+            Some(sdf_gpu::PinnedDetail::default())
+        } else {
+            None
         };
         // Pass the composed ordered list so a clipmap build never re-flattens
         // the scene (and so the flat large-world base keeps its edit ids).
@@ -1858,6 +1878,7 @@ impl State {
                 clipmap_streaming: self.clipmap_streaming,
                 clipmap_coverage: clipmap_coverage(self.scene_id, self.clipmap_streaming),
                 detail_regions: &detail_regions,
+                pinned_detail,
                 edit_list: Some(&composed),
             },
             &sdf_platform_native::NATIVE,
@@ -3854,7 +3875,7 @@ mod tests {
         }
         assert_eq!(
             clipmap_coverage(SceneId::FbmWorld, true),
-            sdf_core::Coverage::RingRegions(2)
+            sdf_core::Coverage::RingRegions(4)
         );
         assert_eq!(
             clipmap_coverage(SceneId::LargeWorld, true),

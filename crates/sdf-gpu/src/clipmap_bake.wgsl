@@ -242,8 +242,8 @@ fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>) {
     let ty = lid.y;
     let tz = lid.z;
     let x0 = tx * 4u;
-    let grid = frame.grid;
     let atlas_width = params.grid_info.w;
+    let atlas_bricks = atlas_width / 8u;
     let brick_min = frame.min;
     let cell_size = frame.cell_size;
     workgroupBarrier();
@@ -273,9 +273,9 @@ fn bake_finish(slot: u32, cell: u32, frame: BrickFrame, lid: vec3<u32>) {
         packed = packed | (b << (j * 8u));
     }
 
-    let slice_x = slot % grid;
-    let slice_y = (slot / grid) % grid;
-    let slice_z = slot / (grid * grid);
+    let slice_x = slot % atlas_bricks;
+    let slice_y = (slot / atlas_bricks) % atlas_bricks;
+    let slice_z = slot / (atlas_bricks * atlas_bricks);
     let atlas_x = slice_x * 8u + x0;
     let atlas_y = slice_y * 8u + ty;
     let atlas_z = slice_z * 8u + tz;

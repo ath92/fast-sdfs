@@ -304,6 +304,32 @@ pub struct ClipmapRenderConfig {
     pub normals: ClipmapNormalSource,
 }
 
+/// World-anchored fine detail kept resident at a minimum quality.
+///
+/// The renderer plans one fine patch set over the scene's detail regions and
+/// treats it as a floor: moving levels draw closer than `start`, the patches
+/// take over beyond it, and `blend` metres of handoff mix the two. A `brick` of
+/// 5 m stores samples every 0.71 m.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PinnedDetail {
+    /// Brick size in metres; the field sample spacing is `brick / 7`.
+    pub brick: f64,
+    /// Primary-ray distance up to which the moving stack is used, in metres.
+    pub start: f64,
+    /// Width of the blended handoff into the pinned field, in metres.
+    pub blend: f64,
+}
+
+impl Default for PinnedDetail {
+    fn default() -> Self {
+        Self {
+            brick: 5.0,
+            start: 256.0,
+            blend: 24.0,
+        }
+    }
+}
+
 /// Hit-normal reconstruction for the clipmap.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClipmapNormalSource {
@@ -747,6 +773,8 @@ pub struct ClipmapRenderer {
     detail_brick: f64,
     detail_nodes: usize,
     detail_slots: usize,
+    /// Floor mode for the fine patches; `None` keeps them purely near-field.
+    pinned: Option<PinnedDetail>,
     bake_cells_repurposed: bool,
 }
 
@@ -771,6 +799,7 @@ impl ClipmapRenderer {
             config,
             &DetailPlan::default(),
             None,
+            None,
         )
     }
 
@@ -784,6 +813,7 @@ impl ClipmapRenderer {
         config: ClipmapRenderConfig,
         detail: &DetailPlan,
         detail_map: Option<&[u32]>,
+        pinned: Option<PinnedDetail>,
     ) -> Result<Self, String> {
         if config.width == 0 || config.height == 0 {
             return Err("clipmap output size must be non-zero".to_string());
@@ -1508,6 +1538,7 @@ impl ClipmapRenderer {
             detail_brick: detail.brick_size,
             detail_nodes,
             detail_slots: detail.slots,
+            pinned,
             bake_cells_repurposed: false,
         })
     }
@@ -1681,6 +1712,28 @@ impl ClipmapRenderer {
         streaming: bool,
         platform: &'static dyn Platform,
     ) -> Result<Self, String> {
+        Self::new_refined_list_pinned_with_platform(
+            device, queue, scene, list, plan, config, regions, streaming, None, platform,
+        )
+    }
+
+    /// Build a refined renderer with an optional pinned-detail floor.
+    ///
+    /// `pinned` plans the fine patches at `PinnedDetail::brick` and keeps them
+    /// authoritative beyond `start`; `None` keeps the near-field patch size.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_refined_list_pinned_with_platform(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Node,
+        list: &EditList,
+        plan: ClipmapPlan,
+        config: ClipmapRenderConfig,
+        regions: &[Aabb],
+        streaming: bool,
+        pinned: Option<PinnedDetail>,
+        platform: &'static dyn Platform,
+    ) -> Result<Self, String> {
         let index = EditIndex::build(list);
         // Leave at least 32k slots for entering bands, replacement, and
         // retirement in addition to the current clipmap. No silent partial
@@ -1689,12 +1742,16 @@ impl ClipmapRenderer {
             .atlas_capacity()
             .saturating_sub(plan.total_slots + 32768)
             .min(131072);
-        let brick = plan
-            .clipmap
-            .level(0)
-            .map(|level| level.brick_size())
-            .unwrap_or(0.25)
-            .min(0.25);
+        let brick = pinned.map_or_else(
+            || {
+                plan.clipmap
+                    .level(0)
+                    .map(|level| level.brick_size())
+                    .unwrap_or(0.25)
+                    .min(0.25)
+            },
+            |pinned| pinned.brick,
+        );
         let detail_plan = DetailPlan::plan(scene, regions, brick, budget)?;
         let bake_started = Instant::now();
         if streaming {
@@ -1714,6 +1771,7 @@ impl ClipmapRenderer {
                 config,
                 &detail_plan,
                 Some(detail.map()),
+                pinned,
             )?;
             renderer.build()?;
             renderer.install_stream(stream, revision.clone())?;
@@ -1733,6 +1791,7 @@ impl ClipmapRenderer {
             config,
             &detail_plan,
             None,
+            pinned,
         )?;
         renderer.build()?;
         for batch in &detail_plan.batches {
@@ -4782,16 +4841,28 @@ impl ClipmapRenderer {
         )
     }
 
+    fn pinned_constants(&self) -> Vec<(&'static str, f64)> {
+        self.pinned.map_or_else(Vec::new, |pinned| {
+            vec![
+                ("PINNED_FLOOR", 1.0),
+                ("PINNED_MID_START", pinned.start),
+                ("PINNED_BLEND_WIDTH", pinned.blend),
+            ]
+        })
+    }
+
     fn trace_pipeline(&self) -> &wgpu::ComputePipeline {
         self.trace_pipeline.get_or_init(|| {
             let fade = f64::from(u8::from(self.lod_fade.is_some()));
+            let mut constants = vec![("ENABLE_LOD_FADE", fade)];
+            constants.extend(self.pinned_constants());
             Self::create_trace_pipeline(
                 &self.device,
                 &self.trace_layout,
                 "sdf-clipmap-trace",
                 self.atlas_side,
                 self.macro_occupancy,
-                &[("ENABLE_LOD_FADE", fade)],
+                &constants,
             )
         })
     }
@@ -4806,13 +4877,15 @@ impl ClipmapRenderer {
     ) -> Result<(), String> {
         let pipeline = self.presentation_pipeline.get_or_init(|| {
             let fade = f64::from(u8::from(self.lod_fade.is_some()));
+            let mut constants = vec![("PRESENTATION_ONLY", 1.0), ("ENABLE_LOD_FADE", fade)];
+            constants.extend(self.pinned_constants());
             Self::create_trace_pipeline(
                 &self.device,
                 &self.trace_layout,
                 "sdf-clipmap-present",
                 self.atlas_side,
                 self.macro_occupancy,
-                &[("PRESENTATION_ONLY", 1.0), ("ENABLE_LOD_FADE", fade)],
+                &constants,
             )
         });
         self.render_inner(camera, settings, debug, pipeline, TraceOptions::default())
@@ -4850,13 +4923,15 @@ impl ClipmapRenderer {
         camera: &Camera,
         settings: &RenderSettings,
     ) -> Result<ClipmapTraceWork, String> {
+        let mut constants = vec![("COUNT_TRACE_WORK", 1.0)];
+        constants.extend(self.pinned_constants());
         let pipeline = Self::create_trace_pipeline(
             &self.device,
             &self.trace_layout,
             "sdf-clipmap-trace-work",
             self.atlas_side,
             self.macro_occupancy,
-            &[("COUNT_TRACE_WORK", 1.0)],
+            &constants,
         );
         self.render_inner(
             camera,
