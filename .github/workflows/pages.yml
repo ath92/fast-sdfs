@@ -47,9 +47,20 @@ jobs:
 
       - uses: actions/configure-pages@v5
 
+      - name: Stage versioned web assets
+        run: |
+          release="build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          site="$RUNNER_TEMP/pages-site"
+          mkdir -p "$site/$release"
+          cp -R web/pkg web/style.css web/edit_worker.js "$site/$release/"
+          # Give the loader, its Wasm binary and the edit worker the same
+          # versioned base so intermediary caches cannot mix releases.
+          awk -v base="./$release/" '1; /<head>/ { printf "    <base href=\"%s\">\n", base }' \
+            web/index.html > "$site/index.html"
+
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: web
+          path: ${{ runner.temp }}/pages-site
 
   deploy:
     needs: build
