@@ -66,6 +66,7 @@ impl PlayerPhysics {
         self.advance_with_pipe(eye, yaw, axes, jump, dt, scene, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn advance_with_pipe(
         &mut self,
         eye: Vec3,
