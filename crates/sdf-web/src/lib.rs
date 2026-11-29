@@ -1685,7 +1685,7 @@ impl App {
             String::new()
         };
         self.hud.title.set_inner_text(&format!(
-            "{} · clipmap · {width}×{height}{edit_note}",
+            "{} · {width}×{height}{edit_note}",
             self.scene.label()
         ));
         self.hud.fps.set_inner_text(&format!(
