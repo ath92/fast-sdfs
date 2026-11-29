@@ -8,7 +8,7 @@
 //! - F: first person (pointer hidden and locked; move the mouse to look) · G: frame
 //!   the scene · R: reset the camera · Space: pause rendering
 //! - W/A/S/D: fly forward/left/back/right · Q/E: down/up · Shift: 4× speed
-//! - T: toggle edit mode · X: switch the brush between add and cut
+//! - T: toggle edit mode · X: switch the brush between add and cut · K: cut pipe
 //! - N: start/stop the continuous-animation demo
 //! - M: toggle brickmap exact/lossy mode (no rebake)
 //! - P: toggle the performance panel · O: save a UI snapshot
@@ -43,7 +43,7 @@ use sdf_core::examples::{
     CAKE_WORLD_STREAM_BASE_EXTENT, CAKE_WORLD_STREAM_LEVELS, example_materials, example_pose,
     example_walk_pose,
 };
-use sdf_core::player::PlayerPhysics;
+use sdf_core::player::{CutPipe, PlayerPhysics};
 use sdf_core::revision::EditSession;
 use sdf_core::{BrickmapDomain, EditOp, Node, Preset, RenderSettings, Tape, Vec3};
 use sdf_gpu::{BrickmapRenderMode, DebugView};
@@ -66,15 +66,17 @@ enum EditTool {
     Difference,
     SmoothUnion,
     SmoothSubtract,
+    CutPipe,
 }
 
 impl EditTool {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Off,
         Self::Union,
         Self::Difference,
         Self::SmoothUnion,
         Self::SmoothSubtract,
+        Self::CutPipe,
     ];
 
     fn label(self) -> &'static str {
@@ -84,12 +86,13 @@ impl EditTool {
             Self::Difference => "Cut sphere",
             Self::SmoothUnion => "Smooth union",
             Self::SmoothSubtract => "Smooth subtract",
+            Self::CutPipe => "Cut pipe",
         }
     }
 
     fn op(self, blend: f64) -> Option<EditOp> {
         Some(match self {
-            Self::Off => return None,
+            Self::Off | Self::CutPipe => return None,
             Self::SmoothUnion if blend > 0.0 => EditOp::SmoothUnion { k: blend },
             Self::SmoothSubtract if blend > 0.0 => EditOp::SmoothSubtract { k: blend },
             Self::Union | Self::SmoothUnion => EditOp::Union,
@@ -108,7 +111,7 @@ impl EditTool {
             Self::Difference => Self::Union,
             Self::SmoothUnion => Self::SmoothSubtract,
             Self::SmoothSubtract => Self::SmoothUnion,
-            Self::Off | Self::Union => Self::Difference,
+            Self::Off | Self::Union | Self::CutPipe => Self::Difference,
         }
     }
 }
@@ -262,6 +265,15 @@ impl ApplicationHandler for App {
                 }
                 KeyCode::KeyX => {
                     state.swap_edit_tool();
+                    return;
+                }
+                KeyCode::KeyK if state.egui_state.egui_input().modifiers.is_none() => {
+                    let tool = if state.tool == EditTool::CutPipe {
+                        EditTool::Off
+                    } else {
+                        EditTool::CutPipe
+                    };
+                    state.set_edit_tool(tool);
                     return;
                 }
                 KeyCode::KeyM => {
@@ -1306,31 +1318,29 @@ impl State {
 
     /// Toggle edit mode off and back to the last add/cut tool.
     fn toggle_edit_tool(&mut self) {
-        self.tool = self.tool.toggled(self.last_tool);
-        if self.tool == EditTool::Off {
-            self.next_spray = None;
-        } else {
-            self.last_tool = self.tool;
+        self.set_edit_tool(self.tool.toggled(self.last_tool));
+    }
+
+    /// Switch the edit brush between add and cut, turning editing on if needed.
+    fn swap_edit_tool(&mut self) {
+        self.set_edit_tool(self.last_tool.swapped());
+    }
+
+    fn set_edit_tool(&mut self, tool: EditTool) {
+        self.tool = tool;
+        self.next_spray = None;
+        if tool != EditTool::Off {
+            self.last_tool = tool;
         }
-        self.status = match self.tool {
-            EditTool::Off => "edit mode: off".to_string(),
+        self.status = match tool {
+            EditTool::Off => "edit mode: off".into(),
+            EditTool::CutPipe => "cut pipe active · K turns it off".into(),
             tool => format!(
                 "edit mode: {} · press to place, hold to spray",
                 tool.label()
             ),
         };
-        self.window.request_redraw();
-    }
-
-    /// Switch the edit brush between add and cut, turning editing on if needed.
-    fn swap_edit_tool(&mut self) {
-        let tool = self.last_tool.swapped();
-        self.last_tool = tool;
-        self.tool = tool;
-        self.status = format!(
-            "edit mode: {} · press to place, hold to spray",
-            tool.label()
-        );
+        self.render_needed = true;
         self.window.request_redraw();
     }
 
@@ -2085,7 +2095,13 @@ impl State {
         if let Some(trace) = trace.as_deref_mut() {
             trace.render_start = Some(trace.at(started));
         }
-        let result = renderer.render(&camera, &settings, self.debug);
+        let pipe = (self.tool == EditTool::CutPipe).then(|| {
+            (
+                CutPipe::from_camera(&camera, self.player.is_some()),
+                &self.scene,
+            )
+        });
+        let result = renderer.render(&camera, &settings, self.debug, pipe);
         if result.is_ok() {
             if let Some(trace) = trace.as_deref_mut() {
                 trace.render_submitted = Some(trace.now());
@@ -2290,26 +2306,28 @@ impl State {
 
                 ui.separator();
                 ui.label("Edit");
+                let mut tool = self.tool;
                 egui::ComboBox::from_id_salt("edit-tool")
                     .width(120.0)
                     .selected_text(self.tool.label())
                     .show_ui(ui, |ui| {
-                        for tool in EditTool::ALL {
-                            ui.selectable_value(&mut self.tool, tool, tool.label());
+                        for option in EditTool::ALL {
+                            ui.selectable_value(&mut tool, option, option.label());
                         }
                     });
-                // Remember the paint tool so T can turn editing back on.
-                if self.tool != EditTool::Off {
-                    self.last_tool = self.tool;
+                if tool != self.tool {
+                    self.set_edit_tool(tool);
                 }
-                ui.add(
-                    egui::DragValue::new(&mut self.brush)
-                        .speed(0.02)
-                        .range(0.01..=100.0)
-                        .prefix("r ")
-                        .suffix(" m"),
-                )
-                .on_hover_text("Sphere radius. Press to place, hold to spray.");
+                if self.tool != EditTool::CutPipe {
+                    ui.add(
+                        egui::DragValue::new(&mut self.brush)
+                            .speed(0.02)
+                            .range(0.01..=100.0)
+                            .prefix("r ")
+                            .suffix(" m"),
+                    )
+                    .on_hover_text("Sphere radius. Press to place, hold to spray.");
+                }
                 if matches!(self.tool, EditTool::SmoothUnion | EditTool::SmoothSubtract) {
                     ui.add(
                         egui::Slider::new(&mut self.brush_smoothness, 0.0..=100.0)
@@ -2387,10 +2405,10 @@ impl State {
                 ui.separator();
                 ui.small(
                     if self.player.is_some() {
-                        "WASD: walk · Space: jump · C: fly · F: mouse lock · R: reset · T: edit · X: add/cut"
+                        "WASD: walk · Space: jump · C: fly · F: mouse lock · R: reset · T: edit · X: add/cut · K: cut pipe"
                     } else {
                         "Drag: orbit · shift-drag: pan · F: mouse lock · WASD: fly · C: walk · \
-                         G: frame · T: edit · X: add/cut · P: perf · O: snapshot · R: reset · esc: quit"
+                         G: frame · T: edit · X: add/cut · K: cut pipe · P: perf · O: snapshot · R: reset · esc: quit"
                     },
                 );
             });
@@ -2436,14 +2454,14 @@ impl State {
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
-                if self.first_person {
-                    // The cursor is hidden; aim and click from the centre.
+                if self.first_person || self.tool == EditTool::CutPipe {
                     paint_crosshair(ui.painter(), rect.center());
                 }
 
                 let dt = ctx.input(|i| i.stable_dt as f64).clamp(1.0 / 240.0, 0.1);
                 let look_delta = std::mem::take(&mut self.raw_look);
-                let editing = self.tool != EditTool::Off && self.animation.is_none();
+                let editing = !matches!(self.tool, EditTool::Off | EditTool::CutPipe)
+                    && self.animation.is_none();
                 let movement = if self.player.is_some() {
                     Movement::Walk
                 } else {
@@ -2487,7 +2505,7 @@ impl State {
                     self.centre_pointer();
                 }
 
-                if self.tool == EditTool::Off {
+                if matches!(self.tool, EditTool::Off | EditTool::CutPipe) {
                     self.next_spray = None;
                     return;
                 }
@@ -2526,13 +2544,16 @@ impl State {
         let scene = published
             .as_ref()
             .map_or(&self.scene, |revision| &revision.scene);
-        let translation = player.advance(
+        let pipe = (self.tool == EditTool::CutPipe)
+            .then(|| CutPipe::from_camera(&self.camera.to_camera(), true));
+        let translation = player.advance_with_pipe(
             self.camera.eye(),
             self.camera.yaw,
             axes,
             std::mem::take(&mut self.jump_requested),
             dt,
             scene,
+            pipe,
         );
         self.camera.target += translation;
         translation != Vec3::ZERO

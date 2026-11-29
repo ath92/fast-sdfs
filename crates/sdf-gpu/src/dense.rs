@@ -24,6 +24,138 @@ struct BakeParams {
     info: [u32; 4],
 }
 
+/// A cached dense sample of the scene around the cutter, including solid
+/// interiors that the sparse clipmap does not store.
+pub(crate) struct CutPipeField {
+    pub view: wgpu::TextureView,
+    bake: std::sync::OnceLock<wgpu::ComputePipeline>,
+    cached: std::sync::Mutex<Option<(u64, Aabb)>>,
+}
+
+impl CutPipeField {
+    const RESOLUTION: u32 = 80;
+
+    pub fn new(device: &wgpu::Device) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sdf-cut-pipe-field"),
+            size: wgpu::Extent3d {
+                width: Self::RESOLUTION,
+                height: Self::RESOLUTION,
+                depth_or_array_layers: Self::RESOLUTION,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Self {
+            view: texture.create_view(&Default::default()),
+            bake: Default::default(),
+            cached: Default::default(),
+        }
+    }
+
+    pub fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Node,
+        revision: u64,
+        pipe: sdf_core::player::CutPipe,
+    ) -> Result<Aabb, String> {
+        use sdf_core::{brickmap::prune_value_exact, player::CutPipe};
+        use wgpu::util::DeviceExt;
+
+        let extent = pipe.axis.abs() * CutPipe::HALF_SPINE + Vec3::splat(CutPipe::RADIUS);
+        let cutter = Aabb::from_center_half(pipe.center, extent).expand(0.05);
+        let mut cached = self.cached.lock().map_err(|e| e.to_string())?;
+        if let Some((number, bounds)) = *cached {
+            if number == revision && bounds.contains(cutter.min) && bounds.contains(cutter.max) {
+                return Ok(bounds);
+            }
+        }
+
+        // Retain the bake across camera frames until the capsule leaves it.
+        let bounds = Aabb::from_center_half(pipe.center, Vec3::splat(7.0));
+        let scene = prune_value_exact(scene, bounds).map_err(|e| e.to_string())?;
+        let tape = compile(&scene).map_err(|e| e.to_string())?;
+        let instructions = create_instr_buffer(device, queue, &tape)?;
+        let constants = create_const_buffer(device, queue, &tape);
+        let min = bounds.min;
+        let side = bounds.size().x as f32;
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sdf-cut-pipe-bake-params"),
+            contents: bytemuck::bytes_of(&BakeParams {
+                grid_min: [min.x as f32, min.y as f32, min.z as f32, 0.0],
+                grid_extent: [side, side, side, 0.0],
+                resolution: [Self::RESOLUTION, Self::RESOLUTION, Self::RESOLUTION, 0],
+                info: [tape.output() as u32, 0, 0, 0],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bake = self.bake.get_or_init(|| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("sdf-cut-pipe-bake"),
+                source: wgpu::ShaderSource::Wgsl(
+                    concat!(
+                        include_str!("fbm_terrain.wgsl"),
+                        "\n",
+                        include_str!("tape_eval.wgsl"),
+                        "\n",
+                        include_str!("dense_bake.wgsl"),
+                    )
+                    .into(),
+                ),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("sdf-cut-pipe-bake"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        });
+        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sdf-cut-pipe-bake"),
+            layout: &bake.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: instructions.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: constants.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.view),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("sdf-cut-pipe-bake"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            let groups = Self::RESOLUTION.div_ceil(BAKE_WORKGROUP.0);
+            pass.set_pipeline(bake);
+            pass.set_bind_group(0, &bindings, &[]);
+            pass.dispatch_workgroups(groups, groups, groups);
+        }
+        queue.submit(Some(encoder.finish()));
+        *cached = Some((revision, bounds));
+        Ok(bounds)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct TraceParams {
@@ -39,6 +171,7 @@ struct TraceParams {
     grid_res: [u32; 4],
     info: [u32; 4],
     step_scale: [f32; 4],
+    pipe: crate::CutPipeUniform,
 }
 
 /// A dense-grid renderer bound to one tape, grid resolution, and output size.
@@ -102,10 +235,11 @@ impl DenseRenderer {
             include_str!("dense_bake.wgsl")
         );
         let trace_source = format!(
-            "{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}",
             include_str!("fbm_terrain.wgsl"),
             include_str!("tape_eval.wgsl"),
             include_str!("material.wgsl"),
+            include_str!("cut_pipe.wgsl"),
             include_str!("dense_trace.wgsl")
         );
         let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -376,6 +510,16 @@ impl DenseRenderer {
         settings: &RenderSettings,
         debug: DebugView,
     ) -> Result<(), String> {
+        self.render_with_cut_pipe(camera, settings, debug, None)
+    }
+
+    pub fn render_with_cut_pipe(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+        pipe: Option<sdf_core::player::CutPipe>,
+    ) -> Result<(), String> {
         if settings.width as u32 != self.width || settings.height as u32 != self.height {
             return Err(format!(
                 "dense renderer is {}x{}, settings are {}x{}",
@@ -390,6 +534,7 @@ impl DenseRenderer {
         let light = Vec3::new(-0.35, 0.8, 0.45).normalize();
 
         let params = TraceParams {
+            pipe: crate::CutPipeUniform::new(pipe, Vec3::ZERO),
             eye: [
                 camera.eye.x as f32,
                 camera.eye.y as f32,

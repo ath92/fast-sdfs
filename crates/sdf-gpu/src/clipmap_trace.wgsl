@@ -28,6 +28,8 @@ struct TraceParams {
     debug_info: vec4<u32>,
     // x = shadows enabled, y = max distance, z = bias scale, w = coarse fade voxel.
     shadow: vec4<f32>,
+    pipe_grid: vec4<f32>,
+    pipe: CutPipeUniform,
 };
 
 struct LevelDesc {
@@ -71,6 +73,8 @@ struct Hit {
 @group(0) @binding(8) var counters_out: texture_storage_2d<rgba32uint, write>;
 // One word per 4³ block of bricks per level; 0 means the block is empty.
 @group(0) @binding(9) var occupancy: texture_3d<u32>;
+
+@group(0) @binding(16) var pipe_field: texture_3d<f32>;
 
 struct DetailNode {
     bmin: vec3<f32>, escape: u32,
@@ -810,7 +814,7 @@ fn trace_with_floor(
 
 /// Nearest hit along the ray, capped at `tmax`. Primary rendering passes the
 /// camera max distance; secondary shadow/AO rays pass their own cap.
-fn trace_bounded(
+fn trace_scene_bounded(
     ro: vec3<f32>,
     rd: vec3<f32>,
     tmax: f32,
@@ -865,6 +869,64 @@ fn trace_bounded(
         if (cursor >= limit) { break; }
     }
     return miss(steps);
+}
+
+// The ordinary atlas omits interior bricks. A small dense sample of the
+// underlying scene supplies the sign on the analytic capsule boundary.
+fn pipe_scene_distance(p: vec3<f32>) -> f32 {
+    let top = vec3<i32>(textureDimensions(pipe_field)) - vec3<i32>(1);
+    let g = (p - params.pipe_grid.xyz) / params.pipe_grid.w * vec3<f32>(top);
+    let a = clamp(vec3<i32>(floor(g)), vec3<i32>(0), top - vec3<i32>(1));
+    let f = clamp(g - vec3<f32>(a), vec3<f32>(0.0), vec3<f32>(1.0));
+    let x = vec3<i32>(1, 0, 0);
+    let y = vec3<i32>(0, 1, 0);
+    let z = vec3<i32>(0, 0, 1);
+    let c00 = mix(textureLoad(pipe_field, a, 0).r, textureLoad(pipe_field, a+x, 0).r, f.x);
+    let c10 = mix(textureLoad(pipe_field, a+y, 0).r, textureLoad(pipe_field, a+x+y, 0).r, f.x);
+    let c01 = mix(textureLoad(pipe_field, a+z, 0).r, textureLoad(pipe_field, a+x+z, 0).r, f.x);
+    let c11 = mix(textureLoad(pipe_field, a+y+z, 0).r, textureLoad(pipe_field, a+x+y+z, 0).r, f.x);
+    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+}
+
+fn trace_bounded(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    limit: f32,
+    counters: ptr<function, vec4<u32>>,
+) -> Hit {
+    var cut = false;
+    var exit = 0.0;
+    var begin = 0.0;
+    var end = limit;
+    if (params.pipe.center.w > 0.0) {
+        let bounds = pipe_interval(ro, rd);
+        cut = bounds.y > max(bounds.x, 0.0) && bounds.x < limit;
+        if (cut) {
+            exit = bounds.y;
+            end = max(bounds.x, 0.0);
+        }
+    }
+    // Secondary rays can start outside the cutter. Check the scene up to
+    // their entrance, skip its interior, then continue from the exit.
+    for (var segment = 0u; segment < 2u; segment++) {
+        if (end > begin) {
+            var hit = trace_scene_bounded(ro + rd * begin, rd, end - begin, counters);
+            if (hit.hit) {
+                hit.t += begin;
+                return hit;
+            }
+            if (!cut) { return hit; }
+        }
+        if (!cut || exit >= limit) { return miss(0u); }
+        let p = ro + rd * exit;
+        if (pipe_scene_distance(p) <= 0.0) {
+            return Hit(true, exit, p, pipe_normal(p), 1u, 0.0, 0u, EMPTY, 0.0);
+        }
+        begin = exit;
+        end = limit;
+        cut = false;
+    }
+    return miss(0u);
 }
 
 fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hit {
@@ -1060,7 +1122,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var color = background(dir);
     if (hit.hit) {
         if (debug == 0u) {
-            if (ENABLE_LOD_FADE) {
+            if (ENABLE_LOD_FADE && hit.slot != EMPTY) {
                 let handoff = lod_handoff(params.eye.xyz, dir, hit);
                 displayed = handoff.surface;
                 color = shade(displayed, handoff.shadow_strength);
@@ -1080,7 +1142,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else if (debug == 5u) {
             color = vec3<f32>(abs(hit.d) / max(params.misc.z, 1e-8));
         } else if (debug == 7u) {
-            color = brick_update_color(hit);
+            if (hit.slot != EMPTY) { color = brick_update_color(hit); }
         } else if (debug == 8u) {
             color = vec3<f32>(sun_visibility(hit));
         } else {
@@ -1099,7 +1161,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Bias the packed bits into the finite normal range of rgba32float.
     var residency = 0.0;
     let diagnostic_flags = u32(params.step_scale.w);
-    if ((diagnostic_flags & 1u) != 0u && hit.hit) {
+    if ((diagnostic_flags & 1u) != 0u && hit.hit && hit.slot != EMPTY) {
         residency = bitcast<f32>(0x00800000u + (hit.slot << 5u) + hit.level);
     }
     // Sample primary hits only. An empty fine cell is authoritative and

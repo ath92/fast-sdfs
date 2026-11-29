@@ -37,7 +37,7 @@ use sdf_core::examples::{
     CAKE_WORLD_STREAM_BASE_EXTENT, CAKE_WORLD_STREAM_LEVELS, example_materials, example_pose,
     example_walk_pose,
 };
-use sdf_core::player::PlayerPhysics;
+use sdf_core::player::{CutPipe, PlayerPhysics};
 use sdf_core::revision::EditSession;
 use sdf_core::{Aabb, Camera, Coverage, EditIndex, EditList, EditOp, Node, RenderSettings, Vec3};
 use sdf_gpu::{
@@ -213,15 +213,17 @@ enum EditTool {
     Cut,
     SmoothAdd,
     SmoothCut,
+    CutPipe,
 }
 
 impl EditTool {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Off,
         Self::Add,
         Self::Cut,
         Self::SmoothAdd,
         Self::SmoothCut,
+        Self::CutPipe,
     ];
 
     fn label(self) -> &'static str {
@@ -231,6 +233,7 @@ impl EditTool {
             Self::Cut => "cut sphere",
             Self::SmoothAdd => "smooth union",
             Self::SmoothCut => "smooth subtract",
+            Self::CutPipe => "cut pipe",
         }
     }
 
@@ -241,6 +244,7 @@ impl EditTool {
             Self::Cut => 2,
             Self::SmoothAdd => 3,
             Self::SmoothCut => 4,
+            Self::CutPipe => 5,
         }
     }
 
@@ -257,7 +261,7 @@ impl EditTool {
     fn op(self, radius: f64, smoothness: f64) -> Option<EditOp> {
         let blend = radius * smoothness;
         Some(match self {
-            Self::Off => return None,
+            Self::Off | Self::CutPipe => return None,
             Self::Add => EditOp::Union,
             Self::Cut => EditOp::Subtract,
             Self::SmoothAdd if blend > 0.0 => EditOp::SmoothUnion { k: blend },
@@ -273,7 +277,7 @@ impl EditTool {
             Self::Cut => Self::Add,
             Self::SmoothAdd => Self::SmoothCut,
             Self::SmoothCut => Self::SmoothAdd,
-            Self::Off => Self::Cut,
+            Self::Off | Self::CutPipe => Self::Cut,
         }
     }
 }
@@ -559,6 +563,14 @@ impl App {
             let next = self.edit_tool.swapped();
             self.set_edit_tool(next);
         }
+        if frame.cut_pipe_toggle {
+            let next = if self.edit_tool == EditTool::CutPipe {
+                EditTool::Off
+            } else {
+                EditTool::CutPipe
+            };
+            self.set_edit_tool(next);
+        }
         if frame.smooth_union_toggle {
             let next = if self.edit_tool == EditTool::SmoothAdd {
                 self.tool_before_smooth_union
@@ -670,13 +682,16 @@ impl App {
                 .map(|revision| &revision.scene)
                 .or(self.scene_field.as_ref())
             {
-                let translation = player.advance(
+                let pipe = (self.edit_tool == EditTool::CutPipe)
+                    .then(|| CutPipe::from_camera(&self.camera.to_camera(), true));
+                let translation = player.advance_with_pipe(
                     self.camera.eye(),
                     self.camera.yaw,
                     [frame.forward, frame.right],
                     frame.jump,
                     dt,
                     scene,
+                    pipe,
                 );
                 self.camera.target += translation;
                 moved |= translation != Vec3::ZERO;
@@ -875,8 +890,18 @@ impl App {
         }
         let started = Instant::now();
         let perf_start = self.perf.as_ref().map(Perf::now);
-        let result =
-            renderer.render_for_presentation_extent(&camera, &settings, self.debug, trace_size);
+        let result = if let Some(scene) = self
+            .scene_field
+            .as_ref()
+            .filter(|_| self.edit_tool == EditTool::CutPipe)
+        {
+            let pipe = CutPipe::from_camera(&camera, self.player.is_some());
+            renderer.render_presentation_with_cut_pipe(
+                &camera, &settings, self.debug, trace_size, scene, pipe,
+            )
+        } else {
+            renderer.render_for_presentation_extent(&camera, &settings, self.debug, trace_size)
+        };
         self.render_ms = started.elapsed().as_secs_f64() * 1000.0;
         if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
             perf.span(
@@ -965,12 +990,15 @@ impl App {
     fn refresh_cursor(&self) {
         let cursor = if self.pointer_locked {
             "none"
-        } else if self.edit_tool == EditTool::Off {
+        } else if matches!(self.edit_tool, EditTool::Off | EditTool::CutPipe) {
             "grab"
         } else {
             "crosshair"
         };
         let _ = self.canvas.style().set_property("cursor", cursor);
+        let _ = self
+            .canvas
+            .toggle_attribute_with_force("data-cut-pipe", self.edit_tool == EditTool::CutPipe);
     }
 
     fn set_edit_tool(&mut self, tool: EditTool) {
@@ -978,7 +1006,7 @@ impl App {
             if self.edit_tool != EditTool::Off {
                 self.last_edit_tool = self.edit_tool;
             }
-        } else if self.session.is_none() {
+        } else if tool != EditTool::CutPipe && self.session.is_none() {
             self.status = "live editing needs a streaming clipmap".into();
             return;
         } else {
@@ -987,11 +1015,18 @@ impl App {
         if tool == EditTool::SmoothAdd && self.edit_tool != EditTool::SmoothAdd {
             self.tool_before_smooth_union = self.edit_tool;
         }
+        if tool != self.edit_tool {
+            self.next_spray = None;
+        }
         self.edit_tool = tool;
         self.input
             .borrow_mut()
-            .set_brush_enabled(tool != EditTool::Off);
-        self.status = format!("edit: {}", tool.label());
+            .set_brush_enabled(!matches!(tool, EditTool::Off | EditTool::CutPipe));
+        self.status = if tool == EditTool::CutPipe {
+            "cut pipe active · K turns it off".into()
+        } else {
+            format!("edit: {}", tool.label())
+        };
         self.refresh_cursor();
     }
 
@@ -1062,7 +1097,7 @@ impl App {
     }
 
     fn paint_brush(&mut self, frame: &input::FrameInput, now: Instant) {
-        if self.edit_tool == EditTool::Off {
+        if matches!(self.edit_tool, EditTool::Off | EditTool::CutPipe) {
             self.next_spray = None;
             self.flush_stamps();
             return;
@@ -1536,12 +1571,14 @@ impl App {
         self.session = if streaming {
             Some(EditSession::from_edit_list(loaded.list.clone()))
         } else {
-            self.edit_tool = EditTool::Off;
+            if self.edit_tool != EditTool::CutPipe {
+                self.edit_tool = EditTool::Off;
+            }
             None
         };
         self.input
             .borrow_mut()
-            .set_brush_enabled(self.edit_tool != EditTool::Off);
+            .set_brush_enabled(!matches!(self.edit_tool, EditTool::Off | EditTool::CutPipe));
         // Rebuilding from the composed list keeps the geometry but folds the
         // authored suffix into the new base, so undo history cannot span it.
         self.baked_edits = if scene_changed {
@@ -1663,8 +1700,14 @@ impl App {
         } else {
             self.hud.stream.set_inner_text("static build");
         }
+        let pipe_mode = self.edit_tool == EditTool::CutPipe;
+        let brush_note = if pipe_mode {
+            String::new()
+        } else {
+            format!(" · r {:.2} m", self.brush)
+        };
         self.hud.status.set_inner_text(&format!(
-            "{} · {} · view: {} · shadows: {} · edit: {} · r {:.2} m{}",
+            "{} · {} · view: {} · shadows: {} · edit: {}{brush_note}{}",
             self.status,
             if self.player.is_some() {
                 "walking"
@@ -1674,7 +1717,6 @@ impl App {
             self.debug.label(),
             if self.shadows { "on" } else { "off" },
             self.edit_tool.label(),
-            self.brush,
             if self.pointer_locked {
                 " · pointer locked"
             } else {
@@ -1689,9 +1731,12 @@ impl App {
         if self.hud.brush.value() != brush {
             self.hud.brush.set_value(&brush);
         }
-        self.hud
-            .brush_value
-            .set_inner_text(&format!("{:.2} m", self.brush));
+        let brush_value = if pipe_mode {
+            "Fixed".to_string()
+        } else {
+            format!("{brush} m")
+        };
+        self.hud.brush_value.set_inner_text(&brush_value);
         let smoothness = (self.smoothness * 100.0).round();
         let smooth = format!("{smoothness:.0}");
         if self.hud.smoothness.value() != smooth {
@@ -1703,7 +1748,7 @@ impl App {
         self.hud
             .smoothness
             .set_disabled(!self.edit_tool.is_smooth());
-        self.hud.edit_mode.set_disabled(self.session.is_none());
+        self.hud.brush.set_disabled(pipe_mode);
         set_global(
             "__sdfEditMode",
             &JsValue::from_f64(self.edit_tool.index() as f64),

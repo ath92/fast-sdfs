@@ -51,7 +51,8 @@ starts in **Smooth subtract** mode with a **0.5 m** radius and **80%** smoothnes
 | Brush slider | Sphere radius, 0.1–4 m (the keyboard goes to 8 m) |
 | Smooth slider | Blend width as a percentage of the radius (smooth modes only) |
 | T | Toggle the brush off/on, restoring the last mode |
-| Left press / hold with editing on | Stamp one sphere / paint repeated stamps |
+| Left press / hold with a sphere brush | Stamp one sphere / paint repeated stamps |
+| K | Toggle the live Cut pipe, which extends 8 m ahead of the camera. |
 | X | Swap add ↔ cut (or smooth union ↔ smooth subtract) |
 | Z | Undo the last authored edit |
 | `[` / `]` | Shrink / grow the brush radius (0.05–8 m) |
@@ -62,7 +63,7 @@ center of the view. With the pointer free, drag the brush over a surface to
 paint. The HUD, controls, and help start hidden. The shortcuts at the bottom of
 the screen stay visible during play.
 
-The panel exposes the same controls as the native viewer: a five-mode `Edit`
+The panel exposes the same controls as the native viewer: a six-mode `Edit`
 select, brush radius, smoothness, and `Undo edit`. The smooth modes pass
 `k = radius × smoothness` to `EditOp::SmoothUnion` / `SmoothSubtract`; at 0 %
 they fall back to a hard union/subtract, matching the native behavior. A press
@@ -111,6 +112,13 @@ detail patches (near-field fence resolution) add roughly 80k bricks at 0.25 m;
 on a browser's single thread their streaming rebakes cost one to two seconds per
 step, so they are opt-in with `?detail=1`.
 
+## Cut pipe
+
+**K** turns on a moving capsule-shaped cut. Walk or fly through it with
+**WASD**. The cutter follows the camera's aim up and down in both modes.
+In walking mode, aim steeply down to fall into the cut. The opening closes
+when you press **K** again.
+
 ## Live click editing
 
 Streaming world scenes support the same click-to-edit loop as the native viewer:
@@ -121,7 +129,7 @@ bake only the bricks the sphere can touch.
 
 ![Smooth union stamp with the edit-mode panel](../artifacts/web_edit.png)
 
-**Picking is CPU-side.** The native viewer reads the hit distance back from the
+**Sphere picking is CPU-side.** The native viewer reads the hit distance back from the
 G-buffer, but a WebGPU buffer map needs an async round trip; in headless Chrome
 the map callback arrived seconds after the click. Instead, the shell
 sphere-traces the *authored* field with `Node::eval` for one ray (0–15 ms for the

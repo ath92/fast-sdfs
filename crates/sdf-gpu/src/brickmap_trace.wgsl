@@ -21,6 +21,7 @@ struct TraceParams {
     step_scale: vec4<f32>,
     // pruned tape count, enabled, 0, 0
     tape_info: vec4<u32>,
+    pipe: CutPipeUniform,
 };
 
 struct BrickMeta {
@@ -572,7 +573,7 @@ fn march_brick(
     return hit;
 }
 
-fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hit {
+fn trace_scene(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hit {
     var miss = Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0u, 0.0);
     let grid = params.grid_info.x;
     let bmin = params.grid_min.xyz;
@@ -639,6 +640,24 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hi
     }
     miss.steps = steps;
     return miss;
+}
+
+fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hit {
+    if (params.pipe.center.w == 0.0) { return trace_scene(ro, rd, counters); }
+    let exit = pipe_interval(ro, rd).y;
+    if (exit <= 0.0) { return trace_scene(ro, rd, counters); }
+    if (exit >= params.misc.w) {
+        return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0u, 0.0);
+    }
+    let p = ro + rd * exit;
+    if (all(p >= params.grid_min.xyz) && all(p <= params.grid_min.xyz + params.grid_extent.xyz)) {
+        let d = eval_tape(p, params.grid_info.z);
+        if (d <= 0.0) { return Hit(true, exit, p, pipe_normal(p), 1u, 0.0); }
+    }
+    var hit = trace_scene(p, rd, counters);
+    hit.t += exit;
+    hit.hit = hit.hit && hit.t <= params.misc.w;
+    return hit;
 }
 
 fn shade(hit: Hit) -> vec3<f32> {

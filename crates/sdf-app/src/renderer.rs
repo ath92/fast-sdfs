@@ -621,15 +621,31 @@ impl Renderer {
         camera: &Camera,
         settings: &RenderSettings,
         debug: DebugView,
+        pipe: Option<(sdf_core::player::CutPipe, &Node)>,
     ) -> Result<(), String> {
+        let shape = pipe.map(|(shape, _)| shape);
         match &self.kind {
-            Kind::Teacher(r) => r.render(camera, settings, debug),
-            Kind::Brickmap(r) => r.render(camera, settings, debug),
-            Kind::Clipmap(r) if std::env::var("SDF_VIEWER_PRESENT_ONLY").as_deref() != Ok("0") => {
-                r.render_for_presentation(camera, settings, debug)
+            Kind::Teacher(r) => r.render_with_cut_pipe(camera, settings, debug, shape),
+            Kind::Brickmap(r) => r.render_with_cut_pipe(camera, settings, debug, shape),
+            Kind::Dense(r) => r.render_with_cut_pipe(camera, settings, debug, shape),
+            Kind::Clipmap(r) => {
+                let presentation = std::env::var("SDF_VIEWER_PRESENT_ONLY").as_deref() != Ok("0");
+                match (pipe, presentation) {
+                    (Some((pipe, scene)), true) => r.render_presentation_with_cut_pipe(
+                        camera,
+                        settings,
+                        debug,
+                        (self.width(), self.height()),
+                        scene,
+                        pipe,
+                    ),
+                    (Some((pipe, scene)), false) => {
+                        r.render_with_cut_pipe(camera, settings, debug, scene, pipe)
+                    }
+                    (None, true) => r.render_for_presentation(camera, settings, debug),
+                    (None, false) => r.render(camera, settings, debug),
+                }
             }
-            Kind::Clipmap(r) => r.render(camera, settings, debug),
-            Kind::Dense(r) => r.render(camera, settings, debug),
         }
     }
 

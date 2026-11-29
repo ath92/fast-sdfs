@@ -144,6 +144,7 @@ struct TraceOptions {
     record_primary_hits: bool,
     unblended_capture: bool,
     presentation_extent: Option<(u32, u32)>,
+    pipe: Option<(sdf_core::player::CutPipe, Aabb)>,
 }
 
 #[repr(C)]
@@ -168,6 +169,8 @@ struct ClipTraceParams {
     debug_info: [u32; 4],
     /// `[shadows enabled, max distance, bias scale, coarse fade voxel]`.
     shadow: [f32; 4],
+    pipe_grid: [f32; 4],
+    pipe: crate::CutPipeUniform,
 }
 
 #[repr(C)]
@@ -691,6 +694,7 @@ pub struct ClipmapRenderer {
     trace_bind_group: wgpu::BindGroup,
     bake_params: Vec<wgpu::Buffer>,
     trace_params: wgpu::Buffer,
+    pipe_field: crate::dense::CutPipeField,
     materials: MaterialBuffer,
     _cells: Vec<wgpu::Buffer>,
     _instrs: wgpu::Buffer,
@@ -911,7 +915,7 @@ impl ClipmapRenderer {
                 uniform_entry(0),
                 storage_entry(1, true),
                 sampled_texture_entry_3d_uint(2),
-                sampled_texture_entry_3d(3),
+                sampled_texture_entry_3d(3, true),
                 storage_entry(4, true),
                 storage_texture_entry_2d(5, wgpu::TextureFormat::Rgba8Unorm),
                 storage_texture_entry_2d(6, wgpu::TextureFormat::Rgba32Float),
@@ -920,10 +924,11 @@ impl ClipmapRenderer {
                 sampled_texture_entry_3d_uint(9),
                 storage_entry(10, true),
                 storage_entry(11, true),
-                sampled_texture_entry_3d(12),
+                sampled_texture_entry_3d(12, true),
                 storage_entry(13, true),
                 storage_entry(14, false),
                 MaterialBuffer::layout_entry(),
+                sampled_texture_entry_3d(16, false),
             ],
         });
         let bake_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -1344,6 +1349,7 @@ impl ClipmapRenderer {
             mapped_at_creation: false,
         });
         let materials = MaterialBuffer::new(device);
+        let pipe_field = crate::dense::CutPipeField::new(device);
         let trace_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("sdf-clipmap-trace-bindings"),
             layout: &trace_layout,
@@ -1407,6 +1413,10 @@ impl ClipmapRenderer {
                 wgpu::BindGroupEntry {
                     binding: 14,
                     resource: page_feedback.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: wgpu::BindingResource::TextureView(&pipe_field.view),
                 },
                 materials.entry(),
             ],
@@ -1481,6 +1491,7 @@ impl ClipmapRenderer {
             trace_bind_group,
             bake_params,
             trace_params,
+            pipe_field,
             materials,
             _cells: cells_buffers,
             _instrs: instrs,
@@ -4888,6 +4899,46 @@ impl ClipmapRenderer {
         )
     }
 
+    /// Render a transient camera cutter against the currently displayed scene.
+    pub fn render_with_cut_pipe(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+        scene: &Node,
+        pipe: sdf_core::player::CutPipe,
+    ) -> Result<(), String> {
+        let pipe = self.prepare_cut_pipe(scene, pipe)?;
+        self.render_inner(
+            camera,
+            settings,
+            debug,
+            self.trace_pipeline(),
+            TraceOptions {
+                pipe: Some(pipe),
+                ..TraceOptions::default()
+            },
+        )
+    }
+
+    fn prepare_cut_pipe(
+        &self,
+        scene: &Node,
+        pipe: sdf_core::player::CutPipe,
+    ) -> Result<(sdf_core::player::CutPipe, Aabb), String> {
+        let scene = self
+            .published_revision()
+            .map_or(scene, |revision| &revision.scene);
+        let bounds = self.pipe_field.prepare(
+            &self.device,
+            &self.queue,
+            scene,
+            self.revision_number(),
+            pipe,
+        )?;
+        Ok((pipe, bounds))
+    }
+
     fn pinned_constants(&self) -> Vec<(&'static str, f64)> {
         self.pinned.map_or_else(Vec::new, |pinned| {
             vec![
@@ -4935,6 +4986,30 @@ impl ClipmapRenderer {
         debug: DebugView,
         extent: (u32, u32),
     ) -> Result<(), String> {
+        self.render_presentation(camera, settings, debug, extent, None)
+    }
+
+    pub fn render_presentation_with_cut_pipe(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+        extent: (u32, u32),
+        scene: &Node,
+        pipe: sdf_core::player::CutPipe,
+    ) -> Result<(), String> {
+        let pipe = self.prepare_cut_pipe(scene, pipe)?;
+        self.render_presentation(camera, settings, debug, extent, Some(pipe))
+    }
+
+    fn render_presentation(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+        extent: (u32, u32),
+        pipe: Option<(sdf_core::player::CutPipe, Aabb)>,
+    ) -> Result<(), String> {
         if extent.0 == 0 || extent.1 == 0 || extent.0 > self.width || extent.1 > self.height {
             return Err(format!(
                 "presentation extent {}x{} is outside the {}x{} output",
@@ -4961,6 +5036,7 @@ impl ClipmapRenderer {
             pipeline,
             TraceOptions {
                 presentation_extent: Some(extent),
+                pipe,
                 ..TraceOptions::default()
             },
         )
@@ -5052,6 +5128,8 @@ impl ClipmapRenderer {
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
                     include_str!("material.wgsl"),
+                    "\n",
+                    include_str!("cut_pipe.wgsl"),
                     "\n",
                     include_str!("clipmap_trace.wgsl")
                 )
@@ -5145,6 +5223,16 @@ impl ClipmapRenderer {
             }
         }
         let params = ClipTraceParams {
+            pipe: crate::CutPipeUniform::new(options.pipe.map(|(pipe, _)| pipe), focus),
+            pipe_grid: options.pipe.map_or([0.0; 4], |(_, bounds)| {
+                let min = bounds.min - focus;
+                [
+                    min.x as f32,
+                    min.y as f32,
+                    min.z as f32,
+                    bounds.size().x as f32,
+                ]
+            }),
             eye: [eye.x as f32, eye.y as f32, eye.z as f32, 1.0],
             forward: [forward.x as f32, forward.y as f32, forward.z as f32, 0.0],
             right: [right.x as f32, right.y as f32, right.z as f32, 0.0],
@@ -5645,12 +5733,12 @@ fn storage_texture_entry_3d(
     }
 }
 
-fn sampled_texture_entry_3d(binding: u32) -> wgpu::BindGroupLayoutEntry {
+fn sampled_texture_entry_3d(binding: u32, filterable: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            sample_type: wgpu::TextureSampleType::Float { filterable },
             view_dimension: wgpu::TextureViewDimension::D3,
             multisampled: false,
         },

@@ -56,6 +56,7 @@ pub struct Input {
     pub smoothness_request: Option<f64>,
     pub edit_toggle: bool,
     pub edit_swap: bool,
+    pub cut_pipe_toggle: bool,
     pub smooth_union_toggle: bool,
     pub undo: bool,
     pub brush_minus: bool,
@@ -228,6 +229,7 @@ impl Input {
             smoothness_request: self.smoothness_request.take(),
             edit_toggle: std::mem::take(&mut self.edit_toggle),
             edit_swap: std::mem::take(&mut self.edit_swap),
+            cut_pipe_toggle: std::mem::take(&mut self.cut_pipe_toggle),
             smooth_union_toggle: std::mem::take(&mut self.smooth_union_toggle),
             undo: std::mem::take(&mut self.undo),
             brush_minus: std::mem::take(&mut self.brush_minus),
@@ -266,6 +268,7 @@ pub struct FrameInput {
     pub smoothness_request: Option<f64>,
     pub edit_toggle: bool,
     pub edit_swap: bool,
+    pub cut_pipe_toggle: bool,
     pub smooth_union_toggle: bool,
     pub undo: bool,
     pub brush_minus: bool,
@@ -445,6 +448,14 @@ pub fn install(
                             "Space" if state.walking => state.jump = true,
                             "KeyT" => state.edit_toggle = true,
                             "KeyX" => state.edit_swap = true,
+                            "KeyK"
+                                if !key.ctrl_key()
+                                    && !key.meta_key()
+                                    && !key.alt_key()
+                                    && !key.shift_key() =>
+                            {
+                                state.cut_pipe_toggle ^= true;
+                            }
                             "KeyU" if !key.ctrl_key() && !key.meta_key() && !key.alt_key() => {
                                 state.smooth_union_toggle ^= true;
                             }

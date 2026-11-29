@@ -43,6 +43,25 @@ body {
   cursor: grabbing;
 }
 
+#pipe-crosshair {
+  display: none;
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  width: 16px;
+  height: 16px;
+  transform: translate(-50%, -50%);
+  filter: drop-shadow(0 0 2px #000);
+  background:
+    linear-gradient(#fff, #fff) center / 100% 1px no-repeat,
+    linear-gradient(#fff, #fff) center / 1px 100% no-repeat;
+  pointer-events: none;
+}
+
+#view[data-cut-pipe] + #pipe-crosshair {
+  display: block;
+}
+
 /* The HUD and help are read-only overlays: let clicks and drags reach the
    canvas underneath so the edit brush is not blocked by the help panel. */
 #hud,
@@ -236,10 +255,20 @@ button:hover {
   text-shadow: 0 1px 3px #000, 0 0 6px #000;
 }
 
-#shortcuts span {
+#shortcuts > span {
   padding: 2px 6px;
   border-radius: 4px;
   background: rgba(5, 7, 10, 0.72);
+}
+
+#pipe-active,
+#view[data-cut-pipe] ~ #shortcuts #pipe-inactive {
+  display: none;
+}
+
+#view[data-cut-pipe] ~ #shortcuts #pipe-active {
+  display: inline;
+  color: var(--accent);
 }
 
 #shortcuts kbd {

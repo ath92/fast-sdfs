@@ -59,6 +59,37 @@ pub(crate) fn pack_tape(tape: &Tape) -> Vec<u32> {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct CutPipeUniform {
+    center: [f32; 4],
+    axis: [f32; 4],
+}
+
+impl CutPipeUniform {
+    fn new(pipe: Option<sdf_core::player::CutPipe>, origin: Vec3) -> Self {
+        use sdf_core::player::CutPipe;
+
+        pipe.map_or_else(Self::zeroed, |pipe| {
+            let center = pipe.center - origin;
+            Self {
+                center: [
+                    center.x as f32,
+                    center.y as f32,
+                    center.z as f32,
+                    CutPipe::RADIUS as f32,
+                ],
+                axis: [
+                    pipe.axis.x as f32,
+                    pipe.axis.y as f32,
+                    pipe.axis.z as f32,
+                    CutPipe::HALF_SPINE as f32,
+                ],
+            }
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct Params {
     eye: [f32; 4],
     forward: [f32; 4],
@@ -73,6 +104,7 @@ struct Params {
     misc2: [f32; 4],
     // output_register, register_count, 0, 0
     misc3: [u32; 4],
+    pipe: crate::CutPipeUniform,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +214,7 @@ impl GpuTeacher {
             "\n",
             include_str!("material.wgsl"),
             "\n",
+            include_str!("cut_pipe.wgsl"),
             include_str!("teacher.wgsl"),
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -400,6 +433,16 @@ impl GpuTeacher {
         settings: &RenderSettings,
         debug: DebugView,
     ) -> Result<(), String> {
+        self.render_with_cut_pipe(camera, settings, debug, None)
+    }
+
+    pub fn render_with_cut_pipe(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+        pipe: Option<sdf_core::player::CutPipe>,
+    ) -> Result<(), String> {
         let forward = (camera.target - camera.eye).normalize();
         let right = forward.cross(camera.up).normalize();
         let up = right.cross(forward);
@@ -408,6 +451,7 @@ impl GpuTeacher {
         let light = Vec3::new(-0.35, 0.8, 0.45).normalize();
 
         let params = Params {
+            pipe: crate::CutPipeUniform::new(pipe, Vec3::ZERO),
             eye: [
                 camera.eye.x as f32,
                 camera.eye.y as f32,

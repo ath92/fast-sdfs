@@ -55,6 +55,7 @@ struct TraceParams {
     step_scale: [f32; 4],
     // pruned tape count, enabled, 0, 0
     tape_info: [u32; 4],
+    pipe: crate::CutPipeUniform,
 }
 
 #[repr(C)]
@@ -337,10 +338,11 @@ impl BrickmapRenderer {
             include_str!("brickmap_bake.wgsl")
         );
         let trace_source = format!(
-            "{}\n{}\n{}\n{}",
+            "{}\n{}\n{}\n{}\n{}",
             include_str!("fbm_terrain.wgsl"),
             include_str!("tape_eval.wgsl"),
             include_str!("material.wgsl"),
+            include_str!("cut_pipe.wgsl"),
             include_str!("brickmap_trace.wgsl")
         );
         let bake_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1393,6 +1395,16 @@ impl BrickmapRenderer {
         settings: &RenderSettings,
         debug: DebugView,
     ) -> Result<(), String> {
+        self.render_with_cut_pipe(camera, settings, debug, None)
+    }
+
+    pub fn render_with_cut_pipe(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+        pipe: Option<sdf_core::player::CutPipe>,
+    ) -> Result<(), String> {
         if settings.width as u32 != self.width || settings.height as u32 != self.height {
             return Err(format!(
                 "brickmap renderer is {}x{}, settings are {}x{}",
@@ -1406,6 +1418,7 @@ impl BrickmapRenderer {
         let aspect = self.width as f64 / self.height as f64;
         let light = Vec3::new(-0.35, 0.8, 0.45).normalize();
         let params = TraceParams {
+            pipe: crate::CutPipeUniform::new(pipe, Vec3::ZERO),
             eye: [
                 camera.eye.x as f32,
                 camera.eye.y as f32,

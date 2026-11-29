@@ -322,7 +322,7 @@ the harness verifies; only the camera controls and HUD are app-local.
 | Input | Action |
 |---|---|
 | Left drag with editing off | Orbit (first person: mouse look needs no drag) |
-| Left press / hold with editing on | Place one sphere / spray spheres |
+| Left press / hold with a sphere brush | Place one sphere / spray spheres |
 | Right/middle drag, Shift+left drag | Pan |
 | Wheel / pinch | Zoom |
 | W / A / S / D | Fly or walk forward/left/back/right |
@@ -333,6 +333,7 @@ the harness verifies; only the camera controls and HUD are app-local.
 | G / R | Frame the scene / reset the camera |
 | T | Toggle edit mode on/off (remembers the last brush) |
 | X | Switch between add and cut within the current brush pair (enables editing) |
+| K | Toggle the live Cut pipe, which extends 8 m ahead of the camera. |
 | Space | Jump while walking, or pause/resume live rendering in flight mode |
 | M | Toggle brickmap exact/lossy mode (no rebake) |
 | P | Toggle the performance panel |
@@ -346,6 +347,10 @@ under a cursor. **F** or **Esc** releases the pointer and returns to the orbit c
 if the platform refuses the pointer lock, the mode falls back to drag-to-look.
 While walking, WASD moves along the ground plane and Space jumps from a surface.
 Use **F** for pointer-lock mouse look, or left-drag with editing off.
+
+Cut pipe follows the camera as you move and look around. The rounded cutter
+tilts up and down in walking mode while keeping clearance around your feet.
+Aim steeply down to fall into the cut. Press **K** again to close the opening.
 
 The performance panel is hidden by default; **P** or the **Performance** button shows
 it. It reports last and rolling-average frame time (wall clock around submit +

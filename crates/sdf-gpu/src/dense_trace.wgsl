@@ -18,6 +18,7 @@ struct TraceParams {
     info: vec4<u32>,
     // 1 / Lipschitz, 0, 0, 0
     step_scale: vec4<f32>,
+    pipe: CutPipeUniform,
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;
@@ -145,7 +146,7 @@ fn refine(ro: vec3<f32>, rd: vec3<f32>, t0: f32, tmax: f32, voxel: f32) -> f32 {
     return lo;
 }
 
-fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
+fn trace_scene(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
     var hit = Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0u, 0.0);
     let bmin = params.grid_min.xyz;
     let bmax = bmin + params.grid_extent.xyz;
@@ -210,6 +211,25 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
     }
 
     hit.steps = steps;
+    return hit;
+}
+
+fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
+    if (params.pipe.center.w == 0.0) { return trace_scene(ro, rd); }
+    let exit = pipe_interval(ro, rd).y;
+    if (exit <= 0.0) { return trace_scene(ro, rd); }
+    if (exit >= params.misc.w) {
+        return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), 0u, 0.0);
+    }
+    let p = ro + rd * exit;
+    if (all(p >= params.grid_min.xyz) && all(p <= params.grid_min.xyz + params.grid_extent.xyz)) {
+        var d = sample_grid(p);
+        if (params.grid_res.w != 0u) { d = eval_tape(p, params.info.x); }
+        if (d <= 0.0) { return Hit(true, exit, p, pipe_normal(p), 1u, 0.0); }
+    }
+    var hit = trace_scene(p, rd);
+    hit.t += exit;
+    hit.hit = hit.hit && hit.t <= params.misc.w;
     return hit;
 }
 

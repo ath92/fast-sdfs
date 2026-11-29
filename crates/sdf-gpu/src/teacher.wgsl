@@ -14,6 +14,7 @@ struct Params {
     misc2: vec4<f32>,
     // output register, register count, 0, 0
     misc3: vec4<u32>,
+    pipe: CutPipeUniform,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -32,16 +33,20 @@ struct Hit {
     d: f32,
 };
 
+fn scene_distance(p: vec3<f32>) -> f32 {
+    return subtract_pipe(p, eval_tape(p, params.misc3.x));
+}
+
 fn normal_at(p: vec3<f32>) -> vec3<f32> {
     let h = max(params.misc.z * 2.0, 1e-6);
     let k0 = vec3<f32>(1.0, -1.0, -1.0);
     let k1 = vec3<f32>(-1.0, -1.0, 1.0);
     let k2 = vec3<f32>(-1.0, 1.0, -1.0);
     let k3 = vec3<f32>(1.0, 1.0, 1.0);
-    var n = k0 * eval_tape(p + k0 * h, params.misc3.x);
-    n += k1 * eval_tape(p + k1 * h, params.misc3.x);
-    n += k2 * eval_tape(p + k2 * h, params.misc3.x);
-    n += k3 * eval_tape(p + k3 * h, params.misc3.x);
+    var n = k0 * scene_distance(p + k0 * h);
+    n += k1 * scene_distance(p + k1 * h);
+    n += k2 * scene_distance(p + k2 * h);
+    n += k3 * scene_distance(p + k3 * h);
     return normalize(n);
 }
 
@@ -52,7 +57,7 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>) -> Hit {
     for (var i: u32 = 0u; i < params.resolution.w; i = i + 1u) {
         steps = i;
         let p = ro + rd * t;
-        let d = eval_tape(p, params.misc3.x);
+        let d = scene_distance(p);
         if (!(d == d)) {
             break;
         }

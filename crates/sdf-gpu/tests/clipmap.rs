@@ -900,3 +900,67 @@ fn gpu_normal_atlas_beats_the_field_gradient() {
     );
     assert!(atlas < 0.6, "atlas median {atlas:.3} deg is too high");
 }
+
+#[test]
+fn gpu_live_pipe_follows_camera_inside_unbaked_solid_bricks() {
+    use sdf_core::player::CutPipe;
+
+    let ctx = context();
+    let focus = Vec3::new(32.0, 0.0, 0.0);
+    let scene = Node::translate(
+        focus - Vec3::Z * 16.0,
+        Node::cuboid(Vec3::new(5.0, 3.0, 16.0)),
+    );
+    let list = EditList::new(scene.clone());
+    let index = EditIndex::build(&list);
+    let renderer = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::Ring,
+        2,
+        32.0,
+        focus,
+        41,
+        41,
+    );
+    let settings = settings(41, 41);
+    let eye = focus + Vec3::Z * 2.0;
+    let start = Camera::new(eye, eye - Vec3::Z, Vec3::Y, 0.8);
+    let depth = || renderer.read_depth_at(20, 20).unwrap().unwrap();
+    let render = |camera: &Camera, walking| {
+        let pipe = CutPipe::from_camera(camera, walking);
+        renderer
+            .render_with_cut_pipe(camera, &settings, DebugView::Depth, &scene, pipe)
+            .unwrap();
+        for x in [20, 24] {
+            let ray = camera.ray((x as f64 + 0.5) / 41.0, 0.5, 1.0);
+            let (mut inside, mut outside) = (0.0, 10.0);
+            for _ in 0..24 {
+                let sample = (inside + outside) * 0.5;
+                if pipe.distance(ray.at(sample)) < 0.0 {
+                    inside = sample;
+                } else {
+                    outside = sample;
+                }
+            }
+            let actual = f64::from(renderer.read_depth_at(x, 20).unwrap().unwrap());
+            assert!((actual - outside).abs() < 0.01, "{actual} vs {outside}");
+        }
+    };
+
+    render(&start, false);
+    assert!((depth() - 8.0).abs() < 0.01);
+    for advance in [1.0, 8.0] {
+        let eye = eye - Vec3::Z * advance;
+        render(&Camera::new(eye, eye - Vec3::Z, Vec3::Y, 0.8), false);
+    }
+    let pitched = Camera::new(eye, eye - Vec3::Z + Vec3::Y * 0.3, Vec3::Y, 0.8);
+    render(&pitched, true);
+
+    renderer
+        .render(&start, &settings, DebugView::Depth)
+        .unwrap();
+    assert!((depth() - 2.0).abs() < 0.05);
+}
