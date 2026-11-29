@@ -29,6 +29,8 @@ pub use clipmap::{
 };
 pub use dense::DenseRenderer;
 pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};
+
+const CAMERA_FILL_STRENGTH: f32 = 0.45;
 use material::MaterialBuffer;
 
 /// Pack one tape instruction into two `u32` words for the GPU.
@@ -191,6 +193,7 @@ pub struct GpuTeacher {
     width: u32,
     height: u32,
     step_scale: f32,
+    camera_fill: f32,
     output_reg: u32,
     registers: u32,
 }
@@ -351,9 +354,16 @@ impl GpuTeacher {
             width,
             height,
             step_scale,
+            camera_fill: 0.0,
             output_reg,
             registers,
         })
+    }
+
+    /// Add a soft fill light that follows the render camera.
+    pub fn with_camera_fill(mut self) -> Self {
+        self.camera_fill = crate::CAMERA_FILL_STRENGTH;
+        self
     }
 
     /// Replace the world-space albedo regions used for shading.
@@ -461,7 +471,12 @@ impl GpuTeacher {
             forward: [forward.x as f32, forward.y as f32, forward.z as f32, 0.0],
             right: [right.x as f32, right.y as f32, right.z as f32, 0.0],
             up: [up.x as f32, up.y as f32, up.z as f32, 0.0],
-            light: [light.x as f32, light.y as f32, light.z as f32, 0.0],
+            light: [
+                light.x as f32,
+                light.y as f32,
+                light.z as f32,
+                self.camera_fill,
+            ],
             resolution: [self.width, self.height, debug.as_u32(), settings.max_steps],
             misc: [
                 tan_half as f32,

@@ -53,8 +53,18 @@ fn linear_rgb(rgb: u32) -> vec3<f32> {
     return pow(display, vec3<f32>(2.2));
 }
 
-fn shade_surface(point: vec3<f32>, normal: vec3<f32>, diffuse: f32) -> vec3<f32> {
-    let lighting = 0.42 + 0.58 * diffuse;
+fn camera_fill(normal: vec3<f32>, to_eye: vec3<f32>, strength: f32) -> f32 {
+    if (strength <= 0.0) {
+        return 0.0;
+    }
+    let distance_sq = dot(to_eye, to_eye);
+    let facing = max(dot(normal, to_eye) * inverseSqrt(max(distance_sq, 1e-8)), 0.0);
+    // Half strength at twelve world units, with a smooth falloff.
+    return strength * facing / (1.0 + distance_sq / 144.0);
+}
+
+fn shade_surface(point: vec3<f32>, normal: vec3<f32>, diffuse: f32, fill: f32) -> vec3<f32> {
+    let lighting = 0.42 + 0.58 * diffuse + fill;
     for (var i = materials.header.x; i > 0u; i -= 1u) {
         let region = materials.regions[i - 1u];
         if (region.shape.x == 4.0) {
@@ -90,5 +100,5 @@ fn shade_surface(point: vec3<f32>, normal: vec3<f32>, diffuse: f32) -> vec3<f32>
     let base = vec3<f32>(0.78, 0.73, 0.64);
     let ambient = vec3<f32>(0.10, 0.12, 0.16);
     let sky = vec3<f32>(0.16, 0.20, 0.28) * (0.5 + 0.5 * normal.y);
-    return base * (0.18 + 0.82 * diffuse) + ambient + sky * 0.35;
+    return base * (0.18 + 0.82 * diffuse + fill) + ambient + sky * 0.35;
 }

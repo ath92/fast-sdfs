@@ -1,6 +1,5 @@
-//! Simple sun-shadow visibility: no flat-surface acne, and a sphere blocks the
-//! sun on the ground. These run the real WGSL trace on Metal; they are named
-//! `gpu_*` so the CPU smoke gate skips them.
+//! Clipmap lighting checks for camera fill and sun-shadow visibility.
+//! These run the WGSL trace on Metal. The CPU smoke gate skips `gpu_*` tests.
 
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
 use sdf_core::{Camera, EditIndex, EditList, Node, RenderSettings, Vec3};
@@ -70,6 +69,34 @@ fn top_pixels(frame: &sdf_gpu::GpuFrame) -> Vec<(usize, usize, u8)> {
         }
     }
     out
+}
+
+#[test]
+fn gpu_camera_fill_brightens_nearby_surfaces_more_than_distant_surfaces() {
+    let ctx = context();
+    let settings = settings(256, 192);
+    let mut renderer = build_renderer(&ctx, &ground());
+    renderer.set_shadows(false);
+    let near = Camera::new(Vec3::new(0.0, 2.4, 1.8), Vec3::ZERO, Vec3::Y, 0.7);
+    let far = Camera::new(near.eye * 4.0, Vec3::ZERO, Vec3::Y, near.fov_y);
+    let sample = |renderer: &ClipmapRenderer, camera: &Camera| {
+        renderer
+            .render(camera, &settings, DebugView::Shaded)
+            .unwrap();
+        let frame = renderer.read_frame().unwrap();
+        let (x, y) = (settings.width / 2, settings.height / 2);
+        let i = frame.gbuffer.index(x, y);
+        assert_eq!(frame.gbuffer.hit[i], 1);
+        assert!(frame.gbuffer.normal[i][1] > 0.9);
+        i32::from(frame.image.pixel(x, y)[1])
+    };
+    let near_unlit = sample(&renderer, &near);
+    let far_unlit = sample(&renderer, &far);
+    let renderer = renderer.with_camera_fill();
+    let near_gain = sample(&renderer, &near) - near_unlit;
+    let far_gain = sample(&renderer, &far) - far_unlit;
+    assert!((14..=32).contains(&near_gain), "near gain: {near_gain}");
+    assert!((0..near_gain).contains(&far_gain), "far gain: {far_gain}");
 }
 
 #[test]

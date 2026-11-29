@@ -1504,7 +1504,7 @@ impl App {
             normals: ClipmapNormalSource::default(),
         };
 
-        let mut renderer = if let Some(world) = world
+        let renderer = if let Some(world) = world
             .as_ref()
             .filter(|w| self.detail_enabled && !w.detail_regions.is_empty())
         {
@@ -1541,6 +1541,11 @@ impl App {
             )?;
             renderer.build()?;
             renderer
+        };
+        let mut renderer = if input::query_param("camera_fill").as_deref() == Some("0") {
+            renderer
+        } else {
+            renderer.with_camera_fill()
         };
         renderer.set_plan_ms(plan_ms);
         if Perf::gpu_requested() {

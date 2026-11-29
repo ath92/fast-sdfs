@@ -198,6 +198,7 @@ pub struct DenseRenderer {
     output_reg: u32,
     exact_refine: bool,
     step_scale: f32,
+    camera_fill: f32,
 }
 
 impl DenseRenderer {
@@ -426,7 +427,14 @@ impl DenseRenderer {
             output_reg: tape.output() as u32,
             exact_refine,
             step_scale,
+            camera_fill: 0.0,
         })
+    }
+
+    /// Add a soft fill light that follows the render camera.
+    pub fn with_camera_fill(mut self) -> Self {
+        self.camera_fill = crate::CAMERA_FILL_STRENGTH;
+        self
     }
 
     pub fn resolution(&self) -> u32 {
@@ -544,7 +552,12 @@ impl DenseRenderer {
             forward: [forward.x as f32, forward.y as f32, forward.z as f32, 0.0],
             right: [right.x as f32, right.y as f32, right.z as f32, 0.0],
             up: [up.x as f32, up.y as f32, up.z as f32, 0.0],
-            light: [light.x as f32, light.y as f32, light.z as f32, 0.0],
+            light: [
+                light.x as f32,
+                light.y as f32,
+                light.z as f32,
+                self.camera_fill,
+            ],
             resolution: [self.width, self.height, debug.as_u32(), settings.max_steps],
             misc: [
                 tan_half as f32,

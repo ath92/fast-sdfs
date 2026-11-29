@@ -6,6 +6,7 @@ struct TraceParams {
     forward: vec4<f32>,
     right: vec4<f32>,
     up: vec4<f32>,
+    // xyz = sun direction, w = camera fill strength.
     light: vec4<f32>,
     // width, height, debug mode, max steps
     resolution: vec4<u32>,
@@ -662,7 +663,8 @@ fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hi
 
 fn shade(hit: Hit) -> vec3<f32> {
     let ndl = max(dot(hit.normal, params.light.xyz), 0.0);
-    return shade_surface(hit.p, hit.normal, ndl);
+    let fill = camera_fill(hit.normal, params.eye.xyz - hit.p, params.light.w);
+    return shade_surface(hit.p, hit.normal, ndl, fill);
 }
 
 fn background(dir: vec3<f32>) -> vec3<f32> {

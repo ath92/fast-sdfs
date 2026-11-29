@@ -172,7 +172,8 @@ impl Renderer {
         let kind = match backend {
             Backend::Teacher => Kind::Teacher(Box::new(
                 GpuTeacher::new(device, queue, tape, width, height, step_scale)
-                    .map_err(|e| format!("teacher: {e}"))?,
+                    .map_err(|e| format!("teacher: {e}"))?
+                    .with_camera_fill(),
             )),
             Backend::Brickmap => {
                 let plan_started = Instant::now();
@@ -192,7 +193,8 @@ impl Renderer {
                 let mut renderer =
                     BrickmapRenderer::new(device, queue, tape, build, plan_ms, config, None)
                         .map_err(|e| format!("brickmap: {e}"))?
-                        .with_step_scale(step_scale);
+                        .with_step_scale(step_scale)
+                        .with_camera_fill();
                 renderer
                     .build()
                     .map_err(|e| format!("brickmap bake: {e}"))?;
@@ -270,7 +272,7 @@ impl Renderer {
                         .and_then(|name| sdf_gpu::ClipmapNormalSource::from_name(&name))
                         .unwrap_or_default(),
                 };
-                let mut renderer = if !detail_regions.is_empty() {
+                let renderer = if !detail_regions.is_empty() {
                     ClipmapRenderer::new_refined_list_pinned_with_platform(
                         device,
                         queue,
@@ -297,6 +299,7 @@ impl Renderer {
                         .map_err(|error| format!("clipmap bake: {error}"))?;
                     renderer
                 };
+                let mut renderer = renderer.with_camera_fill();
                 renderer.set_plan_ms(plan_ms);
                 // The world presets ship with sun shadows on; SDF_SHADOWS=0
                 // keeps the cheaper unshadowed path for A/B.
@@ -315,7 +318,8 @@ impl Renderer {
                     true,
                     step_scale,
                 )
-                .map_err(|e| format!("dense: {e}"))?;
+                .map_err(|e| format!("dense: {e}"))?
+                .with_camera_fill();
                 renderer.bake().map_err(|e| format!("dense bake: {e}"))?;
                 device
                     .poll(wgpu::PollType::Wait)

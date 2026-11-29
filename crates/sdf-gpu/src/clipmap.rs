@@ -787,6 +787,7 @@ pub struct ClipmapRenderer {
     width: u32,
     height: u32,
     step_scale: f32,
+    camera_fill: f32,
     shadows: ShadowSettings,
     stats: ClipmapStats,
     detail_brick: f64,
@@ -1563,6 +1564,7 @@ impl ClipmapRenderer {
             width: config.width,
             height: config.height,
             step_scale: config.step_scale,
+            camera_fill: 0.0,
             shadows: ShadowSettings::from_env(),
             stats,
             detail_brick: detail.brick_size,
@@ -1894,6 +1896,12 @@ impl ClipmapRenderer {
     /// gaze direction. Keep it small: rotating the camera moves the focus too.
     pub fn set_focus_bias(&mut self, bias: f64) {
         self.focus_bias = bias.clamp(0.0, 0.75);
+    }
+
+    /// Add a soft fill light that follows the render camera.
+    pub fn with_camera_fill(mut self) -> Self {
+        self.camera_fill = crate::CAMERA_FILL_STRENGTH;
+        self
     }
 
     /// Enable or disable hard sun shadows for subsequent renders.
@@ -5237,7 +5245,12 @@ impl ClipmapRenderer {
             forward: [forward.x as f32, forward.y as f32, forward.z as f32, 0.0],
             right: [right.x as f32, right.y as f32, right.z as f32, 0.0],
             up: [up.x as f32, up.y as f32, up.z as f32, 0.0],
-            light: [light.x as f32, light.y as f32, light.z as f32, 0.0],
+            light: [
+                light.x as f32,
+                light.y as f32,
+                light.z as f32,
+                self.camera_fill,
+            ],
             resolution: [
                 trace_width,
                 trace_height,
