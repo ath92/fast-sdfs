@@ -269,7 +269,7 @@ impl ApplicationHandler for App {
                 }
                 KeyCode::KeyK if state.egui_state.egui_input().modifiers.is_none() => {
                     let tool = if state.tool == EditTool::CutPipe {
-                        EditTool::Off
+                        state.tool_before_cut_pipe
                     } else {
                         EditTool::CutPipe
                     };
@@ -499,6 +499,7 @@ struct State {
     tool: EditTool,
     /// Last add/cut tool, restored when T turns editing back on.
     last_tool: EditTool,
+    tool_before_cut_pipe: EditTool,
     /// Radius of the sphere an edit places, in world units.
     brush: f64,
     /// Blend radius as a percentage of the brush radius.
@@ -1070,6 +1071,7 @@ impl State {
             undo_frame,
             tool: EditTool::Off,
             last_tool: EditTool::Union,
+            tool_before_cut_pipe: EditTool::Off,
             next_spray: None,
             brush: 0.5,
             brush_smoothness: 25.0,
@@ -1323,13 +1325,21 @@ impl State {
 
     /// Switch the edit brush between add and cut, turning editing on if needed.
     fn swap_edit_tool(&mut self) {
-        self.set_edit_tool(self.last_tool.swapped());
+        let tool = if self.tool == EditTool::Off {
+            self.last_tool
+        } else {
+            self.tool
+        };
+        self.set_edit_tool(tool.swapped());
     }
 
     fn set_edit_tool(&mut self, tool: EditTool) {
+        if tool == EditTool::CutPipe && self.tool != EditTool::CutPipe {
+            self.tool_before_cut_pipe = self.tool;
+        }
         self.tool = tool;
         self.next_spray = None;
-        if tool != EditTool::Off {
+        if !matches!(tool, EditTool::Off | EditTool::CutPipe) {
             self.last_tool = tool;
         }
         self.status = match tool {

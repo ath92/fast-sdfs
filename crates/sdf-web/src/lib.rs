@@ -333,6 +333,7 @@ struct App {
     session: Option<EditSession>,
     edit_tool: EditTool,
     last_edit_tool: EditTool,
+    tool_before_cut_pipe: EditTool,
     tool_before_smooth_union: EditTool,
     brush: f64,
     smoothness: f64,
@@ -444,6 +445,7 @@ impl App {
             session: None,
             edit_tool: EditTool::SmoothCut,
             last_edit_tool: EditTool::SmoothCut,
+            tool_before_cut_pipe: EditTool::Off,
             tool_before_smooth_union: EditTool::SmoothCut,
             brush: 0.5,
             smoothness: 0.8,
@@ -564,10 +566,10 @@ impl App {
             self.set_edit_tool(next);
         }
         if frame.cut_pipe_toggle {
-            let next = if self.edit_tool == EditTool::CutPipe {
-                EditTool::Off
-            } else {
-                EditTool::CutPipe
+            let next = match self.edit_tool {
+                EditTool::CutPipe if self.session.is_some() => self.tool_before_cut_pipe,
+                EditTool::CutPipe => EditTool::Off,
+                _ => EditTool::CutPipe,
             };
             self.set_edit_tool(next);
         }
@@ -1002,18 +1004,23 @@ impl App {
     }
 
     fn set_edit_tool(&mut self, tool: EditTool) {
-        if tool == EditTool::Off {
-            if self.edit_tool != EditTool::Off {
-                self.last_edit_tool = self.edit_tool;
+        if !matches!(tool, EditTool::Off | EditTool::CutPipe) {
+            if self.session.is_none() {
+                self.status = "live editing needs a streaming clipmap".into();
+                return;
             }
-        } else if tool != EditTool::CutPipe && self.session.is_none() {
-            self.status = "live editing needs a streaming clipmap".into();
-            return;
-        } else {
             self.last_edit_tool = tool;
         }
-        if tool == EditTool::SmoothAdd && self.edit_tool != EditTool::SmoothAdd {
-            self.tool_before_smooth_union = self.edit_tool;
+        let previous_brush = if self.edit_tool == EditTool::CutPipe {
+            self.tool_before_cut_pipe
+        } else {
+            self.edit_tool
+        };
+        if tool == EditTool::CutPipe && self.edit_tool != EditTool::CutPipe {
+            self.tool_before_cut_pipe = self.edit_tool;
+        }
+        if tool == EditTool::SmoothAdd && previous_brush != EditTool::SmoothAdd {
+            self.tool_before_smooth_union = previous_brush;
         }
         if tool != self.edit_tool {
             self.next_spray = None;
