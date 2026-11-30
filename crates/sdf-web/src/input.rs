@@ -38,12 +38,12 @@ pub struct Input {
     pointer_id: Option<i32>,
     last_x: f64,
     last_y: f64,
+    cursor: Option<(f64, f64)>,
     drag_dx: f64,
     drag_dy: f64,
     scroll: f64,
     viewport_height: f64,
     brush_enabled: bool,
-    shoot_mode: bool,
     brush_presses: VecDeque<BrushPress>,
     started: bool,
     pointer_locked: bool,
@@ -57,7 +57,7 @@ pub struct Input {
     pub smoothness_request: Option<f64>,
     pub edit_toggle: bool,
     pub edit_swap: bool,
-    pub shoot_toggle: bool,
+    pub shoot: bool,
     pub cut_pipe_toggle: bool,
     pub smooth_union_toggle: bool,
     pub undo: bool,
@@ -90,21 +90,6 @@ impl Input {
         }
     }
 
-    /// PROTOTYPE: cursor shooter. Left press is captured for firing instead of
-    /// orbiting while this is on.
-    pub fn set_shoot_mode(&mut self, enabled: bool) {
-        if self.shoot_mode == enabled {
-            return;
-        }
-        self.shoot_mode = enabled;
-        if !enabled {
-            self.brush_presses.clear();
-            if matches!(self.gesture, Some(PointerGesture::Paint)) {
-                self.end_pointer();
-            }
-        }
-    }
-
     fn begin_pointer(&mut self, pointer: &PointerEvent) -> bool {
         if !self.started || self.pointer_id.is_some() {
             return false;
@@ -113,7 +98,7 @@ impl Input {
         let y = f64::from(pointer.client_y());
         let shift = pointer.shift_key();
         let gesture = match pointer.button() {
-            0 if !shift && (self.brush_enabled || self.shoot_mode) => {
+            0 if !shift && self.brush_enabled => {
                 self.brush_presses.push_back(BrushPress {
                     position: (x, y),
                     timestamp: pointer.time_stamp(),
@@ -128,12 +113,17 @@ impl Input {
         self.pointer_id = Some(pointer.pointer_id());
         self.last_x = x;
         self.last_y = y;
+        self.cursor = Some((x, y));
         self.drag_dx = 0.0;
         self.drag_dy = 0.0;
         true
     }
 
     fn move_pointer(&mut self, id: i32, buttons: u16, x: f64, y: f64) {
+        if !self.pointer_locked {
+            // Track hover as well as drags so B can fire at the cursor.
+            self.cursor = Some((x, y));
+        }
         if self.pointer_id != Some(id) {
             return;
         }
@@ -156,6 +146,7 @@ impl Input {
         }
         self.started |= locked;
         self.pointer_locked = locked;
+        self.cursor = None;
         self.look_dx = 0.0;
         self.look_dy = 0.0;
     }
@@ -246,7 +237,8 @@ impl Input {
             smoothness_request: self.smoothness_request.take(),
             edit_toggle: std::mem::take(&mut self.edit_toggle),
             edit_swap: std::mem::take(&mut self.edit_swap),
-            shoot_toggle: std::mem::take(&mut self.shoot_toggle),
+            shoot: std::mem::take(&mut self.shoot),
+            cursor: self.cursor,
             cut_pipe_toggle: std::mem::take(&mut self.cut_pipe_toggle),
             smooth_union_toggle: std::mem::take(&mut self.smooth_union_toggle),
             undo: std::mem::take(&mut self.undo),
@@ -286,7 +278,8 @@ pub struct FrameInput {
     pub smoothness_request: Option<f64>,
     pub edit_toggle: bool,
     pub edit_swap: bool,
-    pub shoot_toggle: bool,
+    pub shoot: bool,
+    pub cursor: Option<(f64, f64)>,
     pub cut_pipe_toggle: bool,
     pub smooth_union_toggle: bool,
     pub undo: bool,
@@ -480,7 +473,7 @@ pub fn install(
                             }
                             "KeyZ" => state.undo = true,
                             "KeyB" if !key.ctrl_key() && !key.meta_key() && !key.alt_key() => {
-                                state.shoot_toggle = true;
+                                state.shoot = true;
                             }
                             "BracketLeft" => state.brush_minus = true,
                             "BracketRight" => state.brush_plus = true,

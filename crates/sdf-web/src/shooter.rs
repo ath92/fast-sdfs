@@ -1,19 +1,19 @@
-//! PROTOTYPE: cursor shooter.
+//! PROTOTYPE: ball shooter.
 //!
-//! A throwaway mode that fires physics-driven sphere actors. The balls are
-//! rendered through the per-frame actor path (so they smooth-union into the
-//! sampled field) and collide against the published authored scene, which
-//! includes every baked brush edit. Nothing here creates revisions or bakes.
+//! Fires physics-driven sphere actors on **B**. The balls render through the
+//! per-frame actor path (so they smooth-union into the sampled field) and
+//! collide against the published authored scene, which includes every baked
+//! brush edit. Nothing here creates revisions or bakes.
 //!
 //! Removal recipe:
 //! 1. Delete this file.
 //! 2. Remove `mod shooter;`, the `shooter` field/initializer, the `KeyB`
-//!    toggle, the fire and physics calls, the render branch, the cursor and
+//!    fire call, the physics call, the render branch, the cursor and
 //!    pick-guard lines, and the scene-change clear from `lib.rs`.
-//! 3. Remove `shoot_mode`, `shoot_toggle`, the `KeyB` arm and the
-//!    `begin_pointer` clause from `input.rs`.
+//! 3. Remove `shoot`, the `KeyB` arm, and the `cursor` plumbing from
+//!    `input.rs`, plus the `B` hint in `web/index.html`.
 //!
-//! No HTML, shader, GPU, core, or save-data changes are involved.
+//! No shader, GPU, core, or save-data changes are involved.
 
 use sdf_core::{Node, Ray, Vec3};
 use sdf_gpu::SphereActor;
@@ -41,27 +41,24 @@ struct Ball {
 }
 
 pub(crate) struct Shooter {
-    mode: bool,
     balls: Vec<Ball>,
     spheres: Vec<SphereActor>,
+    revision: u64,
+}
+
+impl Default for Shooter {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Shooter {
-    pub fn new(mode: bool) -> Self {
+    pub fn new() -> Self {
         Self {
-            mode,
             balls: Vec::new(),
             spheres: Vec::new(),
+            revision: 0,
         }
-    }
-
-    pub fn mode(&self) -> bool {
-        self.mode
-    }
-
-    pub fn toggle(&mut self) -> bool {
-        self.mode = !self.mode;
-        self.mode
     }
 
     pub fn len(&self) -> usize {
@@ -70,11 +67,6 @@ impl Shooter {
 
     pub fn is_empty(&self) -> bool {
         self.balls.is_empty()
-    }
-
-    /// The actor path should take over while shooting or while shots remain.
-    pub fn visible(&self) -> bool {
-        self.mode || !self.balls.is_empty()
     }
 
     pub fn clear(&mut self) {
@@ -113,8 +105,17 @@ impl Shooter {
     }
 
     /// Advance every ball against the authored scene field.
-    pub fn step(&mut self, dt: f64, scene: &Node) {
+    pub fn step(&mut self, dt: f64, scene: &Node, revision: u64) {
         let dt = dt.clamp(0.0, 0.1);
+        if revision != self.revision {
+            // A published edit can remove the floor under a sleeping ball.
+            // Wake everything and let the field decide whether it still has
+            // support.
+            self.revision = revision;
+            for ball in &mut self.balls {
+                ball.sleep = 0.0;
+            }
+        }
         if dt == 0.0 {
             return;
         }
@@ -127,8 +128,8 @@ impl Shooter {
             let steps = ((speed * dt / (ball.radius * 0.5)).ceil() as usize).clamp(1, MAX_SUBSTEPS);
             let h = dt / steps as f64;
             for _ in 0..steps {
-                ball.velocity = ball.velocity + Vec3::Y * (GRAVITY * h);
-                ball.position = ball.position + ball.velocity * h;
+                ball.velocity += Vec3::Y * (GRAVITY * h);
+                ball.position += ball.velocity * h;
                 resolve(ball, scene);
             }
             if ball.velocity.length() < SLEEP_SPEED {
@@ -194,7 +195,7 @@ fn resolve(ball: &mut Ball, scene: &Node) {
             if depth >= 0.0 {
                 break;
             }
-            ball.position = ball.position + normal * (-depth + 1e-4);
+            ball.position += normal * (-depth + 1e-4);
         }
         let normal = field_normal(scene, ball.position, (ball.radius * 0.05).max(1e-3));
         let normal_speed = ball.velocity.dot(normal);
@@ -204,11 +205,11 @@ fn resolve(ball: &mut Ball, scene: &Node) {
         if -normal_speed < 0.6 {
             // Resting contact: cancel the tiny incoming normal speed but keep
             // rolling motion instead of applying impact friction every step.
-            ball.velocity = ball.velocity - normal * normal_speed;
-            ball.velocity = ball.velocity * 0.99;
+            ball.velocity -= normal * normal_speed;
+            ball.velocity *= 0.99;
             continue;
         }
-        ball.velocity = ball.velocity - normal * ((1.0 + RESTITUTION) * normal_speed);
+        ball.velocity -= normal * ((1.0 + RESTITUTION) * normal_speed);
         let reflected_normal = ball.velocity.dot(normal);
         let tangent = ball.velocity - normal * reflected_normal;
         ball.velocity = tangent * (1.0 - FRICTION) + normal * reflected_normal;
@@ -250,7 +251,7 @@ mod tests {
     fn advance_with(shooter: &mut Shooter, seconds: f64, scene: &Node) {
         let dt = 1.0 / 60.0;
         for _ in 0..(seconds / dt).round() as usize {
-            shooter.step(dt, scene);
+            shooter.step(dt, scene, 0);
         }
     }
 
@@ -260,7 +261,7 @@ mod tests {
 
     #[test]
     fn dropped_ball_settles_without_penetration() {
-        let mut shooter = Shooter::new(false);
+        let mut shooter = Shooter::new();
         add(&mut shooter, Vec3::new(0.0, 2.0, 0.0), Vec3::ZERO);
         advance(&mut shooter, 3.0);
         let ball = &shooter.balls[0];
@@ -270,8 +271,31 @@ mod tests {
     }
 
     #[test]
+    fn sleeping_ball_wakes_when_the_scene_revision_changes() {
+        let mut shooter = Shooter::new();
+        add(&mut shooter, Vec3::new(0.0, 1.0, 0.0), Vec3::ZERO);
+        advance_with(&mut shooter, 3.0, &floor());
+        assert!(
+            shooter.balls[0].sleep >= SLEEP_TIME,
+            "ball did not settle: {:?}",
+            shooter.balls[0]
+        );
+        // The floor is gone in the new revision; the sleeping ball must wake
+        // and fall instead of hovering.
+        let gone = Node::plane(Vec3::Y, -100.0);
+        for _ in 0..60 {
+            shooter.step(1.0 / 60.0, &gone, 1);
+        }
+        assert!(
+            shooter.balls[0].position.y < 0.0,
+            "sleeping ball ignored the cut: {:?}",
+            shooter.balls[0]
+        );
+    }
+
+    #[test]
     fn downward_ball_bounces() {
-        let mut shooter = Shooter::new(false);
+        let mut shooter = Shooter::new();
         add(
             &mut shooter,
             Vec3::new(0.0, 1.0, 0.0),
@@ -285,7 +309,7 @@ mod tests {
 
     #[test]
     fn fast_ball_does_not_tunnel() {
-        let mut shooter = Shooter::new(false);
+        let mut shooter = Shooter::new();
         add(
             &mut shooter,
             Vec3::new(0.0, 3.0, 0.0),
@@ -299,7 +323,7 @@ mod tests {
 
     #[test]
     fn balls_pass_through_each_other() {
-        let mut shooter = Shooter::new(false);
+        let mut shooter = Shooter::new();
         add(
             &mut shooter,
             Vec3::new(-1.0, BALL_RADIUS, 0.0),
@@ -316,7 +340,7 @@ mod tests {
 
     #[test]
     fn fire_recycles_oldest_and_refuses_buried_muzzle() {
-        let mut shooter = Shooter::new(false);
+        let mut shooter = Shooter::new();
         let scene = floor();
         let sky = Ray::new(Vec3::new(0.0, 2.0, 0.0), -Vec3::Y);
         for _ in 0..MAX_BALLS + 3 {
@@ -366,7 +390,7 @@ mod tests {
 
     #[test]
     fn fired_ball_uses_the_scene_field() {
-        let mut shooter = Shooter::new(false);
+        let mut shooter = Shooter::new();
         let scene = Node::sphere(1.0);
         let ray = Ray::new(Vec3::new(0.0, 3.0, 0.0), -Vec3::Y);
         assert!(shooter.fire(&ray, &scene));

@@ -389,8 +389,6 @@ impl App {
             .unwrap_or(0.0);
         let walking = autopilot == 0.0;
         let input = Rc::new(RefCell::new(Input::new(walking)));
-        let shoot = input::query_param("shoot").as_deref() == Some("1");
-        input.borrow_mut().set_shoot_mode(shoot);
 
         populate_scene_select(&document, &hud.scene_select)?;
         populate_quality_select(&document, &hud.quality_select)?;
@@ -438,7 +436,7 @@ impl App {
             stream_enabled: input::query_param("stream").as_deref() != Some("0"),
             autopilot,
             actors: ActorDemo::from_query(now),
-            shooter: Shooter::new(shoot),
+            shooter: Shooter::new(),
             stream_budget: input::query_param("stream_budget")
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|budget| *budget > 0)
@@ -603,8 +601,8 @@ impl App {
             };
             self.set_edit_tool(next);
         }
-        if frame.shoot_toggle {
-            self.toggle_shooter();
+        if frame.shoot {
+            self.fire_shot(frame.cursor);
         }
         if let Some(radius) = frame.brush_request {
             self.brush = radius.clamp(0.05, 8.0);
@@ -737,15 +735,18 @@ impl App {
         }
         if !self.shooter.is_empty() {
             // The published scene carries every committed brush edit; use the
-            // same field the player walks on.
-            let scene = self
+            // same field the player walks on. Its number wakes sleeping balls
+            // so a cut under a settled ball can still drop it.
+            let published = self
                 .renderer
                 .as_ref()
-                .and_then(ClipmapRenderer::published_revision)
+                .and_then(ClipmapRenderer::published_revision);
+            let scene = published
                 .map(|revision| &revision.scene)
                 .or(self.scene_field.as_ref());
+            let revision = published.map_or(0, |revision| revision.number);
             if let Some(scene) = scene {
-                self.shooter.step(dt, scene);
+                self.shooter.step(dt, scene, revision);
             }
         }
         if frame.reset_camera || frame.frame_scene {
@@ -927,9 +928,8 @@ impl App {
         let camera = self.camera.to_camera();
         let started = Instant::now();
         let perf_start = self.perf.as_ref().map(Perf::now);
-        let shot_spheres =
-            (self.shooter.visible() && !self.shooter.is_empty()).then(|| self.shooter.spheres());
-        let actors = if self.shooter.visible() {
+        let shot_spheres = (!self.shooter.is_empty()).then(|| self.shooter.spheres());
+        let actors = if shot_spheres.is_some() {
             None
         } else {
             self.actors
@@ -1070,8 +1070,6 @@ impl App {
     fn refresh_cursor(&self) {
         let cursor = if self.pointer_locked {
             "none"
-        } else if self.shooter.mode() {
-            "crosshair"
         } else if matches!(self.edit_tool, EditTool::Off | EditTool::CutPipe) {
             "grab"
         } else {
@@ -1083,20 +1081,21 @@ impl App {
             .toggle_attribute_with_force("data-cut-pipe", self.edit_tool == EditTool::CutPipe);
     }
 
-    fn toggle_shooter(&mut self) {
-        let mode = self.shooter.toggle();
-        self.input.borrow_mut().set_shoot_mode(mode);
-        self.refresh_cursor();
-        self.status = if mode {
-            "shoot mode · click to fire · B exits".into()
-        } else {
-            "shoot mode off".into()
-        };
-    }
-
-    fn fire_shot(&mut self, x: f64, y: f64) {
-        let Some(pixel) = self.pick_pixel(x, y) else {
-            self.status = "shoot: cursor is outside the view".into();
+    fn fire_shot(&mut self, cursor: Option<(f64, f64)>) {
+        let (x, y) = cursor.unwrap_or_else(|| {
+            (
+                self.canvas.client_width() as f64 * 0.5,
+                self.canvas.client_height() as f64 * 0.5,
+            )
+        });
+        let pixel = self.pick_pixel(x, y).or_else(|| {
+            self.pick_pixel(
+                self.canvas.client_width() as f64 * 0.5,
+                self.canvas.client_height() as f64 * 0.5,
+            )
+        });
+        let Some(pixel) = pixel else {
+            self.status = "shoot: the view is not visible".into();
             return;
         };
         let (width, height) = self.quality_dims(self.quality);
@@ -1223,14 +1222,6 @@ impl App {
     }
 
     fn paint_brush(&mut self, frame: &input::FrameInput, now: Instant) {
-        if self.shooter.mode() {
-            self.next_spray = None;
-            if let Some(press) = &frame.brush_press {
-                let (x, y) = press.position;
-                self.fire_shot(x, y);
-            }
-            return;
-        }
         if matches!(self.edit_tool, EditTool::Off | EditTool::CutPipe) {
             self.next_spray = None;
             self.flush_stamps();
