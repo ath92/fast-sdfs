@@ -121,3 +121,23 @@ fn cake_world_exposes_coloured_layers_inside_the_cut() {
     assert_eq!(painted.gbuffer.normal, clay.gbuffer.normal);
     assert_eq!(painted.gbuffer.hit, clay.gbuffer.hit);
 }
+
+#[test]
+fn brushed_geometry_above_the_props_borrows_cake_paint() {
+    let palette = example_materials(CAKE_WORLD_NAME);
+    // Where a brush drops a blob: above every authored volume, so this used to
+    // shade as plain clay.
+    let points = [
+        Vec3::new(-9.0, 6.0, 31.0),
+        Vec3::new(-4.0, 9.6, 30.0),
+        Vec3::new(0.6, 13.4, 33.5),
+    ];
+    let borrowed: Vec<_> = points
+        .iter()
+        .map(|&point| {
+            material_at(palette, point).unwrap_or_else(|| panic!("no paint at {point:?}"))
+        })
+        .collect();
+    // Different neighbours lend different paint.
+    assert!(borrowed.iter().any(|colour| colour != &borrowed[0]));
+}

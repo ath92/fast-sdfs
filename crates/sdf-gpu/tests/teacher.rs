@@ -52,6 +52,25 @@ fn gpu_material_regions_match_cpu_and_leave_debug_intact() {
     assert_eq!(render(DebugView::Normal).pixels, normals.pixels);
     teacher.set_materials(&[]).unwrap();
     assert_eq!(render(DebugView::Shaded).pixels, clay.pixels);
+
+    // Unpainted surfaces borrow the nearest region's paint. The two bands leave
+    // the middle and most of the cube uncovered, so this exercises the fallback
+    // on both paths.
+    let bands = [
+        MaterialRegion::from_rgb(
+            Aabb::new(Vec3::new(-0.9, -1.1, -1.1), Vec3::new(-0.4, 1.1, 1.1)),
+            0xfcbf68,
+        ),
+        MaterialRegion::from_rgb(
+            Aabb::new(Vec3::new(0.4, -1.1, -1.1), Vec3::new(0.9, 1.1, 1.1)),
+            0xe24c8d,
+        ),
+    ];
+    teacher.set_materials(&bands).unwrap();
+    let gpu_bands = render(DebugView::Shaded);
+    let cpu_bands = render_frame_with_materials(&scene, &bands, &camera, &settings).unwrap();
+    assert_ne!(gpu_bands.pixels, clay.pixels);
+    assert!(compare_images(&cpu_bands.image, &gpu_bands, 24).psnr > 40.0);
 }
 
 // Metal-only verification. ci/gate.sh skips all gpu_ tests;

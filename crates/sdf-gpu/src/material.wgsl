@@ -53,6 +53,35 @@ fn linear_rgb(rgb: u32) -> vec3<f32> {
     return pow(display, vec3<f32>(2.2));
 }
 
+/// Point in the region's yawed frame.
+fn region_point(region: MaterialRegion, point: vec3<f32>) -> vec3<f32> {
+    let local = point - region.centre.xyz;
+    let c = region.centre.w;
+    let s = region.half_size.w;
+    return vec3<f32>(local.x * c - local.z * s, local.y, local.x * s + local.z * c);
+}
+
+/// Palette colour for a shell depth inside the region.
+fn palette_rgb(region: MaterialRegion, depth: f32) -> vec3<f32> {
+    var layer = 0u;
+    if (region.shape.w > 0.0) {
+        layer = min(u32(clamp(depth / region.shape.w, 0.0, 1.0) * 8.0), 7u);
+    }
+    let rgb = select(region.outer[layer & 3u], region.inner[layer & 3u], layer >= 4u);
+    return linear_rgb(rgb);
+}
+
+/// Paint for a point outside every authored volume: the region's outer palette
+/// colour, sampled through the same shell formula the volumes use.
+fn borrowed_colour(region: MaterialRegion, point: vec3<f32>) -> vec3<f32> {
+    if (region.shape.x == 4.0) {
+        return linear_rgb(region.outer.x);
+    }
+    let p = region_point(region, point);
+    let sample = sample_shell(region.shape.xy, p, region.half_size.xyz);
+    return palette_rgb(region, sample.depth);
+}
+
 fn camera_fill(normal: vec3<f32>, to_eye: vec3<f32>, strength: f32) -> f32 {
     if (strength <= 0.0) {
         return 0.0;
@@ -65,37 +94,49 @@ fn camera_fill(normal: vec3<f32>, to_eye: vec3<f32>, strength: f32) -> f32 {
 
 fn shade_surface(point: vec3<f32>, normal: vec3<f32>, diffuse: f32, fill: f32) -> vec3<f32> {
     let lighting = 0.42 + 0.58 * diffuse + fill;
+    // Geometry the author never painted — a brushed blob, a new sphere — borrows
+    // the paint of the volume with the nearest bounds instead of reading as clay.
+    var nearest = 0xffffffffu;
+    var nearest_distance = 1e30;
     for (var i = materials.header.x; i > 0u; i -= 1u) {
-        let region = materials.regions[i - 1u];
+        let index = i - 1u;
+        let region = materials.regions[index];
         if (region.shape.x == 4.0) {
             if (all(point >= region.centre.xyz) && all(point <= region.half_size.xyz)) {
                 return linear_rgb(region.outer.x) * lighting;
             }
+            let outside = max(
+                max(region.centre.xyz - point, point - region.half_size.xyz),
+                vec3<f32>(0.0),
+            );
+            let distance = length(outside);
+            if (distance < nearest_distance) {
+                nearest_distance = distance;
+                nearest = index;
+            }
             continue;
         }
-        let local = point - region.centre.xyz;
         let h = region.half_size.xyz;
         let depth = region.shape.w;
-        let padding = select(0.0, clamp(0.18 * min(h.x, min(h.y, h.z)), 0.025, 0.18), depth > 0.0);
-        if (point.y < region.shape.z || abs(local.y) > h.y + padding) {
-            continue;
+        let p = region_point(region, point);
+        let outside = max(abs(p) - h, vec3<f32>(0.0));
+        let distance = length(outside);
+        if (distance < nearest_distance) {
+            nearest_distance = distance;
+            nearest = index;
         }
-        let c = region.centre.w;
-        let s = region.half_size.w;
-        let p = vec3<f32>(local.x * c - local.z * s, local.y, local.x * s + local.z * c);
-        if (any(abs(p) > h + padding)) {
+        let padding = select(0.0, clamp(0.18 * min(h.x, min(h.y, h.z)), 0.025, 0.18), depth > 0.0);
+        if (point.y < region.shape.z || any(outside > vec3<f32>(padding))) {
             continue;
         }
         let sample = sample_shell(region.shape.xy, p, h);
         if (sample.field > padding) {
             continue;
         }
-        var layer = 0u;
-        if (depth > 0.0) {
-            layer = min(u32(clamp(sample.depth / depth, 0.0, 1.0) * 8.0), 7u);
-        }
-        let rgb = select(region.outer[layer & 3u], region.inner[layer & 3u], layer >= 4u);
-        return linear_rgb(rgb) * lighting;
+        return palette_rgb(region, sample.depth) * lighting;
+    }
+    if (nearest != 0xffffffffu) {
+        return borrowed_colour(materials.regions[nearest], point) * lighting;
     }
     let base = vec3<f32>(0.78, 0.73, 0.64);
     let ambient = vec3<f32>(0.10, 0.12, 0.16);
