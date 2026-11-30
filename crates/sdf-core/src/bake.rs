@@ -287,7 +287,9 @@ pub fn dominance_active_edits_prefix(
     // `+inf` seed disagree with the CPU policy.
     let mut acc = Interval::new(f64::INFINITY, f64::INFINITY);
     for (index, edit) in edits.iter().take(end).enumerate() {
-        let Some(interval) = undominated_interval(edit, acc, &brick) else {
+        let Some(interval) =
+            undominated_interval(edit, acc, &brick, list.has_distance_bound(index))
+        else {
             continue;
         };
         out.push(index as EditId);
@@ -309,7 +311,8 @@ pub fn extend_dominance(
 ) -> Interval {
     let edits = list.edits();
     for (index, edit) in edits.iter().enumerate().skip(start) {
-        let Some(interval) = undominated_interval(edit, acc, brick) else {
+        let Some(interval) = undominated_interval(edit, acc, brick, list.has_distance_bound(index))
+        else {
             continue;
         };
         out.push(index as EditId);
@@ -319,7 +322,12 @@ pub fn extend_dominance(
 }
 
 /// The operand's interval, or `None` if it cannot change the ordered fold.
-pub(crate) fn undominated_interval(edit: &Edit, acc: Interval, brick: &Aabb) -> Option<Interval> {
+pub(crate) fn undominated_interval(
+    edit: &Edit,
+    acc: Interval,
+    brick: &Aabb,
+    has_distance_bound: bool,
+) -> Option<Interval> {
     let blend = edit.op.blend();
     let lower_limit = match edit.op {
         EditOp::Union | EditOp::SmoothUnion { .. } => acc.hi + blend,
@@ -331,7 +339,7 @@ pub(crate) fn undominated_interval(edit: &Edit, acc: Interval, brick: &Aabb) -> 
     };
 
     let distance = brick.distance_to(&edit.aabb);
-    if distance > 0.0 && distance >= lower_limit && edit.node.has_aabb_distance_bound() {
+    if distance > 0.0 && distance >= lower_limit && has_distance_bound {
         return None;
     }
     let interval = edit.node.interval(brick);

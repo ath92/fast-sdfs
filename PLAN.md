@@ -2,7 +2,9 @@
 
 **Status:** new direction, 2026-11-16
 
-**Target:** 60 fps at 1080p on Apple Silicon/Metal, with a ~2 km draw distance over a 2 × 2 km world and runtime SDF edits
+**Product priority** — SDF World is web-first. Use browser/Wasm/WebGPU workloads to set performance priorities and validate product gains. See the [browser viewer notes](docs/web-viewer.md) for browser measurements and the [README](README.md) for the project direction.
+
+**Native reference target for this plan** — 60 fps at 1080p on Apple Silicon/Metal, with a ~2 km draw distance over a 2 × 2 km world and runtime SDF edits.
 
 **Rendering model:** lossy, field-only brickmap rendering. No exact per-pixel tape evaluation.
 

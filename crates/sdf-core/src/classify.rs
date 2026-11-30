@@ -151,7 +151,9 @@ pub fn classify_box(
     let mut acc = result.occ_acc;
     for &id in occ_refs {
         let edit = &edits[id as usize];
-        let Some(interval) = undominated_interval(edit, acc, occ_box) else {
+        let Some(interval) =
+            undominated_interval(edit, acc, occ_box, list.has_distance_bound(id as usize))
+        else {
             continue;
         };
         result.occ_ids.push(id);
@@ -168,7 +170,12 @@ pub fn classify_box(
     let mut active_acc = result.active_acc;
     for &id in act_refs {
         let edit = &edits[id as usize];
-        let Some(interval) = undominated_interval(edit, active_acc, act_box) else {
+        let Some(interval) = undominated_interval(
+            edit,
+            active_acc,
+            act_box,
+            list.has_distance_bound(id as usize),
+        ) else {
             continue;
         };
         result.active_ids.push(id);

@@ -2,9 +2,9 @@
 
 # SDF World
 
-**A fast, editable signed-distance-field renderer for large worlds.**
+**A web-first application for exploring and editing large signed-distance-field worlds.**
 
-Rust · wgpu · WGSL · native and WebGPU
+Rust · Wasm · WebGPU · wgpu · WGSL
 
 [**Live demo**](https://www.tomhutman.nl/sdf-world/) · [**Design plan**](PLAN.md) · [**Performance log**](PERF.md) · [**Documentation**](#documentation)
 
@@ -17,11 +17,13 @@ Rust · wgpu · WGSL · native and WebGPU
 
 *Cake World: a cut-open 94 m layer cake with four sponge houses, built from CSG shells and world-space material regions.*
 
+The browser viewer (`sdf-web`) is the primary product target. Prioritize browser responsiveness, frame pacing, startup, and memory when making performance decisions, and validate them in a WebGPU browser. The native Rust viewer (`sdf-app`) remains useful for development, profiling, and renderer verification.
+
 SDF World renders large, mutable CSG worlds. A world is an ordered list of signed-distance-field edits; the GPU bakes it into 8³ R8 distance bricks, stores them in one shared atlas, and streams a multi-level clipmap around the camera. Pixels come from the interpolated field, not from evaluating the full CSG tree per ray.
 
 That keeps kilometre-scale flight cheap and makes the world editable: stamp or cut a sphere, and only the bricks the sphere can touch are rebaked and published. For world scenes, the native app and the browser viewer run the same field-only clipmap path.
 
-> **Status:** active research prototype. The renderer targets 1080p60 at a ~2 km draw distance; that target is close on the reference Apple Silicon machine but not met on every workload yet. See [Status and limitations](#status-and-limitations).
+> **Status** — Active research prototype. The current browser performance baseline is 720p on the reference Apple Silicon machine. See [Status and limitations](#status-and-limitations).
 
 ## Highlights
 
@@ -37,24 +39,6 @@ That keeps kilometre-scale flight cheap and makes the world editable: stamp or c
 *The browser build on `large_world_2km`: nine levels, ~100k bricks, ~38 % of a 512³ atlas, with live sphere editing and sun shadows.*
 
 ## Quick start
-
-### Native viewer
-
-Requires Rust 1.85+ and a wgpu-capable GPU. Apple Silicon/Metal is the reference and verification target; other GPU backends compile through wgpu but are not performance-tested.
-
-```bash
-cargo run --release -p sdf-app
-```
-
-The native viewer opens the CSG preset on the brickmap backend by default. Generated worlds open at their committed hero pose:
-
-```bash
-SDF_SCENE=large_world cargo run --release -p sdf-app   # 2 x 2 km world, nine levels
-SDF_SCENE=fbm_world   cargo run --release -p sdf-app   # 500 m fBMSDF island, eight levels
-SDF_SCENE=cake_world  cargo run --release -p sdf-app   # 94 m cake village
-```
-
-For the two generated worlds, pick a pose with `SDF_WORLD_POSE` (`hero_eye`, `hero_air`, `mid_air`, `far_eye`, `edge_out`, `cave`, ...). Press `C` to walk, `T` to edit, and `K` for the cut pipe.
 
 ### Browser viewer
 
@@ -75,6 +59,24 @@ Then open <http://127.0.0.1:8080/>. The browser opens `cake_world` in walking mo
 ```
 
 The page must be served over HTTP(S); `file://` will not load the wasm module. The hosted demo is at <https://www.tomhutman.nl/sdf-world/>.
+
+### Native viewer
+
+Requires Rust 1.85+ and a wgpu-capable GPU. Apple Silicon/Metal is the native reference and verification target. Other native GPU backends compile through wgpu but are not performance-tested.
+
+```bash
+cargo run --release -p sdf-app
+```
+
+The native viewer opens the CSG preset on the brickmap backend by default. Generated worlds open at their committed hero pose:
+
+```bash
+SDF_SCENE=large_world cargo run --release -p sdf-app   # 2 x 2 km world, nine levels
+SDF_SCENE=fbm_world   cargo run --release -p sdf-app   # 500 m fBMSDF island, eight levels
+SDF_SCENE=cake_world  cargo run --release -p sdf-app   # 94 m cake village
+```
+
+For the two generated worlds, pick a pose with `SDF_WORLD_POSE` (`hero_eye`, `hero_air`, `mid_air`, `far_eye`, `edge_out`, `cave`, ...). Press `C` to walk, `T` to edit, and `K` for the cut pipe.
 
 ### Headless renders
 
@@ -216,7 +218,7 @@ WEB_PORTABILITY.md  Web-portability contract and decision log
 
 ## Status and limitations
 
-- **Performance:** on the reference M4 Pro, a camera-only walk through the 2 km world runs at ~8 ms p50 (11 ms p95) at 720p in the native viewer. The browser build sustains about 57 fps static and 45–49 fps flying on the 2 km world at 720p, with a ~5 s first build. 1080p60 remains the open performance target and is not met on every scene yet.
+- **Performance** — On the reference M4 Pro, the browser build sustains about 57 fps static and 45–49 fps flying on the 2 km world at 720p, with a ~5 s first build. For native reference, a camera-only walk in the same world at 720p runs at ~8 ms p50 and 11 ms p95. See the [browser measurements](docs/web-viewer.md#measured).
 - **Lossy by design:** the product hit path has no exact per-pixel tape refinement. The teacher, dense grid, and exact brickmap are retained as oracles for bake and parity tests, not as the product image-quality gate.
 - **Browser constraints:** scene generation and initial clipmap planning are synchronous on the main thread. The comfortable tier is 720p, and selective near-field detail is opt-in (`?detail=1`) because its rebakes stall the page.
 - **Editing scope:** the brush is a sphere with flat or smooth union/subtract; the cut pipe is a fixed capsule cutter. There are no box brushes, mesh import, or rigid-body physics/collision meshes yet. Undo is per stamp.

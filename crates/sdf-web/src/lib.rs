@@ -14,6 +14,7 @@
 
 #![cfg(target_arch = "wasm32")]
 
+mod actors;
 mod camera;
 mod edit_worker;
 mod gpu;
@@ -25,6 +26,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use actors::ActorDemo;
 use camera::OrbitCamera;
 use edit_worker::BrowserEditWorker;
 use gpu::{Gpu, StreamFence};
@@ -321,6 +323,7 @@ struct App {
     queue_ms: f64,
     stream_enabled: bool,
     autopilot: f64,
+    actors: Option<ActorDemo>,
     stream_budget: usize,
     camera_work_pending: bool,
     turn_quality_enabled: bool,
@@ -339,7 +342,9 @@ struct App {
     smoothness: f64,
     next_spray: Option<Instant>,
     batch_strokes: bool,
+    wait_for_stroke_edit: bool,
     pending_stamps: Vec<BrushStamp>,
+    last_brush_miss: Option<(u64, sdf_core::Ray)>,
     baked_edits: usize,
     pointer_locked: bool,
     last_camera: Camera,
@@ -427,6 +432,7 @@ impl App {
             queue_ms: 0.0,
             stream_enabled: input::query_param("stream").as_deref() != Some("0"),
             autopilot,
+            actors: ActorDemo::from_query(now),
             stream_budget: input::query_param("stream_budget")
                 .and_then(|value| value.parse::<usize>().ok())
                 .filter(|budget| *budget > 0)
@@ -451,7 +457,10 @@ impl App {
             smoothness: 0.8,
             next_spray: None,
             batch_strokes,
+            wait_for_stroke_edit: !batch_strokes
+                && input::query_param("perf_stroke_wait").as_deref() != Some("0"),
             pending_stamps: Vec::new(),
+            last_brush_miss: None,
             baked_edits: 0,
             pointer_locked: false,
             last_camera: Camera::default(),
@@ -499,6 +508,13 @@ impl App {
         self.stream_ms = 0.0;
         self.queue_ms = 0.0;
 
+        if let Some(renderer) = self
+            .renderer
+            .as_ref()
+            .filter(|renderer| renderer.gpu_timers_enabled() && self.gpu.can_present())
+        {
+            renderer.begin_gpu_frame(self.frame_count + 1, renderer.revision_number());
+        }
         if !self.started {
             if frame.pointer_lock_error {
                 self.hud
@@ -887,17 +903,27 @@ impl App {
             max_distance: 2100.0,
         };
         let camera = self.camera.to_camera();
-        if renderer.gpu_timers_enabled() {
-            renderer.begin_gpu_frame(self.frame_count + 1, renderer.revision_number());
-        }
         let started = Instant::now();
         let perf_start = self.perf.as_ref().map(Perf::now);
-        let result = if let Some(scene) = self
+        let actors = self
+            .actors
+            .as_ref()
+            .map(|demo| demo.sample(self.home.to_camera(), started));
+        let pipe = self
             .scene_field
             .as_ref()
             .filter(|_| self.edit_tool == EditTool::CutPipe)
-        {
-            let pipe = CutPipe::from_camera(&camera, self.player.is_some());
+            .map(|scene| (scene, CutPipe::from_camera(&camera, self.player.is_some())));
+        let result = if let Some(actors) = &actors {
+            renderer.render_presentation_with_actors(
+                &camera,
+                &settings,
+                self.debug,
+                trace_size,
+                actors.spheres(),
+                pipe,
+            )
+        } else if let Some((scene, pipe)) = pipe {
             renderer.render_presentation_with_cut_pipe(
                 &camera, &settings, self.debug, trace_size, scene, pipe,
             )
@@ -951,6 +977,27 @@ impl App {
                     ],
                 );
                 perf.camera_coverage(end, frame, &camera, renderer);
+                if let Some(actors) = &actors {
+                    perf.span(
+                        "actor-submit",
+                        start,
+                        end,
+                        &[
+                            ("frame", frame as f64),
+                            ("sequence", actors.sequence as f64),
+                            ("ageMs", actors.age_ms(Instant::now())),
+                            ("actors", actors.spheres().len() as f64),
+                            ("revision", renderer.revision_number() as f64),
+                            (
+                                "atlasInUse",
+                                renderer.stream().map_or(0, |stream| stream.atlas_in_use()) as f64,
+                            ),
+                        ],
+                    );
+                }
+            }
+            if let (Some(demo), Some(actors)) = (&mut self.actors, actors) {
+                demo.note_presented(actors);
             }
             self.frame_count += 1;
             if self.frame_count == 1 {
@@ -1123,14 +1170,33 @@ impl App {
             let Some(stream) = self.renderer.as_ref().and_then(ClipmapRenderer::stream) else {
                 return;
             };
-            let queue_empty = stream.queued_revisions() == 0;
+            let queued_revisions = stream.queued_revisions();
+            let queue_empty = queued_revisions == 0;
             let edit_in_flight = stream.pending_revision().is_some();
-            let can_stamp = queue_empty && self.pending_stamps.len() < STROKE_BATCH_SIZE;
-            if self.next_spray.is_some_and(|next| now >= next) && can_stamp {
-                // Leave room for the stream to keep up and aim each new stamp
-                // at the current cursor instead of banking missed intervals.
-                self.next_spray = Some(now + SPRAY_INTERVAL);
-                self.begin_pick(x, y, None);
+            // Sample the live cursor after the active brush edit publishes.
+            // Explicit presses can still enter the authored queue immediately.
+            let can_stamp = queue_empty
+                && (!self.wait_for_stroke_edit || !edit_in_flight)
+                && self.pending_stamps.len() < STROKE_BATCH_SIZE;
+            if self.next_spray.is_some_and(|next| now >= next) {
+                if can_stamp {
+                    // Leave room for the stream to keep up and aim each new stamp
+                    // at the current cursor instead of banking missed intervals.
+                    self.next_spray = Some(now + SPRAY_INTERVAL);
+                    self.begin_pick(x, y, None);
+                } else if let Some(perf) = &self.perf {
+                    let at = perf.now();
+                    perf.span(
+                        "stroke-backpressure",
+                        at,
+                        at,
+                        &[
+                            ("activeEdit", f64::from(edit_in_flight)),
+                            ("queuedRevisions", queued_revisions as f64),
+                            ("pendingStamps", self.pending_stamps.len() as f64),
+                        ],
+                    );
+                }
             }
             // Collect stamps only while an edit is already occupying the
             // stream. An available stream gets the current stamps immediately.
@@ -1221,23 +1287,65 @@ impl App {
             f64::from(width) / f64::from(height),
         );
         let perf_start = self.perf.as_ref().map(Perf::now);
-        let Some(edits) = self.composed_edits() else {
+        let latest = self
+            .renderer
+            .as_ref()
+            .and_then(ClipmapRenderer::stream)
+            .and_then(|stream| {
+                stream
+                    .last_queued_revision()
+                    .or_else(|| stream.pending_revision())
+                    .or_else(|| stream.published_revision())
+            });
+        let Some(revision) = latest else {
             self.status = "live editing needs a streaming clipmap".into();
             return;
         };
-        let scene = edits.to_node();
+        // A held brush can keep aiming at exactly the same empty ray.
+        // Buffered stamps are mutable until they are assigned a revision.
+        let stable_ray = self
+            .pending_stamps
+            .is_empty()
+            .then_some((revision.number, ray));
+        if pointer_timestamp.is_none() && stable_ray.is_some() && stable_ray == self.last_brush_miss
+        {
+            if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
+                perf.span("stroke-miss-reused", start, perf.now(), &[]);
+            }
+            return;
+        }
         let started = Instant::now();
-        let hit = trace_scene(&scene, &ray);
+        let hit = trace_scene(&ray, |point| {
+            self.pending_stamps
+                .iter()
+                .fold(revision.scene.eval(point), |acc, stamp| {
+                    stamp.op.fold(acc, stamp.node.eval(point))
+                })
+        });
         let pick_ms = started.elapsed().as_secs_f64() * 1000.0;
         if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
             perf.span(
                 "pick",
                 start,
                 perf.now(),
-                &[("hit", f64::from(hit.is_some()))],
+                &[
+                    ("hit", f64::from(hit.is_some())),
+                    ("traceMs", pick_ms),
+                    ("fromPointer", f64::from(pointer_timestamp.is_some())),
+                ],
             );
         }
+        if self
+            .actors
+            .as_ref()
+            .and_then(|demo| demo.nearest_presented(&ray))
+            .is_some_and(|actor_t| hit.is_none_or(|(terrain_t, _)| actor_t < terrain_t))
+        {
+            self.status = "brush: aim at terrain past the moving object".into();
+            return;
+        }
         let Some((_, centre)) = hit else {
+            self.last_brush_miss = stable_ray;
             self.status = format!("edit: the brush ray missed ({pick_ms:.0} ms pick)");
             return;
         };
@@ -1394,6 +1502,7 @@ impl App {
         let perf_start = self.perf.as_ref().map(Perf::now);
         self.input.borrow_mut().cancel_pointer();
         self.next_spray = None;
+        self.last_brush_miss = None;
         let started = Instant::now();
         let scene = self.pending_scene.take().unwrap_or(self.scene);
         let quality = self.pending_quality.take().unwrap_or(self.quality);
@@ -1548,6 +1657,10 @@ impl App {
             renderer.with_camera_fill()
         };
         renderer.set_plan_ms(plan_ms);
+        renderer.set_plan_timing(
+            self.perf.is_some()
+                && input::query_param("perf_plan_breakdown").as_deref() == Some("1"),
+        );
         if Perf::gpu_requested() {
             renderer.enable_gpu_pass_timing();
             set_global(
@@ -1572,7 +1685,7 @@ impl App {
         ));
         if let Some(stream) = renderer.stream_mut() {
             stream.set_prefer_edits_on_published_stack(
-                input::query_param("perf_edit_priority").as_deref() == Some("1"),
+                input::query_param("perf_edit_priority").as_deref() != Some("0"),
             );
         }
 
@@ -1645,6 +1758,9 @@ impl App {
             }
         }
         self.home = self.camera;
+        if let Some(demo) = &mut self.actors {
+            demo.reset(Instant::now());
+        }
         if scene_changed {
             self.spawn_walking_player();
         }
@@ -1661,7 +1777,17 @@ impl App {
         set_global("__sdfBuildMs", &JsValue::from_f64(self.build_ms));
         set_global("__sdfScene", &JsValue::from_str(scene.label()));
         if let (Some(perf), Some(start)) = (&self.perf, perf_start) {
-            perf.span("build", start, perf.now(), &[("planMs", plan_ms)]);
+            perf.span(
+                "build",
+                start,
+                perf.now(),
+                &[
+                    ("planMs", plan_ms),
+                    ("detailSlots", stats.detail_slots as f64),
+                    ("detailPatches", stats.detail_patches as f64),
+                    ("persistentBytes", stats.persistent_bytes as f64),
+                ],
+            );
         }
         log::info!(
             "built {} at {width}x{height} in {:.0} ms ({} levels, {} slots)",
@@ -1807,11 +1933,11 @@ impl App {
 /// map round trip (seconds in headless Chrome). The authored scene is small
 /// enough to trace on the CPU, is exactly what an edit is applied to, and stays
 /// synchronous.
-fn trace_scene(node: &Node, ray: &sdf_core::Ray) -> Option<(f64, Vec3)> {
+fn trace_scene(ray: &sdf_core::Ray, field: impl Fn(Vec3) -> f64) -> Option<(f64, Vec3)> {
     let mut t = 0.0;
     for _ in 0..256 {
         let point = ray.at(t);
-        let distance = node.eval(point);
+        let distance = field(point);
         if !distance.is_finite() {
             return None;
         }

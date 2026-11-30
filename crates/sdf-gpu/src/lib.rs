@@ -25,7 +25,8 @@ pub use brickmap::{
 pub use clipmap::{
     ClassifierCompletion, ClassifierSubmission, ClassifyMode, ClipmapCounters, ClipmapNormalSource,
     ClipmapRenderConfig, ClipmapRenderer, ClipmapStats, ClipmapTraceWork, LevelBakeStats,
-    PinnedDetail, PrimaryHit, ShadowSettings, StreamStep, atlas_side_for_limits,
+    MAX_SPHERE_ACTORS, PinnedDetail, PrimaryHit, ShadowSettings, SphereActor, StreamStep,
+    atlas_side_for_limits,
 };
 pub use dense::DenseRenderer;
 pub use gpu_timers::{GpuSpan, GpuSpanKind, GpuTimers};

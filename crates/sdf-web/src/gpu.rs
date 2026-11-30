@@ -1,6 +1,6 @@
 //! WebGPU boot and the final blit to the canvas.
 //!
-//! The renderer writes a fixed-size `Rgba8Unorm` texture. A three-vertex pass
+//! The renderer writes a fixed-size `Rgba8Unorm` texture. A two-triangle pass
 //! samples it into the swap chain, letterboxing to keep the output aspect. The
 //! renderer's own resolution is independent of the canvas so timings stay
 //! comparable when the window changes.
@@ -28,10 +28,17 @@ struct VsOut {
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> VsOut {
-    var positions = array<vec2f, 3>(
+    // Two triangles covering exactly the letterboxed target rectangle. Scaling
+    // an oversized full-screen triangle instead would still cover part of the
+    // empty margin: those fragments clamp to the source edge and smear the last
+    // row/column across the letterbox.
+    var positions = array<vec2f, 6>(
         vec2f(-1.0, -1.0),
-        vec2f(3.0, -1.0),
-        vec2f(-1.0, 3.0),
+        vec2f(1.0, -1.0),
+        vec2f(-1.0, 1.0),
+        vec2f(-1.0, 1.0),
+        vec2f(1.0, -1.0),
+        vec2f(1.0, 1.0),
     );
     let p = positions[index];
     var out: VsOut;
@@ -471,7 +478,7 @@ impl Presenter {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            pass.draw(0..6, 0..1);
         }
         let marker = self.frame_markers.as_ref().map(|markers| {
             markers

@@ -1,9 +1,9 @@
 # Web-portability contract and decision log
 
-**Decision:** Apple Silicon/Metal is the verification target. The browser shell (`sdf-web`, wasm + WebGPU) has landed and runs the clipmap product path; native-only debug paths stay in `sdf-app`.
+**Decision** — The browser application (`sdf-web`, Wasm + WebGPU) is the primary product target. Apple Silicon/Metal remains the native verification target, and `sdf-app` provides native debugging and profiling.
 **Verification scope:** image and performance verification still runs on a Metal-capable Mac (native) plus headless Chrome for the web shell; there is no CPU-only or software-rasterizer verification pipeline.
 **Status:** `ci/gate.sh` is the CPU smoke gate (wasm32 checks, naga validation, forbidden-native-API scan); Metal parity tests are run by `ci/metal_verify.sh`; `scripts/web_smoke.mjs` captures the browser viewer through DevTools.
-**Purpose:** keep that later port cheap. This document defines what “web-portable” means, records decisions that could block a port, and gives the fallback for each.
+**Purpose** — Define the WebGPU baseline and record how the renderer stays usable across browser capabilities.
 
 > **Rule:** before adding a dependency, a GPU feature, a platform API, a shader, a threading primitive, a file-I/O path, or a memory-heavy data structure, check it against §1 and add a row to §3 if it is not clearly safe.
 
@@ -148,13 +148,13 @@ Add these early; they are cheap and catch drift before it becomes a port:
 
 **Web shell notes (2026-11-26):**
 
-- `sdf-gpu` now uses `web_time::Instant` (a `std::time` re-export natively), because `std::time::Instant` panics on wasm. The host clock lives in `sdf-platform-web`; the browser build has no executor, so the stream plans on the calling thread.
+- `sdf-gpu` uses `web_time::Instant` (a `std::time` re-export natively), because `std::time::Instant` panics on Wasm. The host clock lives in `sdf-platform-web`. The browser uses a dedicated worker for eligible edit planning. Scene builds and camera planning still run on the main thread.
 - The shell requests WebGPU default limits and picks the atlas side from them (512³ worlds, 384³ compact scenes).
 - Selective detail patches are opt-in (`?detail=1`): their streaming rebakes cost seconds on the browser's single thread.
 - `Device::poll(Wait)` is a no-op on WebGPU; the bake relies on submission ordering. Blocking readback helpers stay on native-only paths.
 - Click picking sphere-traces the authored field on the CPU (0–6 ms), avoiding the async G-buffer map. Live edits publish through the streaming clipmap; compact static scenes stay read-only. See [`docs/web-viewer.md`](docs/web-viewer.md).
 
-**Watch items to revisit before a web port:**
+**Open browser constraints**
 
 - 1024³ atlas/cascade design (must not become a single 1 GB allocation).
 - Per-brick pruned tape buffer sizing (must stay ≤128 MiB per binding or be split).

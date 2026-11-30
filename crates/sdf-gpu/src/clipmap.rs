@@ -138,13 +138,39 @@ impl LodFade {
     }
 }
 
+pub const MAX_SPHERE_ACTORS: usize = 16;
+
+/// An independently rendered sphere, in world coordinates. Slice order is
+/// the actor's stable index for the duration of a render.
+#[derive(Clone, Copy, Debug)]
+pub struct SphereActor {
+    pub center: Vec3,
+    pub radius: f64,
+}
+
+impl SphereActor {
+    /// First positive surface hit, including the exit for an inside ray.
+    pub fn intersect(self, ray: &sdf_core::Ray) -> Option<f64> {
+        let offset = ray.origin - self.center;
+        let along = -offset.dot(ray.dir);
+        let radial = offset + ray.dir * along;
+        let discriminant = self.radius * self.radius - radial.length_squared();
+        if discriminant < 0.0 {
+            return None;
+        }
+        let half = discriminant.sqrt();
+        [along - half, along + half].into_iter().find(|&t| t > 1e-4)
+    }
+}
+
 #[derive(Default)]
-struct TraceOptions {
+struct TraceOptions<'a> {
     skip_counter_writes: bool,
     record_primary_hits: bool,
     unblended_capture: bool,
     presentation_extent: Option<(u32, u32)>,
     pipe: Option<(sdf_core::player::CutPipe, Aabb)>,
+    actors: &'a [SphereActor],
 }
 
 #[repr(C)]
@@ -171,6 +197,7 @@ struct ClipTraceParams {
     shadow: [f32; 4],
     pipe_grid: [f32; 4],
     pipe: crate::CutPipeUniform,
+    actors: [[f32; 4]; MAX_SPHERE_ACTORS],
 }
 
 #[repr(C)]
@@ -543,6 +570,8 @@ pub struct StreamStep {
     pub corpus_ms: f64,
     /// Fine-patch preparation and bake submission.
     pub detail_ms: f64,
+    pub detail_prepare_ms: f64,
+    pub detail_bake_ms: f64,
     /// Host-side publication: pointer/occupancy uploads, detail deltas, and
     /// descriptor refresh. Excludes the bake and the trace.
     pub publish_ms: f64,
@@ -689,6 +718,7 @@ pub struct ClipmapRenderer {
     trace_layout: wgpu::BindGroupLayout,
     trace_pipeline: OnceLock<wgpu::ComputePipeline>,
     presentation_pipeline: OnceLock<wgpu::ComputePipeline>,
+    actor_presentation_pipeline: OnceLock<wgpu::ComputePipeline>,
     bake_layout: wgpu::BindGroupLayout,
     bake_bind_groups: Vec<wgpu::BindGroup>,
     trace_bind_group: wgpu::BindGroup,
@@ -1487,6 +1517,7 @@ impl ClipmapRenderer {
             trace_layout,
             trace_pipeline: OnceLock::new(),
             presentation_pipeline: OnceLock::new(),
+            actor_presentation_pipeline: OnceLock::new(),
             bake_layout: bake_layout.clone(),
             bake_bind_groups,
             trace_bind_group,
@@ -2162,6 +2193,7 @@ impl ClipmapRenderer {
     pub fn enable_lod_fade(&mut self) {
         if self.lod_fade.is_none() {
             self.presentation_pipeline.take();
+            self.actor_presentation_pipeline.take();
             self.trace_pipeline.take();
             self.lod_fade = Some(Mutex::new(LodFade {
                 remaining: HashMap::new(),
@@ -2633,13 +2665,17 @@ impl ClipmapRenderer {
                     label: Some("sdf-clipmap-detail-bake"),
                 });
             {
+                let count = chunk.len() as u32;
+                let mut timers = self.timers.as_ref().and_then(|timers| timers.lock().ok());
+                let timestamp_writes = timers.as_deref_mut().and_then(|timers| {
+                    timers.compute_pass_timestamps(GpuSpanKind::DetailBake, count)
+                });
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("sdf-clipmap-detail-bake-pass"),
-                    timestamp_writes: None,
+                    timestamp_writes,
                 });
                 pass.set_pipeline(&self.bake_pipeline);
                 pass.set_bind_group(0, &bind_group, &[]);
-                let count = chunk.len() as u32;
                 pass.dispatch_workgroups(count.min(65535), count.div_ceil(65535), 1);
             }
             self.copy_bricks(&mut encoder, chunk.iter().map(|job| job.slot));
@@ -3220,6 +3256,8 @@ impl ClipmapRenderer {
             bake_ms: self.stats.bake_ms,
             corpus_ms,
             detail_ms,
+            detail_prepare_ms,
+            detail_bake_ms,
             publish_ms,
             classifier_submitted,
             classifier_completed,
@@ -4032,19 +4070,15 @@ impl ClipmapRenderer {
                         self.write_pointer_box(level, grid, min, max, cells, &mut words);
                     }
                     upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
-                    // The trace skips blocks on levels 2 and up. Retain the
-                    // occupancy uploads already accounted for by edit patches.
-                    if edit_patch.is_some() || level >= 2 {
+                    // The tracer reads occupancy only from L2 and coarser.
+                    if level >= 2 {
                         let occupancy_started = Instant::now();
                         let side = OCCUPANCY_BLOCK as u32;
                         let blocks = grid / side;
                         for &(min, max) in &regions.bounds {
                             let mut min = min.map(|coord| coord / side);
                             let mut max = max.map(|coord| coord / side);
-                            let original_words: u32 =
-                                (0..3).map(|axis| max[axis] - min[axis] + 1).product();
-                            let macro_occupancy = self.macro_occupancy && level >= 2;
-                            if macro_occupancy {
+                            if self.macro_occupancy {
                                 min = min.map(|v| v & !1);
                                 max = max.map(|v| v | 1);
                             }
@@ -4056,20 +4090,14 @@ impl ClipmapRenderer {
                                     }
                                 }
                             }
-                            if macro_occupancy {
+                            if self.macro_occupancy {
                                 let dims = std::array::from_fn(|axis| {
                                     (max[axis] - min[axis] + 1) as usize
                                 });
                                 mark_empty_occupancy_groups(&mut words, dims);
                             }
                             self.write_map_box(&self.occupancy, level * blocks, min, max, &words);
-                            if published.regions.is_some() {
-                                published.upload_bytes += (words.len() * size_of::<u32>()) as u64;
-                            } else if macro_occupancy {
-                                published.upload_bytes += ((words.len() - original_words as usize)
-                                    * size_of::<u32>())
-                                    as u64;
-                            }
+                            published.upload_bytes += (words.len() * size_of::<u32>()) as u64;
                         }
                         occupancy_ms += occupancy_started.elapsed().as_secs_f64() * 1000.0;
                     }
@@ -4099,11 +4127,14 @@ impl ClipmapRenderer {
                     },
                 );
                 upload_ms += upload_started.elapsed().as_secs_f64() * 1000.0;
+                if level < 2 {
+                    continue;
+                }
                 // Refresh this level's 4³-block occupancy summary too.
                 let occupancy_started = Instant::now();
                 let blocks = grid / OCCUPANCY_BLOCK as u32;
                 let mut words = occupancy_of(cells, grid as usize);
-                if self.macro_occupancy && level >= 2 {
+                if self.macro_occupancy {
                     mark_empty_occupancy_groups(&mut words, [blocks as usize; 3]);
                 }
                 self.queue.write_texture(
@@ -4129,6 +4160,7 @@ impl ClipmapRenderer {
                         depth_or_array_layers: blocks,
                     },
                 );
+                published.upload_bytes += (words.len() * size_of::<u32>()) as u64;
                 occupancy_ms += occupancy_started.elapsed().as_secs_f64() * 1000.0;
             }
         }
@@ -4994,7 +5026,15 @@ impl ClipmapRenderer {
         debug: DebugView,
         extent: (u32, u32),
     ) -> Result<(), String> {
-        self.render_presentation(camera, settings, debug, extent, None)
+        self.render_presentation(
+            camera,
+            settings,
+            debug,
+            TraceOptions {
+                presentation_extent: Some(extent),
+                ..TraceOptions::default()
+            },
+        )
     }
 
     pub fn render_presentation_with_cut_pipe(
@@ -5007,7 +5047,52 @@ impl ClipmapRenderer {
         pipe: sdf_core::player::CutPipe,
     ) -> Result<(), String> {
         let pipe = self.prepare_cut_pipe(scene, pipe)?;
-        self.render_presentation(camera, settings, debug, extent, Some(pipe))
+        self.render_presentation(
+            camera,
+            settings,
+            debug,
+            TraceOptions {
+                presentation_extent: Some(extent),
+                pipe: Some(pipe),
+                ..TraceOptions::default()
+            },
+        )
+    }
+
+    /// Present independent solids with the terrain and optional live cutter.
+    /// Poses only update the trace uniforms.
+    pub fn render_presentation_with_actors(
+        &self,
+        camera: &Camera,
+        settings: &RenderSettings,
+        debug: DebugView,
+        extent: (u32, u32),
+        actors: &[SphereActor],
+        pipe: Option<(&Node, sdf_core::player::CutPipe)>,
+    ) -> Result<(), String> {
+        if actors.len() > MAX_SPHERE_ACTORS
+            || actors.iter().any(|actor| {
+                !actor.center.is_finite() || !actor.radius.is_finite() || actor.radius <= 0.0
+            })
+        {
+            return Err(format!(
+                "expected at most {MAX_SPHERE_ACTORS} valid sphere actors"
+            ));
+        }
+        let pipe = pipe
+            .map(|(scene, pipe)| self.prepare_cut_pipe(scene, pipe))
+            .transpose()?;
+        self.render_presentation(
+            camera,
+            settings,
+            debug,
+            TraceOptions {
+                presentation_extent: Some(extent),
+                pipe,
+                actors,
+                ..TraceOptions::default()
+            },
+        )
     }
 
     fn render_presentation(
@@ -5015,18 +5100,27 @@ impl ClipmapRenderer {
         camera: &Camera,
         settings: &RenderSettings,
         debug: DebugView,
-        extent: (u32, u32),
-        pipe: Option<(sdf_core::player::CutPipe, Aabb)>,
+        options: TraceOptions<'_>,
     ) -> Result<(), String> {
+        let extent = options.presentation_extent.expect("presentation extent");
         if extent.0 == 0 || extent.1 == 0 || extent.0 > self.width || extent.1 > self.height {
             return Err(format!(
                 "presentation extent {}x{} is outside the {}x{} output",
                 extent.0, extent.1, self.width, self.height
             ));
         }
-        let pipeline = self.presentation_pipeline.get_or_init(|| {
+        let has_actors = !options.actors.is_empty();
+        let pipeline = if has_actors {
+            &self.actor_presentation_pipeline
+        } else {
+            &self.presentation_pipeline
+        }
+        .get_or_init(|| {
             let fade = f64::from(u8::from(self.lod_fade.is_some()));
             let mut constants = vec![("PRESENTATION_ONLY", 1.0), ("ENABLE_LOD_FADE", fade)];
+            if has_actors {
+                constants.push(("ENABLE_SPHERE_ACTORS", 1.0));
+            }
             constants.extend(self.pinned_constants());
             Self::create_trace_pipeline(
                 &self.device,
@@ -5037,17 +5131,7 @@ impl ClipmapRenderer {
                 &constants,
             )
         });
-        self.render_inner(
-            camera,
-            settings,
-            debug,
-            pipeline,
-            TraceOptions {
-                presentation_extent: Some(extent),
-                pipe,
-                ..TraceOptions::default()
-            },
-        )
+        self.render_inner(camera, settings, debug, pipeline, options)
     }
 
     /// Measure trace cost without writing the per-pixel traversal counters.
@@ -5168,7 +5252,7 @@ impl ClipmapRenderer {
         settings: &RenderSettings,
         debug: DebugView,
         pipeline: &wgpu::ComputePipeline,
-        options: TraceOptions,
+        options: TraceOptions<'_>,
     ) -> Result<(), String> {
         if settings.width as u32 != self.width || settings.height as u32 != self.height {
             return Err(format!(
@@ -5230,7 +5314,18 @@ impl ClipmapRenderer {
                 fade_frames = LOD_FADE_FRAMES;
             }
         }
+        let mut actors = [[0.0; 4]; MAX_SPHERE_ACTORS];
+        for (packed, actor) in actors.iter_mut().zip(options.actors) {
+            let center = actor.center - focus;
+            *packed = [
+                center.x as f32,
+                center.y as f32,
+                center.z as f32,
+                actor.radius as f32,
+            ];
+        }
         let params = ClipTraceParams {
+            actors,
             pipe: crate::CutPipeUniform::new(options.pipe.map(|(pipe, _)| pipe), focus),
             pipe_grid: options.pipe.map_or([0.0; 4], |(_, bounds)| {
                 let min = bounds.min - focus;
@@ -5267,7 +5362,7 @@ impl ClipmapRenderer {
                 self.atlas_side,
                 self.atlas_side / 8,
                 self.plan.levels.len() as u32,
-                0,
+                options.actors.len() as u32,
             ],
             // y selects atlas normals. z suppresses counters. w records hit residency.
             step_scale: [

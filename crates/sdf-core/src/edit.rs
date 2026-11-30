@@ -170,12 +170,15 @@ impl std::error::Error for EditError {}
 #[derive(Clone, Debug, Default)]
 pub struct EditList {
     edits: Vec<Edit>,
+    // Determined from the final world-space nodes. The brick planner uses
+    // this certificate repeatedly during ordered dominance folds.
+    distance_bounds: Vec<bool>,
 }
 
 impl EditList {
     /// Start a list with its base edit.
     pub fn new(base: Node) -> Self {
-        let mut list = Self { edits: Vec::new() };
+        let mut list = Self::default();
         list.push(EditOp::Union, base);
         list
     }
@@ -185,12 +188,17 @@ impl EditList {
         let id = self.edits.len() as EditId;
         let mut edit = Edit::new(op, node);
         edit.id = id;
+        self.distance_bounds.push(edit.has_distance_bound());
         self.edits.push(edit);
         id
     }
 
     pub fn edits(&self) -> &[Edit] {
         &self.edits
+    }
+
+    pub(crate) fn has_distance_bound(&self, index: usize) -> bool {
+        self.distance_bounds[index]
     }
 
     pub fn len(&self) -> usize {
@@ -283,11 +291,12 @@ impl EditList {
     /// level — is kept as a single subtree edit, which is exact but opaque to
     /// per-edit culling.
     pub fn from_node(node: &Node) -> Result<Self, EditError> {
-        let mut list = Self { edits: Vec::new() };
+        let mut list = Self::default();
         list.flatten(node, Slot::Base, 0)?;
         if list.edits.is_empty() {
             return Err(EditError::Empty);
         }
+        list.distance_bounds = list.edits.iter().map(Edit::has_distance_bound).collect();
         Ok(list)
     }
 

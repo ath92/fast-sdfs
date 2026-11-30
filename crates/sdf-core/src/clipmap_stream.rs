@@ -382,8 +382,8 @@ pub struct PublishStats {
     pub revision: u64,
     /// True when an edit revision was published.
     pub edited: bool,
-    /// Pointer-grid and occupancy bytes staged by this publication. The GPU
-    /// renderer adds its own copies before the value is reported.
+    /// Pointer-grid bytes staged by the stream. The renderer adds occupancy
+    /// and detail-map uploads before reporting the total.
     pub upload_bytes: u64,
     /// A bounded sample of regenerated resident bricks, for the viewer overlay.
     pub dirty_cells: Vec<(u32, [u32; 3])>,
@@ -4105,7 +4105,6 @@ impl ClipmapStream {
             self.publish_epoch = 1;
         }
         let publish_epoch = self.publish_epoch;
-        let occupancy_blocks = blocks;
         let mut dirty_cells: Vec<(u32, [u32; 3])> = Vec::new();
         let mut dirty_cells_total = 0u64;
         let mut upload_bytes = 0u64;
@@ -4202,12 +4201,7 @@ impl ClipmapStream {
                         );
                         state.published_cells = next_cells;
                         if !patches.is_empty() {
-                            let words = patches
-                                .iter()
-                                .map(|patch| {
-                                    patch.volume() + patch.volume() / PROOF_BLOCK_BRICKS.pow(3)
-                                })
-                                .sum::<usize>();
+                            let words = patches.iter().map(CellBox::volume).sum::<usize>();
                             upload_bytes += (words * size_of::<u32>()) as u64;
                             dirty.push(index as u32);
                             stats.edit_patches.push(RegionPublication {
@@ -4242,10 +4236,7 @@ impl ClipmapStream {
                     compute_block_bounds(&state.published_cells, &self.slot_bounds, grid, blocks);
                 state.bounds_seeded = true;
                 dirty.push(index as u32);
-                // Pointer grid plus the block occupancy summary.
-                upload_bytes += ((grid * grid * grid
-                    + occupancy_blocks * occupancy_blocks * occupancy_blocks)
-                    * 4) as u64;
+                upload_bytes += (state.published_cells.len() * size_of::<u32>()) as u64;
                 leaving.extend(pending.leaving);
             } else if moved {
                 return Err(ClipmapError::InvalidConfig(

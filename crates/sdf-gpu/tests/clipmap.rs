@@ -10,7 +10,7 @@ use sdf_core::brickmap::BRICK_GRID;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
 use sdf_core::material::MaterialShape;
 use sdf_core::{Camera, EditIndex, EditList, MaterialRegion, Node, Preset, RenderSettings, Vec3};
-use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext};
+use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext, SphereActor};
 
 fn context() -> GpuContext {
     GpuContext::new().expect("GPU context")
@@ -75,6 +75,75 @@ fn build_renderer(
         .expect("clipmap renderer");
     renderer.build().expect("clipmap bake");
     renderer
+}
+
+#[test]
+fn gpu_independent_sphere_actors_share_terrain_depth() {
+    let ctx = context();
+    // Keep the axis-aligned test ray off the terrain brick boundaries.
+    let center = Vec3::new(0.11, 0.17, 0.0);
+    let scene = Node::translate(center, Node::sphere(1.0));
+    let list = EditList::from_node(&scene).unwrap();
+    let index = EditIndex::build(&list);
+    let size = 65;
+    let renderer = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::Ring,
+        1,
+        16.0,
+        Vec3::ZERO,
+        size,
+        size,
+    );
+    let settings = settings(size, size);
+    let camera = Camera::new(center + Vec3::Z * 6.0, center, Vec3::Y, 0.6);
+    let depth = |camera: &Camera, actors: &[SphereActor]| {
+        renderer
+            .render_presentation_with_actors(
+                camera,
+                &settings,
+                DebugView::Normal,
+                (size, size),
+                actors,
+                None,
+            )
+            .unwrap();
+        (
+            renderer
+                .read_depth_at(32, 32)
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing center hit for {camera:?} with {actors:?}")),
+            renderer.read_frame().unwrap().image.pixel(32, 32),
+        )
+    };
+    let terrain = depth(&camera, &[]);
+    assert!((terrain.0 - 5.0).abs() < 0.03);
+    let behind = SphereActor {
+        center: center - Vec3::Z * 2.0,
+        radius: 0.5,
+    };
+    let front = SphereActor {
+        center: center + Vec3::Z * 3.0,
+        radius: 0.5,
+    };
+    assert_eq!(depth(&camera, &[behind]), terrain);
+    let front_hit = depth(&camera, &[behind, front]);
+    assert!((front_hit.0 - 2.5).abs() < 0.001);
+    assert!(
+        front_hit.1[2] > front_hit.1[0],
+        "front normal points toward the camera"
+    );
+    let inside = Camera::new(front.center, center, Vec3::Y, 0.6);
+    let exit = depth(&inside, &[front]);
+    assert!((exit.0 - 0.5).abs() < 0.001);
+    assert!(
+        exit.1[2] < exit.1[0],
+        "exit normal points away from the camera"
+    );
+    assert_eq!(depth(&camera, &[behind]), terrain);
 }
 
 #[test]

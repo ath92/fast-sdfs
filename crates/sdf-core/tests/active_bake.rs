@@ -86,15 +86,18 @@ fn interval_bake_keeps_dominant_unions_with_slow_fields_or_overlapping_boxes() {
         (Node::sphere(1.0), Node::sphere(2.0), Vec3::ZERO),
     ];
     for (base, operand, origin) in cases {
-        let mut list = EditList::new(base);
-        let id = list.push(EditOp::Union, operand);
-        let index = EditIndex::build(&list);
+        let mut authored = EditList::new(base.clone());
+        let operand_id = authored.push(EditOp::Union, operand.clone());
+        let flattened = EditList::from_node(&Node::union([base, operand])).unwrap();
         let domain = BrickmapDomain::new(origin, BRICK_GRID, 0.25).expect("domain");
-        let active = active_edits_with(&list, &index, &domain, 0, ActivePolicy::Interval);
-        assert!(active.contains(&id));
-        for index in 0..BRICK_SAMPLES_3 {
-            let point = sample_position(&domain, 0, index);
-            assert_eq!(fold_active(&list, &active, point), list.eval(point));
+        for list in [authored, flattened] {
+            let index = EditIndex::build(&list);
+            let active = active_edits_with(&list, &index, &domain, 0, ActivePolicy::Interval);
+            assert!(active.contains(&operand_id));
+            for index in 0..BRICK_SAMPLES_3 {
+                let point = sample_position(&domain, 0, index);
+                assert_eq!(fold_active(&list, &active, point), list.eval(point));
+            }
         }
     }
 }

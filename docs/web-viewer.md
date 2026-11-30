@@ -332,10 +332,11 @@ Unresolved fine cells already fall back to a published coarser level. An edit
 can update those coarse bricks without filling the missing fine cells.
 An in-flight camera origin update can still delay admission of an edit.
 
-`perf_edit_priority=1` lets a local edit covered by the published stack take
-the next turn. The streamer can discard an unfinished camera-only move,
-publish the edit on the existing stack, and let a camera move publish before
-yielding again. Fine regions that stream in later use the same edit revision.
+`perf_edit_priority` now defaults to enabled. A local edit covered by the
+published stack can take the next turn. The streamer can discard an unfinished
+camera-only move, publish the edit on the existing stack, and let a camera
+move publish before yielding again. Fine regions that stream in later use the
+same edit revision. Set `perf_edit_priority=0` for the previous scheduler.
 `cameraYieldsForEdits` counts the camera moves dropped by this policy. Very
 small edits can be below the sampling resolution of the available coarse
 level.
@@ -346,6 +347,54 @@ in a median of 487 ms on the current scheduler and 57 ms with edit
 priority. Median time from enqueue to admission went from 430 ms to under
 1 ms. The priority runs each yielded one unfinished camera move. Median
 p95 frame interval during the strafe went from 20.5 to 21.3 ms.
+
+### Browser brush pacing
+
+The browser samples the live cursor after an active brush edit publishes,
+with the existing repeat-rate cap. Explicit presses can still queue
+immediately. When the stream is busy, the browser skips repeat opportunities
+without storing stale cursor positions. `perf_stroke_wait=0` restores one
+queued repeat for comparison. The opt-in batching experiment still uses its
+own scheduling.
+
+Picks reuse the latest authored revision, including queued edits, and fold
+in any buffered stamps. A held brush can reuse a failed pick while the ray
+and revision match. Starting another explicit press runs a fresh pick.
+
+The browser smoke summary reports sample-to-enqueue, queue-to-admission,
+admission-to-publication, publication-to-canvas, and post-release drain time.
+It also reports blocked repeat callbacks and reused misses. When a render is
+skipped, a later submitted revision can carry stamps from an earlier published
+revision. The trace preserves both revision numbers and treats intervening
+undo conservatively.
+
+```sh
+# One click during a sprint.
+node scripts/web_smoke.mjs \
+  --url "http://127.0.0.1:8080/?scene=large_world&quality=720&pose=hero_eye&perf=1" \
+  --move-edit sprint-strafe --edit-mode 3 --click "640,680" --brush 0.5 --undo-last \
+  --perf-out /tmp/sdf-edit-sprint.json --out /tmp/sdf-edit-sprint.png
+
+# A held cut during normal-speed strafing.
+node scripts/web_smoke.mjs \
+  --url "http://127.0.0.1:8080/?scene=large_world&quality=720&pose=hero_eye&perf=1" \
+  --move-edit strafe --edit-mode 4 --click "640,680" --brush 0.5 --hold-ms 2800 --undo-last \
+  --perf-out /tmp/sdf-edit-strafe.json --out /tmp/sdf-edit-strafe.png
+```
+
+On the 2 km world at 720p in headless Chrome 158 on an M4 Pro, the two
+sprint control runs took 149–218 ms from sampling to canvas submission
+with edit priority off and 37–40 ms with it on. Typical work after admission
+was about 24 ms in both modes. Two normal-speed strafe pairs retained 44–45
+stamps per run and reduced queue-to-admission p95 from about 43 ms to
+24–26 ms. The total stamp latency and release drain varied across pairs.
+A 4.2 s drag with a 2 m smooth cutter reduced stamp-to-canvas p95 from
+88 to 55 ms and release drain from 81 to 3 ms, with 91 and 86 stamps
+respectively. On the same URL, run `--click 510,665 --drag-to 780,665
+--edit-mode 4 --brush 2 --hold-ms 4200` to reproduce the drag.
+A 3.2 s overlapping smooth union produced the same four stamps while the
+viewer reused 77 missed picks and reduced p95 canvas submission gaps from
+35 to 20 ms in an isolated baseline/updated pair with the same pacing policy.
 
 ### Mouse-look responsiveness
 
@@ -494,12 +543,80 @@ simulates pointer capture and release for headless Chrome. It also checks that
 default world and brush settings. Use `--fly` to keep gravity from changing a
 camera pose for a capture.
 
+## Camera streaming measurements
+
+Run a repeatable camera route with the browser's WebGPU timestamp queries and
+near-view coverage probes enabled.
+
+```sh
+node scripts/web_smoke.mjs \
+  --url "http://127.0.0.1:8080/?scene=large_world&quality=720&pose=hero_eye&perf=1&perf_camera_probe=1&perf_gpu=1" \
+  --fly --camera-route cruise-stop \
+  --perf-out /tmp/sdf-cruise.json --out /tmp/sdf-cruise.png
+```
+
+`cruise-stop` flies forward at the scene's ordinary speed for 3.2 seconds.
+Repeat with `sprint-return` and `sprint-turn` to test changes of direction, and
+with `detail=1` to measure the optional world-anchored fine patches. The
+summary reports movement p95s and the first period after stopping with all
+27 fine probes resolved for at least 125 ms. The probes sample the published
+L0 grid at three depths and distinguish known empty, resident surface,
+unresolved, and outside the fine grid. These are point samples of clipmap
+coverage. A point can use a coarser level or a separate fine patch during
+rendering.
+
+Stream timings include CPU planning and upload time. `detailPrepareMs`
+and `detailSubmitMs` split selective detail work. Add
+`perf_plan_breakdown=1` for occupancy, active-edit list, and field-bound
+timings in the CPU planner. GPU trace and foreground bake samples are tagged
+with their submitted frame number. Timestamp support and asynchronous readback
+affect sample availability. Canvas submission gaps measure browser pacing up
+to the WebGPU submission.
+
+### First browser streaming pass
+
+Exploratory runs used headless Chrome 158 on an M4 Pro, 720p, and the 2 km
+world's `hero_eye` pose. Skipping occupancy summaries for L0 and L1 saves
+16 KiB for each fully published fine level. For a recenter that uploads only
+L0, measured upload size went from 1,064,960 to 1,048,576 bytes. The tracer
+reads occupancy summaries starting at L2.
+
+Caching the distance-bound check on each ordered edit reduced active-list
+CPU time in a profiled cruise from 358 ms for 18.4k baked bricks to 204 ms
+for 21.0k bricks, about 19.4 to 9.7 μs per brick. The 2 km build fell from
+about 4.7 s to 3.3 s without selective detail and from 7.2 s to 5.1 s in
+one pair with detail. The ordinary cruise still had a canvas-submission gap
+of about 23 ms at p95.
+
+A 10% forward focus bias improved fine coverage on the cruise and made
+recovery much slower on some reversals and turns. Serving visible L0 regions
+before coarser regions also produced mixed recovery and coverage results.
+Both experiments were removed. At sprint speed, p95 reached 27 probes
+outside the finest window. That makes time to publish a usable new window
+the next sprint investigation. During camera-only routes with selective
+detail enabled, the fixed patches submitted zero rebake jobs.
+
+A 1.2 m cut on the hero bridge with `detail=1` baked 249 fine bricks and
+was visible at canvas submission after 57 ms. Its main-thread fine-patch
+preparation took 20.3 ms. The four fine-patch GPU compute passes totalled
+5.6 ms, excluding copies. The click and per-stamp undo both passed.
+
+```sh
+node scripts/web_smoke.mjs \
+  --url "http://127.0.0.1:8080/?scene=large_world&quality=720&pose=hero_eye&detail=1&perf=1&perf_gpu=1" \
+  --fly --edit-mode 2 --click "640,44" --brush 1.2 --undo-last \
+  --perf-out /tmp/sdf-bridge-edit.json --out /tmp/sdf-bridge-edit.png
+```
+
 ## Next steps
 
 - Move scene generation and clipmap planning off the main thread (worker pool or
   a chunked async planner) to remove the multi-second first-build freeze.
-- Give the streaming planner a worker lane so selective detail can be on by
-  default without the rebake stalls.
+- Move camera planning into bounded jobs and measure time to visible fine
+  coverage on cruise, sprint and turn routes.
+- Profile selective detail startup and edit preparation separately. World-anchored
+  patches remain resident through camera movement. Measure edits that touch the
+  tagged features before changing their bake scheduling or default setting.
 - Adaptive output resolution from measured frame time, and a pinch gesture.
-- A brush lane that batches stamps into one revision and moves the rebake off
-  the render frame.
+- Profile costly held strokes after the default pacing change. The opt-in
+  batching experiment trades bake throughput against stamp latency.

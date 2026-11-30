@@ -1,8 +1,8 @@
 //! Opt-in browser timings. All timestamps share the User Timing clock.
 
 use js_sys::{Object, Reflect};
-use sdf_core::{Camera, clipmap_stream::UNRESOLVED_SLOT};
-use sdf_gpu::{ClipmapRenderer, StreamStep};
+use sdf_core::{Camera, brickmap::EMPTY_SLOT, clipmap_stream::UNRESOLVED_SLOT};
+use sdf_gpu::{ClipmapRenderer, GpuSpanKind, StreamStep};
 use wasm_bindgen::prelude::*;
 use web_sys::Performance;
 
@@ -36,8 +36,16 @@ export function stamp(revision, start) {
 export function record(kind, start, end, detail) {
     if (kind === 'build') pendingEdits.clear();
     if ((kind === 'edit-enqueue' || kind === 'undo-enqueue') && detail.accepted) {
-        pendingEdits.set(detail.revision, { start, end, input: detail.inputStart, stamps: [] });
+        pendingEdits.set(detail.revision, {
+            start, end, input: detail.inputStart, undo: kind === 'undo-enqueue', stamps: [],
+        });
         if (pendingEdits.size > 64) pendingEdits.delete(pendingEdits.keys().next().value);
+    }
+    if (kind === 'stream') {
+        const active = pendingEdits.get(detail.activeEdit);
+        if (active) active.admitted ??= start;
+        const published = detail.publishedEdit && pendingEdits.get(detail.revision);
+        if (published) published.published = end;
     }
 
     const name = 'sdf.' + kind;
@@ -46,18 +54,36 @@ export function record(kind, start, end, detail) {
     performance.clearMeasures(name);
 
     if (kind === 'present-submit') {
-        const edit = pendingEdits.get(detail.revision);
-        if (edit) {
-            pendingEdits.delete(detail.revision);
+        if (!pendingEdits.size) return;
+        // Backpressure can skip an individual published revision. A later
+        // frame still includes its ordered stamps unless an undo intervened.
+        let lastUndo = -1;
+        for (const [revision, edit] of pendingEdits) {
+            if (revision > detail.revision) break;
+            if (edit.undo && edit.published !== undefined) lastUndo = revision;
+        }
+        for (const [revision, edit] of pendingEdits) {
+            if (revision > detail.revision) break;
+            pendingEdits.delete(revision);
+            if (edit.published === undefined || revision < lastUndo) continue;
+            const frame = { ...detail, revision, submittedRevision: detail.revision };
             const hasInput = edit.input >= 0 && edit.input <= edit.start;
             record('edit-to-submit', hasInput ? edit.input : edit.start, end, {
-                ...detail,
+                ...frame,
                 fromPointer: Number(hasInput),
                 queuedToSubmitMs: end - edit.end,
+                queueToAdmissionMs: edit.admitted === undefined ? -1 : edit.admitted - edit.end,
+                admissionToPublishMs: edit.published === undefined || edit.admitted === undefined
+                    ? -1 : edit.published - edit.admitted,
+                publishToSubmitMs: edit.published === undefined ? -1 : end - edit.published,
                 stamps: edit.stamps.length,
             });
             for (const start of edit.stamps) {
-                record('stamp-to-submit', start, end, { ...detail, batchSize: edit.stamps.length });
+                record('stamp-to-submit', start, end, {
+                    ...frame,
+                    batchSize: edit.stamps.length,
+                    sampleToEnqueueMs: edit.end - start,
+                });
             }
         }
     }
@@ -88,17 +114,24 @@ impl Perf {
     pub fn gpu_spans(&self, renderer: &ClipmapRenderer) {
         let now = self.now();
         for span in renderer.poll_gpu_spans() {
-            if span.kind == sdf_gpu::GpuSpanKind::Trace {
-                self.span(
-                    "gpu-trace",
-                    now,
-                    now,
-                    &[
-                        ("frame", span.frame as f64),
-                        ("gpuMs", span.duration_ns as f64 / 1_000_000.0),
-                    ],
-                );
-            }
+            let (kind, level) = match span.kind {
+                GpuSpanKind::Trace => ("gpu-trace", -1.0),
+                GpuSpanKind::Bake { level } => ("gpu-stream-bake", f64::from(level)),
+                GpuSpanKind::BakeCopies { level } => ("gpu-stream-copy", f64::from(level)),
+                GpuSpanKind::DetailBake => ("gpu-detail-bake", -1.0),
+                _ => continue,
+            };
+            self.span(
+                kind,
+                now,
+                now,
+                &[
+                    ("frame", span.frame as f64),
+                    ("level", level),
+                    ("jobs", f64::from(span.jobs)),
+                    ("gpuMs", span.duration_ns as f64 / 1_000_000.0),
+                ],
+            );
         }
     }
 
@@ -174,18 +207,21 @@ impl Perf {
             return;
         };
         let aspect = renderer.width() as f64 / renderer.height() as f64;
-        let mut resolved = 0;
+        let mut fine_empty = 0;
+        let mut fine_surface = 0;
+        let mut fine_unresolved = 0;
         for u in [0.25, 0.5, 0.75] {
             for v in [0.25, 0.5, 0.75] {
                 let ray = camera.ray(u, v, aspect);
                 for depth in [0.125, 0.25, 0.375] {
-                    if level
+                    match level
                         .brick_coords(ray.at(level.extent() * depth))
-                        .is_some_and(|coords| {
-                            cells[level.brick_index(coords) as usize] != UNRESOLVED_SLOT
-                        })
+                        .map(|coords| cells[level.brick_index(coords) as usize])
                     {
-                        resolved += 1;
+                        Some(EMPTY_SLOT) => fine_empty += 1,
+                        Some(UNRESOLVED_SLOT) => fine_unresolved += 1,
+                        Some(_) => fine_surface += 1,
+                        None => {}
                     }
                 }
             }
@@ -203,7 +239,14 @@ impl Perf {
                     "focusLagM",
                     (camera.eye - stream.clipmap().focus()).length(),
                 ),
-                ("nearViewFineSamples", f64::from(resolved)),
+                ("nearViewFineSamples", f64::from(fine_empty + fine_surface)),
+                ("nearViewFineEmpty", f64::from(fine_empty)),
+                ("nearViewFineSurface", f64::from(fine_surface)),
+                ("nearViewFineUnresolved", f64::from(fine_unresolved)),
+                (
+                    "nearViewOutsideFine",
+                    f64::from(27 - fine_empty - fine_surface - fine_unresolved),
+                ),
                 ("nearViewSamples", 27.0),
             ],
         );
@@ -272,11 +315,14 @@ impl Perf {
                 ("planDeadlineReached", f64::from(step.plan_deadline_reached)),
                 ("bakeSubmitMs", step.bake_ms),
                 ("detailMs", step.detail_ms),
+                ("detailPrepareMs", step.detail_prepare_ms),
+                ("detailSubmitMs", step.detail_bake_ms),
                 ("detailBaked", step.detail_baked as f64),
                 ("detailRemaining", step.detail_remaining as f64),
                 ("publishMs", step.publish_ms),
                 ("baked", step.baked as f64),
                 ("pending", step.pending as f64),
+                ("atlasInUse", step.atlas_in_use as f64),
                 ("cameraPending", f64::from(step.camera_pending)),
                 ("cameraRetargets", step.stream.camera_retargets as f64),
                 (
@@ -297,6 +343,17 @@ impl Perf {
                 ),
                 ("started", f64::from(step.started.is_some())),
                 ("published", f64::from(published.is_some())),
+                (
+                    "publishedRegionLevel",
+                    published
+                        .and_then(|p| p.regions.as_ref())
+                        .map_or(-1.0, |region| f64::from(region.level)),
+                ),
+                (
+                    "movedLevels",
+                    step.started
+                        .map_or(0.0, |started| f64::from(started.level_moves)),
+                ),
                 (
                     "publishedEdit",
                     f64::from(published.is_some_and(|p| p.edited)),
@@ -329,6 +386,20 @@ impl Perf {
                 ("failed", f64::from(step.failed.is_some())),
             ],
         );
+        if let Some(plan) = step.plan_timings {
+            self.span(
+                "stream-plan-breakdown",
+                start,
+                end,
+                &[
+                    ("frame", frame as f64),
+                    ("betweenFrames", f64::from(between_frames)),
+                    ("occupancyMs", plan.occupancy.as_secs_f64() * 1000.0),
+                    ("activeEditsMs", plan.active_edits.as_secs_f64() * 1000.0),
+                    ("fieldBoundsMs", plan.field_bounds.as_secs_f64() * 1000.0),
+                ],
+            );
+        }
     }
 }
 

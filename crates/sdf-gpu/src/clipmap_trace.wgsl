@@ -19,7 +19,7 @@ struct TraceParams {
     resolution: vec4<u32>,
     // tan(fov/2), aspect, epsilon, max distance
     misc: vec4<f32>,
-    // atlas side in texels, atlas bricks per axis, level count, 0
+    // atlas side in texels, atlas bricks per axis, level count, actor count
     atlas_info: vec4<u32>,
     // 1 / Lipschitz scale factor, atlas normals, skip counter writes, record hit residency
     step_scale: vec4<f32>,
@@ -31,6 +31,7 @@ struct TraceParams {
     shadow: vec4<f32>,
     pipe_grid: vec4<f32>,
     pipe: CutPipeUniform,
+    actors: array<vec4<f32>, 16>,
 };
 
 struct LevelDesc {
@@ -95,6 +96,8 @@ const UNRESOLVED: u32 = 0xfffffffeu;
 override COUNT_TRACE_WORK: bool = false;
 override ENABLE_LOD_FADE: bool = false;
 override PRESENTATION_ONLY: bool = false;
+override ENABLE_SPHERE_ACTORS: bool = false;
+const ACTOR_LEVEL_BASE: u32 = 0x80000000u;
 override PINNED_MID_START: f32 = 0.0;
 override PINNED_FLOOR: bool = false;
 override PINNED_BLEND_WIDTH: f32 = 0.0;
@@ -889,7 +892,7 @@ fn pipe_scene_distance(p: vec3<f32>) -> f32 {
     return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
 }
 
-fn trace_bounded(
+fn trace_terrain_bounded(
     ro: vec3<f32>,
     rd: vec3<f32>,
     limit: f32,
@@ -928,6 +931,51 @@ fn trace_bounded(
         cut = false;
     }
     return miss(0u);
+}
+
+fn trace_actors(ro: vec3<f32>, rd: vec3<f32>, limit: f32) -> Hit {
+    var nearest = limit;
+    var result = miss(0u);
+    for (var index = 0u; index < params.atlas_info.w; index++) {
+        let sphere = params.actors[index];
+        let offset = ro - sphere.xyz;
+        let along = -dot(offset, rd);
+        let radial = offset + along * rd;
+        let discriminant = sphere.w * sphere.w - dot(radial, radial);
+        if (discriminant < 0.0) { continue; }
+
+        let chord = sqrt(discriminant);
+        let enter = along - chord;
+        let t = select(along + chord, enter, enter > 1e-4);
+        if (t > 1e-4 && t < nearest) {
+            nearest = t;
+            let p = ro + rd * t;
+            result = Hit(true, t, p, normalize(p - sphere.xyz), 1u, 0.0,
+                ACTOR_LEVEL_BASE + index, EMPTY, 0.0);
+        }
+    }
+    return result;
+}
+
+fn trace_bounded(
+    ro: vec3<f32>,
+    rd: vec3<f32>,
+    limit: f32,
+    counters: ptr<function, vec4<u32>>,
+) -> Hit {
+    if (ENABLE_SPHERE_ACTORS) {
+        let actor = trace_actors(ro, rd, limit);
+        if (actor.hit) {
+            let terrain = trace_terrain_bounded(ro, rd, actor.t, counters);
+            return select_actor_hit(terrain, actor);
+        }
+    }
+    return trace_terrain_bounded(ro, rd, limit, counters);
+}
+
+fn select_actor_hit(terrain: Hit, actor: Hit) -> Hit {
+    if (terrain.hit && terrain.t <= actor.t) { return terrain; }
+    return actor;
 }
 
 fn trace(ro: vec3<f32>, rd: vec3<f32>, counters: ptr<function, vec4<u32>>) -> Hit {
@@ -1059,6 +1107,9 @@ fn shade(hit: Hit, shadow_strength: f32) -> vec3<f32> {
         visibility = mix(1.0, sun_visibility(hit), shadow_strength);
     }
     let fill = camera_fill(normal, params.eye.xyz - hit.p, params.light.w);
+    if (ENABLE_SPHERE_ACTORS && hit.level >= ACTOR_LEVEL_BASE) {
+        return vec3<f32>(0.90, 0.35, 0.09) * (0.25 + 0.75 * ndl * visibility + fill);
+    }
     return shade_surface(hit.p + params.focus.xyz, normal, ndl * visibility, fill);
 }
 
@@ -1074,6 +1125,9 @@ fn gamma(c: vec3<f32>) -> vec3<f32> {
 /// Debug colour by level: bit-pattern primaries so neighbouring levels are
 /// unmistakable rather than a subtle gradient.
 fn level_color(level: u32) -> vec3<f32> {
+    if (ENABLE_SPHERE_ACTORS && level >= ACTOR_LEVEL_BASE) {
+        return vec3<f32>(1.0, 0.45, 0.15);
+    }
     // Eight levels fit the RGB bit pattern; the ninth (4096 m) gets orange so
     // it cannot alias level 0's dark grey.
     if (level == 8u) {
@@ -1168,7 +1222,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     // Sample primary hits only. An empty fine cell is authoritative and
     // therefore never generates a request.
-    if ((diagnostic_flags & 2u) != 0u && hit.hit && gid.x % 8u == 4u && gid.y % 8u == 4u) {
+    if ((diagnostic_flags & 2u) != 0u && hit.hit
+        && (!ENABLE_SPHERE_ACTORS || hit.level < ACTOR_LEVEL_BASE)
+        && gid.x % 8u == 4u && gid.y % 8u == 4u) {
         for (var level = 0u; level < min(2u, hit.level); level++) {
             let desc = levels[level];
             let cell = vec3<i32>(floor((hit.p - desc.origin_extent.xyz) / desc.cell.x));

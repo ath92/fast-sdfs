@@ -46,9 +46,14 @@ const clicks = (args.get('click') ?? '')
 const brushPresses = Number(args.get('brush-presses') ?? 0);
 const holdMs = Number(args.get('hold-ms') ?? 0);
 const cameraRoute = args.get('camera-route');
+const actorSampleMs = Number(args.get('actor-sample-ms') ?? 0);
+if (args.has('actor-sample-ms') &&
+    (!Number.isFinite(actorSampleMs) || actorSampleMs <= 0 || !args.has('perf-out'))) {
+  throw new Error('--actor-sample-ms needs a positive duration and --perf-out');
+}
 const lookRoute = cameraRoute?.startsWith('look-');
 const expectTurnQuality = args.has('expect-turn-quality');
-if (cameraRoute && !['sprint-return', 'sprint-turn', 'sprint-stop', 'look-sweep', 'look-ground'].includes(cameraRoute)) {
+if (cameraRoute && !['cruise-stop', 'sprint-return', 'sprint-turn', 'sprint-stop', 'look-sweep', 'look-ground'].includes(cameraRoute)) {
   throw new Error('unknown --camera-route');
 }
 if (cameraRoute && (!args.has('perf-out') || clicks.length)) {
@@ -58,6 +63,10 @@ if (expectTurnQuality && !lookRoute) {
   throw new Error('--expect-turn-quality needs a mouse-look camera route');
 }
 const dragTo = args.get('drag-to')?.split(',').map(Number);
+const moveEdit = args.get('move-edit');
+if (moveEdit && (!['strafe', 'sprint-strafe'].includes(moveEdit) || clicks.length !== 1 || !args.has('perf-out'))) {
+  throw new Error('--move-edit needs strafe or sprint-strafe, one --click and --perf-out');
+}
 if (dragTo && (dragTo.length !== 2 || !dragTo.every(Number.isFinite) || holdMs <= 0)) {
   throw new Error('--drag-to needs x,y and a positive --hold-ms');
 }
@@ -72,6 +81,115 @@ const expectEdits = args.has('expect-edits')
     : -1;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function p95(values) {
+  const sorted = values.filter(Number.isFinite).sort((a, b) => a - b);
+  return sorted[Math.ceil(sorted.length * 0.95) - 1] ?? null;
+}
+
+function summarizeStreaming(samples, { start, stop }) {
+  const moving = samples.filter((sample) => sample.start >= start && sample.start < stop);
+  const coverage = samples.filter((sample) => sample.kind === 'camera-coverage');
+  const movingCoverage = coverage.filter((sample) => sample.start >= start && sample.start < stop);
+  const presents = moving.filter((sample) => sample.kind === 'present-submit');
+  const presentedFrames = new Set(presents.map((sample) => sample.frame));
+  const streams = moving.filter((sample) => sample.kind === 'stream' && !sample.betweenFrames);
+  let firstFull;
+  let recoveryMs = null;
+  for (const sample of coverage) {
+    if (sample.start < stop) continue;
+    if (sample.nearViewFineSamples < sample.nearViewSamples) {
+      firstFull = undefined;
+    } else {
+      firstFull ??= sample.start;
+      if (sample.start - firstFull >= 125) {
+        recoveryMs = firstFull - stop;
+        break;
+      }
+    }
+  }
+  return {
+    recoveryMs,
+    movingPresentGapP95: p95(presents.slice(1).map((sample, i) => sample.start - presents[i].start)),
+    movingUnresolvedFineP95: p95(movingCoverage
+      .map((sample) => sample.nearViewSamples - sample.nearViewFineSamples)),
+    movingUnresolvedInFineP95: p95(movingCoverage.map((sample) => sample.nearViewFineUnresolved)),
+    movingOutsideFineP95: p95(movingCoverage.map((sample) => sample.nearViewOutsideFine)),
+    movingFullFineShare: movingCoverage.length ? movingCoverage.filter((sample) =>
+      sample.nearViewFineSamples === sample.nearViewSamples).length / movingCoverage.length : null,
+    movingFocusLagP95: p95(streams.map((sample) => sample.requestedFocusLagM)),
+    movingPlanP95: p95(streams.map((sample) => sample.planMs)),
+    movingPublishP95: p95(streams.filter((sample) => sample.published).map((sample) => sample.publishMs)),
+    movingGpuTraceP95: p95(samples.filter((sample) => sample.kind === 'gpu-trace' &&
+      presentedFrames.has(sample.frame)).map((sample) => sample.gpuMs)),
+    streamFailures: samples.filter((sample) => sample.kind === 'stream-error' || sample.failed).length,
+  };
+}
+
+function summarizeEdits(samples, gesture) {
+  const edits = samples.filter((sample) => sample.kind === 'edit-to-submit');
+  const stamps = samples.filter((sample) => sample.kind === 'stamp-to-submit');
+  const streams = samples.filter((sample) => sample.kind === 'stream');
+  const picks = samples.filter((sample) => sample.kind === 'pick');
+  const start = moveEdit ? gesture?.moveStart : gesture?.start;
+  const end = moveEdit ? gesture?.moveEnd : gesture?.end;
+  const presents = samples.filter((sample) => sample.kind === 'present-submit' &&
+    sample.start >= start && sample.start < end);
+  const movingStreams = moveEdit ? streams.filter((sample) =>
+    sample.start >= start && sample.start < end && !sample.betweenFrames) : [];
+  const valid = (name) => edits.map((sample) => sample[name]).filter((ms) => ms >= 0);
+  return {
+    submittedStamps: stamps.length,
+    submittedRevisions: edits.length,
+    revisionsCoveredByLaterFrames: edits.filter((sample) => sample.submittedRevision > sample.revision).length,
+    pickAttempts: picks.length,
+    pickHits: picks.filter((sample) => sample.hit).length,
+    pickP95: p95(picks.map((sample) => sample.ms)),
+    stampToSubmitP95: p95(stamps.map((sample) => sample.ms)),
+    sampleToEnqueueP95: p95(stamps.map((sample) => sample.sampleToEnqueueMs)),
+    queueToAdmissionP95: p95(valid('queueToAdmissionMs')),
+    admissionToPublishP95: p95(valid('admissionToPublishMs')),
+    publishToSubmitP95: p95(valid('publishToSubmitMs')),
+    releaseToLastSubmitMs: gesture && stamps.length
+      ? Math.max(0, stamps.at(-1).end - gesture.end) : null,
+    gesturePresentGapP95: p95(presents.slice(1).map((sample, i) => sample.start - presents[i].start)),
+    blockedStrokeCallbacks: samples.filter((sample) => sample.kind === 'stroke-backpressure').length,
+    reusedMisses: samples.filter((sample) => sample.kind === 'stroke-miss-reused').length,
+    editBricksBaked: streams.filter((sample) => sample.activeEdit >= 0)
+      .reduce((total, sample) => total + sample.baked, 0),
+    cameraYieldsForEdits: streams.at(-1)?.cameraYieldsForEdits ?? 0,
+    cameraPublications: streams.filter((sample) => sample.published && !sample.publishedEdit).length,
+    movingCameraPublications: movingStreams.filter((sample) => sample.published && !sample.publishedEdit).length,
+    movingFocusLagP95: p95(movingStreams.map((sample) => sample.requestedFocusLagM)),
+    streamFailures: samples.filter((sample) => sample.kind === 'stream-error' || sample.failed).length,
+  };
+}
+
+function summarizeActors(samples, { start, stop }) {
+  const inWindow = samples.filter((sample) => sample.start >= start && sample.start < stop);
+  const presents = inWindow.filter((sample) => sample.kind === 'present-submit');
+  const frames = new Set(presents.map((sample) => sample.frame));
+  const poses = inWindow.filter((sample) => sample.kind === 'actor-submit');
+  const updates = inWindow.filter((sample) => sample.kind === 'stream');
+  const distinct = new Set(poses.map((sample) => sample.sequence)).size;
+  const atlas = poses.map((sample) => sample.atlasInUse);
+  return {
+    submittedFrames: presents.length,
+    sampledActors: poses[0]?.actors ?? 0,
+    distinctPoses: distinct,
+    nominalRefreshShare: poses.length ? Math.min(1, distinct / ((stop - start) * 0.06)) : null,
+    poseAgeP95: p95(poses.map((sample) => sample.ageMs)),
+    frameGapP95: p95(presents.slice(1).map((sample, i) => sample.start - presents[i].start)),
+    gpuTraceP95: p95(samples.filter((sample) => sample.kind === 'gpu-trace' &&
+      frames.has(sample.frame)).map((sample) => sample.gpuMs)),
+    distinctRevisions: new Set(presents.map((sample) => sample.revision)).size,
+    atlasSlotRange: atlas.length ? Math.max(...atlas) - Math.min(...atlas) : null,
+    streamSteps: updates.length,
+    cameraPublications: updates.filter((sample) => sample.published && !sample.publishedEdit).length,
+    editPublications: updates.filter((sample) => sample.publishedEdit).length,
+    bricksBaked: updates.reduce((sum, sample) => sum + sample.baked, 0),
+  };
+}
 
 async function connect() {
   const response = await fetch(
@@ -285,19 +403,35 @@ await pressKey('KeyH', 'h');
 if (!await waitFor("document.getElementById('viewer-ui').hidden")) {
   throw new Error('H did not hide the viewer UI');
 }
-if ((args.has('fly') || (cameraRoute && !lookRoute)) && state.status.includes(' · walking · ')) {
+if ((args.has('fly') || actorSampleMs || moveEdit || (cameraRoute && !lookRoute)) &&
+    state.status.includes(' · walking · ')) {
   await pressKey('KeyC', 'c');
   if (!await waitFor("document.getElementById('hud-status').textContent.includes(' · flight · ')")) {
     throw new Error('C did not switch the viewer to flight');
   }
 }
-if (args.has('reset-camera') || cameraRoute) {
+if (args.has('reset-camera') || actorSampleMs || moveEdit || cameraRoute) {
   await pressKey('KeyR', 'r');
 }
 
 // Let the first render compile its pipelines before scripting input; otherwise
 // a long first frame can swallow the toggle and the clicks.
 await sleep(1200);
+let actorWindow;
+if (actorSampleMs && !cameraRoute && !clicks.length) {
+  const { result } = await send('Runtime.evaluate', {
+    expression: `(async () => {
+      window.__sdfPerf.clear();
+      const start = performance.now();
+      await new Promise(resolve => setTimeout(resolve, ${actorSampleMs}));
+      return {start, stop: performance.now()};
+    })()`,
+    awaitPromise: true,
+    returnByValue: true,
+  });
+  actorWindow = result.value;
+  if (!actorWindow) throw new Error('actor measurement needs perf=1');
+}
 let cameraRouteTimes;
 if (cameraRoute) {
   const { result, exceptionDetails } = await send('Runtime.evaluate', {
@@ -334,9 +468,10 @@ if (cameraRoute) {
       }
       window.__sdfPerf.clear();
       const start = performance.now();
-      key('keydown', 'ShiftLeft');
+      const cruise = route === 'cruise-stop';
+      if (!cruise) key('keydown', 'ShiftLeft');
       key('keydown', 'KeyW');
-      await pause(1600);
+      await pause(cruise ? 3200 : 1600);
       const change = performance.now();
       key('keyup', 'KeyW');
       if (route === 'sprint-turn') {
@@ -348,7 +483,7 @@ if (cameraRoute) {
       } else if (route === 'sprint-return') {
         key('keydown', 'KeyS');
       }
-      if (route !== 'sprint-stop') await pause(1600);
+      if (route === 'sprint-turn' || route === 'sprint-return') await pause(1600);
       const stop = performance.now();
       key('keyup', 'KeyW');
       key('keyup', 'KeyS');
@@ -422,40 +557,55 @@ if (brushPresses > 0) {
   await waitFor("document.getElementById('hud-status').textContent.includes('brush radius')");
 }
 const strokeDurationsMs = [];
+let editGesture;
 for (const [x, y] of clicks) {
-  if (timedStroke) {
+  if (timedStroke || moveEdit) {
     // Time the gesture in the page so a DevTools round trip for each pointer
     // move cannot extend the stroke when the renderer is busy.
     const { result, exceptionDetails } = await send('Runtime.evaluate', {
-      expression: `((x, y, endX, endY, durationMs) => new Promise(resolve => {
+      expression: `(async (x, y, endX, endY, durationMs, motion) => {
         const canvas = document.getElementById('view');
+        const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+        const key = (kind, code) => window.dispatchEvent(new KeyboardEvent(kind, {code}));
         const pointer = (kind, clientX, clientY, buttons) =>
           canvas.dispatchEvent(new PointerEvent(kind, {
             pointerId: 0x5df, pointerType: 'mouse', isPrimary: true, button: 0,
             clientX, clientY, buttons, bubbles: true, cancelable: true,
           }));
-        const started = performance.now();
+        const moveStart = performance.now();
+        if (motion) {
+          if (motion === 'sprint-strafe') key('keydown', 'ShiftLeft');
+          key('keydown', 'KeyD');
+          await pause(320);
+        }
+        const start = performance.now();
         pointer('pointerdown', x, y, 1);
-        const step = () => {
-          const elapsed = performance.now() - started;
-          if (elapsed >= durationMs) {
-            pointer('pointerup', endX, endY, 0);
-            resolve(elapsed);
-          } else {
+        if (durationMs > 0) {
+          let elapsed = performance.now() - start;
+          while (elapsed < durationMs) {
             const progress = elapsed / durationMs;
             pointer('pointermove', x + (endX - x) * progress, y + (endY - y) * progress, 1);
-            setTimeout(step, Math.min(16, durationMs - elapsed));
+            await pause(Math.min(16, durationMs - elapsed));
+            elapsed = performance.now() - start;
           }
-        };
-        window.setTimeout(step, 0);
-      }))(...${JSON.stringify([x, y, ...(dragTo ?? [x, y]), holdMs])})`,
+        }
+        pointer('pointerup', endX, endY, 0);
+        const end = performance.now();
+        if (motion) {
+          await pause(300);
+          key('keyup', 'KeyD');
+          key('keyup', 'ShiftLeft');
+        }
+        return {start, end, moveStart, moveEnd: performance.now()};
+      })(...${JSON.stringify([x, y, ...(dragTo ?? [x, y]), holdMs, moveEdit ?? null])})`,
       awaitPromise: true,
       returnByValue: true,
     });
-    if (exceptionDetails || !Number.isFinite(result.value)) {
+    if (exceptionDetails || !Number.isFinite(result.value?.end)) {
       throw new Error('timed stroke did not complete');
     }
-    strokeDurationsMs.push(result.value);
+    editGesture = result.value;
+    strokeDurationsMs.push(editGesture.end - editGesture.start);
   } else {
     await send('Input.dispatchMouseEvent', {
       type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1,
@@ -493,6 +643,11 @@ if (args.has('perf-out') && expectEdits > 0) {
     window.__sdfPerf?.snapshot()
       .filter(sample => sample.kind === 'stamp-to-submit').length === window.__sdfEdits`);
   if (!settled) {
+    const { result } = await send('Runtime.evaluate', {
+      expression: 'window.__sdfPerf?.snapshot()',
+      returnByValue: true,
+    });
+    writeFileSync(args.get('perf-out'), JSON.stringify(result.value ?? [], null, 2));
     throw new Error('timed out waiting for the authored stamps to reach canvas submission');
   }
   const { result } = await send('Runtime.evaluate', {
@@ -541,6 +696,9 @@ const final = await send('Runtime.evaluate', {
 });
 const summary = JSON.parse(final.result.value);
 const perfOut = args.get('perf-out');
+let streamingSummary;
+let editSummary;
+let actorSummary;
 if (perfOut) {
   const { result } = await send('Runtime.evaluate', {
     expression: 'window.__sdfPerf?.snapshot()',
@@ -565,13 +723,36 @@ if (perfOut) {
   if (cameraRoute && !lookRoute && !samples.some((sample) => sample.kind === 'camera-coverage')) {
     throw new Error('no camera probes captured; add perf_camera_probe=1 to the viewer URL');
   }
+  if (cameraRoute && !lookRoute) {
+    streamingSummary = summarizeStreaming(samples, cameraRouteTimes);
+  }
+  if (clicks.length) editSummary = summarizeEdits(samples, editGesture);
+  const actorRange = actorWindow ?? cameraRouteTimes ??
+    (editGesture && {start: editGesture.moveStart, stop: editGesture.moveEnd});
+  if (actorSampleMs && actorRange) {
+    actorSummary = summarizeActors(samples, actorRange);
+    const requested = Number(query.get('actors') ?? 0);
+    if (requested > 0 && requested <= 16 &&
+        (actorSummary.sampledActors !== requested || actorSummary.distinctPoses < 2)) {
+      throw new Error('the requested actors did not submit animated poses');
+    }
+    if (actorWindow && !query.has('autopilot') &&
+        (actorSummary.distinctRevisions !== 1 || actorSummary.bricksBaked ||
+          actorSummary.atlasSlotRange > 0)) {
+      throw new Error('fixed-camera actor animation changed baked world state');
+    }
+  }
   writeFileSync(perfOut, JSON.stringify(samples, null, 2));
+  if (streamingSummary?.streamFailures || editSummary?.streamFailures) {
+    throw new Error(`browser workload had a streaming failure; see ${perfOut}`);
+  }
   if (clicks.length > 0 && expectEdits > 0) {
     const queued = samples.filter((sample) => sample.kind === 'edit-enqueue' && sample.accepted);
     const publishedStamps = samples.filter((sample) => sample.kind === 'stamp-to-submit');
+    const submittedRevisions = new Set(samples.filter((sample) =>
+      sample.kind === 'edit-to-submit').map((sample) => sample.revision));
     if (publishedStamps.length < expectEdits || !queued.every((edit) =>
-      samples.some((sample) => sample.kind === 'present-submit' &&
-        sample.revision === edit.revision && sample.start >= edit.end))) {
+      submittedRevisions.has(edit.revision))) {
       throw new Error(`expected accepted edits to reach a canvas submission; see ${perfOut}`);
     }
   }
@@ -600,6 +781,10 @@ console.log(
       exceptions,
       ...(strokeDurationsMs.length ? { strokeDurationsMs } : {}),
       ...(cameraRouteTimes ? { cameraRouteTimes } : {}),
+      ...(streamingSummary ? { streamingSummary } : {}),
+      ...(editGesture ? { editGesture } : {}),
+      ...(editSummary ? { editSummary } : {}),
+      ...(actorSummary ? { actorSummary } : {}),
       ...(undoVerified ? { undoVerified } : {}),
       ...summary,
     },
