@@ -82,6 +82,21 @@ fn borrowed_colour(region: MaterialRegion, point: vec3<f32>) -> vec3<f32> {
     return palette_rgb(region, sample.depth);
 }
 
+/// Distance from `point` to the region's bounds: zero inside, metres outside.
+/// Only the nearest region matters, so rounding and the palette depth are
+/// ignored.
+fn bounds_distance(region: MaterialRegion, point: vec3<f32>) -> f32 {
+    if (region.shape.x == 4.0) {
+        let outside = max(
+            max(region.centre.xyz - point, point - region.half_size.xyz),
+            vec3<f32>(0.0),
+        );
+        return length(outside);
+    }
+    let p = region_point(region, point);
+    return length(max(abs(p) - region.half_size.xyz, vec3<f32>(0.0)));
+}
+
 fn camera_fill(normal: vec3<f32>, to_eye: vec3<f32>, strength: f32) -> f32 {
     if (strength <= 0.0) {
         return 0.0;
@@ -94,39 +109,25 @@ fn camera_fill(normal: vec3<f32>, to_eye: vec3<f32>, strength: f32) -> f32 {
 
 fn shade_surface(point: vec3<f32>, normal: vec3<f32>, diffuse: f32, fill: f32) -> vec3<f32> {
     let lighting = 0.42 + 0.58 * diffuse + fill;
-    // Geometry the author never painted — a brushed blob, a new sphere — borrows
-    // the paint of the volume with the nearest bounds instead of reading as clay.
-    var nearest = 0xffffffffu;
-    var nearest_distance = 1e30;
     for (var i = materials.header.x; i > 0u; i -= 1u) {
-        let index = i - 1u;
-        let region = materials.regions[index];
+        let region = materials.regions[i - 1u];
         if (region.shape.x == 4.0) {
             if (all(point >= region.centre.xyz) && all(point <= region.half_size.xyz)) {
                 return linear_rgb(region.outer.x) * lighting;
             }
-            let outside = max(
-                max(region.centre.xyz - point, point - region.half_size.xyz),
-                vec3<f32>(0.0),
-            );
-            let distance = length(outside);
-            if (distance < nearest_distance) {
-                nearest_distance = distance;
-                nearest = index;
-            }
             continue;
         }
+        let local = point - region.centre.xyz;
         let h = region.half_size.xyz;
         let depth = region.shape.w;
-        let p = region_point(region, point);
-        let outside = max(abs(p) - h, vec3<f32>(0.0));
-        let distance = length(outside);
-        if (distance < nearest_distance) {
-            nearest_distance = distance;
-            nearest = index;
-        }
         let padding = select(0.0, clamp(0.18 * min(h.x, min(h.y, h.z)), 0.025, 0.18), depth > 0.0);
-        if (point.y < region.shape.z || any(outside > vec3<f32>(padding))) {
+        if (point.y < region.shape.z || abs(local.y) > h.y + padding) {
+            continue;
+        }
+        let c = region.centre.w;
+        let s = region.half_size.w;
+        let p = vec3<f32>(local.x * c - local.z * s, local.y, local.x * s + local.z * c);
+        if (any(abs(p) > h + padding)) {
             continue;
         }
         let sample = sample_shell(region.shape.xy, p, h);
@@ -134,6 +135,19 @@ fn shade_surface(point: vec3<f32>, normal: vec3<f32>, diffuse: f32, fill: f32) -
             continue;
         }
         return palette_rgb(region, sample.depth) * lighting;
+    }
+    // Nothing authored covers this point, so a brushed blob or a new sphere
+    // borrows the paint of the region with the nearest bounds instead of
+    // reading as clay. Ties go to the later region, matching paint precedence.
+    var nearest = 0xffffffffu;
+    var nearest_distance = 1e30;
+    for (var i = materials.header.x; i > 0u; i -= 1u) {
+        let index = i - 1u;
+        let distance = bounds_distance(materials.regions[index], point);
+        if (distance < nearest_distance) {
+            nearest_distance = distance;
+            nearest = index;
+        }
     }
     if (nearest != 0xffffffffu) {
         return borrowed_colour(materials.regions[nearest], point) * lighting;

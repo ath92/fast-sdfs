@@ -908,7 +908,7 @@ impl App {
         let actors = self
             .actors
             .as_ref()
-            .map(|demo| demo.sample(self.home.to_camera(), started));
+            .map(|demo| demo.sample(camera, started));
         let pipe = self
             .scene_field
             .as_ref()

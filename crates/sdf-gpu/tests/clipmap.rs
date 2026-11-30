@@ -147,6 +147,65 @@ fn gpu_independent_sphere_actors_share_terrain_depth() {
 }
 
 #[test]
+fn gpu_actor_field_smooth_unions_into_terrain() {
+    let ctx = context();
+    // A terrain sphere and an actor sphere whose surfaces meet at the top.
+    let center = Vec3::new(0.11, 0.17, 0.0);
+    let scene = Node::translate(center, Node::sphere(1.0));
+    let list = EditList::from_node(&scene).unwrap();
+    let index = EditIndex::build(&list);
+    let size = 65;
+    let renderer = build_renderer(
+        &ctx,
+        &list,
+        &index,
+        &scene,
+        Coverage::Ring,
+        1,
+        16.0,
+        Vec3::ZERO,
+        size,
+        size,
+    );
+    let settings = settings(size, size);
+    // A horizontal ray passes 5 cm above both surfaces. The hard union misses
+    // the gap; the smooth union must fill it.
+    let camera = Camera::new(
+        center + Vec3::new(-5.0, 1.05, 0.0),
+        center + Vec3::new(5.0, 1.05, 0.0),
+        Vec3::Y,
+        0.6,
+    );
+    let depth = |actors: &[SphereActor]| {
+        renderer
+            .render_presentation_with_actors(
+                &camera,
+                &settings,
+                DebugView::Normal,
+                (size, size),
+                actors,
+                None,
+            )
+            .unwrap();
+        renderer.read_depth_at(32, 32).unwrap()
+    };
+    let hard = depth(&[]);
+    assert!(
+        hard.is_none(),
+        "the hard union should miss the gap: {hard:?}"
+    );
+    let actor = SphereActor {
+        center: center + Vec3::Y * 2.0,
+        radius: 1.0,
+    };
+    let blended = depth(&[actor]).expect("the smooth union should fill the gap");
+    assert!(
+        (4.0..5.0).contains(&blended),
+        "unexpected blend surface at {blended}"
+    );
+}
+
+#[test]
 fn gpu_clipmap_samples_world_space_colour_with_a_padded_atlas() {
     let ctx = context();
     let focus = Vec3::new(24.0, -3.0, 12.0);

@@ -4,7 +4,8 @@ use web_time::Instant;
 
 const SAMPLE_HZ: f64 = 60.0;
 
-/// A deterministic pose source anchored in world space at the scene's home view.
+/// A deterministic pose source anchored to the current camera, so the demo
+/// actors stay in view as it moves.
 pub(crate) struct ActorDemo {
     count: usize,
     started: Instant,

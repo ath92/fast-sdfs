@@ -84,11 +84,10 @@ impl MaterialRegion {
         )
     }
 
-    /// Signed field and palette depth inside a shell volume. `None` for the
-    /// solid volumes, which are painted by bounds alone.
-    fn shell_sample(&self, point: Vec3) -> Option<(f64, f64)> {
+    /// Signed field and palette depth at a point already in the region's yawed
+    /// frame. `None` for the solid volumes, which are painted by bounds alone.
+    fn shell_sample(&self, p: Vec3) -> Option<(f64, f64)> {
         let half = self.half_extents;
-        let p = self.local_point(point);
         let sample = match self.shape {
             MaterialShape::Solid { .. } => return None,
             MaterialShape::Box { rounding } => {
@@ -143,7 +142,7 @@ impl MaterialRegion {
         if p.y.abs() > half.y + padding || (p.abs() - half).max_element() > padding {
             return None;
         }
-        let (field, depth) = self.shell_sample(point)?;
+        let (field, depth) = self.shell_sample(p)?;
         if field > padding {
             return None;
         }
@@ -164,7 +163,7 @@ impl MaterialRegion {
     /// Paint for a point outside every authored volume: the nearest volume's
     /// outer palette colour, sampled through the same shell formula it uses.
     fn colour_beyond(&self, point: Vec3) -> u32 {
-        match self.shell_sample(point) {
+        match self.shell_sample(self.local_point(point)) {
             Some((_, depth)) => self.colours[self.palette_layer(depth).min(7)],
             None => self.colours[0],
         }

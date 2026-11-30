@@ -119,6 +119,35 @@ fn intersect_aabb(ro: vec3<f32>, rd: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>
     return vec2<f32>(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
 }
 
+// Actor spheres are smooth-unioned into the sampled scene field. The actor
+// pipeline fills `ray_actors` once per traced ray (primary or shadow) with
+// the spheres whose blend bound the ray crosses, so ordinary `sample_brick`
+// calls inside terrain bricks see them. Spheres are in focus-relative space
+// and each carries its own blend width, matching the viewer's 80 % of radius
+// smooth-union default.
+const ACTOR_BLEND: f32 = 0.8;
+var<private> ray_actors: array<vec4<f32>, 16>;
+var<private> ray_actor_count: u32;
+
+fn actor_smooth_min(a: f32, b: f32, k: f32) -> f32 {
+    if (k <= 0.0) { return min(a, b); }
+    let h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
+fn actor_distance(p: vec3<f32>, actor: vec4<f32>) -> f32 {
+    return length(p - actor.xyz) - actor.w;
+}
+
+fn blend_actor_distance(p: vec3<f32>, terrain_distance: f32) -> f32 {
+    var d = terrain_distance;
+    for (var i = 0u; i < ray_actor_count; i = i + 1u) {
+        let actor = ray_actors[i];
+        d = actor_smooth_min(d, actor_distance(p, actor), ACTOR_BLEND * actor.w);
+    }
+    return d;
+}
+
 fn load_atlas(c: vec3<i32>) -> f32 {
     let limit = i32(params.atlas_info.x) - 1;
     return textureLoad(atlas, clamp(c, vec3<i32>(0), vec3<i32>(limit)), 0).r;
@@ -173,12 +202,15 @@ fn sample_brick(p: vec3<f32>, desc: LevelDesc, cell: vec3<u32>, slot: u32, scale
     let c01 = mix(c001, c101, f.x);
     let c11 = mix(c011, c111, f.x);
     let q = mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
-    return (q - 0.5) * scale;
+    return blend_actor_distance(p, (q - 0.5) * scale);
 }
 
 struct FieldSample {
     d: f32,
     normal: vec3<f32>,
+    /// True when the actor field, not the terrain, supplies this hit's
+    /// surface. Mixed fillets stay terrain-shaded.
+    actor_surface: bool,
 };
 
 /// Trilinear value and its analytic gradient from one 2×2×2 corner fetch.
@@ -259,7 +291,38 @@ fn sample_normal_brick(
         mix(mix(c001, c101, f.x), mix(c011, c111, f.x), f.y),
         f.z,
     );
-    return FieldSample((q - 0.5) * scale, normal);
+    let terrain_d = (q - 0.5) * scale;
+    var actor_surface = false;
+    if (ray_actor_count > 0u) {
+        var nearest = 1e30;
+        var nearest_actor = vec4<f32>(0.0);
+        for (var i = 0u; i < ray_actor_count; i = i + 1u) {
+            let d = actor_distance(p, ray_actors[i]);
+            if (d < nearest) {
+                nearest = d;
+                nearest_actor = ray_actors[i];
+            }
+        }
+        let k = ACTOR_BLEND * nearest_actor.w;
+        let h = max(k - abs(nearest - terrain_d), 0.0) / k;
+        if (h > 0.0) {
+            // Weighted gradient of the polynomial smooth minimum: the nearer
+            // field keeps 1 - h/2, the farther one takes h/2.
+            let actor_normal = normalize(p - nearest_actor.xyz);
+            let weight = 0.5 * h;
+            let actor_first = nearest < terrain_d;
+            normal = normalize(select(
+                mix(normal, actor_normal, weight),
+                mix(actor_normal, normal, weight),
+                actor_first,
+            ));
+        } else if (nearest < terrain_d) {
+            // The actor is the sole contributor inside this brick.
+            normal = normalize(p - nearest_actor.xyz);
+            actor_surface = true;
+        }
+    }
+    return FieldSample(blend_actor_distance(p, terrain_d), normal, actor_surface);
 }
 
 fn field_crossing(prev_t: f32, prev_d: f32, t: f32, d: f32, epsilon: f32) -> f32 {
@@ -318,7 +381,8 @@ fn lossy_hit(
 ) -> Hit {
     let p = ro + rd * t;
     let field = sample_normal_brick(p, desc, cell, slot, m.scale);
-    return Hit(true, t, p, field.normal, steps, field.d, desc.info.y, slot, desc.cell.y);
+    let level = select(desc.info.y, ACTOR_LEVEL_BASE, field.actor_surface);
+    return Hit(true, t, p, field.normal, steps, field.d, level, slot, desc.cell.y);
 }
 
 fn miss(steps: u32) -> Hit {
@@ -936,8 +1000,22 @@ fn trace_terrain_bounded(
 fn trace_actors(ro: vec3<f32>, rd: vec3<f32>, limit: f32) -> Hit {
     var nearest = limit;
     var result = miss(0u);
+    ray_actor_count = 0u;
     for (var index = 0u; index < params.atlas_info.w; index++) {
         let sphere = params.actors[index];
+        // Keep the spheres whose blend bound the ray crosses so terrain
+        // brick samples along the same ray include them in the field.
+        let reach = sphere.w * (1.0 + ACTOR_BLEND);
+        let bounds = intersect_aabb(
+            ro,
+            rd,
+            sphere.xyz - vec3<f32>(reach),
+            sphere.xyz + vec3<f32>(reach),
+        );
+        if (bounds.x <= limit && bounds.y >= max(bounds.x, 0.0)) {
+            ray_actors[ray_actor_count] = sphere;
+            ray_actor_count = ray_actor_count + 1u;
+        }
         let offset = ro - sphere.xyz;
         let along = -dot(offset, rd);
         let radial = offset + along * rd;
@@ -966,7 +1044,10 @@ fn trace_bounded(
     if (ENABLE_SPHERE_ACTORS) {
         let actor = trace_actors(ro, rd, limit);
         if (actor.hit) {
-            let terrain = trace_terrain_bounded(ro, rd, actor.t, counters);
+            // The smooth union surface can sit just behind the analytic sphere
+            // where terrain is within the blend width, so give the terrain
+            // traversal a little room past the actor hit.
+            let terrain = trace_terrain_bounded(ro, rd, min(actor.t + 1.0, limit), counters);
             return select_actor_hit(terrain, actor);
         }
     }
