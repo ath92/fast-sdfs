@@ -62,6 +62,8 @@ pub struct Input {
     jump: bool,
     look_dx: f64,
     look_dy: f64,
+    /// On-screen joystick deflection, each axis in -1..=1 (x right, y forward).
+    touch_move: (f64, f64),
     pub edit_mode_request: Option<u8>,
     pub brush_request: Option<f64>,
     pub brush_preset: Option<u8>,
@@ -162,6 +164,11 @@ impl Input {
         self.look_dy = 0.0;
     }
 
+    /// Starts the viewer without pointer lock, for touch devices that have none.
+    pub fn start_without_lock(&mut self) {
+        self.started = true;
+    }
+
     pub fn add_look(&mut self, dx: f64, dy: f64) {
         if self.pointer_locked {
             self.look_dx += dx;
@@ -224,8 +231,8 @@ impl Input {
             jump: std::mem::take(&mut self.jump),
             drag: self.take_drag(),
             scroll: self.take_scroll(),
-            forward: self.axis("KeyS", "KeyW"),
-            right: self.axis("KeyA", "KeyD"),
+            forward: (self.axis("KeyS", "KeyW") + self.touch_move.1).clamp(-1.0, 1.0),
+            right: (self.axis("KeyA", "KeyD") + self.touch_move.0).clamp(-1.0, 1.0),
             up: self.axis("KeyQ", "KeyE"),
             fast: self.keys.contains("ShiftLeft") || self.keys.contains("ShiftRight"),
             slow: self.keys.contains("ControlLeft") || self.keys.contains("ControlRight"),
@@ -303,6 +310,13 @@ pub struct FrameInput {
 /// Keeps the event closures alive for the page's lifetime.
 pub struct InputHandlers {
     _closures: Vec<Closure<dyn FnMut(web_sys::Event)>>,
+}
+
+/// True when the primary input is a touch screen, where pointer lock does not exist.
+pub fn is_touch_primary() -> bool {
+    web_sys::window()
+        .and_then(|w| w.match_media("(pointer: coarse)").ok().flatten())
+        .is_some_and(|m| m.matches())
 }
 
 pub fn install(
@@ -626,4 +640,158 @@ pub fn query_param(key: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Joystick travel, in CSS pixels, that reads as full deflection.
+const JOYSTICK_RADIUS: f64 = 56.0;
+
+/// Wire up the on-screen joystick and toolbar. Every element is optional, so
+/// pages without the touch markup (and desktop, where it is hidden) are fine.
+pub fn install_touch_controls(input: Rc<RefCell<Input>>) -> InputHandlers {
+    let mut closures: Vec<Closure<dyn FnMut(web_sys::Event)>> = Vec::new();
+    let Some(document) = web_sys::window().and_then(|window| window.document()) else {
+        return InputHandlers {
+            _closures: closures,
+        };
+    };
+
+    if let Some(zone) = document
+        .get_element_by_id("joystick")
+        .and_then(|el| el.dyn_into::<HtmlElement>().ok())
+    {
+        let knob = document
+            .get_element_by_id("joystick-knob")
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok());
+        let base = document
+            .get_element_by_id("joystick-base")
+            .and_then(|el| el.dyn_into::<HtmlElement>().ok());
+        // (pointer id, origin x, origin y) of the finger driving the stick.
+        let active: Rc<RefCell<Option<(i32, f64, f64)>>> = Rc::new(RefCell::new(None));
+
+        let show = {
+            let base = base.clone();
+            let knob = knob.clone();
+            move |origin: Option<(f64, f64)>, dx: f64, dy: f64| {
+                if let Some(base) = &base {
+                    base.set_hidden(origin.is_none());
+                    if let Some((x, y)) = origin {
+                        let style = base.style();
+                        let _ = style.set_property("left", &format!("{x}px"));
+                        let _ = style.set_property("top", &format!("{y}px"));
+                    }
+                }
+                if let Some(knob) = &knob {
+                    let _ = knob
+                        .style()
+                        .set_property("transform", &format!("translate({dx}px, {dy}px)"));
+                }
+            }
+        };
+        let show = Rc::new(show);
+
+        {
+            let (input, active, show, zone_for_capture) = (
+                Rc::clone(&input),
+                Rc::clone(&active),
+                Rc::clone(&show),
+                zone.clone(),
+            );
+            let closure = Closure::wrap(Box::new(move |event: web_sys::Event| {
+                let Ok(pointer) = event.dyn_into::<PointerEvent>() else {
+                    return;
+                };
+                pointer.prevent_default();
+                if active.borrow().is_some() {
+                    return;
+                }
+                let origin = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
+                *active.borrow_mut() = Some((pointer.pointer_id(), origin.0, origin.1));
+                let _ = zone_for_capture.set_pointer_capture(pointer.pointer_id());
+                input.borrow_mut().touch_move = (0.0, 0.0);
+                show(Some(origin), 0.0, 0.0);
+            }) as Box<dyn FnMut(web_sys::Event)>);
+            zone.add_event_listener_with_callback("pointerdown", closure.as_ref().unchecked_ref())
+                .ok();
+            closures.push(closure);
+        }
+        {
+            let (input, active, show) = (Rc::clone(&input), Rc::clone(&active), Rc::clone(&show));
+            let closure = Closure::wrap(Box::new(move |event: web_sys::Event| {
+                let Ok(pointer) = event.dyn_into::<PointerEvent>() else {
+                    return;
+                };
+                let Some((id, ox, oy)) = *active.borrow() else {
+                    return;
+                };
+                if id != pointer.pointer_id() {
+                    return;
+                }
+                let mut dx = f64::from(pointer.client_x()) - ox;
+                let mut dy = f64::from(pointer.client_y()) - oy;
+                let length = dx.hypot(dy);
+                if length > JOYSTICK_RADIUS {
+                    dx *= JOYSTICK_RADIUS / length;
+                    dy *= JOYSTICK_RADIUS / length;
+                }
+                // Screen y grows downward; pushing the stick up walks forward.
+                input.borrow_mut().touch_move = (dx / JOYSTICK_RADIUS, -dy / JOYSTICK_RADIUS);
+                show(Some((ox, oy)), dx, dy);
+            }) as Box<dyn FnMut(web_sys::Event)>);
+            zone.add_event_listener_with_callback("pointermove", closure.as_ref().unchecked_ref())
+                .ok();
+            closures.push(closure);
+        }
+        for name in ["pointerup", "pointercancel", "lostpointercapture"] {
+            let (input, active, show) = (Rc::clone(&input), Rc::clone(&active), Rc::clone(&show));
+            let closure = Closure::wrap(Box::new(move |event: web_sys::Event| {
+                let Ok(pointer) = event.dyn_into::<PointerEvent>() else {
+                    return;
+                };
+                if active
+                    .borrow()
+                    .is_some_and(|(id, ..)| id == pointer.pointer_id())
+                {
+                    *active.borrow_mut() = None;
+                    input.borrow_mut().touch_move = (0.0, 0.0);
+                    show(None, 0.0, 0.0);
+                }
+            }) as Box<dyn FnMut(web_sys::Event)>);
+            zone.add_event_listener_with_callback(name, closure.as_ref().unchecked_ref())
+                .ok();
+            closures.push(closure);
+        }
+    }
+
+    // Toolbar buttons fire on pointerdown for the lowest latency.
+    type Action = fn(&mut Input);
+    let buttons: [(&str, Action); 7] = [
+        ("touch-edit", |i| i.edit_toggle = true),
+        ("touch-swap", |i| i.edit_swap = true),
+        ("touch-minus", |i| i.brush_minus = true),
+        ("touch-plus", |i| i.brush_plus = true),
+        ("touch-undo", |i| i.undo = true),
+        ("touch-jump", |i| i.jump = i.walking),
+        ("touch-shoot", |i| i.shoot = true),
+    ];
+    for (id, action) in buttons {
+        let Some(button) = document.get_element_by_id(id) else {
+            continue;
+        };
+        let input = Rc::clone(&input);
+        let closure = Closure::wrap(Box::new(move |event: web_sys::Event| {
+            event.prevent_default();
+            let mut state = input.borrow_mut();
+            if state.started {
+                action(&mut state);
+            }
+        }) as Box<dyn FnMut(web_sys::Event)>);
+        button
+            .add_event_listener_with_callback("pointerdown", closure.as_ref().unchecked_ref())
+            .ok();
+        closures.push(closure);
+    }
+
+    InputHandlers {
+        _closures: closures,
+    }
 }

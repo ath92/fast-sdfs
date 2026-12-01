@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="dark" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
     <title>SDF World</title>
-    <link rel="stylesheet" href="./style.css?v=7" />
+    <link rel="stylesheet" href="./style.css?v=8" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -92,6 +92,26 @@
       </span>
     </footer>
 
+    <div id="touch-ui" aria-label="Touch controls">
+      <div id="joystick" aria-label="Move">
+        <div id="joystick-base" hidden><div id="joystick-knob"></div></div>
+      </div>
+      <div id="touch-tools">
+        <button id="touch-fullscreen" type="button" aria-label="Fullscreen">⛶</button>
+        <button id="touch-edit" type="button" aria-label="Toggle edit mode">Edit</button>
+        <button id="touch-swap" type="button" aria-label="Switch add or cut">±</button>
+        <button id="touch-minus" type="button" aria-label="Smaller brush">−</button>
+        <button id="touch-plus" type="button" aria-label="Larger brush">+</button>
+        <button id="touch-undo" type="button" aria-label="Undo edit">↶</button>
+        <button id="touch-shoot" type="button" aria-label="Shoot ball">●</button>
+        <button id="touch-jump" type="button" aria-label="Jump">⤒</button>
+      </div>
+      <div id="rotate-hint" role="status">
+        Rotate your device for the best view
+        <button id="rotate-dismiss" type="button" aria-label="Dismiss">×</button>
+      </div>
+    </div>
+
     <div id="overlay">
       <div id="spinner" class="spinner" aria-hidden="true"></div>
       <div id="overlay-text" role="status">Loading…</div>
@@ -109,6 +129,24 @@
         document.getElementById('spinner').hidden = true;
         overlayText.textContent = String(error && error.message ? error.message : error);
       };
+
+      // Fullscreen is the one place a browser lets us lock orientation (Android
+      // Chrome); elsewhere the lock is unsupported and the rotate hint remains.
+      document.getElementById('touch-fullscreen')?.addEventListener('click', async () => {
+        try {
+          if (document.fullscreenElement) {
+            await document.exitFullscreen();
+            return;
+          }
+          await document.documentElement.requestFullscreen();
+          await screen.orientation?.lock?.('landscape');
+        } catch (_) {
+          /* unsupported or refused: keep going */
+        }
+      });
+      document.getElementById('rotate-dismiss')?.addEventListener('click', () => {
+        document.getElementById('rotate-hint').dataset.dismissed = '';
+      });
 
       try {
         await init();

@@ -180,10 +180,12 @@ pub async fn start() -> Result<(), JsValue> {
     let app_ref = app.borrow();
     let handlers = input::install(canvas, &app_ref.hud.start_button, app_ref.input.clone());
     let resize = input::watch_viewport(canvas, app_ref.input.clone());
+    let touch = input::install_touch_controls(app_ref.input.clone());
     drop(app_ref);
     // Event listeners live for the page.
     Box::leak(Box::new(handlers));
     Box::leak(Box::new(resize));
+    Box::leak(Box::new(touch));
 
     start_loop(app);
     Ok(())
@@ -524,7 +526,9 @@ impl App {
             renderer.begin_gpu_frame(self.frame_count + 1, renderer.revision_number());
         }
         if !self.started {
-            if frame.pointer_lock_error {
+            if input::is_touch_primary() {
+                self.input.borrow_mut().start_without_lock();
+            } else if frame.pointer_lock_error {
                 self.hud
                     .show_start("Pointer capture was blocked. Click Start to try again.");
             }
@@ -1037,7 +1041,11 @@ impl App {
             }
             self.frame_count += 1;
             if self.frame_count == 1 {
-                self.hud.show_start("");
+                if input::is_touch_primary() {
+                    self.input.borrow_mut().start_without_lock();
+                } else {
+                    self.hud.show_start("");
+                }
                 set_global("__sdfReady", &JsValue::TRUE);
             }
             if self.frame_count == 1 || self.frame_count % 10 == 0 {
@@ -1084,6 +1092,11 @@ impl App {
         let _ = self
             .canvas
             .toggle_attribute_with_force("data-cut-pipe", self.edit_tool == EditTool::CutPipe);
+        // Lets the touch toolbar show whether drags paint or look.
+        let _ = self.canvas.toggle_attribute_with_force(
+            "data-editing",
+            !matches!(self.edit_tool, EditTool::Off | EditTool::CutPipe),
+        );
         self.refresh_pointer_hint();
     }
 

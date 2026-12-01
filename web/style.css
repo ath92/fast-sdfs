@@ -341,3 +341,120 @@ button:hover {
     max-width: calc(100vw - 28px);
   }
 }
+
+/* Touch controls: shown only where the primary input is a finger. */
+#touch-ui {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  #touch-ui {
+    display: block;
+  }
+  #shortcuts {
+    display: none;
+  }
+
+  /* Left zone drives the walk stick; the rest of the screen looks or paints. */
+  #joystick {
+    position: fixed;
+    z-index: 3;
+    left: 0;
+    bottom: 0;
+    width: 40%;
+    height: 55%;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  #joystick-base {
+    position: fixed;
+    width: 112px;
+    height: 112px;
+    margin: -56px 0 0 -56px;
+    border-radius: 50%;
+    border: 2px solid rgba(220, 230, 242, 0.35);
+    background: rgba(10, 15, 22, 0.35);
+    pointer-events: none;
+  }
+
+  #joystick-knob {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 48px;
+    height: 48px;
+    margin: -24px 0 0 -24px;
+    border-radius: 50%;
+    background: rgba(127, 212, 193, 0.55);
+  }
+
+  #touch-tools {
+    position: fixed;
+    z-index: 4;
+    top: calc(10px + env(safe-area-inset-top));
+    right: calc(10px + env(safe-area-inset-right));
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  #touch-tools button {
+    width: 48px;
+    height: 48px;
+    padding: 0;
+    border-radius: 12px;
+    font-size: 18px;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+
+  #view[data-editing] ~ #touch-ui #touch-edit {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  /* Without an edit tool these do nothing, so dim them. */
+  #view:not([data-editing]) ~ #touch-ui #touch-swap,
+  #view:not([data-editing]) ~ #touch-ui #touch-minus,
+  #view:not([data-editing]) ~ #touch-ui #touch-plus {
+    opacity: 0.4;
+  }
+
+  #touch-jump {
+    position: fixed;
+    right: calc(18px + env(safe-area-inset-right));
+    bottom: calc(18px + env(safe-area-inset-bottom));
+  }
+
+  #rotate-hint {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) and (orientation: portrait) {
+  #rotate-hint:not([data-dismissed]) {
+    position: fixed;
+    z-index: 4;
+    left: 12px;
+    right: 12px;
+    top: calc(10px + env(safe-area-inset-top));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: 10px;
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    font-size: 13px;
+    /* Keep clear of the toolbar column on the right. */
+    margin-right: 70px;
+  }
+  #rotate-hint button {
+    padding: 2px 8px;
+  }
+}
