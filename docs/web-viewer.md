@@ -55,6 +55,7 @@ starts in **Smooth subtract** mode with a **0.5 m** radius and **80%** smoothnes
 | K | Toggle the live Cut pipe, which extends 8 m ahead of the camera. |
 | X | Swap add ↔ cut (or smooth union ↔ smooth subtract) |
 | Z | Undo the last authored edit |
+| 1–9 | Brush radius presets: 0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 3.00, 4.00 m |
 | `[` / `]` | Shrink / grow the brush radius (0.05–8 m) |
 
 **Pointer lock.** Press **Esc** to release the pointer and **F** to capture it

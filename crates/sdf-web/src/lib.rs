@@ -87,6 +87,9 @@ const QUALITIES: &[Quality] = &[
     },
 ];
 
+/// Brush radii for the 1-9 preset keys, matching the slider's 0.05 m grid.
+const BRUSH_PRESETS: [f64; 9] = [0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 3.00, 4.00];
+
 const DEFAULT_QUALITY: usize = 1;
 const DEFAULT_STREAM_BUDGET: usize = 512;
 const FRAME_DELAY_MS: i32 = 16;
@@ -389,6 +392,7 @@ impl App {
             .unwrap_or(0.0);
         let walking = autopilot == 0.0;
         let input = Rc::new(RefCell::new(Input::new(walking)));
+        web_sys::console::log_1(&JsValue::from_str("SDF World: press H to toggle the UI."));
 
         populate_scene_select(&document, &hud.scene_select)?;
         populate_quality_select(&document, &hud.quality_select)?;
@@ -608,17 +612,18 @@ impl App {
             self.brush = radius.clamp(0.05, 8.0);
             self.status = format!("brush radius {:.2} m", self.brush);
         }
+        if let Some(preset) = frame.brush_preset {
+            self.set_brush_preset(preset);
+        }
         if let Some(smoothness) = frame.smoothness_request {
             self.smoothness = smoothness.clamp(0.0, 1.0);
             self.status = format!("smoothness {:.0}%", self.smoothness * 100.0);
         }
         if frame.brush_minus {
-            self.brush = (self.brush * 0.8).max(0.05);
-            self.status = format!("brush radius {:.2} m", self.brush);
+            self.step_brush(false);
         }
         if frame.brush_plus {
-            self.brush = (self.brush * 1.25).min(8.0);
-            self.status = format!("brush radius {:.2} m", self.brush);
+            self.step_brush(true);
         }
         if frame.undo {
             self.undo_edit();
@@ -1079,6 +1084,29 @@ impl App {
         let _ = self
             .canvas
             .toggle_attribute_with_force("data-cut-pipe", self.edit_tool == EditTool::CutPipe);
+        self.refresh_pointer_hint();
+    }
+
+    fn refresh_pointer_hint(&self) {
+        let locked = web_sys::window()
+            .and_then(|window| window.document())
+            .and_then(|document| document.pointer_lock_element())
+            .is_some();
+        self.hud.pointer_free.set_hidden(locked);
+        self.hud.pointer_captured.set_hidden(!locked);
+    }
+
+    fn refresh_smooth_toggle(&self) {
+        let target = if self.edit_tool == EditTool::SmoothAdd {
+            self.tool_before_smooth_union
+        } else {
+            EditTool::SmoothAdd
+        };
+        let label = match target {
+            EditTool::Cut | EditTool::SmoothCut => "Toggle subtract",
+            _ => "Toggle add",
+        };
+        self.hud.smooth_toggle.set_inner_text(label);
     }
 
     fn fire_shot(&mut self, cursor: Option<(f64, f64)>) {
@@ -1153,6 +1181,33 @@ impl App {
             format!("edit: {}", tool.label())
         };
         self.refresh_cursor();
+        self.refresh_smooth_toggle();
+    }
+
+    fn set_brush_preset(&mut self, preset: u8) {
+        if !(1..=9).contains(&preset) {
+            return;
+        }
+        self.brush = BRUSH_PRESETS[preset as usize - 1];
+        self.status = format!("brush radius {:.2} m", self.brush);
+    }
+
+    fn step_brush(&mut self, grow: bool) {
+        let step = if self.brush < 0.5 {
+            0.05
+        } else if self.brush < 2.0 {
+            0.1
+        } else {
+            0.25
+        };
+        let next = if grow {
+            self.brush + step
+        } else {
+            self.brush - step
+        };
+        // Keep the value on the slider's 0.05 m grid.
+        self.brush = (next.clamp(0.05, 8.0) * 20.0).round() / 20.0;
+        self.status = format!("brush radius {:.2} m", self.brush);
     }
 
     fn toggle_edit(&mut self) {
@@ -1920,6 +1975,8 @@ impl App {
         } else {
             self.hud.stream.set_inner_text("static build");
         }
+        self.refresh_smooth_toggle();
+        self.refresh_pointer_hint();
         let pipe_mode = self.edit_tool == EditTool::CutPipe;
         let brush_note = if pipe_mode {
             String::new()
@@ -2212,6 +2269,9 @@ struct Hud {
     brush_value: HtmlElement,
     smoothness: HtmlInputElement,
     smooth_value: HtmlElement,
+    smooth_toggle: HtmlElement,
+    pointer_free: HtmlElement,
+    pointer_captured: HtmlElement,
     undo: HtmlElement,
     reset: HtmlElement,
     frame: HtmlElement,
@@ -2243,6 +2303,9 @@ impl Hud {
             brush_value: element(document, "brush-value")?,
             smoothness: element(document, "smoothness")?,
             smooth_value: element(document, "smooth-value")?,
+            smooth_toggle: element(document, "smooth-toggle-text")?,
+            pointer_free: element(document, "pointer-free")?,
+            pointer_captured: element(document, "pointer-captured")?,
             undo: element(document, "undo")?,
             reset: element(document, "reset")?,
             frame: element(document, "frame")?,

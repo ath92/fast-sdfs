@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="dark" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
     <title>SDF World</title>
-    <link rel="stylesheet" href="./style.css?v=6" />
+    <link rel="stylesheet" href="./style.css?v=7" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -71,7 +71,7 @@
         <div><b>Left-drag</b> orbit · <b>Right-drag</b> pan · <b>Wheel</b> zoom</div>
         <div><b>WASD</b> fly · <b>Q/E</b> down/up · <b>Shift</b> 4× · <b>Ctrl</b> slow</div>
         <div><b>R</b> reset · <b>G</b> frame · <b>V</b> debug view</div>
-        <div><b>T</b> edit · <b>X</b> add/cut · <b>Z</b> undo · <b>[</b>/<b>]</b> brush · click to stamp · hold left mouse to paint</div>
+        <div><b>T</b> edit · <b>X</b> add/cut · <b>Z</b> undo · <b>1-9</b> brush · click to stamp · hold left mouse to paint</div>
         <div><b>K</b> cut pipe · the rounded cutter follows your aim</div>
         <div><b>C</b> toggle walking · <b>WASD</b> move · <b>Space</b> jump</div>
         <div><b>F</b> pointer-lock mouse look · <b>F</b>/<b>Esc</b> releases · aim the brush with the center of the view</div>
@@ -82,11 +82,11 @@
     </div>
 
     <footer id="shortcuts">
-      <span><kbd>H</kbd> Toggle UI</span>
-      <span><kbd>Esc</kbd> Release pointer</span>
-      <span><kbd>F</kbd> Capture pointer</span>
+      <span id="pointer-free"><kbd>F</kbd> Hide cursor</span>
+      <span id="pointer-captured" hidden><kbd>Esc</kbd> Show cursor</span>
       <span><kbd>B</kbd> Shoot ball</span>
-      <span><kbd>U</kbd> Toggle smooth union</span>
+      <span><kbd>1-9</kbd> Brush size</span>
+      <span><kbd>U</kbd> <span id="smooth-toggle-text">Toggle add</span></span>
       <span>
         <kbd>K</kbd> <span id="pipe-inactive">Cut pipe</span><span id="pipe-active">Cut pipe active</span>
       </span>

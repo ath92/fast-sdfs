@@ -21,6 +21,16 @@ pub enum DragMode {
     Pan,
 }
 
+/// Map `Digit1`..`Digit9` (and the numpad equivalents) to a brush preset.
+fn brush_preset(code: &str) -> Option<u8> {
+    let digit = code
+        .strip_prefix("Digit")
+        .or_else(|| code.strip_prefix("Numpad"))?
+        .parse::<u8>()
+        .ok()?;
+    (1..=9).contains(&digit).then_some(digit)
+}
+
 enum PointerGesture {
     Drag(DragMode),
     Paint,
@@ -54,6 +64,7 @@ pub struct Input {
     look_dy: f64,
     pub edit_mode_request: Option<u8>,
     pub brush_request: Option<f64>,
+    pub brush_preset: Option<u8>,
     pub smoothness_request: Option<f64>,
     pub edit_toggle: bool,
     pub edit_swap: bool,
@@ -234,6 +245,7 @@ impl Input {
             pointer_lock_error: std::mem::take(&mut self.pointer_lock_error),
             edit_mode_request: self.edit_mode_request.take(),
             brush_request: self.brush_request.take(),
+            brush_preset: self.brush_preset.take(),
             smoothness_request: self.smoothness_request.take(),
             edit_toggle: std::mem::take(&mut self.edit_toggle),
             edit_swap: std::mem::take(&mut self.edit_swap),
@@ -275,6 +287,7 @@ pub struct FrameInput {
     pub pointer_lock_error: bool,
     pub edit_mode_request: Option<u8>,
     pub brush_request: Option<f64>,
+    pub brush_preset: Option<u8>,
     pub smoothness_request: Option<f64>,
     pub edit_toggle: bool,
     pub edit_swap: bool,
@@ -489,6 +502,11 @@ pub fn install(
                                 }
                             }
                             _ => {}
+                        }
+                        if !key.ctrl_key() && !key.meta_key() && !key.alt_key() {
+                            if let Some(preset) = brush_preset(&code) {
+                                state.brush_preset = Some(preset);
+                            }
                         }
                     }
                 } else {
