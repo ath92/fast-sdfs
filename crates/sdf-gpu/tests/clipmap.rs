@@ -9,7 +9,9 @@ use sdf_core::bake::fold_active;
 use sdf_core::brickmap::BRICK_GRID;
 use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, Coverage, atlas_capacity};
 use sdf_core::material::MaterialShape;
-use sdf_core::{Camera, EditIndex, EditList, MaterialRegion, Node, Preset, RenderSettings, Vec3};
+use sdf_core::{
+    Aabb, Camera, EditIndex, EditList, MaterialRegion, Node, Preset, RenderSettings, Vec3,
+};
 use sdf_gpu::{ClipmapRenderConfig, ClipmapRenderer, DebugView, GpuContext, SphereActor};
 
 fn context() -> GpuContext {
@@ -170,12 +172,15 @@ fn gpu_actor_field_smooth_unions_into_terrain() {
     let settings = settings(size, size);
     // A horizontal ray passes 5 cm above both surfaces. The hard union misses
     // the gap; the smooth union must fill it.
-    let camera = Camera::new(
-        center + Vec3::new(-5.0, 1.05, 0.0),
-        center + Vec3::new(5.0, 1.05, 0.0),
-        Vec3::Y,
-        0.6,
-    );
+    let camera_at_height = |height| {
+        Camera::new(
+            center + Vec3::new(-5.0, height, 0.0),
+            center + Vec3::new(5.0, height, 0.0),
+            Vec3::Y,
+            0.6,
+        )
+    };
+    let camera = camera_at_height(1.05);
     let depth = |actors: &[SphereActor]| {
         renderer
             .render_presentation_with_actors(
@@ -203,6 +208,32 @@ fn gpu_actor_field_smooth_unions_into_terrain() {
         (4.0..5.0).contains(&blended),
         "unexpected blend surface at {blended}"
     );
+
+    renderer
+        .set_materials(&[MaterialRegion::from_rgb(
+            Aabb::new(center - Vec3::splat(3.0), center + Vec3::splat(3.0)),
+            0x0000ff,
+        )])
+        .unwrap();
+    let colour_at_height = |height| {
+        renderer
+            .render_presentation_with_actors(
+                &camera_at_height(height),
+                &settings,
+                DebugView::Shaded,
+                (size, size),
+                &[actor],
+                None,
+            )
+            .unwrap();
+        renderer.read_frame().unwrap().image.pixel(32, 32)
+    };
+    let terrain = colour_at_height(0.05);
+    let seam = colour_at_height(1.05);
+    let ball = colour_at_height(2.05);
+    assert!(terrain[0] == 0 && terrain[2] > 0, "{terrain:?}");
+    assert!(ball[0] > ball[1] && ball[1] > ball[2], "{ball:?}");
+    assert!(seam[0] > terrain[0] && seam[2] > ball[2], "{seam:?}");
 }
 
 #[test]

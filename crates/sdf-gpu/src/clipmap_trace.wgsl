@@ -61,6 +61,7 @@ struct Hit {
     slot: u32,
     /// Owning level's voxel size (desc.cell.y), for shadow bias and LOD policy.
     voxel: f32,
+    actor_weight: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: TraceParams;
@@ -208,9 +209,7 @@ fn sample_brick(p: vec3<f32>, desc: LevelDesc, cell: vec3<u32>, slot: u32, scale
 struct FieldSample {
     d: f32,
     normal: vec3<f32>,
-    /// True when the actor field, not the terrain, supplies this hit's
-    /// surface. Mixed fillets stay terrain-shaded.
-    actor_surface: bool,
+    actor_weight: f32,
 };
 
 /// Trilinear value and its analytic gradient from one 2×2×2 corner fetch.
@@ -292,7 +291,7 @@ fn sample_normal_brick(
         f.z,
     );
     let terrain_d = (q - 0.5) * scale;
-    var actor_surface = false;
+    var actor_weight = 0.0;
     if (ray_actor_count > 0u) {
         var nearest = 1e30;
         var nearest_actor = vec4<f32>(0.0);
@@ -304,25 +303,17 @@ fn sample_normal_brick(
             }
         }
         let k = ACTOR_BLEND * nearest_actor.w;
-        let h = max(k - abs(nearest - terrain_d), 0.0) / k;
-        if (h > 0.0) {
-            // Weighted gradient of the polynomial smooth minimum: the nearer
-            // field keeps 1 - h/2, the farther one takes h/2.
+        // The polynomial smooth minimum uses the same contribution for the
+        // surface gradient and the material blend.
+        actor_weight = clamp(0.5 + 0.5 * (terrain_d - nearest) / k, 0.0, 1.0);
+        if (actor_weight > 0.0 && actor_weight < 1.0) {
             let actor_normal = normalize(p - nearest_actor.xyz);
-            let weight = 0.5 * h;
-            let actor_first = nearest < terrain_d;
-            normal = normalize(select(
-                mix(normal, actor_normal, weight),
-                mix(actor_normal, normal, weight),
-                actor_first,
-            ));
-        } else if (nearest < terrain_d) {
-            // The actor is the sole contributor inside this brick.
+            normal = normalize(mix(normal, actor_normal, actor_weight));
+        } else if (actor_weight == 1.0) {
             normal = normalize(p - nearest_actor.xyz);
-            actor_surface = true;
         }
     }
-    return FieldSample(blend_actor_distance(p, terrain_d), normal, actor_surface);
+    return FieldSample(blend_actor_distance(p, terrain_d), normal, actor_weight);
 }
 
 fn field_crossing(prev_t: f32, prev_d: f32, t: f32, d: f32, epsilon: f32) -> f32 {
@@ -381,12 +372,12 @@ fn lossy_hit(
 ) -> Hit {
     let p = ro + rd * t;
     let field = sample_normal_brick(p, desc, cell, slot, m.scale);
-    let level = select(desc.info.y, ACTOR_LEVEL_BASE, field.actor_surface);
-    return Hit(true, t, p, field.normal, steps, field.d, level, slot, desc.cell.y);
+    let level = select(desc.info.y, ACTOR_LEVEL_BASE, field.actor_weight == 1.0);
+    return Hit(true, t, p, field.normal, steps, field.d, level, slot, desc.cell.y, field.actor_weight);
 }
 
 fn miss(steps: u32) -> Hit {
-    return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), steps, 0.0, 0u, EMPTY, 0.0);
+    return Hit(false, 0.0, vec3<f32>(0.0), vec3<f32>(0.0, 1.0, 0.0), steps, 0.0, 0u, EMPTY, 0.0, 0.0);
 }
 
 fn march_brick(
@@ -988,7 +979,7 @@ fn trace_terrain_bounded(
         if (!cut || exit >= limit) { return miss(0u); }
         let p = ro + rd * exit;
         if (pipe_scene_distance(p) <= 0.0) {
-            return Hit(true, exit, p, pipe_normal(p), 1u, 0.0, 0u, EMPTY, 0.0);
+            return Hit(true, exit, p, pipe_normal(p), 1u, 0.0, 0u, EMPTY, 0.0, 0.0);
         }
         begin = exit;
         end = limit;
@@ -1029,7 +1020,7 @@ fn trace_actors(ro: vec3<f32>, rd: vec3<f32>, limit: f32) -> Hit {
             nearest = t;
             let p = ro + rd * t;
             result = Hit(true, t, p, normalize(p - sphere.xyz), 1u, 0.0,
-                ACTOR_LEVEL_BASE + index, EMPTY, 0.0);
+                ACTOR_LEVEL_BASE + index, EMPTY, 0.0, 1.0);
         }
     }
     return result;
@@ -1152,6 +1143,7 @@ fn lod_handoff(ro: vec3<f32>, rd: vec3<f32>, fine: Hit) -> LodHandoff {
         surface.normal = normalize(mix(field.normal, fine.normal, weight));
         surface.d = mix(field.d, fine.d, weight);
         surface.voxel = select(mix(parent.cell.y, fine.voxel, weight), fine.voxel, parent_unshadowed);
+        surface.actor_weight = mix(field.actor_weight, fine.actor_weight, weight);
         return LodHandoff(surface, select(1.0, weight, parent_unshadowed));
     }
     return unchanged;
@@ -1188,10 +1180,14 @@ fn shade(hit: Hit, shadow_strength: f32) -> vec3<f32> {
         visibility = mix(1.0, sun_visibility(hit), shadow_strength);
     }
     let fill = camera_fill(normal, params.eye.xyz - hit.p, params.light.w);
-    if (ENABLE_SPHERE_ACTORS && hit.level >= ACTOR_LEVEL_BASE) {
-        return vec3<f32>(0.90, 0.35, 0.09) * (0.25 + 0.75 * ndl * visibility + fill);
+    let diffuse = ndl * visibility;
+    if (ENABLE_SPHERE_ACTORS && hit.actor_weight > 0.0) {
+        let actor = vec3<f32>(0.90, 0.35, 0.09) * (0.25 + 0.75 * diffuse + fill);
+        if (hit.actor_weight == 1.0) { return actor; }
+        let terrain = shade_surface(hit.p + params.focus.xyz, normal, diffuse, fill);
+        return mix(terrain, actor, hit.actor_weight);
     }
-    return shade_surface(hit.p + params.focus.xyz, normal, ndl * visibility, fill);
+    return shade_surface(hit.p + params.focus.xyz, normal, diffuse, fill);
 }
 
 fn background(dir: vec3<f32>) -> vec3<f32> {
