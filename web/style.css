@@ -270,12 +270,18 @@ button:hover {
 }
 
 #view[data-compact-controls] ~ #shortcuts #move-look-hint {
-  display: block;
-  align-self: center;
+  display: flex;
+  align-items: center;
+  column-gap: 1ch;
 }
 
 #view[data-compact-controls] ~ #shortcuts #tap-mode {
   display: flex;
+}
+
+#tap-mode,
+#move-look-hint {
+  min-height: 25px;
 }
 
 #tap-mode {
@@ -293,7 +299,7 @@ button:hover {
   display: grid;
   place-items: center;
   min-width: 48px;
-  min-height: 44px;
+  min-height: 19px;
   padding-inline: 8px;
   border-radius: 4px;
   color: var(--dim);

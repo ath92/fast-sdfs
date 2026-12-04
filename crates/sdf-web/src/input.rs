@@ -225,10 +225,10 @@ impl Input {
             return None;
         }
         let x = (2.0 * self.last_x / self.viewport_width - 1.0).clamp(-1.0, 1.0);
-        let y = (self.last_y / self.viewport_height).clamp(0.0, 1.0);
+        let distance_from_bottom = self.viewport_height - self.last_y;
         let dead_zone = 0.08;
         Some(MoveLook {
-            forward: 1.0 - y,
+            forward: (distance_from_bottom / (self.viewport_height * 0.25)).clamp(0.0, 1.0),
             turn: x.signum() * (x.abs() - dead_zone).max(0.0) / (1.0 - dead_zone),
         })
     }

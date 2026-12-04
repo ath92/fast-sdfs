@@ -39,10 +39,11 @@ move-and-look controls with a finger or the left mouse button. Tap a point in th
 view to apply the selected brush once. Use **Brush / Shoot** at the bottom of the
 view to switch between stamping and firing a ball toward the tapped point.
 Hold for **200 ms** in either mode to move and turn. The center
-keeps your heading steady, and the left and right edges turn fastest. Holding at
-the bottom keeps you still, and holding at the top moves you forward at full
-walking speed. You can move the pointer while holding to adjust both. Release
-to stop.
+keeps your heading steady, and the left and right edges turn fastest. Forward
+speed rises from zero at the bottom edge to full walking speed at the top of
+the bottom quarter. The upper three quarters all move at full speed. You can
+move the pointer while holding to adjust your speed and heading. Release to
+stop.
 
 | Input | Action |
 |---|---|
