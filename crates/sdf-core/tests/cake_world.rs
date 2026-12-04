@@ -62,6 +62,33 @@ fn cake_world_walking_spawn_lands_on_the_frosting() {
 }
 
 #[test]
+fn cake_world_biscuit_can_be_walked_over_without_jumping() {
+    let (_, scene) = example_scenes()
+        .into_iter()
+        .find(|(name, _)| *name == CAKE_WORLD_NAME)
+        .expect("Cake World is in the example catalog");
+    let center = Vec3::new(-5.0, 3.25, 36.5);
+    let dt = 1.0 / 30.0;
+    for yaw in [0.0, std::f64::consts::FRAC_PI_2, std::f64::consts::PI] {
+        let approach = Vec3::new(yaw.sin(), 0.0, yaw.cos());
+        // Start at different offsets to sample the rim at different points
+        // in a walking step.
+        for (speed, start_distance) in [(0.3, 2.0), (1.0, 2.0), (1.0, 2.02), (1.0, 2.04)] {
+            let mut eye = center + approach * start_distance;
+            let mut player = PlayerPhysics::default();
+            let mut highest_eye = eye.y;
+            let frames = (4.0 / (PlayerPhysics::WALK_SPEED * speed * dt)).ceil() as usize;
+            for _ in 0..frames {
+                eye += player.advance(eye, yaw, [speed, 0.0], false, dt, &scene);
+                highest_eye = highest_eye.max(eye.y);
+            }
+            assert!((eye - center).dot(approach) < -1.9, "stalled at {eye:?}");
+            assert!(highest_eye > 3.8, "never reached the biscuit top");
+        }
+    }
+}
+
+#[test]
 fn cake_world_exposes_coloured_layers_inside_the_cut() {
     let (_, scene) = example_scenes()
         .into_iter()
@@ -91,9 +118,11 @@ fn cake_world_exposes_coloured_layers_inside_the_cut() {
     }
 
     // The façade and a biscuit both expose several shells on a single face.
+    assert!(scene.eval(Vec3::new(-4.3, 2.23, 36.5)).abs() < 1e-9);
+    let rim_y = 1.60 + (0.63_f64.powi(2) - (1.04_f64 - 0.75).powi(2)).sqrt();
     for points in [
         [Vec3::new(-28.2, 5.4, 20.3), Vec3::new(-25.5, 5.4, 20.3)],
-        [Vec3::new(-5.0, 2.23, 36.5), Vec3::new(-3.96, 2.23, 36.5)],
+        [Vec3::new(-5.0, 2.23, 36.5), Vec3::new(-3.96, rim_y, 36.5)],
     ] {
         for point in points {
             assert!(scene.eval(point).abs() < 1e-9, "cross-section at {point:?}");

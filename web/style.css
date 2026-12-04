@@ -262,7 +262,7 @@ button:hover {
   background: rgba(5, 7, 10, 0.72);
 }
 
-#tap-mode,
+#shortcuts .shortcut-toggle,
 #move-look-hint,
 #view[data-compact-controls] ~ #shortcuts .desktop-control,
 #view[data-compact-controls] ~ #viewer-ui .desktop-control {
@@ -275,26 +275,30 @@ button:hover {
   column-gap: 1ch;
 }
 
-#view[data-compact-controls] ~ #shortcuts #tap-mode {
+#view[data-compact-controls] ~ #shortcuts .shortcut-toggle {
   display: flex;
 }
 
-#tap-mode,
+#shortcuts .shortcut-toggle,
 #move-look-hint {
   min-height: 25px;
 }
 
-#tap-mode {
+.shortcut-toggle {
   align-items: center;
   gap: 4px;
   margin: 0;
-  padding: 2px 3px 2px 8px;
+  padding: 2px 3px;
   border: 1px solid var(--panel-border);
   border-radius: 6px;
   background: rgba(5, 7, 10, 0.88);
 }
 
-#tap-mode label {
+#tap-mode {
+  padding-inline-start: 8px;
+}
+
+.shortcut-toggle label {
   position: relative;
   display: grid;
   place-items: center;
@@ -307,7 +311,7 @@ button:hover {
   pointer-events: auto;
 }
 
-#tap-mode input {
+.shortcut-toggle input {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -317,12 +321,17 @@ button:hover {
   cursor: inherit;
 }
 
-#tap-mode label:has(input:checked) {
+.shortcut-toggle label:has(input:checked) {
   color: var(--accent);
   background: rgba(127, 212, 193, 0.17);
 }
 
-#tap-mode label:has(input:focus-visible) {
+.shortcut-toggle label:has(input:disabled) {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.shortcut-toggle label:has(input:focus-visible) {
   outline: 1px solid var(--accent);
   outline-offset: -1px;
 }

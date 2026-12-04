@@ -38,6 +38,8 @@ Touch-capable devices and viewports up to **720 CSS pixels** wide use the same
 move-and-look controls with a finger or the left mouse button. Tap a point in the
 view to apply the selected brush once. Use **Brush / Shoot** at the bottom of the
 view to switch between stamping and firing a ball toward the tapped point.
+Use **Add / Subtract** to choose what the brush does, keeping its current radius
+and smoothness.
 Hold for **200 ms** in either mode to move and turn. The center
 keeps your heading steady, and the left and right edges turn fastest. Forward
 speed rises from zero at the bottom edge to full walking speed at the top of

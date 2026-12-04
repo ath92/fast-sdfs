@@ -295,6 +295,14 @@ impl EditTool {
         matches!(self, Self::SmoothAdd | Self::SmoothCut)
     }
 
+    fn adds_material(self) -> Option<bool> {
+        match self {
+            Self::Add | Self::SmoothAdd => Some(true),
+            Self::Cut | Self::SmoothCut => Some(false),
+            Self::Off | Self::CutPipe => None,
+        }
+    }
+
     /// The edit op, with the smooth radius derived from the brush and the
     /// smoothness fraction (the native viewer's `% of r`).
     fn op(self, radius: f64, smoothness: f64) -> Option<EditOp> {
@@ -618,6 +626,15 @@ impl App {
         if let Some(index) = frame.edit_mode_request {
             if let Some(tool) = EditTool::from_index(index as usize) {
                 self.set_edit_tool(tool);
+            }
+        }
+        if let Some(add) = frame.brush_add_request {
+            if self
+                .edit_tool
+                .adds_material()
+                .is_some_and(|current| current != add)
+            {
+                self.set_edit_tool(self.edit_tool.swapped());
             }
         }
         if frame.edit_toggle {
@@ -1237,6 +1254,7 @@ impl App {
         };
         self.refresh_cursor();
         self.refresh_smooth_toggle();
+        self.hud.sync_brush_operation(tool);
     }
 
     fn set_brush_preset(&mut self, preset: u8) {
@@ -1957,6 +1975,7 @@ impl App {
             self.spawn_walking_player();
         }
         self.refresh_cursor();
+        self.hud.sync_brush_operation(self.edit_tool);
         if self.started {
             self.hud.set_overlay(false, "");
         }
@@ -2197,6 +2216,17 @@ fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
         closure.forget();
     }
     {
+        let add = hud.brush_add.clone();
+        let input = Rc::clone(input);
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            input.borrow_mut().brush_add_request = Some(add.checked());
+        });
+        let _ = hud
+            .brush_operation
+            .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
+    {
         let select = hud.scene_select.clone();
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
@@ -2328,6 +2358,9 @@ struct Hud {
     start_button: HtmlElement,
     tap_mode: HtmlElement,
     tap_shoot: HtmlInputElement,
+    brush_operation: HtmlElement,
+    brush_add: HtmlInputElement,
+    brush_subtract: HtmlInputElement,
     viewer_ui: HtmlElement,
     adapter: Option<HtmlElement>,
     scene_select: HtmlSelectElement,
@@ -2362,6 +2395,9 @@ impl Hud {
             start_button: element(document, "start")?,
             tap_mode: element(document, "tap-mode")?,
             tap_shoot: element(document, "tap-shoot")?,
+            brush_operation: element(document, "brush-operation")?,
+            brush_add: element(document, "brush-add")?,
+            brush_subtract: element(document, "brush-subtract")?,
             viewer_ui: element(document, "viewer-ui")?,
             adapter: document
                 .get_element_by_id("adapter")
@@ -2383,6 +2419,14 @@ impl Hud {
             fullscreen: element(document, "fullscreen")?,
             canvas: element(document, "view")?,
         })
+    }
+
+    fn sync_brush_operation(&self, tool: EditTool) {
+        let add = tool.adds_material();
+        self.brush_add.set_disabled(add.is_none());
+        self.brush_subtract.set_disabled(add.is_none());
+        self.brush_add.set_checked(add == Some(true));
+        self.brush_subtract.set_checked(add == Some(false));
     }
 
     fn set_overlay(&self, visible: bool, text: &str) {

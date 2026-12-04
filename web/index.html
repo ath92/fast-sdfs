@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="dark" />
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎂</text></svg>" />
     <title>SDF World</title>
-    <link rel="stylesheet" href="./style.css?v=13" />
+    <link rel="stylesheet" href="./style.css?v=15" />
   </head>
   <body>
     <canvas id="view" aria-label="SDF clipmap viewport"></canvas>
@@ -83,10 +83,14 @@
     </div>
 
     <footer id="shortcuts">
-      <fieldset id="tap-mode" aria-label="Tap action">
+      <fieldset id="tap-mode" class="shortcut-toggle" aria-label="Tap action">
         <span aria-hidden="true">Tap</span>
         <label><input type="radio" name="tap-action" checked />Brush</label>
         <label><input id="tap-shoot" type="radio" name="tap-action" />Shoot</label>
+      </fieldset>
+      <fieldset id="brush-operation" class="shortcut-toggle" aria-label="Brush operation">
+        <label><input id="brush-add" type="radio" name="brush-operation" />Add</label>
+        <label><input id="brush-subtract" type="radio" name="brush-operation" checked />Subtract</label>
       </fieldset>
       <span id="move-look-hint"><kbd>Hold</kbd> to move and turn</span>
       <span class="desktop-control">click to edit</span>

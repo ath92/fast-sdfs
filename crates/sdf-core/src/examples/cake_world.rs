@@ -426,12 +426,13 @@ impl Cake {
             ],
         ];
         for &(x, z) in paths.iter().flat_map(|path| path.iter()) {
+            // Leave a flat biscuit top and sink the upright rim below the frosting.
             self.disk(
-                Vec3::new(x, 1.84, z),
+                Vec3::new(x, 1.57, z),
                 1.38,
-                0.39,
-                0.27,
-                0.53,
+                0.66,
+                0.63,
+                0.90,
                 [CREAM, WAFER, WAFER, VANILLA, BERRY, CREAM, CREAM, CREAM],
             );
         }
