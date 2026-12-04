@@ -17,7 +17,7 @@ use web_sys::{
 
 const SHIFT_TAP_MS: f64 = 300.0;
 const MOVE_LOOK_HOLD_MS: f64 = 200.0;
-const COMPACT_CONTROLS_QUERY: &str = "(max-width: 720px), (any-pointer: coarse)";
+const COMPACT_MAX_WIDTH: u32 = 720;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragMode {
@@ -38,7 +38,15 @@ fn brush_preset(code: &str) -> Option<u8> {
 enum PointerGesture {
     Drag(DragMode),
     Paint,
-    MoveLook { starts_at: f64 },
+    MoveLook { starts_at: f64, touch: bool },
+    RightDragLook,
+    // Keep owning the remaining finger after a lift so it cannot move or tap.
+    Swivel { second: Option<TouchContact> },
+}
+
+struct TouchContact {
+    id: i32,
+    position: (f64, f64),
 }
 
 pub struct MoveLook {
@@ -57,8 +65,7 @@ pub struct Input {
     shift_pressed_at: Option<f64>,
     gesture: Option<PointerGesture>,
     pointer_id: Option<i32>,
-    last_x: f64,
-    last_y: f64,
+    last_position: (f64, f64),
     cursor: Option<(f64, f64)>,
     drag_dx: f64,
     drag_dy: f64,
@@ -119,20 +126,48 @@ impl Input {
 
     fn begin_pointer(&mut self, pointer: &PointerEvent) -> bool {
         self.shift_pressed_at = None;
-        if !self.started || self.pointer_id.is_some() {
+        if !self.started {
             return false;
         }
-        let x = f64::from(pointer.client_x());
-        let y = f64::from(pointer.client_y());
+        let id = pointer.pointer_id();
+        let position = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
+        let pointer_type = pointer.pointer_type();
+        let touch = pointer_type == "touch";
+        if self.pointer_id.is_some() {
+            if self.compact_controls
+                && touch
+                && pointer.button() == 0
+                && matches!(
+                    self.gesture,
+                    Some(
+                        PointerGesture::MoveLook { touch: true, .. }
+                            | PointerGesture::Swivel { second: None }
+                    )
+                )
+            {
+                self.gesture = Some(PointerGesture::Swivel {
+                    second: Some(TouchContact { id, position }),
+                });
+                return true;
+            }
+            return false;
+        }
         let shift = pointer.shift_key();
         let gesture = match pointer.button() {
             0 if self.compact_controls => PointerGesture::MoveLook {
                 starts_at: pointer.time_stamp() + MOVE_LOOK_HOLD_MS,
+                touch,
             },
+            2 if self.compact_controls
+                && pointer_type == "mouse"
+                && self.viewport_width <= f64::from(COMPACT_MAX_WIDTH) =>
+            {
+                PointerGesture::RightDragLook
+            }
             _ if self.compact_controls => return false,
             0 if !shift && self.brush_enabled => {
                 self.brush_presses.push_back(BrushPress {
-                    position: (x, y),
+                    position,
                     timestamp: pointer.time_stamp(),
                 });
                 PointerGesture::Paint
@@ -142,10 +177,9 @@ impl Input {
             _ => return false,
         };
         self.gesture = Some(gesture);
-        self.pointer_id = Some(pointer.pointer_id());
-        self.last_x = x;
-        self.last_y = y;
-        self.cursor = Some((x, y));
+        self.pointer_id = Some(id);
+        self.last_position = position;
+        self.cursor = Some(position);
         self.drag_dx = 0.0;
         self.drag_dy = 0.0;
         true
@@ -156,23 +190,44 @@ impl Input {
             // Track hover as well as drags so shots can aim at the cursor.
             self.cursor = Some((x, y));
         }
+        if let Some(PointerGesture::Swivel {
+            second: Some(second),
+        }) = self.gesture.as_mut()
+        {
+            let previous = if self.pointer_id == Some(id) {
+                &mut self.last_position
+            } else if second.id == id {
+                &mut second.position
+            } else {
+                return;
+            };
+            // Each finger contributes half its motion to the centroid.
+            self.look_dx += (x - previous.0) * 0.5;
+            self.look_dy += (y - previous.1) * 0.5;
+            *previous = (x, y);
+            return;
+        }
         if self.pointer_id != Some(id) {
             return;
         }
-        if matches!(
-            self.gesture,
-            Some(PointerGesture::Paint | PointerGesture::MoveLook { .. })
-        ) && buttons & 1 == 0
-        {
-            // A chorded mouse release can arrive as pointermove.
-            self.end_pointer();
-        } else if !self.pointer_locked {
-            if matches!(self.gesture, Some(PointerGesture::Drag(_))) {
-                self.drag_dx += x - self.last_x;
-                self.drag_dy += y - self.last_y;
+        // A chorded mouse release can arrive as pointermove.
+        match self.gesture {
+            Some(PointerGesture::Paint | PointerGesture::MoveLook { .. }) if buttons & 1 == 0 => {
+                self.end_pointer();
             }
-            self.last_x = x;
-            self.last_y = y;
+            Some(PointerGesture::RightDragLook) if buttons & 2 == 0 => self.end_pointer(),
+            Some(PointerGesture::Drag(_)) if !self.pointer_locked => {
+                self.drag_dx += x - self.last_position.0;
+                self.drag_dy += y - self.last_position.1;
+            }
+            Some(PointerGesture::RightDragLook) if !self.pointer_locked => {
+                self.look_dx += x - self.last_position.0;
+                self.look_dy += y - self.last_position.1;
+            }
+            _ => {}
+        }
+        if !self.pointer_locked {
+            self.last_position = (x, y);
         }
     }
 
@@ -200,7 +255,7 @@ impl Input {
     }
 
     fn release_pointer(&mut self, pointer: &PointerEvent) {
-        if let Some(PointerGesture::MoveLook { starts_at }) = self.gesture {
+        if let Some(PointerGesture::MoveLook { starts_at, .. }) = self.gesture {
             let timestamp = pointer.time_stamp();
             if pointer.button() == 0 && timestamp < starts_at {
                 let position = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
@@ -217,16 +272,43 @@ impl Input {
         self.end_pointer();
     }
 
+    fn finish_pointer(&mut self, pointer: &PointerEvent, cancelled: bool) {
+        let primary = self.pointer_id == Some(pointer.pointer_id());
+        if let Some(PointerGesture::Swivel {
+            second: Some(second),
+        }) = &self.gesture
+        {
+            if primary || second.id == pointer.pointer_id() {
+                if primary {
+                    self.pointer_id = Some(second.id);
+                    self.last_position = second.position;
+                }
+                self.gesture = Some(PointerGesture::Swivel { second: None });
+                if cancelled {
+                    self.look_dx = 0.0;
+                    self.look_dy = 0.0;
+                }
+            }
+        } else if primary {
+            if cancelled {
+                self.cancel_pointer();
+            } else {
+                self.release_pointer(pointer);
+            }
+        }
+    }
+
     fn move_look(&self) -> Option<MoveLook> {
-        let Some(PointerGesture::MoveLook { starts_at }) = self.gesture else {
+        let Some(PointerGesture::MoveLook { starts_at, .. }) = self.gesture else {
             return None;
         };
         let now = web_sys::window()?.performance()?.now();
         if now < starts_at || self.viewport_width <= 0.0 || self.viewport_height <= 0.0 {
             return None;
         }
-        let x = (2.0 * self.last_x / self.viewport_width - 1.0).clamp(-1.0, 1.0);
-        let distance_from_bottom = self.viewport_height - self.last_y;
+        let (x, y) = self.last_position;
+        let x = (2.0 * x / self.viewport_width - 1.0).clamp(-1.0, 1.0);
+        let distance_from_bottom = self.viewport_height - y;
         let dead_zone = 0.08;
         Some(MoveLook {
             forward: (distance_from_bottom / (self.viewport_height * 0.25)).clamp(0.0, 1.0),
@@ -238,6 +320,8 @@ impl Input {
         self.end_pointer();
         self.brush_presses.clear();
         self.shift_pressed_at = None;
+        self.look_dx = 0.0;
+        self.look_dy = 0.0;
     }
 
     pub fn take_drag(&mut self) -> Option<(DragMode, f64, f64)> {
@@ -295,8 +379,8 @@ impl Input {
             viewport_height: self.viewport_height,
             brush_press: self.brush_presses.pop_front(),
             brush_held: matches!(self.gesture, Some(PointerGesture::Paint))
-                .then_some((self.last_x, self.last_y)),
-            look: if self.pointer_locked && (self.look_dx != 0.0 || self.look_dy != 0.0) {
+                .then_some(self.last_position),
+            look: if self.look_dx != 0.0 || self.look_dy != 0.0 {
                 let look = (self.look_dx, self.look_dy);
                 self.look_dx = 0.0;
                 self.look_dy = 0.0;
@@ -449,14 +533,9 @@ pub fn install(
             let Ok(pointer) = event.dyn_into::<PointerEvent>() else {
                 return;
             };
-            let mut state = input.borrow_mut();
-            if state.pointer_id == Some(pointer.pointer_id()) {
-                if name == "pointerup" {
-                    state.release_pointer(&pointer);
-                } else {
-                    state.cancel_pointer();
-                }
-            }
+            input
+                .borrow_mut()
+                .finish_pointer(&pointer, name != "pointerup");
         }) as Box<dyn FnMut(web_sys::Event)>);
         canvas
             .add_event_listener_with_callback(name, closure.as_ref().unchecked_ref())
@@ -464,7 +543,7 @@ pub fn install(
         closures.push(closure);
     }
 
-    // Right-drag is a pan, not a context menu.
+    // Reserve right-drag for camera controls.
     {
         let closure = Closure::wrap(Box::new(move |event: web_sys::Event| {
             event.prevent_default();
@@ -687,7 +766,8 @@ pub fn watch_viewport(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> 
     let mut closures: Vec<Closure<dyn FnMut(web_sys::Event)>> = Vec::new();
     if let Some(window) = web_sys::window() {
         let canvas = canvas.clone();
-        let media = window.match_media(COMPACT_CONTROLS_QUERY).ok().flatten();
+        let query = format!("(max-width: {COMPACT_MAX_WIDTH}px), (any-pointer: coarse)");
+        let media = window.match_media(&query).ok().flatten();
         let watched_media = media.clone();
         let update = move || {
             let compact = watched_media.as_ref().is_some_and(|media| media.matches());
@@ -695,7 +775,10 @@ pub fn watch_viewport(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> 
                 let mut state = input.borrow_mut();
                 state.viewport_width = f64::from(canvas.client_width());
                 state.viewport_height = f64::from(canvas.client_height());
-                if state.compact_controls != compact {
+                let right_drag_widened =
+                    matches!(state.gesture, Some(PointerGesture::RightDragLook))
+                        && state.viewport_width > f64::from(COMPACT_MAX_WIDTH);
+                if state.compact_controls != compact || right_drag_widened {
                     state.cancel_pointer();
                     state.compact_controls = compact;
                 }

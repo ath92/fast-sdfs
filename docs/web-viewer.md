@@ -47,6 +47,11 @@ the bottom quarter. The upper three quarters all move at full speed. You can
 move the pointer while holding to adjust your speed and heading. Release to
 stop.
 
+Drag with two fingers to look left, right, up, or down in place. Lift both
+fingers before tapping or holding again to edit, shoot, or walk.
+In a desktop viewport up to **720 CSS pixels** wide, right-drag to test the
+same swivel with a mouse.
+
 | Input | Action |
 |---|---|
 | Left drag with editing off | Orbit, or look around in walking mode |
