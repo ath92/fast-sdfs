@@ -2,8 +2,8 @@
 //!
 //! Fires physics-driven sphere actors on **B**. The balls render through the
 //! per-frame actor path (so they smooth-union into the sampled field) and
-//! collide against the published authored scene, which includes every baked
-//! brush edit. Nothing here creates revisions or bakes.
+//! collide with each other and against the published authored scene, which
+//! includes every baked brush edit. Nothing here creates revisions or bakes.
 //!
 //! Removal recipe:
 //! 1. Delete this file.
@@ -22,9 +22,11 @@ const BALL_RADIUS: f64 = 0.25;
 const MUZZLE_SPEED: f64 = 22.0;
 const GRAVITY: f64 = -9.81;
 const RESTITUTION: f64 = 0.45;
+const BOUNCE_SPEED: f64 = 0.6;
 const FRICTION: f64 = 0.2;
 const MAX_BALLS: usize = 12;
 const MAX_SUBSTEPS: usize = 6;
+const MAX_PAIR_SUBSTEPS: usize = 24;
 const SLEEP_SPEED: f64 = 0.15;
 const SLEEP_TIME: f64 = 0.5;
 const MAX_AGE: f64 = 45.0;
@@ -38,6 +40,12 @@ struct Ball {
     radius: f64,
     age: f64,
     sleep: f64,
+}
+
+impl Ball {
+    fn is_sleeping(&self) -> bool {
+        self.sleep >= SLEEP_TIME
+    }
 }
 
 pub(crate) struct Shooter {
@@ -104,7 +112,7 @@ impl Shooter {
         true
     }
 
-    /// Advance every ball against the authored scene field.
+    /// Advance balls together so sphere contacts use positions at the same time.
     pub fn step(&mut self, dt: f64, scene: &Node, revision: u64) {
         let dt = dt.clamp(0.0, 0.1);
         if revision != self.revision {
@@ -119,18 +127,43 @@ impl Shooter {
         if dt == 0.0 {
             return;
         }
-        for ball in &mut self.balls {
-            ball.age += dt;
-            if ball.sleep >= SLEEP_TIME {
-                continue;
-            }
-            let speed = ball.velocity.length();
-            let steps = ((speed * dt / (ball.radius * 0.5)).ceil() as usize).clamp(1, MAX_SUBSTEPS);
-            let h = dt / steps as f64;
-            for _ in 0..steps {
+        let max_steps = if self.balls.len() > 1 {
+            // Two shots can close the gap at twice the muzzle speed. Allow
+            // smaller steps even when a browser frame stalls.
+            MAX_PAIR_SUBSTEPS
+        } else {
+            MAX_SUBSTEPS
+        };
+        let steps = self
+            .balls
+            .iter()
+            .filter(|ball| !ball.is_sleeping())
+            .map(|ball| (ball.velocity.length() * dt / (ball.radius * 0.5)).ceil() as usize)
+            .max()
+            .unwrap_or(1)
+            .clamp(1, max_steps);
+        let h = dt / steps as f64;
+        for _ in 0..steps {
+            for ball in self.balls.iter_mut().filter(|ball| !ball.is_sleeping()) {
                 ball.velocity += Vec3::Y * (GRAVITY * h);
                 ball.position += ball.velocity * h;
+            }
+            for first in 0..self.balls.len() {
+                let (through_first, remaining) = self.balls.split_at_mut(first + 1);
+                for second in remaining {
+                    resolve_pair(&mut through_first[first], second);
+                }
+            }
+            // Pair separation can push a ball into the scene, so resolve the
+            // scene last on each substep.
+            for ball in self.balls.iter_mut().filter(|ball| !ball.is_sleeping()) {
                 resolve(ball, scene);
+            }
+        }
+        for ball in &mut self.balls {
+            ball.age += dt;
+            if ball.is_sleeping() {
+                continue;
             }
             if ball.velocity.length() < SLEEP_SPEED {
                 let distance = scene.eval(ball.position);
@@ -173,6 +206,58 @@ fn clear_spawn(ray: &Ray, scene: &Node) -> Option<Vec3> {
     None
 }
 
+fn resolve_pair(first: &mut Ball, second: &mut Ball) {
+    if first.is_sleeping() && second.is_sleeping() {
+        return;
+    }
+    let offset = second.position - first.position;
+    let contact_distance = first.radius + second.radius;
+    let distance_squared = offset.dot(offset);
+    if distance_squared >= contact_distance * contact_distance {
+        return;
+    }
+
+    let relative_velocity = second.velocity - first.velocity;
+    let distance = distance_squared.sqrt();
+    let normal = if distance > 1e-9 {
+        offset / distance
+    } else {
+        // Shots can start at the same point. Use the incoming direction
+        // when there is one, otherwise separate along a fixed axis.
+        let speed = relative_velocity.length();
+        if speed > 1e-9 {
+            -relative_velocity / speed
+        } else {
+            Vec3::X
+        }
+    };
+    let closing_speed = -relative_velocity.dot(normal);
+    if closing_speed >= SLEEP_SPEED {
+        first.sleep = 0.0;
+        second.sleep = 0.0;
+    }
+
+    // At low speeds let sleeping balls hold their position. Otherwise both
+    // balls have equal mass and share the correction and impulse.
+    let first_weight = if first.is_sleeping() { 0.0 } else { 1.0 };
+    let second_weight = if second.is_sleeping() { 0.0 } else { 1.0 };
+    let total_weight = first_weight + second_weight;
+    let correction = normal * ((contact_distance - distance) / total_weight);
+    first.position -= correction * first_weight;
+    second.position += correction * second_weight;
+
+    if closing_speed > 0.0 {
+        let restitution = if closing_speed >= BOUNCE_SPEED {
+            RESTITUTION
+        } else {
+            0.0
+        };
+        let impulse = normal * ((1.0 + restitution) * closing_speed / total_weight);
+        first.velocity -= impulse * first_weight;
+        second.velocity += impulse * second_weight;
+    }
+}
+
 fn resolve(ball: &mut Ball, scene: &Node) {
     for _ in 0..2 {
         let distance = scene.eval(ball.position);
@@ -202,7 +287,7 @@ fn resolve(ball: &mut Ball, scene: &Node) {
         if normal_speed >= 0.0 {
             continue;
         }
-        if -normal_speed < 0.6 {
+        if -normal_speed < BOUNCE_SPEED {
             // Resting contact: cancel the tiny incoming normal speed but keep
             // rolling motion instead of applying impact friction every step.
             ball.velocity -= normal * normal_speed;
@@ -322,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn balls_pass_through_each_other() {
+    fn head_on_balls_bounce_apart() {
         let mut shooter = Shooter::new();
         add(
             &mut shooter,
@@ -335,7 +420,48 @@ mod tests {
             Vec3::new(-2.0, 0.0, 0.0),
         );
         advance(&mut shooter, 0.7);
-        assert!(shooter.balls[0].position.x > shooter.balls[1].position.x);
+        let first = &shooter.balls[0];
+        let second = &shooter.balls[1];
+        assert!(second.position.x - first.position.x >= 2.0 * BALL_RADIUS);
+        assert!(first.velocity.x < 0.0, "{first:?}");
+        assert!(second.velocity.x > 0.0, "{second:?}");
+    }
+
+    #[test]
+    fn opposing_shots_collide_during_a_slow_frame() {
+        let mut shooter = Shooter::new();
+        add(
+            &mut shooter,
+            Vec3::new(-1.5, 2.0, 0.0),
+            Vec3::X * MUZZLE_SPEED,
+        );
+        add(
+            &mut shooter,
+            Vec3::new(1.5, 2.0, 0.0),
+            -Vec3::X * MUZZLE_SPEED,
+        );
+        shooter.step(0.1, &floor(), 0);
+        assert!(shooter.balls[0].velocity.x < 0.0, "{:?}", shooter.balls);
+        assert!(shooter.balls[1].velocity.x > 0.0, "{:?}", shooter.balls);
+    }
+
+    #[test]
+    fn impact_wakes_a_sleeping_ball() {
+        let mut shooter = Shooter::new();
+        add(&mut shooter, Vec3::new(0.0, 1.0, 0.0), Vec3::ZERO);
+        advance(&mut shooter, 3.0);
+        assert!(shooter.balls[0].is_sleeping());
+
+        add(
+            &mut shooter,
+            Vec3::new(-1.0, BALL_RADIUS, 0.0),
+            Vec3::X * MUZZLE_SPEED,
+        );
+        advance(&mut shooter, 0.1);
+        let target = &shooter.balls[0];
+        assert!(!target.is_sleeping(), "{target:?}");
+        assert!(target.velocity.x > 0.0, "{target:?}");
+        assert!(target.position.x > BALL_RADIUS, "{target:?}");
     }
 
     #[test]
