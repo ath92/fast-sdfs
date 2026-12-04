@@ -87,6 +87,38 @@ const QUALITIES: &[Quality] = &[
     },
 ];
 
+#[derive(Clone, Copy)]
+struct ViewOutput {
+    size: (u32, u32),
+    aspect: f64,
+    fill_viewport: bool,
+}
+
+impl ViewOutput {
+    fn for_canvas(quality: &Quality, canvas: &HtmlCanvasElement) -> Self {
+        let width = canvas.client_width();
+        let height = canvas.client_height();
+        if width > 0 && width < height {
+            let aspect = f64::from(width) / f64::from(height);
+            Self {
+                // Fit a portrait trace in the existing quality preset's textures.
+                size: (
+                    ((f64::from(quality.height) * aspect).round() as u32).max(1),
+                    quality.height,
+                ),
+                aspect,
+                fill_viewport: true,
+            }
+        } else {
+            Self {
+                size: (quality.width, quality.height),
+                aspect: f64::from(quality.width) / f64::from(quality.height),
+                fill_viewport: false,
+            }
+        }
+    }
+}
+
 /// Brush radii for the 1-9 preset keys, matching the slider's 0.05 m grid.
 const BRUSH_PRESETS: [f64; 9] = [0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 3.00, 4.00];
 
@@ -354,6 +386,7 @@ struct App {
     baked_edits: usize,
     pointer_locked: bool,
     last_camera: Camera,
+    last_output: ViewOutput,
     started: bool,
     pending_scene: Option<SceneId>,
     pending_quality: Option<usize>,
@@ -472,6 +505,7 @@ impl App {
             baked_edits: 0,
             pointer_locked: false,
             last_camera: Camera::default(),
+            last_output: ViewOutput::for_canvas(&QUALITIES[quality], canvas),
             started: false,
             pending_scene: None,
             pending_quality: None,
@@ -516,6 +550,10 @@ impl App {
         self.stream_ms = 0.0;
         self.queue_ms = 0.0;
 
+        let output = ViewOutput::for_canvas(&QUALITIES[self.quality], self.canvas);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_presentation_aspect(output.aspect);
+        }
         if let Some(renderer) = self
             .renderer
             .as_ref()
@@ -528,7 +566,7 @@ impl App {
                 self.hud
                     .show_start("Pointer capture was blocked. Click Start to try again.");
             }
-            return self.present_scene(frame_started);
+            return self.present_scene(frame_started, output);
         }
         if frame.toggle_ui {
             self.hud.viewer_ui.set_hidden(!self.hud.viewer_ui.hidden());
@@ -639,7 +677,7 @@ impl App {
         }
 
         let turn = frame.move_look.as_ref().map_or(0.0, |motion| motion.turn);
-        let mut moved = false;
+        let mut moved = output.aspect != self.last_output.aspect;
         let before_turn = (self.turn_quality_enabled
             && (turn != 0.0
                 || frame.look.is_some()
@@ -805,7 +843,7 @@ impl App {
             self.advance_stream(None);
         }
         self.sync_edit_failure();
-        self.present_scene(frame_started)
+        self.present_scene(frame_started, output)
     }
 
     fn advance_stream(&mut self, between_frames: Option<Duration>) {
@@ -915,7 +953,7 @@ impl App {
         }
     }
 
-    fn present_scene(&mut self, frame_started: Instant) -> bool {
+    fn present_scene(&mut self, frame_started: Instant, output: ViewOutput) -> bool {
         let Some(renderer) = self.renderer.as_ref() else {
             return true;
         };
@@ -932,19 +970,22 @@ impl App {
             return true;
         }
         self.gpu.resize_to_canvas(self.canvas);
-        let (width, height) = self.quality_dims(self.quality);
+        let (width, height) = output.size;
         let trace_size = if height > TURN_TRACE_HEIGHT
             && self
                 .turn_quality_until
                 .is_some_and(|until| frame_started < until)
         {
-            (width * TURN_TRACE_HEIGHT / height, TURN_TRACE_HEIGHT)
+            (
+                (width * TURN_TRACE_HEIGHT / height).max(1),
+                TURN_TRACE_HEIGHT,
+            )
         } else {
             (width, height)
         };
         let settings = RenderSettings {
-            width: width as usize,
-            height: height as usize,
+            width: renderer.width() as usize,
+            height: renderer.height() as usize,
             max_steps: 256,
             epsilon: 1e-3,
             max_distance: 2100.0,
@@ -1008,11 +1049,12 @@ impl App {
             let source = (renderer.width(), renderer.height());
             let present_started = Instant::now();
             let perf_start = self.perf.as_ref().map(Perf::now);
-            if let Err(error) = self.gpu.present(source, trace_size) {
+            if let Err(error) = self.gpu.present(source, trace_size, output.fill_viewport) {
                 self.fail(&error);
                 return false;
             }
             self.last_camera = camera;
+            self.last_output = output;
             if let Some(last) = self.last_present.replace(frame_started) {
                 let interval_ms =
                     frame_started.saturating_duration_since(last).as_secs_f64() * 1000.0;
@@ -1031,7 +1073,7 @@ impl App {
                         ("revision", renderer.revision_number() as f64),
                     ],
                 );
-                perf.camera_coverage(end, frame, &camera, renderer);
+                perf.camera_coverage(end, frame, &camera, output.aspect, renderer);
                 if let Some(actors) = &actors {
                     perf.span(
                         "actor-submit",
@@ -1135,22 +1177,16 @@ impl App {
                 self.canvas.client_height() as f64 * 0.5,
             )
         });
-        let pixel = self.pick_pixel(x, y).or_else(|| {
-            self.pick_pixel(
+        let ray = self.pick_ray(x, y).or_else(|| {
+            self.pick_ray(
                 self.canvas.client_width() as f64 * 0.5,
                 self.canvas.client_height() as f64 * 0.5,
             )
         });
-        let Some(pixel) = pixel else {
+        let Some(ray) = ray else {
             self.status = "shoot: the view is not visible".into();
             return;
         };
-        let (width, height) = self.quality_dims(self.quality);
-        let ray = self.last_camera.ray(
-            (f64::from(pixel.0) + 0.5) / f64::from(width),
-            (f64::from(pixel.1) + 0.5) / f64::from(height),
-            f64::from(width) / f64::from(height),
-        );
         let scene = self
             .renderer
             .as_ref()
@@ -1378,9 +1414,10 @@ impl App {
         Some(list)
     }
 
-    /// Map a brush position in CSS pixels to an output pixel inside the letterbox.
-    fn pick_pixel(&self, x: f64, y: f64) -> Option<(u32, u32)> {
-        let (width, height) = self.quality_dims(self.quality);
+    /// Aim through the displayed image at a position in CSS pixels.
+    fn pick_ray(&self, x: f64, y: f64) -> Option<sdf_core::Ray> {
+        let output = self.last_output;
+        let (width, height) = output.size;
         let canvas_width = self.canvas.client_width() as f64;
         let canvas_height = self.canvas.client_height() as f64;
         // While the pointer is locked there is no cursor position; stamp at
@@ -1393,10 +1430,12 @@ impl App {
         if canvas_width <= 0.0 || canvas_height <= 0.0 {
             return None;
         }
-        // Matches the present pass: fit the output aspect inside the canvas.
-        let scale = (canvas_width / width as f64).min(canvas_height / height as f64);
-        let shown_width = width as f64 * scale;
-        let shown_height = height as f64 * scale;
+        let (shown_width, shown_height) = if output.fill_viewport {
+            (canvas_width, canvas_height)
+        } else {
+            let scale = (canvas_width / f64::from(width)).min(canvas_height / f64::from(height));
+            (f64::from(width) * scale, f64::from(height) * scale)
+        };
         let origin_x = (canvas_width - shown_width) * 0.5;
         let origin_y = (canvas_height - shown_height) * 0.5;
         if x < origin_x
@@ -1406,9 +1445,13 @@ impl App {
         {
             return None;
         }
-        let px = (((x - origin_x) / scale) as u32).min(width - 1);
-        let py = (((y - origin_y) / scale) as u32).min(height - 1);
-        Some((px, py))
+        let px = ((x - origin_x) / shown_width * f64::from(width)).floor();
+        let py = ((y - origin_y) / shown_height * f64::from(height)).floor();
+        Some(self.last_camera.ray(
+            (px.min(f64::from(width - 1)) + 0.5) / f64::from(width),
+            (py.min(f64::from(height - 1)) + 0.5) / f64::from(height),
+            output.aspect,
+        ))
     }
 
     fn begin_pick(&mut self, x: f64, y: f64, pointer_timestamp: Option<f64>) {
@@ -1416,21 +1459,14 @@ impl App {
             self.status = "edit is off".into();
             return;
         };
-        let Some(pixel) = self.pick_pixel(x, y) else {
+        let Some(ray) = self.pick_ray(x, y) else {
             self.status = format!(
-                "brush position {x:.0},{y:.0} is outside the {}x{} letterbox",
+                "brush position {x:.0},{y:.0} is outside the rendered view on the {}x{} canvas",
                 self.canvas.client_width(),
                 self.canvas.client_height()
             );
             return;
         };
-        let (width, height) = self.quality_dims(self.quality);
-        let (px, py) = pixel;
-        let ray = self.last_camera.ray(
-            (f64::from(px) + 0.5) / f64::from(width),
-            (f64::from(py) + 0.5) / f64::from(height),
-            f64::from(width) / f64::from(height),
-        );
         let perf_start = self.perf.as_ref().map(Perf::now);
         let latest = self
             .renderer
@@ -1956,7 +1992,7 @@ impl App {
     }
 
     fn update_hud(&self) {
-        let (width, height) = self.quality_dims(self.quality);
+        let (width, height) = self.last_output.size;
         let edits = self.total_edits();
         let noun = if edits == 1 { "edit" } else { "edits" };
         let edit_note = if self.baked_edits > 0 {

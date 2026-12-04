@@ -84,7 +84,9 @@ stamps immediately. Holding repeats up to 30 times per second as stream capacity
 allows, and release ends the stroke.
 
 The scene, output resolution (540p–1080p), and sun-shadow toggle are in the
-panel at the top right.
+panel at the top right. Portrait viewports fill the screen with a portrait
+projection at the selected render height. Rotating the screen keeps the camera,
+edits, and undo history.
 
 ## URL parameters
 
@@ -484,9 +486,10 @@ The flight values are single-run measurements at the same starting pose.
 - **Platform services.** `crates/sdf-platform-web` supplies a monotonic
   `performance.now()` clock. The optional message-based edit worker uses the
   same local planner as the native executor.
-- **Present.** The clipmap writes an `Rgba8Unorm` texture. A three-vertex pass
-  samples it into the swap chain (chosen non-sRGB) and letterboxes to preserve
-  the output aspect.
+- **Present.** The clipmap writes an `Rgba8Unorm` texture. A blit samples it into
+  the non-sRGB swap chain. Landscape uses the preset's 16:9 aspect and
+  letterboxes as needed. Portrait traces into a narrower region of the same
+  texture using the viewport's aspect, then fills the canvas.
 - **Frame loop.** `requestAnimationFrame` is not reliably driven for a WebGPU
   canvas in headless Chrome, so the shell uses a 16 ms `setTimeout` loop.
   Browser scheduling and WebGPU submission can add time on top of that delay.

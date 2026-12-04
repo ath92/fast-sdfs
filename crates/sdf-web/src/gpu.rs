@@ -251,6 +251,7 @@ impl Gpu {
         &mut self,
         source_size: (u32, u32),
         trace_size: (u32, u32),
+        fill_viewport: bool,
     ) -> Result<(), String> {
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
@@ -273,8 +274,13 @@ impl Gpu {
             trace_size.0 as f32 / source_size.0 as f32,
             trace_size.1 as f32 / source_size.1 as f32,
         ];
+        let scale = if fill_viewport {
+            [1.0, 1.0]
+        } else {
+            aspect.scale()
+        };
         self.present
-            .draw(&self.device, &self.queue, &view, aspect.scale(), crop);
+            .draw(&self.device, &self.queue, &view, scale, crop);
         frame.present();
         Ok(())
     }

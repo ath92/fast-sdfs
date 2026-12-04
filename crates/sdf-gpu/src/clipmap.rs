@@ -719,6 +719,7 @@ pub struct ClipmapRenderer {
     trace_pipeline: OnceLock<wgpu::ComputePipeline>,
     presentation_pipeline: OnceLock<wgpu::ComputePipeline>,
     actor_presentation_pipeline: OnceLock<wgpu::ComputePipeline>,
+    presentation_aspect: f64,
     bake_layout: wgpu::BindGroupLayout,
     bake_bind_groups: Vec<wgpu::BindGroup>,
     trace_bind_group: wgpu::BindGroup,
@@ -1518,6 +1519,7 @@ impl ClipmapRenderer {
             trace_pipeline: OnceLock::new(),
             presentation_pipeline: OnceLock::new(),
             actor_presentation_pipeline: OnceLock::new(),
+            presentation_aspect: f64::from(config.width) / f64::from(config.height),
             bake_layout: bake_layout.clone(),
             bake_bind_groups,
             trace_bind_group,
@@ -2746,7 +2748,7 @@ impl ClipmapRenderer {
                 level.extent()
             });
         let focus = eye + forward.normalize_or_zero() * (self.focus_bias * base_extent);
-        let view = StreamView::new(eye, forward, fov_y, self.width as f64 / self.height as f64);
+        let view = StreamView::new(eye, forward, fov_y, self.presentation_aspect);
         // Diagnostic switch for the experiment in docs/phase8-implementation-plan.md:
         // the following stream_step calls update_camera anyway, so skipping it
         // here shows whether the early camera plan is useful or just serial.
@@ -2875,7 +2877,7 @@ impl ClipmapRenderer {
                 }
             }
         }
-        let view = StreamView::new(eye, forward, fov_y, self.width as f64 / self.height as f64);
+        let view = StreamView::new(eye, forward, fov_y, self.presentation_aspect);
 
         let recenter_started = Instant::now();
         let queued_before = self
@@ -5016,6 +5018,13 @@ impl ClipmapRenderer {
         self.render_for_presentation_extent(camera, settings, debug, (self.width, self.height))
     }
 
+    /// Set the projection shared by presentation and view-prioritized streaming.
+    /// The caller can trace into a matching subregion of the existing textures.
+    pub fn set_presentation_aspect(&mut self, aspect: f64) {
+        debug_assert!(aspect.is_finite() && aspect > 0.0);
+        self.presentation_aspect = aspect;
+    }
+
     /// Trace into the top-left portion of the existing color and depth textures,
     /// with the same projection as a full-size render. The presenter must
     /// sample only the written area.
@@ -5270,7 +5279,11 @@ impl ClipmapRenderer {
         let right = forward.cross(camera.up).normalize();
         let up = right.cross(forward);
         let tan_half = (camera.fov_y * 0.5).tan();
-        let aspect = self.width as f64 / self.height as f64;
+        let aspect = if options.presentation_extent.is_some() {
+            self.presentation_aspect
+        } else {
+            f64::from(self.width) / f64::from(self.height)
+        };
         let light = Vec3::new(-0.35, 0.8, 0.45).normalize();
         // The stack is a radius around the focus, but the eye may sit outside
         // it (compact scenes focus on their own bounds). Let rays reach the far

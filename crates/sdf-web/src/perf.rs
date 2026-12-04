@@ -195,6 +195,7 @@ impl Perf {
         timestamp: f64,
         frame: u64,
         camera: &Camera,
+        aspect: f64,
         renderer: &ClipmapRenderer,
     ) {
         if !self.probe_camera {
@@ -206,7 +207,6 @@ impl Perf {
         let Some((level, cells)) = stream.clipmap().level(0).zip(stream.published_cells(0)) else {
             return;
         };
-        let aspect = renderer.width() as f64 / renderer.height() as f64;
         let mut fine_empty = 0;
         let mut fine_surface = 0;
         let mut fine_unresolved = 0;
