@@ -3,7 +3,6 @@
 use crate::{Camera, Node, Vec3};
 
 const EYE_HEIGHT: f64 = 1.6;
-const WALK_SPEED: f64 = 3.5;
 const JUMP_SPEED: f64 = 4.5;
 const GRAVITY: f64 = 9.81;
 const TERMINAL_SPEED: f64 = 24.0;
@@ -52,6 +51,8 @@ pub struct PlayerPhysics {
 }
 
 impl PlayerPhysics {
+    pub const WALK_SPEED: f64 = 3.5;
+
     /// Advance the feet and return the translation to apply to the camera.
     /// Yaw drives the horizontal movement so looking up or down has no effect.
     pub fn advance(
@@ -84,7 +85,7 @@ impl PlayerPhysics {
         let [forward, right] = axes;
         let (sin, cos) = yaw.sin_cos();
         let velocity = (Vec3::new(-sin, 0.0, -cos) * forward + Vec3::new(cos, 0.0, -sin) * right)
-            * (WALK_SPEED / forward.hypot(right).max(1.0));
+            * (Self::WALK_SPEED / forward.hypot(right).max(1.0));
         let start = eye - Vec3::Y * EYE_HEIGHT;
         let mut feet = start;
         let ground = |from: Vec3, reach| {
@@ -215,7 +216,7 @@ mod tests {
         let mut player = PlayerPhysics::default();
         let eye = Vec3::Y * (EYE_HEIGHT + 0.0005);
         let walk = player.advance(eye, 0.0, [0.0, 1.0], false, 0.1, &scene);
-        assert!((walk.x - WALK_SPEED * 0.1).abs() < 1e-9);
+        assert!((walk.x - PlayerPhysics::WALK_SPEED * 0.1).abs() < 1e-9);
         assert!(walk.y < 0.0);
 
         let eye_next_to_wall = Vec3::new(0.0, EYE_HEIGHT, 0.0);

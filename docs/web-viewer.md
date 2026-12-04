@@ -26,12 +26,23 @@ python3 -m http.server 8080 --directory web
 
 Open <http://127.0.0.1:8080/>. The page must be served over HTTP(S); `file://`
 will not load the wasm module. The viewer loads `cake_world` by default. Click
-**Start** over the rendered scene to capture the pointer and begin walking. The brush
+**Start** over the rendered scene to begin walking. With desktop controls,
+**Start** also captures the pointer. The brush
 starts in **Smooth subtract** mode with a **0.5 m** radius and **80%** smoothness.
 
 `--dev` builds an unoptimized wasm binary (fast to compile, much slower to run).
 
 ## Controls
+
+Touch-capable devices and viewports up to **720 CSS pixels** wide use the same
+move-and-look controls with a finger or the left mouse button. Tap a point in the
+view to apply the selected brush once. Use **Brush / Shoot** at the bottom of the
+view to switch between stamping and firing a ball toward the tapped point.
+Hold for **200 ms** in either mode to move and turn. The center
+keeps your heading steady, and the left and right edges turn fastest. Holding at
+the bottom keeps you still, and holding at the top moves you forward at full
+walking speed. You can move the pointer while holding to adjust both. Release
+to stop.
 
 | Input | Action |
 |---|---|
@@ -41,6 +52,7 @@ starts in **Smooth subtract** mode with a **0.5 m** radius and **80%** smoothnes
 | W/A/S/D | Fly or walk forward/left/back/right |
 | Q/E | Fly down/up |
 | Shift / Ctrl | 4× / 0.25× fly speed |
+| Tap Shift / press B | Shoot a ball |
 | R / G | Reset camera / frame the scene |
 | V | Cycle debug views (shaded, depth, normal, steps, hit, SDF, level, updates, shadow) |
 | H | Show or hide the HUD, controls, and help |

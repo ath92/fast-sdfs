@@ -1,17 +1,18 @@
 //! PROTOTYPE: ball shooter.
 //!
-//! Fires physics-driven sphere actors on **B**. The balls render through the
-//! per-frame actor path (so they smooth-union into the sampled field) and
-//! collide with each other and against the published authored scene, which
-//! includes every baked brush edit. Nothing here creates revisions or bakes.
+//! Fires physics-driven sphere actors on a **Shift** tap or **B**. The balls
+//! render through the per-frame actor path (so they smooth-union into the
+//! sampled field) and collide with each other and against the published
+//! authored scene, which includes every baked brush edit. Nothing here creates
+//! revisions or bakes.
 //!
 //! Removal recipe:
 //! 1. Delete this file.
-//! 2. Remove `mod shooter;`, the `shooter` field/initializer, the `KeyB`
+//! 2. Remove `mod shooter;`, the `shooter` field/initializer, the
 //!    fire call, the physics call, the render branch, the cursor and
 //!    pick-guard lines, and the scene-change clear from `lib.rs`.
-//! 3. Remove `shoot`, the `KeyB` arm, and the `cursor` plumbing from
-//!    `input.rs`, plus the `B` hint in `web/index.html`.
+//! 3. Remove `shoot`, the Shift tap and `KeyB` handling, and the `cursor`
+//!    plumbing from `input.rs`, plus the shooting hints in `web/index.html`.
 //!
 //! No shader, GPU, core, or save-data changes are involved.
 

@@ -608,6 +608,9 @@ impl App {
         if frame.shoot {
             self.fire_shot(frame.cursor);
         }
+        for &position in &frame.tap_shots {
+            self.fire_shot(Some(position));
+        }
         if let Some(radius) = frame.brush_request {
             self.brush = radius.clamp(0.05, 8.0);
             self.status = format!("brush radius {:.2} m", self.brush);
@@ -635,9 +638,11 @@ impl App {
             }
         }
 
+        let turn = frame.move_look.as_ref().map_or(0.0, |motion| motion.turn);
         let mut moved = false;
         let before_turn = (self.turn_quality_enabled
-            && (frame.look.is_some()
+            && (turn != 0.0
+                || frame.look.is_some()
                 || frame
                     .drag
                     .is_some_and(|(mode, _, _)| mode == input::DragMode::Orbit)))
@@ -648,6 +653,11 @@ impl App {
         }
         if frame.pointer_lock_error {
             self.status = "pointer lock was refused by the browser".into();
+        }
+        if turn != 0.0 {
+            self.camera
+                .look_radians(turn * 120.0_f64.to_radians() * dt, 0.0);
+            moved = true;
         }
         if let Some((dx, dy)) = frame.look {
             self.camera.look(dx, dy);
@@ -717,7 +727,10 @@ impl App {
                 let translation = player.advance_with_pipe(
                     self.camera.eye(),
                     self.camera.yaw,
-                    [frame.forward, frame.right],
+                    frame
+                        .move_look
+                        .as_ref()
+                        .map_or([frame.forward, frame.right], |motion| [motion.forward, 0.0]),
                     frame.jump,
                     dt,
                     scene,
@@ -725,6 +738,12 @@ impl App {
                 );
                 self.camera.target += translation;
                 moved |= translation != Vec3::ZERO;
+            }
+        } else if let Some(motion) = &frame.move_look {
+            if motion.forward != 0.0 {
+                self.camera
+                    .translate(motion.forward * PlayerPhysics::WALK_SPEED * dt, 0.0, 0.0);
+                moved = true;
             }
         } else if frame.forward != 0.0 || frame.right != 0.0 || frame.up != 0.0 {
             let mut speed = self.fly_speed.unwrap_or(self.camera.distance * 1.5);
@@ -2130,6 +2149,18 @@ fn populate_quality_select(document: &Document, select: &HtmlSelectElement) -> R
 
 fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
     {
+        let shoot = hud.tap_shoot.clone();
+        let input = Rc::clone(input);
+        input.borrow_mut().tap_to_shoot = shoot.checked();
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            input.borrow_mut().tap_to_shoot = shoot.checked();
+        });
+        let _ = hud
+            .tap_mode
+            .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
+    {
         let select = hud.scene_select.clone();
         let input = Rc::clone(input);
         let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
@@ -2259,6 +2290,8 @@ struct Hud {
     overlay_text: HtmlElement,
     spinner: HtmlElement,
     start_button: HtmlElement,
+    tap_mode: HtmlElement,
+    tap_shoot: HtmlInputElement,
     viewer_ui: HtmlElement,
     adapter: Option<HtmlElement>,
     scene_select: HtmlSelectElement,
@@ -2291,6 +2324,8 @@ impl Hud {
             overlay_text: element(document, "overlay-text")?,
             spinner: element(document, "spinner")?,
             start_button: element(document, "start")?,
+            tap_mode: element(document, "tap-mode")?,
+            tap_shoot: element(document, "tap-shoot")?,
             viewer_ui: element(document, "viewer-ui")?,
             adapter: document
                 .get_element_by_id("adapter")

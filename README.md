@@ -108,6 +108,7 @@ Backends are `cpu` (f64 reference), `gpu` (tape teacher), `dense` (grid), and `b
 | Fly | `WASD`, `Q`/`E` down/up | `WASD`, `Q`/`E` down/up |
 | Walk / jump | `C` toggles walking; `Space` jumps | `C` toggles walking; `Space` jumps |
 | Faster / slower flight | `Shift` 4× | `Shift` 4×, `Ctrl` 0.25× |
+| Shoot a ball | — | Tap `Shift` or press `B` |
 | Frame / reset camera | `G` / `R` | `G` / `R` |
 | Toggle edit mode | `T` | `T` |
 | Stamp / paint | Left press / hold | Left press / hold |

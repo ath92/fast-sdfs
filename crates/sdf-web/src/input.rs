@@ -15,6 +15,10 @@ use web_sys::{
     PointerEvent, WheelEvent,
 };
 
+const SHIFT_TAP_MS: f64 = 300.0;
+const MOVE_LOOK_HOLD_MS: f64 = 200.0;
+const COMPACT_CONTROLS_QUERY: &str = "(max-width: 720px), (any-pointer: coarse)";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DragMode {
     Orbit,
@@ -34,6 +38,12 @@ fn brush_preset(code: &str) -> Option<u8> {
 enum PointerGesture {
     Drag(DragMode),
     Paint,
+    MoveLook { starts_at: f64 },
+}
+
+pub struct MoveLook {
+    pub forward: f64,
+    pub turn: f64,
 }
 
 pub struct BrushPress {
@@ -44,6 +54,7 @@ pub struct BrushPress {
 #[derive(Default)]
 pub struct Input {
     keys: HashSet<String>,
+    shift_pressed_at: Option<f64>,
     gesture: Option<PointerGesture>,
     pointer_id: Option<i32>,
     last_x: f64,
@@ -52,7 +63,10 @@ pub struct Input {
     drag_dx: f64,
     drag_dy: f64,
     scroll: f64,
+    viewport_width: f64,
     viewport_height: f64,
+    compact_controls: bool,
+    pub tap_to_shoot: bool,
     brush_enabled: bool,
     brush_presses: VecDeque<BrushPress>,
     started: bool,
@@ -69,6 +83,7 @@ pub struct Input {
     pub edit_toggle: bool,
     pub edit_swap: bool,
     pub shoot: bool,
+    tap_shots: Vec<(f64, f64)>,
     pub cut_pipe_toggle: bool,
     pub smooth_union_toggle: bool,
     pub undo: bool,
@@ -102,6 +117,7 @@ impl Input {
     }
 
     fn begin_pointer(&mut self, pointer: &PointerEvent) -> bool {
+        self.shift_pressed_at = None;
         if !self.started || self.pointer_id.is_some() {
             return false;
         }
@@ -109,6 +125,10 @@ impl Input {
         let y = f64::from(pointer.client_y());
         let shift = pointer.shift_key();
         let gesture = match pointer.button() {
+            0 if self.compact_controls => PointerGesture::MoveLook {
+                starts_at: pointer.time_stamp() + MOVE_LOOK_HOLD_MS,
+            },
+            _ if self.compact_controls => return false,
             0 if !shift && self.brush_enabled => {
                 self.brush_presses.push_back(BrushPress {
                     position: (x, y),
@@ -132,13 +152,17 @@ impl Input {
 
     fn move_pointer(&mut self, id: i32, buttons: u16, x: f64, y: f64) {
         if !self.pointer_locked {
-            // Track hover as well as drags so B can fire at the cursor.
+            // Track hover as well as drags so shots can aim at the cursor.
             self.cursor = Some((x, y));
         }
         if self.pointer_id != Some(id) {
             return;
         }
-        if matches!(self.gesture, Some(PointerGesture::Paint)) && buttons & 1 == 0 {
+        if matches!(
+            self.gesture,
+            Some(PointerGesture::Paint | PointerGesture::MoveLook { .. })
+        ) && buttons & 1 == 0
+        {
             // A chorded mouse release can arrive as pointermove.
             self.end_pointer();
         } else if !self.pointer_locked {
@@ -174,9 +198,45 @@ impl Input {
         self.pointer_id = None;
     }
 
+    fn release_pointer(&mut self, pointer: &PointerEvent) {
+        if let Some(PointerGesture::MoveLook { starts_at }) = self.gesture {
+            let timestamp = pointer.time_stamp();
+            if pointer.button() == 0 && timestamp < starts_at {
+                let position = (f64::from(pointer.client_x()), f64::from(pointer.client_y()));
+                if self.tap_to_shoot {
+                    self.tap_shots.push(position);
+                } else if self.brush_enabled {
+                    self.brush_presses.push_back(BrushPress {
+                        position,
+                        timestamp,
+                    });
+                }
+            }
+        }
+        self.end_pointer();
+    }
+
+    fn move_look(&self) -> Option<MoveLook> {
+        let Some(PointerGesture::MoveLook { starts_at }) = self.gesture else {
+            return None;
+        };
+        let now = web_sys::window()?.performance()?.now();
+        if now < starts_at || self.viewport_width <= 0.0 || self.viewport_height <= 0.0 {
+            return None;
+        }
+        let x = (2.0 * self.last_x / self.viewport_width - 1.0).clamp(-1.0, 1.0);
+        let y = (self.last_y / self.viewport_height).clamp(0.0, 1.0);
+        let dead_zone = 0.08;
+        Some(MoveLook {
+            forward: 1.0 - y,
+            turn: x.signum() * (x.abs() - dead_zone).max(0.0) / (1.0 - dead_zone),
+        })
+    }
+
     pub fn cancel_pointer(&mut self) {
         self.end_pointer();
         self.brush_presses.clear();
+        self.shift_pressed_at = None;
     }
 
     pub fn take_drag(&mut self) -> Option<(DragMode, f64, f64)> {
@@ -191,14 +251,11 @@ impl Input {
 
     pub fn add_scroll(&mut self, delta: f64) {
         self.scroll += delta;
+        self.shift_pressed_at = None;
     }
 
     pub fn take_scroll(&mut self) -> f64 {
         std::mem::take(&mut self.scroll)
-    }
-
-    pub fn set_viewport_height(&mut self, height: f64) {
-        self.viewport_height = height;
     }
 
     pub fn key_down(&self, code: &str) -> bool {
@@ -207,6 +264,10 @@ impl Input {
 
     pub fn axis(&self, negative: &str, positive: &str) -> f64 {
         f64::from(self.key_down(positive)) - f64::from(self.key_down(negative))
+    }
+
+    fn is_walk_key(&self, code: &str) -> bool {
+        self.walking && matches!(code, "KeyW" | "KeyA" | "KeyS" | "KeyD" | "Space")
     }
 
     /// Take this frame's one-shot actions and held-key state.
@@ -222,6 +283,7 @@ impl Input {
             started: self.started,
             walking: self.walking,
             jump: std::mem::take(&mut self.jump),
+            move_look: self.move_look(),
             drag: self.take_drag(),
             scroll: self.take_scroll(),
             forward: self.axis("KeyS", "KeyW"),
@@ -250,6 +312,7 @@ impl Input {
             edit_toggle: std::mem::take(&mut self.edit_toggle),
             edit_swap: std::mem::take(&mut self.edit_swap),
             shoot: std::mem::take(&mut self.shoot),
+            tap_shots: std::mem::take(&mut self.tap_shots),
             cursor: self.cursor,
             cut_pipe_toggle: std::mem::take(&mut self.cut_pipe_toggle),
             smooth_union_toggle: std::mem::take(&mut self.smooth_union_toggle),
@@ -272,6 +335,7 @@ pub struct FrameInput {
     pub started: bool,
     pub walking: bool,
     pub jump: bool,
+    pub move_look: Option<MoveLook>,
     pub drag: Option<(DragMode, f64, f64)>,
     pub scroll: f64,
     pub forward: f64,
@@ -292,6 +356,7 @@ pub struct FrameInput {
     pub edit_toggle: bool,
     pub edit_swap: bool,
     pub shoot: bool,
+    pub tap_shots: Vec<(f64, f64)>,
     pub cursor: Option<(f64, f64)>,
     pub cut_pipe_toggle: bool,
     pub smooth_union_toggle: bool,
@@ -314,7 +379,14 @@ pub fn install(
 
     {
         let canvas = canvas.clone();
+        let input = Rc::clone(&input);
         let closure = Closure::wrap(Box::new(move |_: web_sys::Event| {
+            let mut state = input.borrow_mut();
+            if state.compact_controls {
+                state.started = true;
+                return;
+            }
+            drop(state);
             // Pointer lock needs the browser's click activation, so request it
             // here instead of deferring it to the frame loop.
             canvas.request_pointer_lock();
@@ -325,7 +397,7 @@ pub fn install(
         closures.push(closure);
     }
 
-    // A press starts either a camera gesture or a brush stroke.
+    // A press starts a camera gesture, a brush stroke, or a pending tap.
     {
         let input = Rc::clone(&input);
         let canvas_for_capture = canvas.clone();
@@ -377,7 +449,7 @@ pub fn install(
             let mut state = input.borrow_mut();
             if state.pointer_id == Some(pointer.pointer_id()) {
                 if name == "pointerup" {
-                    state.end_pointer();
+                    state.release_pointer(&pointer);
                 } else {
                     state.cancel_pointer();
                 }
@@ -454,6 +526,18 @@ pub fn install(
                     return;
                 }
                 if key.type_() == "keydown" {
+                    if !key.repeat() && !state.is_walk_key(&code) {
+                        // Walking does not use Shift for speed, so walking and
+                        // jumping keys can be held on either side of the tap.
+                        state.shift_pressed_at =
+                            (matches!(code.as_str(), "ShiftLeft" | "ShiftRight")
+                                && state.keys.iter().all(|held| state.is_walk_key(held))
+                                && state.gesture.is_none()
+                                && !key.ctrl_key()
+                                && !key.meta_key()
+                                && !key.alt_key())
+                            .then(|| key.time_stamp());
+                    }
                     state.keys.insert(code.clone());
                     if code == "Space" && state.walking {
                         key.prevent_default();
@@ -490,7 +574,7 @@ pub fn install(
                             }
                             "BracketLeft" => state.brush_minus = true,
                             "BracketRight" => state.brush_plus = true,
-                            "KeyF" => {
+                            "KeyF" if !state.compact_controls => {
                                 if let Some(document) =
                                     web_sys::window().and_then(|window| window.document())
                                 {
@@ -509,8 +593,6 @@ pub fn install(
                             }
                         }
                     }
-                } else {
-                    state.keys.remove(&code);
                 }
             }) as Box<dyn FnMut(web_sys::Event)>);
             window
@@ -524,7 +606,17 @@ pub fn install(
                 let Ok(key) = event.dyn_into::<KeyboardEvent>() else {
                     return;
                 };
-                input.borrow_mut().keys.remove(&key.code());
+                let mut state = input.borrow_mut();
+                let code = key.code();
+                if matches!(code.as_str(), "ShiftLeft" | "ShiftRight")
+                    && state
+                        .shift_pressed_at
+                        .take()
+                        .is_some_and(|pressed_at| key.time_stamp() - pressed_at <= SHIFT_TAP_MS)
+                {
+                    state.shoot = true;
+                }
+                state.keys.remove(&code);
             }) as Box<dyn FnMut(web_sys::Event)>);
             window
                 .add_event_listener_with_callback("keyup", closure.as_ref().unchecked_ref())
@@ -587,15 +679,37 @@ pub fn install(
     }
 }
 
-/// Track the canvas' CSS height so pan sensitivity is in screen points.
+/// Track the canvas' CSS size and which pointer controls use it.
 pub fn watch_viewport(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> InputHandlers {
     let mut closures: Vec<Closure<dyn FnMut(web_sys::Event)>> = Vec::new();
     if let Some(window) = web_sys::window() {
         let canvas = canvas.clone();
-        let closure = Closure::wrap(Box::new(move |_: web_sys::Event| {
-            let height = canvas.client_height() as f64;
-            input.borrow_mut().set_viewport_height(height);
-        }) as Box<dyn FnMut(web_sys::Event)>);
+        let media = window.match_media(COMPACT_CONTROLS_QUERY).ok().flatten();
+        let watched_media = media.clone();
+        let update = move || {
+            let compact = watched_media.as_ref().is_some_and(|media| media.matches());
+            {
+                let mut state = input.borrow_mut();
+                state.viewport_width = f64::from(canvas.client_width());
+                state.viewport_height = f64::from(canvas.client_height());
+                if state.compact_controls != compact {
+                    state.cancel_pointer();
+                    state.compact_controls = compact;
+                }
+            }
+            let _ = canvas.toggle_attribute_with_force("data-compact-controls", compact);
+            if compact {
+                if let Some(document) = canvas.owner_document() {
+                    if document.pointer_lock_element().as_ref() == Some(canvas.as_ref()) {
+                        document.exit_pointer_lock();
+                    }
+                }
+            }
+        };
+        update();
+        let closure = Closure::wrap(
+            Box::new(move |_: web_sys::Event| update()) as Box<dyn FnMut(web_sys::Event)>
+        );
         let options = AddEventListenerOptions::new();
         options.set_passive(true);
         window
@@ -605,6 +719,11 @@ pub fn watch_viewport(canvas: &HtmlCanvasElement, input: Rc<RefCell<Input>>) -> 
                 &options,
             )
             .ok();
+        if let Some(media) = media {
+            media
+                .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref())
+                .ok();
+        }
         closures.push(closure);
     }
     InputHandlers {

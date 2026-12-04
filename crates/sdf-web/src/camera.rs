@@ -68,10 +68,14 @@ impl OrbitCamera {
     /// The eye stays put and the pivot swings around it, so mouse motion turns
     /// the view in place instead of orbiting a target.
     pub fn look(&mut self, dx: f64, dy: f64) {
-        let eye = self.eye();
         let sensitivity = 0.0032;
-        self.yaw = (self.yaw - dx * sensitivity).rem_euclid(std::f64::consts::TAU);
-        self.pitch = (self.pitch + dy * sensitivity).clamp(-1.5533, 1.5533);
+        self.look_radians(dx * sensitivity, dy * sensitivity);
+    }
+
+    pub fn look_radians(&mut self, right: f64, up: f64) {
+        let eye = self.eye();
+        self.yaw = (self.yaw - right).rem_euclid(std::f64::consts::TAU);
+        self.pitch = (self.pitch + up).clamp(-1.5533, 1.5533);
         self.target += eye - self.eye();
     }
 
