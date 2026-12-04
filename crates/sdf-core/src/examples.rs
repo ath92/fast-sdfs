@@ -13,6 +13,7 @@ use crate::math::Vec3;
 use crate::scene::Node;
 
 mod cake_world;
+pub mod three_uprights;
 
 pub use cake_world::{
     CLIPMAP_EXTENT as CAKE_WORLD_CLIPMAP_EXTENT, FLY_SPEED as CAKE_WORLD_FLY_SPEED,
@@ -25,10 +26,16 @@ fn cake_world() -> &'static (Node, Vec<MaterialRegion>) {
     CAKE.get_or_init(cake_world::cake_world)
 }
 
+fn three_uprights() -> &'static (Node, Vec<MaterialRegion>) {
+    static ATRIUM: OnceLock<(Node, Vec<MaterialRegion>)> = OnceLock::new();
+    ATRIUM.get_or_init(three_uprights::build)
+}
+
 /// World-space colours authored for a named example.
 pub fn example_materials(name: &str) -> &'static [MaterialRegion] {
     match name {
         CAKE_WORLD_NAME => &cake_world().1,
+        three_uprights::NAME => &three_uprights().1,
         _ => &[],
     }
 }
@@ -37,6 +44,14 @@ pub fn example_materials(name: &str) -> &'static [MaterialRegion] {
 pub fn example_pose(name: &str) -> Option<CameraPose> {
     match name {
         CAKE_WORLD_NAME => Some(cake_world::POSE),
+        three_uprights::NAME => {
+            let landing = &three_uprights::LANDINGS[0];
+            Some(CameraPose {
+                name: landing.name,
+                eye: landing.eye(),
+                target: landing.target,
+            })
+        }
         _ => None,
     }
 }
@@ -115,5 +130,6 @@ pub fn example_scenes() -> Vec<(&'static str, Node)> {
             menger_mod(3, 1.85),
         ),
         (CAKE_WORLD_NAME, cake_world().0.clone()),
+        (three_uprights::NAME, three_uprights().0.clone()),
     ]
 }

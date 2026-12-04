@@ -398,7 +398,7 @@ impl ClipmapNormalSource {
     }
 
     /// Extra atlas bytes this source reserves (zero for the field path).
-    fn atlas_bytes(self, atlas_side: u32) -> u64 {
+    pub fn atlas_bytes(self, atlas_side: u32) -> u64 {
         match self {
             Self::Field => 0,
             // Rgba8Unorm is the only 3D-storage-capable format this pipeline can

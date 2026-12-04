@@ -143,6 +143,7 @@ impl Gpu {
         canvas: &'static HtmlCanvasElement,
         measure_gpu: bool,
         limit_frame_queue: bool,
+        normal_atlas_bytes: u64,
     ) -> Result<Self, String> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::BROWSER_WEBGPU,
@@ -170,11 +171,16 @@ impl Gpu {
         } else {
             wgpu::Features::empty()
         };
+        let mut required_limits = wgpu::Limits::default();
+        // Chrome may use an atlas-sized staging buffer to initialize a 3D texture.
+        required_limits.max_buffer_size = required_limits
+            .max_buffer_size
+            .max(normal_atlas_bytes.min(adapter.limits().max_buffer_size));
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("sdf-web-device"),
                 required_features: timestamp_features,
-                required_limits: wgpu::Limits::default(),
+                required_limits,
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
             })

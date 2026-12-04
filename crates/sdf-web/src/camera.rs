@@ -4,7 +4,7 @@
 //! the eye direction comes from `yaw`/`pitch` and sits `distance` from `target`.
 //! WASD/QE translate the pivot so flying keeps the view direction.
 
-use sdf_core::{Aabb, Camera, Vec3};
+use sdf_core::{Aabb, Camera, Quat, Vec3};
 
 #[derive(Clone, Copy, Debug)]
 pub struct OrbitCamera {
@@ -13,6 +13,7 @@ pub struct OrbitCamera {
     pub pitch: f64,
     pub distance: f64,
     pub fov_y: f64,
+    pub orientation: Quat,
 }
 
 impl Default for OrbitCamera {
@@ -23,6 +24,7 @@ impl Default for OrbitCamera {
             pitch: 0.32,
             distance: 4.6,
             fov_y: 45.0_f64.to_radians(),
+            orientation: Quat::IDENTITY,
         }
     }
 }
@@ -32,15 +34,20 @@ impl OrbitCamera {
         let pitch = self.pitch;
         let yaw = self.yaw;
         self.target
-            + Vec3::new(
-                self.distance * pitch.cos() * yaw.sin(),
-                self.distance * pitch.sin(),
-                self.distance * pitch.cos() * yaw.cos(),
-            )
+            + self.orientation
+                * Vec3::new(
+                    self.distance * pitch.cos() * yaw.sin(),
+                    self.distance * pitch.sin(),
+                    self.distance * pitch.cos() * yaw.cos(),
+                )
     }
 
     pub fn to_camera(self) -> Camera {
-        Camera::new(self.eye(), self.target, Vec3::Y, self.fov_y)
+        Camera::new(self.eye(), self.target, self.up(), self.fov_y)
+    }
+
+    pub fn up(&self) -> Vec3 {
+        self.orientation * Vec3::Y
     }
 
     /// Unit vector from the eye toward the target.
@@ -51,7 +58,7 @@ impl OrbitCamera {
     /// Camera right/up basis vectors in world space.
     pub fn basis(&self) -> (Vec3, Vec3) {
         let forward = self.forward();
-        let right = forward.cross(Vec3::Y).normalize();
+        let right = forward.cross(self.up()).normalize();
         let up = right.cross(forward);
         (right, up)
     }
@@ -96,10 +103,10 @@ impl OrbitCamera {
 
     /// Fly in camera-local direction; amounts are in world units.
     ///
-    /// Q/E move along world Y rather than camera up, so the horizon stays level.
+    /// Q/E move along the landing's up axis, independent of look pitch.
     pub fn translate(&mut self, forward: f64, right: f64, up: f64) {
         let (right_axis, _) = self.basis();
-        self.target += self.forward() * forward + right_axis * right + Vec3::Y * up;
+        self.target += self.forward() * forward + right_axis * right + self.up() * up;
     }
 
     /// Frame an AABB: center the target and back off until it fits.
@@ -116,7 +123,7 @@ impl OrbitCamera {
     /// Place the eye at `eye`, looking at `target`.
     pub fn look_from(&mut self, eye: Vec3, target: Vec3) {
         self.target = target;
-        let offset = eye - target;
+        let offset = self.orientation.conjugate() * (eye - target);
         self.distance = offset.length().max(0.02);
         let direction = offset / self.distance;
         self.pitch = direction.y.clamp(-1.0, 1.0).asin();

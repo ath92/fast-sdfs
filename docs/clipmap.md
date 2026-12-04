@@ -199,9 +199,10 @@ and the cylinder cut is clean; before the fix this was a hollow, ridged shell.*
 2. `trace_level` walks the level's 64³ pointer grid with a DDA and calls
    `march_brick` for occupied cells.
 3. `march_brick` is the field-only path from PLAN §5.5: trilinear R8 samples
-   are the surface, hit placement interpolates the epsilon crossing, normals are
-   the analytic gradient of the same interpolant, and a bounded field-only scan
-   closes grazing silhouettes. There is no tape evaluation on the hit path.
+   are the surface, hit placement interpolates the epsilon crossing, and a
+   bounded field-only scan closes grazing silhouettes. At the hit, the shader
+   blends baked normals or computes the field gradient. There is no tape
+   evaluation on the hit path.
 
 **Coordinates are focus-relative.** The camera and every level origin are
 uploaded relative to `Clipmap::focus`, so the f32 shader works with numbers near
@@ -212,7 +213,7 @@ position.
 
 ### Hit normals
 
-`ClipmapRenderConfig::normals` picks the hit normal. `Field` (the default) is
+`ClipmapRenderConfig::normals` picks the hit normal. `Field` (the renderer default) is
 the analytic gradient of the R8 trilinear interpolant: the hit cell's four
 tangential corner pairs are differenced forward and blended, so the normal
 carries a forward-difference bias of roughly `h/(2R)` and an R8 quantisation
@@ -241,8 +242,9 @@ does not.*
 
 ![Hit normals, cave pose](../artifacts/clipmap_normal_atlas.png)
 
-In the viewer, the analytic gradient is the default; `SDF_CLIPMAP_NORMALS=atlas`
-selects the baked atlas instead, and `P` prints which source is live. At 8×
+The native viewer defaults to the analytic gradient. `SDF_CLIPMAP_NORMALS=atlas`
+selects the baked atlas, and `P` shows the active source. The browser defaults to
+the baked atlas and accepts `?normals=field` for the analytic gradient. At 8×
 contrast the dome from the default hero pose shows the difference the eye is not
 meant to see: the field path's shading is a per-voxel checkerboard, the atlas is
 smooth.
@@ -272,10 +274,8 @@ What the numbers say:
   six ways and encoded. Memory is the tradeoff: a 3D *storage* texture needs a
   4-byte format, so the atlas is `4 · 512³` = 512 MiB and the footprint goes from
   ~298 MB to ~810 MB. That 810 MB is inside the 1.5 GB acceleration budget on the
-  24 GB reference, but the field gradient is the default; select the atlas with
-  `SDF_CLIPMAP_NORMALS=atlas` when smoother coarse shading matters more. The
-  field path is also the fallback on backends where 3D storage textures are
-  unavailable (some WebGPU targets).
+  24 GB reference. The browser falls back to the field gradient if the device's
+  buffer size limit is too low to initialize the normal atlas.
 
 The lower-memory shape is still worth taking for constrained targets. Two
 options, both leaving the shader interface alone:

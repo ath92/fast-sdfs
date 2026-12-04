@@ -6,7 +6,7 @@
 
 use std::sync::OnceLock;
 
-use sdf_core::examples::CAKE_WORLD_NAME;
+use sdf_core::examples::{CAKE_WORLD_NAME, three_uprights};
 use sdf_core::fbm_world::{
     CLIPMAP_BASE_EXTENT as FBM_BASE_EXTENT, CLIPMAP_LEVELS as FBM_LEVELS, FbmWorld, FbmWorldParams,
 };
@@ -76,7 +76,11 @@ pub fn catalog() -> &'static [SceneEntry] {
         for &name in example_names() {
             entries.push(SceneEntry {
                 id: SceneId::Example(name),
-                label: name,
+                label: if name == three_uprights::NAME {
+                    "Three Uprights"
+                } else {
+                    name
+                },
             });
         }
         entries

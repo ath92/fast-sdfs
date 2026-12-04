@@ -65,6 +65,34 @@ body {
   display: block;
 }
 
+#landings {
+  position: fixed;
+  z-index: 3;
+  top: max(14px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  display: grid;
+  gap: 5px;
+  min-width: 190px;
+  padding: 8px 10px;
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--dim);
+  font: 11px var(--mono);
+}
+
+#view[data-compact-controls] ~ #landings .desktop-control {
+  display: none;
+}
+
+@media (max-width: 860px) {
+  #viewer-ui:not([hidden]) ~ #landings {
+    top: auto;
+    bottom: calc(92px + env(safe-area-inset-bottom));
+  }
+}
+
 /* The HUD and help are read-only overlays: let clicks and drags reach the
    canvas underneath so the edit brush is not blocked by the help panel. */
 #hud,
@@ -279,6 +307,16 @@ button:hover {
 
 #view[data-compact-controls] ~ #shortcuts .shortcut-toggle {
   display: flex;
+}
+
+#uprights-hint,
+#view[data-three-uprights] ~ #shortcuts .edit-shortcut,
+#view[data-three-uprights] ~ #shortcuts .shortcut-toggle {
+  display: none;
+}
+
+#view[data-three-uprights]:not([data-compact-controls]) ~ #shortcuts #uprights-hint {
+  display: inline;
 }
 
 #shortcuts .shortcut-toggle,

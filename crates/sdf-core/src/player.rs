@@ -1,6 +1,6 @@
 //! Grounded camera movement shared by the interactive viewers.
 
-use crate::{Camera, Node, Vec3};
+use crate::{Camera, Node, Quat, Vec3};
 
 const EYE_HEIGHT: f64 = 1.6;
 const JUMP_SPEED: f64 = 4.5;
@@ -22,11 +22,15 @@ impl CutPipe {
     pub const HALF_SPINE: f64 = (8.0 - Self::RADIUS) * 0.5;
 
     pub fn from_camera(camera: &Camera, walking: bool) -> Self {
+        Self::from_camera_with_up(camera, walking, Vec3::Y)
+    }
+
+    pub fn from_camera_with_up(camera: &Camera, walking: bool, up: Vec3) -> Self {
         let axis = (camera.target - camera.eye).normalize();
         // Keep the rear hemisphere around the player's feet even when the
         // front of the capsule pitches steeply upward.
         let rear = if walking {
-            camera.eye + Vec3::Y * (Self::RADIUS - EYE_HEIGHT - 0.08)
+            camera.eye + up * (Self::RADIUS - EYE_HEIGHT - 0.08)
         } else {
             camera.eye
         };
@@ -45,13 +49,28 @@ impl CutPipe {
     }
 }
 
-#[derive(Default)]
 pub struct PlayerPhysics {
     vertical_speed: f64,
+    orientation: Quat,
+}
+
+impl Default for PlayerPhysics {
+    fn default() -> Self {
+        Self::with_orientation(Quat::IDENTITY)
+    }
 }
 
 impl PlayerPhysics {
+    pub const EYE_HEIGHT: f64 = EYE_HEIGHT;
     pub const WALK_SPEED: f64 = 3.5;
+
+    /// Rotate the local walking frame, including gravity, into world space.
+    pub fn with_orientation(orientation: Quat) -> Self {
+        Self {
+            vertical_speed: 0.0,
+            orientation,
+        }
+    }
 
     /// Advance the feet and return the translation to apply to the camera.
     /// Yaw drives the horizontal movement so looking up or down has no effect.
@@ -78,10 +97,14 @@ impl PlayerPhysics {
         scene: &Node,
         pipe: Option<CutPipe>,
     ) -> Vec3 {
+        let orientation = self.orientation;
+        let sample_scene = |p| scene.eval(orientation * p);
         let field = |p| {
-            let d = scene.eval(p);
+            let d = sample_scene(p);
+            let p = orientation * p;
             pipe.map_or(d, |pipe| d.max(-pipe.distance(p)))
         };
+        let eye = orientation.conjugate() * eye;
         let [forward, right] = axes;
         let (sin, cos) = yaw.sin_cos();
         let velocity = (Vec3::new(-sin, 0.0, -cos) * forward + Vec3::new(cos, 0.0, -sin) * right)
@@ -97,9 +120,10 @@ impl PlayerPhysics {
                 && from.y - reach <= start.y
                 && y.is_none_or(|y| y < start.y)
                 && pipe.is_some_and(|pipe| {
-                    pipe.distance(Vec3::new(from.x, start.y - STEP_HEIGHT, from.z)) >= 0.0
+                    pipe.distance(orientation * Vec3::new(from.x, start.y - STEP_HEIGHT, from.z))
+                        >= 0.0
                 })
-                && scene.eval(Vec3::new(from.x, start.y - GROUND_REACH, from.z)) <= 0.0
+                && sample_scene(Vec3::new(from.x, start.y - GROUND_REACH, from.z)) <= 0.0
             {
                 Some(start.y)
             } else {
@@ -149,7 +173,7 @@ impl PlayerPhysics {
             }
             feet.y += dy;
         }
-        feet - start
+        orientation * (feet - start)
     }
 }
 

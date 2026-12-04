@@ -38,7 +38,7 @@ use sdf_core::clipmap::{Clipmap, ClipmapConfig, ClipmapPlan, atlas_capacity};
 use sdf_core::examples::{
     CAKE_WORLD_CLIPMAP_EXTENT, CAKE_WORLD_FLY_SPEED, CAKE_WORLD_NAME,
     CAKE_WORLD_STREAM_BASE_EXTENT, CAKE_WORLD_STREAM_LEVELS, example_materials, example_pose,
-    example_walk_pose,
+    example_walk_pose, three_uprights,
 };
 use sdf_core::player::{CutPipe, PlayerPhysics};
 use sdf_core::revision::EditSession;
@@ -123,6 +123,7 @@ impl ViewOutput {
 const BRUSH_PRESETS: [f64; 9] = [0.10, 0.25, 0.50, 0.75, 1.00, 1.50, 2.00, 3.00, 4.00];
 
 const DEFAULT_QUALITY: usize = 1;
+const WORLD_ATLAS_SIDE: u32 = 512;
 const DEFAULT_STREAM_BUDGET: usize = 512;
 const FRAME_DELAY_MS: i32 = 16;
 const TURN_TRACE_HEIGHT: u32 = 540;
@@ -166,7 +167,17 @@ pub async fn start() -> Result<(), JsValue> {
 
     let measure_gpu = Perf::gpu_requested();
     let limit_frame_queue = input::query_param("perf_frame_queue").as_deref() != Some("0");
-    let gpu = match Gpu::new(canvas, measure_gpu, limit_frame_queue).await {
+    let normals = input::query_param("normals")
+        .and_then(|name| ClipmapNormalSource::from_name(&name))
+        .unwrap_or(ClipmapNormalSource::Atlas);
+    let gpu = match Gpu::new(
+        canvas,
+        measure_gpu,
+        limit_frame_queue,
+        normals.atlas_bytes(WORLD_ATLAS_SIDE),
+    )
+    .await
+    {
         Ok(gpu) => gpu,
         Err(error) => {
             hud.set_overlay(true, &error);
@@ -195,6 +206,7 @@ pub async fn start() -> Result<(), JsValue> {
         document,
         hud,
         worker_enabled,
+        normals,
     )?));
     {
         let app = app.borrow_mut();
@@ -350,9 +362,11 @@ struct App {
     scene: SceneId,
     quality: usize,
     debug: DebugView,
+    normals: ClipmapNormalSource,
     shadows: bool,
     fly_speed: Option<f64>,
     pose_name: Option<String>,
+    landing_index: usize,
     details: String,
     status: String,
     build_ms: f64,
@@ -411,6 +425,7 @@ impl App {
         document: Document,
         hud: Hud,
         worker_enabled: bool,
+        normals: ClipmapNormalSource,
     ) -> Result<Self, JsValue> {
         let scene = input::query_param("scene")
             .and_then(|name| SceneId::from_name(&name))
@@ -437,6 +452,14 @@ impl App {
 
         populate_scene_select(&document, &hud.scene_select)?;
         populate_quality_select(&document, &hud.quality_select)?;
+        for (index, landing) in three_uprights::LANDINGS.iter().enumerate() {
+            let option = document
+                .create_element("option")?
+                .dyn_into::<web_sys::HtmlOptionElement>()?;
+            option.set_value(&index.to_string());
+            option.set_text(landing.label);
+            hud.landing_select.append_child(&option)?;
+        }
         hud.scene_select.set_value(&scene.index().to_string());
         hud.quality_select.set_value(&quality.to_string());
         hud.shadows.set_checked(shadows);
@@ -462,9 +485,11 @@ impl App {
             scene,
             quality,
             debug,
+            normals,
             shadows,
             fly_speed: None,
             pose_name,
+            landing_index: 0,
             details: String::new(),
             status: "Loading…".into(),
             build_ms: 0.0,
@@ -542,6 +567,23 @@ impl App {
         true
     }
 
+    fn is_three_uprights(&self) -> bool {
+        self.scene == SceneId::Example(three_uprights::NAME)
+    }
+
+    fn place_landing(&mut self, index: usize) {
+        let landing = &three_uprights::LANDINGS[index];
+        self.landing_index = index;
+        self.camera.orientation = landing.orientation;
+        self.camera.fov_y = 57.0_f64.to_radians();
+        self.camera.look_from(landing.eye(), landing.target);
+        if self.player.is_some() {
+            self.player = Some(PlayerPhysics::with_orientation(landing.orientation));
+        }
+        self.hud.landing_select.set_value(&index.to_string());
+        self.turn_quality_until = None;
+    }
+
     fn frame(&mut self) -> bool {
         let now = Instant::now();
         let frame = self.input.borrow_mut().take_frame();
@@ -549,6 +591,9 @@ impl App {
             self.started = true;
             self.last = now;
             self.hud.set_overlay(false, "");
+            self.hud
+                .landing_controls
+                .set_hidden(!self.is_three_uprights());
         }
         let raw_dt = now.saturating_duration_since(self.last).as_secs_f64();
         let dt = raw_dt.min(0.1);
@@ -703,7 +748,9 @@ impl App {
                     .is_some_and(|(mode, _, _)| mode == input::DragMode::Orbit)))
         .then(|| self.camera.forward());
         if frame.walking != self.player.is_some() {
-            self.player = frame.walking.then(PlayerPhysics::default);
+            self.player = frame
+                .walking
+                .then(|| PlayerPhysics::with_orientation(self.camera.orientation));
             moved |= self.spawn_walking_player();
         }
         if frame.pointer_lock_error {
@@ -777,8 +824,9 @@ impl App {
                 .map(|revision| &revision.scene)
                 .or(self.scene_field.as_ref())
             {
-                let pipe = (self.edit_tool == EditTool::CutPipe)
-                    .then(|| CutPipe::from_camera(&self.camera.to_camera(), true));
+                let pipe = (self.edit_tool == EditTool::CutPipe).then(|| {
+                    CutPipe::from_camera_with_up(&self.camera.to_camera(), true, self.camera.up())
+                });
                 let translation = player.advance_with_pipe(
                     self.camera.eye(),
                     self.camera.yaw,
@@ -828,7 +876,33 @@ impl App {
                 self.shooter.step(dt, scene, revision);
             }
         }
-        if frame.reset_camera || frame.frame_scene {
+        if self.is_three_uprights() {
+            let landing = frame
+                .landing_request
+                .filter(|&index| index < three_uprights::LANDINGS.len())
+                .or_else(|| {
+                    frame
+                        .next_landing
+                        .then_some((self.landing_index + 1) % three_uprights::LANDINGS.len())
+                });
+            if frame.frame_scene {
+                self.place_landing(0);
+                self.input.borrow_mut().enter_flight();
+                self.player = None;
+                self.camera.frame(self.bounds);
+                moved = true;
+            } else if frame.reset_camera {
+                self.place_landing(0);
+                moved = true;
+            } else if let Some(index) = landing {
+                self.place_landing(index);
+                moved = true;
+            } else if self.player.is_some() && !self.bounds.expand(2.5).contains(self.camera.eye())
+            {
+                self.place_landing(self.landing_index);
+                moved = true;
+            }
+        } else if frame.reset_camera || frame.frame_scene {
             self.turn_quality_until = None;
             self.camera = self.home;
             if frame.frame_scene {
@@ -1022,7 +1096,12 @@ impl App {
             .scene_field
             .as_ref()
             .filter(|_| self.edit_tool == EditTool::CutPipe)
-            .map(|scene| (scene, CutPipe::from_camera(&camera, self.player.is_some())));
+            .map(|scene| {
+                (
+                    scene,
+                    CutPipe::from_camera_with_up(&camera, self.player.is_some(), self.camera.up()),
+                )
+            });
         let result = if let Some(spheres) = shot_spheres {
             renderer.render_presentation_with_actors(
                 &camera, &settings, self.debug, trace_size, spheres, pipe,
@@ -1739,6 +1818,7 @@ impl App {
             _ => "",
         };
         let cake_world = example == CAKE_WORLD_NAME;
+        let three_uprights = example == three_uprights::NAME;
         let streaming = self.stream_enabled && (world.is_some() || cake_world);
         let pose = world
             .as_ref()
@@ -1790,8 +1870,13 @@ impl App {
 
         // The generated terrain worlds need a 512³ atlas. Cake World fits in
         // the smaller atlas even with all six levels enabled.
-        let requested_atlas = if world.is_some() { 512 } else { 384 };
-        let atlas_side = atlas_side_for_limits(&self.gpu.device.limits(), requested_atlas)
+        let requested_atlas = if world.is_some() {
+            WORLD_ATLAS_SIDE
+        } else {
+            384
+        };
+        let limits = self.gpu.device.limits();
+        let atlas_side = atlas_side_for_limits(&limits, requested_atlas)
             .ok_or_else(|| "adapter cannot hold a brick atlas".to_string())?;
         let capacity = atlas_capacity(atlas_side);
 
@@ -1812,12 +1897,17 @@ impl App {
         };
         let plan_ms = plan_started.elapsed().as_secs_f64() * 1000.0;
 
+        let normals = if self.normals.atlas_bytes(atlas_side) <= limits.max_buffer_size {
+            self.normals
+        } else {
+            ClipmapNormalSource::Field
+        };
         let render_config = ClipmapRenderConfig {
             width,
             height,
             atlas_side,
             step_scale: 1.0 / lipschitz as f32,
-            normals: ClipmapNormalSource::default(),
+            normals,
         };
 
         let renderer = if let Some(world) = world
@@ -1920,11 +2010,17 @@ impl App {
         };
 
         let stats = renderer.stats();
+        let normal_label = if stats.normals == self.normals {
+            stats.normals.short()
+        } else {
+            "field (atlas exceeds device buffer limit)"
+        };
         self.details = format!(
-            "{} levels · {} bricks · atlas {:.1}% · plan {:.0} ms · bake {:.0} ms · {:.0} MiB",
+            "{} levels · {} bricks · atlas {:.1}% · normals {} · plan {:.0} ms · bake {:.0} ms · {:.0} MiB",
             stats.levels,
             stats.total_slots,
             stats.occupancy() * 100.0,
+            normal_label,
             stats.plan_ms,
             stats.bake_ms,
             stats.persistent_bytes as f64 / (1024.0 * 1024.0),
@@ -1944,25 +2040,37 @@ impl App {
             }
         }
         self.scene = scene;
+        if three_uprights {
+            let _ = self.canvas.set_attribute("data-three-uprights", "");
+        } else {
+            let _ = self.canvas.remove_attribute("data-three-uprights");
+        }
         self.quality = quality;
         self.bounds = bounds;
         self.fly_speed = world
             .as_ref()
             .map(|world| world.fly_speed)
-            .or((example == CAKE_WORLD_NAME).then_some(CAKE_WORLD_FLY_SPEED));
+            .or(cake_world.then_some(CAKE_WORLD_FLY_SPEED))
+            .or(three_uprights.then_some(3.5));
         self.build_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         if scene_changed {
+            self.camera = OrbitCamera::default();
             if let Some(player) = self.player.as_mut() {
                 *player = PlayerPhysics::default();
             }
-            self.pose_name = None;
-            if let Some(pose) = pose {
+            if three_uprights {
+                let landing_index = three_uprights::LANDINGS
+                    .iter()
+                    .position(|landing| self.pose_name.as_deref() == Some(landing.name))
+                    .unwrap_or(0);
+                self.place_landing(landing_index);
+            } else if let Some(pose) = pose {
                 self.camera.look_from(pose.eye, pose.target);
             } else {
-                self.camera = OrbitCamera::default();
                 self.camera.frame(bounds);
             }
+            self.pose_name = None;
         }
         self.home = self.camera;
         if let Some(demo) = &mut self.actors {
@@ -1979,6 +2087,9 @@ impl App {
         if self.started {
             self.hud.set_overlay(false, "");
         }
+        self.hud
+            .landing_controls
+            .set_hidden(!self.started || !three_uprights);
         self.status = if streaming {
             "clipmap follows the camera".into()
         } else {
@@ -2204,6 +2315,17 @@ fn populate_quality_select(document: &Document, select: &HtmlSelectElement) -> R
 
 fn wire_controls(hud: &Hud, input: &Rc<RefCell<Input>>) {
     {
+        let select = hud.landing_select.clone();
+        let input = Rc::clone(input);
+        let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            input.borrow_mut().landing_request = select.value().parse().ok();
+        });
+        let _ = hud
+            .landing_select
+            .add_event_listener_with_callback("change", closure.as_ref().unchecked_ref());
+        closure.forget();
+    }
+    {
         let shoot = hud.tap_shoot.clone();
         let input = Rc::clone(input);
         input.borrow_mut().tap_to_shoot = shoot.checked();
@@ -2364,6 +2486,8 @@ struct Hud {
     viewer_ui: HtmlElement,
     adapter: Option<HtmlElement>,
     scene_select: HtmlSelectElement,
+    landing_controls: HtmlElement,
+    landing_select: HtmlSelectElement,
     quality_select: HtmlSelectElement,
     shadows: HtmlInputElement,
     edit_mode: HtmlSelectElement,
@@ -2403,6 +2527,8 @@ impl Hud {
                 .get_element_by_id("adapter")
                 .map(|el| el.unchecked_into()),
             scene_select: element(document, "scene")?,
+            landing_controls: element(document, "landings")?,
+            landing_select: element(document, "landing")?,
             quality_select: element(document, "quality")?,
             shadows: element(document, "shadows")?,
             edit_mode: element(document, "edit-mode")?,

@@ -100,6 +100,52 @@ fn gpu_camera_fill_brightens_nearby_surfaces_more_than_distant_surfaces() {
 }
 
 #[test]
+fn gpu_visible_sun_matches_the_shadow_direction_and_is_occluded_by_geometry() {
+    let ctx = context();
+    let settings = settings(256, 192);
+    let mut renderer = build_renderer(&ctx, &ground());
+    let sun = Vec3::new(-0.35, 0.8, 0.45).normalize();
+    let eye = Vec3::Y;
+    let camera = Camera::new(eye, eye + sun, Vec3::Y, 45.0_f64.to_radians());
+    let (x, y) = (settings.width / 2, settings.height / 2);
+
+    renderer.set_shadows(true);
+    renderer
+        .render(&camera, &settings, DebugView::Shaded)
+        .unwrap();
+    let frame = renderer.read_frame().unwrap();
+    assert_eq!(frame.gbuffer.hit[frame.gbuffer.index(x, y)], 0);
+    let disk = frame.image.pixel(x, y);
+    let sky = frame.image.pixel(x + 16, y);
+    assert!(disk.iter().all(|&channel| channel >= 245), "{disk:?}");
+    assert_eq!(frame.image.pixel(x + 1, y), disk);
+    assert!(
+        sky[2] > sky[0] && disk[0].saturating_sub(sky[0]) > 50,
+        "{sky:?}"
+    );
+
+    renderer.set_shadows(false);
+    renderer
+        .render(&camera, &settings, DebugView::Shaded)
+        .unwrap();
+    assert_eq!(renderer.read_frame().unwrap().image.pixel(x, y), disk);
+
+    renderer
+        .render(&camera, &settings, DebugView::Shadow)
+        .unwrap();
+    assert_eq!(renderer.read_frame().unwrap().image.pixel(x, y), [0; 3]);
+
+    let eye = -3.0 * Vec3::Y;
+    let blocked = Camera::new(eye, eye + sun, Vec3::Y, camera.fov_y);
+    renderer
+        .render(&blocked, &settings, DebugView::Shaded)
+        .unwrap();
+    let frame = renderer.read_frame().unwrap();
+    assert_eq!(frame.gbuffer.hit[frame.gbuffer.index(x, y)], 1);
+    assert_ne!(frame.image.pixel(x, y), disk);
+}
+
+#[test]
 fn gpu_sun_shadow_is_acne_free_and_blocks_below_a_sphere() {
     let ctx = context();
     let camera = Camera::new(

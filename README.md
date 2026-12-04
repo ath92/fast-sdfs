@@ -27,7 +27,7 @@ That keeps kilometre-scale flight cheap and makes the world editable: stamp or c
 
 ## Highlights
 
-- **Field-only rendering.** 8³ brick samples over 7³ cells, quantized to R8, trilinearly reconstructed at the hit. Normals are the analytic gradient of the same field.
+- **Field-only rendering.** 8³ brick samples over 7³ cells, quantized to R8, trilinearly reconstructed at the hit. The browser blends baked per-corner normals by default.
 - **Multi-level clipmap LOD.** Nine nested 64³ pointer grids, 16 m base extent, doubling per level to a ~2 km draw distance, drawing from one shared R8 atlas (512³ for the 2 km world; 768³ when native fine-detail patches are resident). Ring ownership drops bricks covered by finer levels.
 - **Camera-following streaming.** A whole-brick recenter plans and bakes only the entering edge band, then publishes the new stack atomically. The old stack stays on screen until every new brick is ready.
 - **Editable world.** An ordered edit list plus an AABB tree produce per-brick active lists. Sphere add/cut and smooth union/subtract bake only the affected bricks; a moving cut-pipe lets you carve as you walk.
@@ -105,7 +105,7 @@ Backends are `cpu` (f64 reference), `gpu` (tape teacher), `dense` (grid), and `b
 | Orbit / look | Left drag | Left drag |
 | Pan | Right/middle drag, `Shift`+left drag | Right drag, `Shift`+left drag |
 | Zoom | Wheel | Wheel |
-| Fly | `WASD`, `Q`/`E` down/up | `WASD`, `Q`/`E` down/up |
+| Fly | `WASD`, `Q`/`E` down/up | `WASD` or arrow keys, `Q`/`E` down/up |
 | Walk / jump | `C` toggles walking; `Space` jumps | `C` toggles walking; `Space` jumps |
 | Faster / slower flight | `Shift` 4× | `Shift` 4×, `Ctrl` 0.25× |
 | Shoot a ball | — | Tap `Shift` or press `B` |
@@ -130,6 +130,7 @@ The native viewer also has `M` for exact/lossy comparison on the single-cascade 
 | `large_world_2km` | Generated 2 × 2 km world: ground, hills, caves, ~400 structures with door and window cutouts, railings, bridges, and scatter rocks. 1,503 edits, nine clipmap levels, ~2 km draw. |
 | `fbm_world_500m` | A 500 m island whose terrain is one 10-octave `FbmTerrain` primitive, using Inigo Quilez's fBMSDF construction. 387 edits, eight levels from a 16 m base, plus native fine-detail patches. |
 | `cake_world` | A 94 m cut-open layer cake with four houses, biscuit paths, candy, and shell materials that continue through cut surfaces. Browser default, with a walk-on-the-frosting spawn. |
+| `three_uprights` | A walkable stone atrium inspired by Escher’s *Relativity*, with three gravity directions and a staircase shared by two of them. |
 | `golden:*` | 24 deterministic CSG scenes (Menger sponges, trefoil knot, thin shell, orb cluster, ...) used by CPU/GPU parity and performance tests. |
 | `example:*` | Extra stress scenes, including periodic-repeat Menger sponges (`menger_mod2`, `menger_mod3`). |
 | presets | `sphere`, `box`, `torus`, `csg`, and `smooth`, available in both viewers and the CLI. |

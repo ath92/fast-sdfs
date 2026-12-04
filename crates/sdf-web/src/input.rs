@@ -35,6 +35,10 @@ fn brush_preset(code: &str) -> Option<u8> {
     (1..=9).contains(&digit).then_some(digit)
 }
 
+fn is_arrow_key(code: &str) -> bool {
+    matches!(code, "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight")
+}
+
 enum PointerGesture {
     Drag(DragMode),
     Paint,
@@ -98,6 +102,8 @@ pub struct Input {
     pub brush_minus: bool,
     pub brush_plus: bool,
     pub scene_request: Option<usize>,
+    pub landing_request: Option<usize>,
+    next_landing: bool,
     pub quality_request: Option<usize>,
     pub shadows_request: Option<bool>,
     pub reset_camera: bool,
@@ -343,22 +349,31 @@ impl Input {
         std::mem::take(&mut self.scroll)
     }
 
+    pub fn enter_flight(&mut self) {
+        self.walking = false;
+        self.jump = false;
+    }
+
     pub fn key_down(&self, code: &str) -> bool {
         self.keys.contains(code)
     }
 
-    pub fn axis(&self, negative: &str, positive: &str) -> f64 {
-        f64::from(self.key_down(positive)) - f64::from(self.key_down(negative))
+    fn axis(&self, negative: &[&str], positive: &[&str]) -> f64 {
+        let held = |codes: &[&str]| codes.iter().any(|code| self.key_down(code));
+        f64::from(held(positive)) - f64::from(held(negative))
     }
 
     fn is_walk_key(&self, code: &str) -> bool {
-        self.walking && matches!(code, "KeyW" | "KeyA" | "KeyS" | "KeyD" | "Space")
+        self.walking
+            && (is_arrow_key(code) || matches!(code, "KeyW" | "KeyA" | "KeyS" | "KeyD" | "Space"))
     }
 
     /// Take this frame's one-shot actions and held-key state.
     pub fn take_frame(&mut self) -> FrameInput {
         FrameInput {
             scene_request: self.scene_request.take(),
+            landing_request: self.landing_request.take(),
+            next_landing: std::mem::take(&mut self.next_landing),
             quality_request: self.quality_request.take(),
             shadows_request: self.shadows_request.take(),
             reset_camera: std::mem::take(&mut self.reset_camera),
@@ -371,9 +386,9 @@ impl Input {
             move_look: self.move_look(),
             drag: self.take_drag(),
             scroll: self.take_scroll(),
-            forward: self.axis("KeyS", "KeyW"),
-            right: self.axis("KeyA", "KeyD"),
-            up: self.axis("KeyQ", "KeyE"),
+            forward: self.axis(&["KeyS", "ArrowDown"], &["KeyW", "ArrowUp"]),
+            right: self.axis(&["KeyA", "ArrowLeft"], &["KeyD", "ArrowRight"]),
+            up: self.axis(&["KeyQ"], &["KeyE"]),
             fast: self.keys.contains("ShiftLeft") || self.keys.contains("ShiftRight"),
             slow: self.keys.contains("ControlLeft") || self.keys.contains("ControlRight"),
             viewport_height: self.viewport_height,
@@ -412,6 +427,8 @@ impl Input {
 /// The input state a single frame consumes.
 pub struct FrameInput {
     pub scene_request: Option<usize>,
+    pub landing_request: Option<usize>,
+    pub next_landing: bool,
     pub quality_request: Option<usize>,
     pub shadows_request: Option<bool>,
     pub reset_camera: bool,
@@ -608,6 +625,29 @@ pub fn install(
                     return;
                 }
                 if key.type_() == "keydown" {
+                    if code == "Space"
+                        && key
+                            .target()
+                            .and_then(|target| target.dyn_into::<Element>().ok())
+                            .is_some_and(|element| element.id() == "landing")
+                    {
+                        return;
+                    }
+                    if is_arrow_key(&code) {
+                        let control_focused = key
+                            .target()
+                            .and_then(|target| target.dyn_into::<Element>().ok())
+                            .is_some_and(|element| {
+                                matches!(
+                                    element.local_name().as_str(),
+                                    "input" | "select" | "textarea"
+                                )
+                            });
+                        if control_focused || key.alt_key() || key.meta_key() {
+                            return;
+                        }
+                        key.prevent_default();
+                    }
                     if !key.repeat() && !state.is_walk_key(&code) {
                         // Walking does not use Shift for speed, so walking and
                         // jumping keys can be held on either side of the tap.
@@ -630,6 +670,9 @@ pub fn install(
                         match code.as_str() {
                             "KeyR" => state.reset_camera = true,
                             "KeyG" => state.frame_scene = true,
+                            "KeyL" if !key.ctrl_key() && !key.meta_key() && !key.alt_key() => {
+                                state.next_landing = true;
+                            }
                             "KeyV" => state.cycle_debug = true,
                             "KeyH" => state.toggle_ui = true,
                             "KeyC" if !key.ctrl_key() && !key.meta_key() && !key.alt_key() => {

@@ -57,7 +57,7 @@ same swivel with a mouse.
 | Left drag with editing off | Orbit, or look around in walking mode |
 | Right drag / Shift+left drag | Pan |
 | Wheel | Zoom |
-| W/A/S/D | Fly or walk forward/left/back/right |
+| W/A/S/D or arrow keys | Fly or walk forward/left/back/right |
 | Q/E | Fly down/up |
 | Shift / Ctrl | 4× / 0.25× fly speed |
 | Tap Shift / press B | Shoot a ball |
@@ -101,10 +101,11 @@ edits, and undo history.
 Useful for sharing a view and for captures:
 
 ```
-?scene=cake_world|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
+?scene=cake_world|three_uprights|large_world|fbm_world|csg|golden:menger|example:...   default: cake_world
 &quality=540|720|900|1080                                     default: 720
 &pose=hero_eye|hero_air|mid_air|far_eye|edge_out|cave         world camera pose
 &debug=shaded|depth|normal|steps|hit|sdf|level|updates|shadow
+&normals=atlas|field  normal reconstruction (default: atlas)
 &shadows=0|1
 &detail=0|1        near-field detail patches (off in the web build; see below)
 &stream=0|1        disable/enable camera-following updates
@@ -120,6 +121,23 @@ Useful for sharing a view and for captures:
 &perf_turn_scale=0 keep the selected resolution throughout a fast turn
 &perf_frame_queue=0 disable the WebGPU frame queue limit for comparison
 ```
+
+The browser uses baked atlas normals by default. The normal atlas adds 512 MiB
+of GPU memory to worlds using a 512³ distance atlas. Set `normals=field` to use
+the lower-memory field gradient. The viewer also uses field normals if the
+device's buffer size limit is too low to initialize the atlas. Press **H** to
+see the active normal source in the HUD.
+
+## Three Uprights
+
+Open `?scene=three_uprights` and click **Start** to walk in the courtyard.
+Use **L** or the **Landing** picker to switch between the courtyard, wall
+landing, and upper gallery. Each landing sets the direction of gravity and
+turns the camera to match. The courtyard and wall landing share a staircase.
+**C** toggles flight, and **R** returns to the courtyard. Falling out of the
+atrium while walking returns you to the current landing.
+
+Use `&pose=courtyard`, `&pose=wall`, or `&pose=gallery` to open a specific landing.
 
 ## What it renders
 
@@ -456,7 +474,7 @@ resolution. Timestamp samples can be sparse when the GPU is backed up.
 ## Measured
 
 Apple M4 Pro, Chrome 158 (headless `--headless=new` with WebGPU), Metal WebGPU
-adapter, 720p output, HUD frame interval:
+adapter, 720p output, HUD frame interval. These captures used field normals.
 
 | Scene | Build | Bricks | Atlas | Memory | Static | Flying (8 m/s) |
 |---|---|---|---|---|---|---|

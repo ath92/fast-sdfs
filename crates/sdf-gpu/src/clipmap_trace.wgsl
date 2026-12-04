@@ -1190,7 +1190,37 @@ fn shade(hit: Hit, shadow_strength: f32) -> vec3<f32> {
     return shade_surface(hit.p + params.focus.xyz, normal, diffuse, fill);
 }
 
-fn background(dir: vec3<f32>) -> vec3<f32> {
+fn daylight_sky(dir: vec3<f32>) -> vec3<f32> {
+    let sun = params.light.xyz;
+    let elevation = max(dir.y, 0.0);
+    let sun_cosine = dot(dir, sun);
+    // Broad molecular scattering, with a brighter, less saturated horizon.
+    let rayleigh = 0.75 + 0.25 * sun_cosine * sun_cosine;
+    let blue = vec3<f32>(0.065, 0.245, 0.565) * rayleigh;
+    let haze = exp2(-12.0 * elevation);
+    let sky = mix(blue, vec3<f32>(0.82, 0.84, 0.84), haze);
+
+    // Aerosols scatter mostly forward. Use the chord distance to retain
+    // precision close to the sun, where the dot product approaches 1.
+    let offset = dir - sun;
+    let sun_distance_sq = dot(offset, offset);
+    let forward_scatter = inverseSqrt(1.0 + 80.0 * sun_distance_sq);
+    let halo = 0.17 * forward_scatter * forward_scatter * forward_scatter;
+    let glare = 0.34 / (1.0 + 6200.0 * sun_distance_sq);
+    let daylight = sky + vec3<f32>(1.0, 0.90, 0.70) * (halo + glare);
+    // Let the pale horizon haze warm to golden white below it.
+    let below_horizon = vec3<f32>(0.99, 0.91, 0.74);
+    let atmosphere = mix(below_horizon, daylight, smoothstep(-0.45, 0.0, dir.y));
+
+    // The solar disc spans about 1.07 degrees. Feather its edge by a pixel
+    // at the current trace resolution, including during reduced-scale turns.
+    let sun_radius = 0.0093;
+    let half_pixel = min(sun_radius, params.misc.x / f32(params.resolution.y));
+    let disk = 1.0 - smoothstep(sun_radius - half_pixel, sun_radius + half_pixel, sqrt(sun_distance_sq));
+    return mix(atmosphere, vec3<f32>(1.0, 0.985, 0.94), disk);
+}
+
+fn debug_background(dir: vec3<f32>) -> vec3<f32> {
     let t = clamp(0.5 * (dir.y + 1.0), 0.0, 1.0);
     return mix(vec3<f32>(0.03, 0.04, 0.07), vec3<f32>(0.30, 0.40, 0.55), t);
 }
@@ -1252,7 +1282,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hit = trace(params.eye.xyz, dir, &counters);
     let debug = params.resolution.z;
     var displayed = hit;
-    var color = background(dir);
+    var color: vec3<f32>;
     if (hit.hit) {
         if (debug == 0u) {
             if (ENABLE_LOD_FADE && hit.slot != EMPTY) {
@@ -1275,14 +1305,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else if (debug == 5u) {
             color = vec3<f32>(abs(hit.d) / max(params.misc.z, 1e-8));
         } else if (debug == 7u) {
-            if (hit.slot != EMPTY) { color = brick_update_color(hit); }
+            if (hit.slot != EMPTY) {
+                color = brick_update_color(hit);
+            } else {
+                color = debug_background(dir);
+            }
         } else if (debug == 8u) {
             color = vec3<f32>(sun_visibility(hit));
         } else {
             color = level_color(hit.level) * (0.35 + 0.65 * max(hit.normal.y, 0.0));
         }
+    } else if (debug == 0u) {
+        color = daylight_sky(dir);
     } else if (debug == 4u || debug == 6u || debug == 7u || debug == 8u) {
         color = vec3<f32>(0.0);
+    } else {
+        color = debug_background(dir);
     }
     let hit_flag = select(0.0, 1.0, hit.hit);
     textureStore(
